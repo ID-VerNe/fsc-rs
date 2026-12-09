@@ -134,6 +134,10 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
         }
         let work_bits = master_bits.clone();
 
+        // Debug: check if master_bits has content.
+        let non_zero = master_bits.iter().filter(|&&b| b != 0).count();
+        eprintln!("[overlay] master_bits: {} bytes, {} non-zero", master_bits.len(), non_zero);
+
         // DIB for the work bitmap so the window can blit from it.
         let mut bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -899,8 +903,9 @@ unsafe fn move_cursor(ov: &Overlay, dx: i32, dy: i32) {
 unsafe fn handle_paint(ov: &mut Overlay) {
     let mut ps = mem::zeroed();
     let hdc = BeginPaint(ov.hwnd, &mut ps);
+    eprintln!("[paint] hdc={:?} work_dc={:?} desktop={}x{}", hdc, ov.work_dc, ov.desktop.width, ov.desktop.height);
     // Blit the whole work bitmap 1:1.
-    BitBlt(
+    let ok = BitBlt(
         hdc,
         0,
         0,
@@ -911,5 +916,6 @@ unsafe fn handle_paint(ov: &mut Overlay) {
         0,
         SRCCOPY,
     );
+    eprintln!("[paint] BitBlt result: {}", ok);
     EndPaint(ov.hwnd, &ps);
 }

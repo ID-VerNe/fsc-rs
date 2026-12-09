@@ -251,8 +251,11 @@ pub fn run(settings: ProgramSettings) -> Result<(), String> {
         }
         match msg.message {
             WM_HOTKEY => {
-                let slot = msg.wParam as usize;
-                if let Some(s) = slots.get(slot.wrapping_sub(1)) {
+                // wParam is the RegisterHotKey id, which we set to the
+                // slot index (1..=15). Find the slot by id, not by
+                // vector position (the vector only holds assigned slots).
+                let id = msg.wParam as i32;
+                if let Some(s) = slots.iter().find(|s| s.id == id) {
                     if s.registered {
                         dispatch_mode(s.mode, &settings_ref);
                     }
