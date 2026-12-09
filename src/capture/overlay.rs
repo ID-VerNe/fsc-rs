@@ -35,6 +35,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::ProgramSettings;
 use crate::capture::freeze::{DesktopRect, FrozenDesktop};
+use crate::capture::tips::{monitor_at, place_tips_panels, update_tips_visibility};
 
 /// Result of an accepted capture: 24-bit RGB pixels, top-down, plus the
 /// selection rect in desktop coordinates.
@@ -59,7 +60,7 @@ enum State {
     Done,
 }
 
-struct Overlay {
+pub struct Overlay {
     frozen: FrozenDesktop,
     /// Clean copy of the frozen desktop for cropping (spec 01 §11.8:
     /// crop from a clean master, never from the XOR-edited one).
@@ -80,9 +81,15 @@ struct Overlay {
     band: (i32, i32, i32, i32),
     /// Size-label rect in work coords, NOT_SET.x = none.
     label_rect: (i32, i32, i32, i32),
-    tips_visible: bool,
+    pub tips_visible: bool,
     tips_session_override: bool,
-    desktop: DesktopRect,
+    /// Tips panel state: two 244x359 panels, top-left and bottom-right
+    /// of the current monitor (spec 01 §6.1, §2.3).
+    pub tips_panel1: TipsPanel,
+    pub tips_panel2: TipsPanel,
+    /// Monitor index the tips are currently anchored to (spec 01 §6.3).
+    pub tips_monitor: i32,
+    pub desktop: DesktopRect,
     /// 3-px thick lines at >=192 dpi unless AlwaysThinLines (spec 01 §2.5).
     thick: bool,
     result: Option<CaptureResult>,
@@ -92,6 +99,24 @@ struct Overlay {
 }
 
 type HDC_ALIAS = *mut std::ffi::c_void;
+
+/// One tips panel: 244x359, positioned at a monitor corner (spec 01 §6.1).
+#[derive(Clone, Copy)]
+pub struct TipsPanel {
+    /// Panel origin in client (= desktop) coords.
+    pub left: i32,
+    pub top: i32,
+    pub visible: bool,
+}
+
+impl TipsPanel {
+    pub const W: i32 = 244;
+    pub const H: i32 = 359;
+
+    fn hidden() -> Self {
+        TipsPanel { left: 0, top: 0, visible: false }
+    }
+}
 
 /// The live overlay, accessed from the window procedure. Single-threaded
 /// by construction: the capture runs on the main thread and the window
@@ -195,6 +220,9 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
             label_rect: (NOT_SET, NOT_SET, NOT_SET, NOT_SET),
             tips_visible: false,
             tips_session_override: false,
+            tips_panel1: TipsPanel::hidden(),
+            tips_panel2: TipsPanel::hidden(),
+            tips_monitor: -1,
             desktop,
             thick: false, // set below after DPI query
             result: None,
@@ -212,6 +240,16 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
         // with a persistent switch; F1 flips the session copy.
         let tips_master = settings.tips_on_rectangle.unwrap_or(true);
         ov.tips_visible = tips_master;
+
+        // Initial tips placement: monitor under the cursor (spec 01 §2.3).
+        // Single monitor -> that monitor; multi -> cursor's monitor.
+        {
+            let mut pt = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut pt);
+            let mon = monitor_at(pt.x, pt.y);
+            ov.tips_monitor = mon.index;
+            place_tips_panels(&mut ov, &mon);
+        }
 
         OVERLAY.with(|cell| {
             // Safety: single-threaded, see thread_local comment.
@@ -840,8 +878,7 @@ unsafe fn blit_work_to_screen(ov: &Overlay) {
 // --- tips panels (spec 01 §6) --------------------------------------------
 
 unsafe fn update_tips(ov: &mut Overlay) {
-    // Minimal: tips visibility toggled by F1 only; panels drawn in paint.
-    // Full monitor-following placement comes with the panel rendering.
+    update_tips_visibility(ov);
 }
 
 // --- keyboard (spec 01 §4) ------------------------------------------------

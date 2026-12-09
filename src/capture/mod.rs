@@ -6,6 +6,7 @@
 
 pub mod overlay;
 pub mod freeze;
+pub mod tips;
 
 use crate::config::ProgramSettings;
 
