@@ -1,10 +1,16 @@
 mod config;
+mod shell;
 
 use std::path::PathBuf;
 
 fn main() {
-    let path: PathBuf = std::env::args_os()
-        .nth(1)
+    let args: Vec<String> = std::env::args().collect();
+    let verify = args.iter().any(|a| a == "--verify");
+
+    let path: PathBuf = args
+        .iter()
+        .rev()
+        .find(|a| a.ends_with(".db"))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Users\VerNe\Desktop\FSCapture\fsc.db"));
 
@@ -15,34 +21,27 @@ fn main() {
             std::process::exit(1);
         }
     };
-    println!(
-        "loaded {} known keys, {} unknown",
-        498 - settings.extra.len(),
-        settings.extra.len()
-    );
 
-    // Round-trip check: re-encoding must reproduce the original file exactly.
-    let original = std::fs::read(&path).expect("read");
-    let reencoded = config::to_bytes(&settings);
-
-    if original == reencoded {
-        println!("round-trip OK ({} bytes)", original.len());
-    } else {
+    if verify {
+        // Config-only verification mode (previous baseline behaviour).
         println!(
-            "round-trip MISMATCH: original {} bytes, reencoded {} bytes",
-            original.len(),
-            reencoded.len()
+            "loaded {} known keys, {} unknown",
+            498 - settings.extra.len(),
+            settings.extra.len()
         );
-        let n = original.len().min(reencoded.len());
-        let at = (0..n).find(|i| original[*i] != reencoded[*i]).unwrap_or(n);
-        println!("first difference at 0x{at:x}");
-        std::process::exit(2);
+        let original = std::fs::read(&path).expect("read");
+        let reencoded = config::to_bytes(&settings);
+        if original == reencoded {
+            println!("round-trip OK ({} bytes)", original.len());
+        } else {
+            println!("round-trip MISMATCH");
+            std::process::exit(2);
+        }
+        return;
     }
 
-    println!(
-        "hotkeys: Alt+A={:?} Alt+Shift+A={:?} Ctrl+Alt+Shift+A={:?}",
-        settings.hotkey_ctrl3.zip(settings.hotkey_code3),
-        settings.hotkey_ctrl2.zip(settings.hotkey_code2),
-        settings.hotkey_ctrl6.zip(settings.hotkey_code6),
-    );
+    if let Err(e) = shell::run(settings) {
+        eprintln!("shell failed: {e}");
+        std::process::exit(1);
+    }
 }

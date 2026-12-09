@@ -1,0 +1,291 @@
+//! Main-panel skeleton: tray icon + global hotkey registration.
+//!
+//! Mirrors `TMainPanel` (spec 04): the panel window never takes focus
+//! (`WS_EX_NOACTIVATE`, 0x7663e8:458), and a failed `RegisterHotKey` leaves
+//! that slot unassigned instead of losing the action (spec 04 §1.6).
+//!
+//! Slot -> mode mapping is spec 04 §1.4 (verified against fsc.db bytes):
+//!   slot 2 -> window/object capture   slot 3 -> rectangle capture
+//!   slot 6 -> scrolling-window capture
+//! All 15 slots are read from settings; nothing is hard-coded.
+
+use std::mem;
+
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
+use windows_sys::Win32::UI::Shell::{
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NOTIFYICONDATAA, Shell_NotifyIconA,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExA, CS_HREDRAW, CS_VREDRAW, DefWindowProcA, DestroyWindow, DispatchMessageA,
+    GetMessageA, PostQuitMessage, RegisterClassExA, TranslateMessage, WNDCLASSEXA,
+    WS_EX_NOACTIVATE, WS_POPUP, WM_DESTROY, WM_HOTKEY,
+};
+
+use crate::config::ProgramSettings;
+
+/// Capture-mode ids (spec 04 §1.4: slot number == mode id for 1..13,15).
+pub const MODE_WINDOW_OBJECT: i32 = 2;
+pub const MODE_RECTANGLE: i32 = 3;
+pub const MODE_SCROLLING: i32 = 6;
+
+/// One hotkey slot. RegisterHotKey id = slot index (the original uses
+/// GlobalAddAtom ids, an implementation detail unobservable to us).
+struct Slot {
+    id: i32,
+    mods: u32,
+    vk: u32,
+    mode: i32,
+    registered: bool,
+}
+
+/// Read (HotkeyCtrlN, HotkeyCodeN) from settings. Delphi Int8 widened to
+/// dword. Returns None when the slot is unassigned (code == 0 -> not
+/// registered, spec 04 §1.1 guard).
+fn ctrl_code(s: &ProgramSettings, n: usize) -> Option<(u32, u32)> {
+    let ctrl_field: Option<i8> = match n {
+        1 => s.hotkey_ctrl1,
+        2 => s.hotkey_ctrl2,
+        3 => s.hotkey_ctrl3,
+        4 => s.hotkey_ctrl4,
+        5 => s.hotkey_ctrl5,
+        6 => s.hotkey_ctrl6,
+        7 => s.hotkey_ctrl7,
+        8 => s.hotkey_ctrl8,
+        9 => s.hotkey_ctrl9,
+        10 => s.hotkey_ctrl10,
+        11 => s.hotkey_ctrl11,
+        12 => s.hotkey_ctrl12,
+        13 => s.hotkey_ctrl13,
+        14 => s.hotkey_ctrl14,
+        15 => s.hotkey_ctrl15,
+        _ => None,
+    };
+    let code_field: Option<i8> = match n {
+        1 => s.hotkey_code1,
+        2 => s.hotkey_code2,
+        3 => s.hotkey_code3,
+        4 => s.hotkey_code4,
+        5 => s.hotkey_code5,
+        6 => s.hotkey_code6,
+        7 => s.hotkey_code7,
+        8 => s.hotkey_code8,
+        9 => s.hotkey_code9,
+        10 => s.hotkey_code10,
+        11 => s.hotkey_code11,
+        12 => s.hotkey_code12,
+        13 => s.hotkey_code13,
+        14 => s.hotkey_code14,
+        15 => s.hotkey_code15,
+        _ => None,
+    };
+    let ctrl = ctrl_field?;
+    let code = code_field?;
+    if code == 0 {
+        return None;
+    }
+    Some((ctrl as u32, code as u32))
+}
+
+/// Spec 04 §1.3: bit0=Alt, bit1=Ctrl, bit2=Shift, bit3=Win.
+fn mods_to_win32(ctrl: u32) -> u32 {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN};
+    let mut m = 0u32;
+    if ctrl & 1 != 0 {
+        m |= MOD_ALT;
+    }
+    if ctrl & 2 != 0 {
+        m |= MOD_CONTROL;
+    }
+    if ctrl & 4 != 0 {
+        m |= MOD_SHIFT;
+    }
+    if ctrl & 8 != 0 {
+        m |= MOD_WIN;
+    }
+    m
+}
+
+fn mode_for_slot(slot: usize) -> i32 {
+    match slot {
+        2 => MODE_WINDOW_OBJECT,
+        3 => MODE_RECTANGLE,
+        6 => MODE_SCROLLING,
+        _ => 0, // other slots: registered so conflicts surface, no handler yet
+    }
+}
+
+fn add_tray(hwnd: HWND) {
+    let mut nid: NOTIFYICONDATAA = unsafe { mem::zeroed() };
+    nid.cbSize = mem::size_of::<NOTIFYICONDATAA>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_MESSAGE | NIF_TIP | NIF_ICON;
+    nid.uCallbackMessage = WM_USER_FSC_TRAY;
+    let tip = b"FastStone Capture (Rust skeleton)\0";
+    for (i, b) in tip.iter().enumerate() {
+        nid.szTip[i] = *b as i8;
+    }
+    unsafe {
+        Shell_NotifyIconA(NIM_ADD, &nid);
+    }
+}
+
+/// Tray callback message (arbitrary; the original uses TTntTrayIcon which
+/// posts WM_TRAYNOTIFY-equivalents to the panel).
+const WM_USER_FSC_TRAY: u32 = 0x8001;
+
+pub fn run(settings: ProgramSettings) -> Result<(), String> {
+    let class_name = b"FSCaptureSkeletonPanel\0";
+    let hinstance = unsafe { GetModuleHandleA(std::ptr::null()) };
+
+    let wc = WNDCLASSEXA {
+        cbSize: mem::size_of::<WNDCLASSEXA>() as u32,
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(wnd_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinstance,
+        hIcon: std::ptr::null_mut(),
+        hCursor: std::ptr::null_mut(),
+        hbrBackground: std::ptr::null_mut(),
+        lpszMenuName: std::ptr::null(),
+        lpszClassName: class_name.as_ptr() as *const u8,
+        hIconSm: std::ptr::null_mut(),
+    };
+    if unsafe { RegisterClassExA(&wc) } == 0 {
+        return Err("RegisterClassExA failed".into());
+    }
+
+    // Zero-size popup, never activated. The tray icon is the user-facing
+    // surface for now; the preview host window arrives in step 3.
+    let hwnd = unsafe {
+        CreateWindowExA(
+            WS_EX_NOACTIVATE,
+            class_name.as_ptr() as *const u8,
+            b"FSCapture Skeleton\0".as_ptr() as *const u8,
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            std::ptr::null_mut(), // hwndParent
+            std::ptr::null_mut(), // hmenu
+            hinstance,
+            std::ptr::null(),
+        )
+    };
+    if hwnd.is_null() {
+        return Err("CreateWindowExA failed".into());
+    }
+
+    // --- Register the 15 hotkey slots from settings -----------------------
+    let mut slots: Vec<Slot> = Vec::new();
+    let mut conflicts: Vec<usize> = Vec::new();
+    for slot in 1..=15usize {
+        let (ctrl, code) = match ctrl_code(&settings, slot) {
+            Some(pair) => pair,
+            None => continue,
+        };
+        let mods = mods_to_win32(ctrl);
+        let ok = unsafe {
+            windows_sys::Win32::UI::Input::KeyboardAndMouse::RegisterHotKey(
+                hwnd,
+                slot as i32,
+                mods,
+                code,
+            )
+        };
+        if ok == 0 {
+            conflicts.push(slot);
+        }
+        slots.push(Slot {
+            id: slot as i32,
+            mods,
+            vk: code,
+            mode: mode_for_slot(slot),
+            registered: ok != 0,
+        });
+    }
+
+    if !conflicts.is_empty() {
+        // Original shows a warning dialog unless NotShowHotkeyConflict
+        // (fsc.db default True). Skeleton prints to stderr; the toolbar
+        // affordance for the slot survives later, so the action is not lost.
+        let suppress = settings.not_show_hotkey_conflict.unwrap_or(true);
+        let list: Vec<String> = conflicts.iter().map(|s| s.to_string()).collect();
+        eprintln!(
+            "hotkey registration failed for slot(s) {}{}",
+            list.join(", "),
+            if suppress { " (warning suppressed)" } else { "" }
+        );
+    }
+
+    add_tray(hwnd);
+
+    println!("skeleton running, {} hotkey slot(s):", slots.len());
+    for s in &slots {
+        if s.registered {
+            println!("  slot {:2}  mods={:#04x} vk={:#04x}  mode={}", s.id, s.mods, s.vk, s.mode);
+        }
+    }
+    println!("press Ctrl+C to exit");
+
+    // Message loop: hotkeys and tray callbacks both arrive here.
+    let mut msg = unsafe { mem::zeroed() };
+    loop {
+        let r = unsafe { GetMessageA(&mut msg, std::ptr::null_mut(), 0, 0) };
+        if r <= 0 {
+            break; // WM_QUIT (0) or error (-1)
+        }
+        match msg.message {
+            WM_HOTKEY => {
+                let slot = msg.wParam as usize;
+                if let Some(s) = slots.get(slot.wrapping_sub(1)) {
+                    if s.registered {
+                        dispatch_mode(s.mode);
+                    }
+                }
+            }
+            WM_USER_FSC_TRAY => {
+                // Tray menu arrives with step 2; for now left-click exits.
+                let event = (msg.lParam & 0xFFFF) as u32;
+                if event == 0x0202 || event == 0x0203 {
+                    // WM_LBUTTONDOWN / WM_LBUTTONDBLCLK
+                    break;
+                }
+            }
+            _ => {}
+        }
+        unsafe {
+            TranslateMessage(&msg);
+            DispatchMessageA(&msg);
+        }
+    }
+    unsafe {
+        DestroyWindow(hwnd);
+    }
+    Ok(())
+}
+
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_DESTROY => {
+            unsafe { PostQuitMessage(0) };
+            0
+        }
+        _ => unsafe { DefWindowProcA(hwnd, msg, wp, lp) },
+    }
+}
+
+fn dispatch_mode(mode: i32) {
+    match mode {
+        MODE_RECTANGLE => println!("[hotkey] rectangle capture (mode 3) -- not implemented yet"),
+        MODE_WINDOW_OBJECT => {
+            println!("[hotkey] window/object capture (mode 2) -- not implemented yet")
+        }
+        MODE_SCROLLING => println!("[hotkey] scrolling capture (mode 6) -- not implemented yet"),
+        0 => println!("[hotkey] slot registered but no handler wired yet"),
+        m => println!("[hotkey] mode {m} -- not implemented"),
+    }
+}
