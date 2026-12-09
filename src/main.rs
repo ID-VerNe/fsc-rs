@@ -1,10 +1,15 @@
 mod config;
 mod capture;
+mod dpi;
 mod shell;
 
 use std::path::PathBuf;
 
 fn main() {
+    // Must precede every window/DC creation: see src/dpi.rs.
+    let (awareness, dpi) = dpi::declare_per_monitor_v2();
+    eprintln!("[dpi] awareness={awareness} dpi={dpi}");
+
     let args: Vec<String> = std::env::args().collect();
     let verify = args.iter().any(|a| a == "--verify");
 
@@ -38,6 +43,15 @@ fn main() {
             println!("round-trip MISMATCH");
             std::process::exit(2);
         }
+        return;
+    }
+
+    // Environment probe: DPI awareness, virtual-screen metrics, monitor
+    // layout. Used to confirm the process is NOT coordinate-virtualised
+    // (the original declares PerMonitorV2; an unaware process would see
+    // scaled-down logical pixels and a blurred capture).
+    if args.iter().any(|a| a == "--probe") {
+        capture::probe_environment();
         return;
     }
 

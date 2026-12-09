@@ -16,6 +16,38 @@ pub fn run(settings: &ProgramSettings) -> Option<overlay::CaptureResult> {
     overlay::run(settings)
 }
 
+/// Print the process's view of DPI awareness and the virtual screen.
+pub fn probe_environment() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
+    };
+    unsafe {
+        let l = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let t = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        println!("virtual screen: {l},{t} {w}x{h}");
+        let hdc = windows_sys::Win32::Graphics::Gdi::GetDC(std::ptr::null_mut());
+        if !hdc.is_null() {
+            let dx = windows_sys::Win32::Graphics::Gdi::GetDeviceCaps(hdc, 88);
+            let dy = windows_sys::Win32::Graphics::Gdi::GetDeviceCaps(hdc, 90);
+            println!("GetDeviceCaps LOGPIXELSX/Y: {dx}x{dy}");
+            windows_sys::Win32::Graphics::Gdi::ReleaseDC(std::ptr::null_mut(), hdc);
+        }
+    }
+    // Process DPI-awareness context (Windows 10 1703+).
+    use windows_sys::Win32::UI::HiDpi::{
+        GetAwarenessFromDpiAwarenessContext, GetDpiAwarenessContextForProcess,
+    };
+    unsafe {
+        let ctx = GetDpiAwarenessContextForProcess(std::ptr::null_mut());
+        let a = GetAwarenessFromDpiAwarenessContext(ctx);
+        let d = windows_sys::Win32::UI::HiDpi::GetDpiFromDpiAwarenessContext(ctx);
+        println!("awareness={a} dpi={d}");
+    }
+}
+
 /// Headless end-to-end test path (no GUI, no hotkey): freeze the
 /// desktop, crop a fixed rectangle out of it, and write a PNG. Used by
 /// the automated test script to verify the freeze + crop + encode chain
