@@ -321,7 +321,10 @@ fn dispatch_mode(mode: i32, settings: &ProgramSettings) {
 
 fn save_debug_png(r: &crate::capture::overlay::CaptureResult) {
     use image::ColorType;
-    let path = std::env::temp_dir().join("fsc-rs-capture.png");
+    // FSC_RS_OUT lets the test harness pick a distinct file per run.
+    let path = std::env::var_os("FSC_RS_OUT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("fsc-rs-capture.png"));
     // Pixels are BGR (DIB order); image crate expects RGB.
     let mut rgb = r.pixels.clone();
     for px in rgb.chunks_exact_mut(3) {

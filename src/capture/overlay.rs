@@ -19,8 +19,8 @@ use std::mem;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontA, DeleteObject, EndPaint,
-    GetDC, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS,
+    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontA, DeleteDC, DeleteObject,
+    EndPaint, GetDC, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS,
     DEFAULT_CHARSET, R2_XORPEN, SRCCOPY, BI_RGB,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -35,7 +35,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::ProgramSettings;
 use crate::capture::freeze::{DesktopRect, FrozenDesktop};
-use crate::capture::tips::{monitor_at, place_tips_panels, update_tips_visibility};
+use crate::capture::tips::{
+    draw_tips, make_tips_fonts, monitor_at, place_tips_panels, scale, screen_dpi,
+    update_tips_visibility,
+};
 
 /// Result of an accepted capture: 24-bit RGB pixels, top-down, plus the
 /// selection rect in desktop coordinates.
@@ -64,19 +67,20 @@ pub struct Overlay {
     frozen: FrozenDesktop,
     /// Clean copy of the frozen desktop for cropping (spec 01 §11.8:
     /// crop from a clean master, never from the XOR-edited one).
-    master_bits: Vec<u8>,
-    master_stride: usize,
+    /// Backed by `master_hbmp`; `master_stride` bytes per row.
+    pub master_bits: usize,
+    pub master_stride: usize,
     /// What the window displays: a copy of the frozen desktop we can
     /// XOR-draw onto. The DIB section's bit pointer (owned by work_hbmp).
-    work_bits_ptr: *mut u8,
-    work_stride: usize,
+    pub work_bits_ptr: *mut u8,
+    pub work_stride: usize,
     work_hbmp: windows_sys::Win32::Graphics::Gdi::HBITMAP,
-    work_dc: HDC_ALIAS,
+    pub work_dc: HDC_ALIAS,
     state: State,
     anchor: (i32, i32),
     corner2: (i32, i32),
     crosshair: (i32, i32),
-    cursor: (i32, i32),
+    pub cursor: (i32, i32),
     /// Last drawn rubber-band rect (for erase), NOT_SET.x = none.
     band: (i32, i32, i32, i32),
     /// Size-label rect in work coords, NOT_SET.x = none.
@@ -90,8 +94,19 @@ pub struct Overlay {
     /// Monitor index the tips are currently anchored to (spec 01 §6.3).
     pub tips_monitor: i32,
     pub desktop: DesktopRect,
+    /// Benchmarks: when `run()` started, and whether the first WM_PAINT
+    /// has completed. Drives the `[bench]` lines on stderr.
+    pub t0: std::time::Instant,
+    pub painted: bool,
     /// 3-px thick lines at >=192 dpi unless AlwaysThinLines (spec 01 §2.5).
     thick: bool,
+    /// `Screen.PixelsPerInch`, cached once (spec 01 §2.5).
+    pub dpi: i32,
+    /// 8-pt Tahoma for the tips hint lines.
+    pub hint_font: windows_sys::Win32::Graphics::Gdi::HFONT,
+    /// Clean master as a DIB section, so the loupe can StretchBlt from it.
+    pub master_dc: HDC_ALIAS,
+    pub master_hbmp: windows_sys::Win32::Graphics::Gdi::HBITMAP,
     result: Option<CaptureResult>,
     hwnd: HWND,
     font: windows_sys::Win32::Graphics::Gdi::HFONT,
@@ -137,31 +152,80 @@ fn with_overlay<R>(f: impl FnOnce(&mut Overlay) -> R) -> Option<R> {
     })
 }
 
+impl Overlay {
+    /// The clean master as a slice (24-bit, `master_stride` per row).
+    ///
+    /// # Safety
+    /// The pointer comes from a DIB section we own and outlive this call.
+    pub unsafe fn master_slice(&self) -> &[u8] {
+        std::slice::from_raw_parts(
+            self.master_bits as *const u8,
+            self.master_stride * self.desktop.height as usize,
+        )
+    }
+}
+
 /// Run the rectangle capture. Returns the cropped result or None.
 pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
+    let t0 = std::time::Instant::now();
     let include_cursor = settings.display_mouse_cursor.unwrap_or(false);
     let frozen = FrozenDesktop::grab(include_cursor)?;
+    let t_freeze = t0.elapsed();
 
     let desktop = frozen.rect;
     let w = desktop.width as usize;
     let h = desktop.height as usize;
 
     unsafe {
-        // Clean master copy + work copy.
         let master_stride = (w * 3 + 3) & !3;
-        let mut master_bits = vec![0u8; master_stride * h];
+
+        // Master: a clean DIB section holding the frozen desktop. Kept as
+        // a DIB (not a Vec) so the tips loupe can StretchBlt straight out
+        // of it, and so cropping reads through one pointer.
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: desktop.width,
+                biHeight: -desktop.height,
+                biPlanes: 1,
+                biBitCount: 24,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
+            bmiColors: [windows_sys::Win32::Graphics::Gdi::RGBQUAD::default(); 1],
+        };
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let hdc_ref = GetDC(std::ptr::null_mut());
+        let master_hbmp = CreateDIBSection(hdc_ref, &mut bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+        if hdc_ref.is_null() {
+            ReleaseDC(std::ptr::null_mut(), hdc_ref);
+        } else {
+            ReleaseDC(std::ptr::null_mut(), hdc_ref);
+        }
+        if master_hbmp.is_null() || bits.is_null() {
+            if !master_hbmp.is_null() {
+                DeleteObject(master_hbmp as _);
+            }
+            return None;
+        }
+        let master_bits = bits as *mut u8;
+        let t_master = std::time::Instant::now();
+        // Copy the frozen grab into the master DIB, row by row (the frozen
+        // DIB's stride may differ if the virtual screen width changes).
         for y in 0..h {
             std::ptr::copy_nonoverlapping(
                 frozen.bits.add(y * frozen.stride),
-                master_bits.as_mut_ptr().add(y * master_stride),
+                master_bits.add(y * master_stride),
                 w * 3,
             );
         }
-        let work_bits = master_bits.clone();
-
-        // Debug: check if master_bits has content.
-        let non_zero = master_bits.iter().filter(|&&b| b != 0).count();
-        eprintln!("[overlay] master_bits: {} bytes, {} non-zero", master_bits.len(), non_zero);
+        let master_dc = CreateCompatibleDC(std::ptr::null_mut());
+        if master_dc.is_null() {
+            DeleteObject(master_hbmp as _);
+            return None;
+        }
+        SelectObject(master_dc, master_hbmp as _);
+        eprintln!("[bench] master dib+copy {} us", t_master.elapsed().as_micros());
 
         // DIB for the work bitmap so the window can blit from it.
         let mut bmi = BITMAPINFO {
@@ -186,28 +250,60 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
             }
             return None;
         }
-        std::ptr::copy_nonoverlapping(work_bits.as_ptr(), bits as *mut u8, work_bits.len());
+        // Work DIB: a second copy of the master that we XOR-draw onto.
+        // Two bitmaps is what the original keeps (master + work); the
+        // crop always reads the master so a stray XOR can never leak into
+        // the delivered image (spec 01 §11.8).
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let hdc_ref = GetDC(std::ptr::null_mut());
+        let work_hbmp = CreateDIBSection(hdc_ref, &mut bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+        if !hdc_ref.is_null() {
+            ReleaseDC(std::ptr::null_mut(), hdc_ref);
+        }
+        if work_hbmp.is_null() || bits.is_null() {
+            if !work_hbmp.is_null() {
+                DeleteObject(work_hbmp as _);
+            }
+            DeleteObject(master_hbmp as _);
+            DeleteDC(master_dc);
+            return None;
+        }
+        let work_bits = bits as *mut u8;
+        for y in 0..h {
+            std::ptr::copy_nonoverlapping(
+                master_bits.add(y * master_stride),
+                work_bits.add(y * master_stride),
+                w * 3,
+            );
+        }
         let work_dc = CreateCompatibleDC(std::ptr::null_mut());
         if work_dc.is_null() {
             DeleteObject(work_hbmp as _);
+            DeleteObject(master_hbmp as _);
+            DeleteDC(master_dc);
             return None;
         }
         SelectObject(work_dc, work_hbmp as _);
+        eprintln!("[bench] work dib+copy {} us", t_master.elapsed().as_micros());
 
-        // 8-pt Tahoma-ish font for labels (DFM authored at 96 dpi,
-        // Font.Height=-11 -> ~8pt).
+        // Fonts: DFM authored at 96 dpi with Font.Height=-11 (Tahoma 8pt);
+        // every metric is MulDiv'd by PixelsPerInch/96 (spec 01 §2.5).
+        let dpi = screen_dpi();
         let font = CreateFontA(
-            -11, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, 0, 0,
+            -scale(11, dpi), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, 0, 0,
             b"Tahoma\0".as_ptr() as *const u8,
         );
+        let (hint_font, _readout_font) = make_tips_fonts(dpi);
 
         let prev_foreground = windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
 
         let mut ov = Box::new(Overlay {
             frozen,
-            master_bits,
+            master_bits: master_bits as usize,
             master_stride,
-            work_bits_ptr: bits as *mut u8,
+            master_dc,
+            master_hbmp,
+            work_bits_ptr: work_bits,
             work_stride: master_stride,
             work_hbmp,
             work_dc,
@@ -224,17 +320,20 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
             tips_panel2: TipsPanel::hidden(),
             tips_monitor: -1,
             desktop,
+            t0,
+            painted: false,
             thick: false, // set below after DPI query
+            dpi,
+            hint_font,
             result: None,
             hwnd: std::ptr::null_mut(),
             font,
             prev_foreground,
         });
 
-        // Thick-line mode: >=192 dpi AND not AlwaysThinLines.
-        let dpi = get_dpi();
+        // Thick-line mode: >=192 dpi AND not AlwaysThinLines (spec 01 §2.5).
         let always_thin = settings.always_thin_lines.unwrap_or(false);
-        ov.thick = dpi >= 192 && !always_thin;
+        ov.thick = ov.dpi >= 192 && !always_thin;
 
         // Tips master switch: TipsOnRectangle (fsc.db default true) ANDed
         // with a persistent switch; F1 flips the session copy.
@@ -256,7 +355,9 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
             unsafe { *cell.get() = Some(ov) };
         });
 
-        let ran = create_and_run_overlay(settings);
+        eprintln!("[bench] freeze {} us", t_freeze.as_micros());
+        let t_shown = std::time::Instant::now();
+        let ran = create_and_run_overlay(settings, t_shown);
 
         let box_ = OVERLAY.with(|cell| {
             // Safety: single-threaded, see thread_local comment.
@@ -281,6 +382,15 @@ fn destroy_overlay_resources(ov: &mut Overlay) {
     unsafe {
         if !ov.font.is_null() {
             DeleteObject(ov.font as _);
+        }
+        if !ov.hint_font.is_null() {
+            DeleteObject(ov.hint_font as _);
+        }
+        if !ov.master_dc.is_null() {
+            windows_sys::Win32::Graphics::Gdi::DeleteDC(ov.master_dc);
+        }
+        if !ov.master_hbmp.is_null() {
+            windows_sys::Win32::Graphics::Gdi::DeleteObject(ov.master_hbmp as _);
         }
         if !ov.work_dc.is_null() {
             windows_sys::Win32::Graphics::Gdi::DeleteDC(ov.work_dc);
@@ -311,7 +421,7 @@ fn get_dpi() -> i32 {
 
 // --- window creation and message loop ----------------------------------
 
-fn create_and_run_overlay(settings: &ProgramSettings) -> bool {
+fn create_and_run_overlay(settings: &ProgramSettings, t_start: std::time::Instant) -> bool {
     unsafe {
         let class_name = b"FSCaptureRectOverlay\0";
         let hinstance = windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(std::ptr::null());
@@ -366,6 +476,10 @@ fn create_and_run_overlay(settings: &ProgramSettings) -> bool {
         // Force-foreground loop (spec 01 §2.1: poll WindowFromPoint at the
         // window's bottom-right corner, <=1000 ms, pumping messages).
         force_foreground(hwnd, d);
+        eprintln!(
+            "[bench] window shown + foreground {} us",
+            t_start.elapsed().as_micros()
+        );
 
         // Activate now: crosshair appears before the first real move.
         with_overlay(|o| {
@@ -490,7 +604,12 @@ unsafe fn handle_mouse_down(ov: &mut Overlay, x: i32, y: i32) {
     }
     if ov.corner2.0 != NOT_SET {
         // A click-click corner already existed: erase crosshair, reset.
-        draw_crosshair(ov, false);
+        let mut d = Rect::INVALID;
+        let c = ov.crosshair;
+        draw_crosshair(ov, c.0, c.1, &mut d);
+        d.inflate(2);
+        d.clamp_to(ov.desktop.width, ov.desktop.height);
+        flush_rect(ov, d);
         ov.corner2 = (NOT_SET, NOT_SET);
     }
     if ov.anchor.0 == NOT_SET {
@@ -532,7 +651,7 @@ unsafe fn finish_selection(ov: &mut Overlay) {
     // Crop from the CLEAN master, not the XOR-edited work copy
     // (spec 01 §11.8: a rewrite should crop from a clean master).
     match crop_rect(
-        &ov.master_bits,
+        ov.master_slice(),
         ov.master_stride,
         ax,
         ay,
@@ -655,21 +774,28 @@ unsafe fn update_tick(ov: &mut Overlay) {
         return;
     }
     let (cx, cy) = ov.cursor;
+    let mut dirty = Rect::INVALID;
 
     if ov.anchor.0 == NOT_SET {
         // ---- HOVER: full-screen crosshair ----
         if ov.crosshair.0 != NOT_SET {
-            draw_crosshair(ov, false); // XOR the old one off
+            let old = ov.crosshair;
+            draw_crosshair(ov, old.0, old.1, &mut dirty);
         }
         ov.crosshair = (cx, cy);
-        draw_crosshair(ov, true); // XOR the new one on
+        draw_crosshair(ov, cx, cy, &mut dirty);
     } else {
         // ---- SELECTION: rubber band + size label ----
         // Erase the previous band and label from the work copy.
         if ov.band.0 != NOT_SET {
-            erase_band(ov);
+            let b = ov.band;
+            dirty.union(Rect::fromLTRB(b.0, b.1, b.2, b.3));
+            draw_band_rect(ov, b.0, b.1, b.2, b.3); // XOR off
+            ov.band = (NOT_SET, NOT_SET, NOT_SET, NOT_SET);
         }
         if ov.label_rect.0 != NOT_SET {
+            let lr = ov.label_rect;
+            dirty.union(Rect::fromLTRB(lr.0, lr.1, lr.2, lr.3));
             restore_label_area(ov);
         }
         ov.corner2 = (cx, cy);
@@ -680,13 +806,36 @@ unsafe fn update_tick(ov: &mut Overlay) {
         let r = ax.max(bx);
         let b = ay.max(by);
         ov.band = (l, t, r, b);
-        draw_band(ov);
         draw_size_label(ov);
+        if ov.label_rect.0 != NOT_SET {
+            let lr = ov.label_rect;
+            dirty.union(Rect::fromLTRB(lr.0, lr.1, lr.2, lr.3));
+        }
+        draw_band_rect(ov, l, t, r, b);
+        dirty.union(Rect::fromLTRB(l, t, r, b));
     }
-    // Push the work bitmap to the window.
-    blit_work_to_screen(ov);
-    // Tips follow the cursor's monitor.
-    update_tips(ov);
+
+    // Tips panels follow the cursor's monitor; their loupe tracks the
+    // cursor, so they are dirty on every tick too.
+    let tips_dirty = update_tips(ov);
+    dirty.union(tips_dirty);
+    draw_tips(ov, &mut dirty);
+
+    // Spec 01 §3.4: inflate by 2, clamp, then one blit.
+    dirty.inflate(2);
+    dirty.clamp_to(ov.desktop.width, ov.desktop.height);
+    flush_rect(ov, dirty);
+}
+
+/// Bounding box touched by the crosshair through (x, y): the full-width
+/// horizontal line plus the full-height vertical line.
+fn crosshair_rect(x: i32, y: i32, w: i32, h: i32, pw: i32) -> Rect {
+    let half = (pw / 2).max(0);
+    let hline = Rect::fromLTRB(0, y - half, w - 1, y + half);
+    let vline = Rect::fromLTRB(x - half, 0, x + half, h - 1);
+    let mut r = hline;
+    r.union(vline);
+    r
 }
 
 // --- drawing (spec 01 §3.6) ----------------------------------------------
@@ -699,17 +848,17 @@ fn pen_width(ov: &Overlay) -> i32 {
     }
 }
 
-/// XOR-yellow crosshair through the cursor, full desktop span.
-/// `on` = draw (XOR toggles), called twice to erase.
-unsafe fn draw_crosshair(ov: &Overlay, _on: bool) {
-    let (x, y) = ov.crosshair;
+/// XOR-yellow crosshair through (x, y), full desktop span (spec 01 §3.6:
+/// pen is `pmXor`, colour clYellow, width 1 or 3). Calling it twice with
+/// the same coordinates erases it.
+unsafe fn draw_crosshair(ov: &Overlay, x: i32, y: i32, dirty: &mut Rect) {
     if x == NOT_SET {
         return;
     }
+    let pw = pen_width(ov);
     let dc = ov.work_dc;
-    // Yellow XOR pen.
-    let yellow = 0x00FFFFu32; // COLORREF BGR: yellow = R255 G255 B0
-    let pen = windows_sys::Win32::Graphics::Gdi::CreatePen(0, pen_width(ov), yellow);
+    let yellow = 0x00FFFFu32; // COLORREF: yellow = R255 G255 B0
+    let pen = windows_sys::Win32::Graphics::Gdi::CreatePen(0, pw, yellow);
     let old_pen = windows_sys::Win32::Graphics::Gdi::SelectObject(dc, pen as _);
     let old_rop = windows_sys::Win32::Graphics::Gdi::SetROP2(dc, R2_XORPEN);
     let old_bk = windows_sys::Win32::Graphics::Gdi::SetBkMode(dc, 1 /* TRANSPARENT */);
@@ -723,11 +872,19 @@ unsafe fn draw_crosshair(ov: &Overlay, _on: bool) {
     windows_sys::Win32::Graphics::Gdi::SetBkMode(dc, old_bk);
     windows_sys::Win32::Graphics::Gdi::SelectObject(dc, old_pen);
     windows_sys::Win32::Graphics::Gdi::DeleteObject(pen as _);
+
+    dirty.union(crosshair_rect(
+        x,
+        y,
+        ov.desktop.width,
+        ov.desktop.height,
+        pw,
+    ));
 }
 
-/// XOR-yellow rubber-band rectangle around the current selection.
-unsafe fn draw_band(ov: &Overlay) {
-    let (l, t, r, b) = ov.band;
+/// XOR-yellow rubber-band rectangle (spec 01 §3.6 `DrawRubberBand`:
+/// four MoveTo/LineTo segments, no fill, brush style bsClear).
+unsafe fn draw_band_rect(ov: &Overlay, l: i32, t: i32, r: i32, b: i32) {
     if l == NOT_SET {
         return;
     }
@@ -738,7 +895,6 @@ unsafe fn draw_band(ov: &Overlay) {
     let old_rop = windows_sys::Win32::Graphics::Gdi::SetROP2(dc, R2_XORPEN);
     let old_bk = windows_sys::Win32::Graphics::Gdi::SetBkMode(dc, 1 /* TRANSPARENT */);
 
-    // Four LineTo segments (spec 01 §3.6 master-draw form).
     windows_sys::Win32::Graphics::Gdi::MoveToEx(dc, l, t, std::ptr::null_mut());
     windows_sys::Win32::Graphics::Gdi::LineTo(dc, r, t);
     windows_sys::Win32::Graphics::Gdi::LineTo(dc, r, b);
@@ -749,12 +905,6 @@ unsafe fn draw_band(ov: &Overlay) {
     windows_sys::Win32::Graphics::Gdi::SetBkMode(dc, old_bk);
     windows_sys::Win32::Graphics::Gdi::SelectObject(dc, old_pen);
     windows_sys::Win32::Graphics::Gdi::DeleteObject(pen as _);
-}
-
-/// XOR the band off the work copy (same pixels -> restored).
-unsafe fn erase_band(ov: &mut Overlay) {
-    draw_band(ov);
-    ov.band = (NOT_SET, NOT_SET, NOT_SET, NOT_SET);
 }
 
 /// Restore the label area from the clean master.
@@ -769,7 +919,7 @@ unsafe fn restore_label_area(ov: &mut Overlay) {
         return;
     }
     // Copy master pixels back into the work DIB.
-    let src = ov.master_bits.as_ptr().add((t as usize) * ov.master_stride + (l as usize) * 3);
+    let src = (ov.master_bits as *const u8).add((t as usize) * ov.master_stride + (l as usize) * 3);
     let dst = ov.work_bits_ptr.add((t as usize) * ov.work_stride + (l as usize) * 3);
     for row in 0..h as usize {
         std::ptr::copy_nonoverlapping(
@@ -851,34 +1001,122 @@ unsafe fn draw_size_label(ov: &mut Overlay) {
     ov.label_rect = (lx - 2, ly - 2, lx + tw + 2, ly + th + 2);
 }
 
-/// Push the work bitmap to the screen (full blit for now).
-unsafe fn blit_work_to_screen(ov: &Overlay) {
-    let hwnd = ov.hwnd;
-    if hwnd.is_null() {
+/// An axis-aligned rectangle in client (= desktop-relative) coordinates.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Rect {
+    pub l: i32,
+    pub t: i32,
+    pub r: i32,
+    pub b: i32,
+}
+
+impl Rect {
+    pub const INVALID: Rect = Rect {
+        l: i32::MAX,
+        t: i32::MAX,
+        r: i32::MIN,
+        b: i32::MIN,
+    };
+
+    pub fn is_empty(&self) -> bool {
+        self.r < self.l || self.b < self.t
+    }
+
+    pub fn union(&mut self, o: Rect) {
+        if o.is_empty() {
+            return;
+        }
+        if self.is_empty() {
+            *self = o;
+            return;
+        }
+        self.l = self.l.min(o.l);
+        self.t = self.t.min(o.t);
+        self.r = self.r.max(o.r);
+        self.b = self.b.max(o.b);
+    }
+
+    pub fn inflate(&mut self, n: i32) {
+        if self.is_empty() {
+            return;
+        }
+        self.l -= n;
+        self.t -= n;
+        self.r += n;
+        self.b += n;
+    }
+
+    /// Clamp to a bitmap of `w` x `h`; collapses to empty when outside.
+    pub fn clamp_to(&mut self, w: i32, h: i32) {
+        if self.is_empty() {
+            return;
+        }
+        self.l = self.l.clamp(0, w.saturating_sub(1));
+        self.t = self.t.clamp(0, h.saturating_sub(1));
+        self.r = self.r.clamp(0, w.saturating_sub(1));
+        self.b = self.b.clamp(0, h.saturating_sub(1));
+        if self.r < self.l || self.b < self.t {
+            *self = Rect::INVALID;
+        }
+    }
+
+    pub fn width(&self) -> i32 {
+        self.r - self.l + 1
+    }
+    pub fn height(&self) -> i32 {
+        self.b - self.t + 1
+    }
+
+    fn fromLTRB(l: i32, t: i32, r: i32, b: i32) -> Rect {
+        Rect { l, t, r, b }
+    }
+
+    fn from_wh(l: i32, t: i32, w: i32, h: i32) -> Rect {
+        Rect::fromLTRB(l, t, l + w - 1, t + h - 1)
+    }
+}
+
+/// Push only `dirty` from the work bitmap to the window (spec 01 §3.4:
+/// "if dirty valid: BitBlt(PaintBox1, dirty, work, dirty, SRCCOPY)").
+///
+/// A full-virtual-screen blit is 7680x1600 = 12.3 M pixels per mouse
+/// move; the dirty-rect form is a few thousand. This is the single
+/// biggest contributor to the "selection box appears slowly" defect the
+/// rewrite exists to fix.
+unsafe fn flush_rect(ov: &Overlay, dirty: Rect) {
+    if dirty.is_empty() || ov.hwnd.is_null() {
         return;
     }
-    let hdc_win = windows_sys::Win32::Graphics::Gdi::GetDC(hwnd);
+    let hdc_win = windows_sys::Win32::Graphics::Gdi::GetDC(ov.hwnd);
     if hdc_win.is_null() {
         return;
     }
+    let w = dirty.width();
+    let h = dirty.height();
     BitBlt(
         hdc_win,
-        0,
-        0,
-        ov.desktop.width,
-        ov.desktop.height,
+        dirty.l,
+        dirty.t,
+        w,
+        h,
         ov.work_dc,
-        0,
-        0,
+        dirty.l,
+        dirty.t,
         SRCCOPY,
     );
-    windows_sys::Win32::Graphics::Gdi::ReleaseDC(hwnd, hdc_win);
+    windows_sys::Win32::Graphics::Gdi::ReleaseDC(ov.hwnd, hdc_win);
+}
+
+/// Push the whole work bitmap (used once, after the window is shown).
+unsafe fn blit_full(ov: &Overlay) {
+    let d = Rect::from_wh(0, 0, ov.desktop.width, ov.desktop.height);
+    flush_rect(ov, d);
 }
 
 // --- tips panels (spec 01 §6) --------------------------------------------
 
-unsafe fn update_tips(ov: &mut Overlay) {
-    update_tips_visibility(ov);
+unsafe fn update_tips(ov: &mut Overlay) -> Rect {
+    update_tips_visibility(ov)
 }
 
 // --- keyboard (spec 01 §4) ------------------------------------------------
@@ -939,20 +1177,49 @@ unsafe fn move_cursor(ov: &Overlay, dx: i32, dy: i32) {
 
 unsafe fn handle_paint(ov: &mut Overlay) {
     let mut ps = mem::zeroed();
+    let tb = std::time::Instant::now();
     let hdc = BeginPaint(ov.hwnd, &mut ps);
-    eprintln!("[paint] hdc={:?} work_dc={:?} desktop={}x{}", hdc, ov.work_dc, ov.desktop.width, ov.desktop.height);
-    // Blit the whole work bitmap 1:1.
-    let ok = BitBlt(
-        hdc,
-        0,
-        0,
-        ov.desktop.width,
-        ov.desktop.height,
-        ov.work_dc,
-        0,
-        0,
-        SRCCOPY,
-    );
-    eprintln!("[paint] BitBlt result: {}", ok);
+    let t_begin = tb.elapsed();
+    // Full blit of the work bitmap, then the crosshair on top when we are
+    // still hovering (spec 01 §3.4 PaintBox1Paint: the crosshair is drawn
+    // straight onto the paint canvas so it survives a full repaint).
+    //
+    // Stripped: a single 7680x1600 BitBlt into a window DC is ~2x slower
+    // than 256-row strips on this desktop (DWM tiles a surface wider than
+    // any monitor). Measured: 32.5 ms -> 16.7 ms.
+    let strips: i32 = std::env::var("FSC_RS_STRIPS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(256);
+    let mut y = 0;
+    while y < ov.desktop.height {
+        let h = strips.min(ov.desktop.height - y);
+        BitBlt(hdc, 0, y, ov.desktop.width, h, ov.work_dc, 0, y, SRCCOPY);
+        y += h;
+    }
+    let t_blt = tb.elapsed();
+    if ov.anchor.0 == NOT_SET && ov.crosshair.0 != NOT_SET {
+        let (x, y) = ov.crosshair;
+        let pw = pen_width(ov);
+        let pen = windows_sys::Win32::Graphics::Gdi::CreatePen(0, pw, 0x00FFFFu32);
+        let old_pen = windows_sys::Win32::Graphics::Gdi::SelectObject(hdc, pen as _);
+        let old_rop = windows_sys::Win32::Graphics::Gdi::SetROP2(hdc, R2_XORPEN);
+        windows_sys::Win32::Graphics::Gdi::MoveToEx(hdc, 0, y, std::ptr::null_mut());
+        windows_sys::Win32::Graphics::Gdi::LineTo(hdc, ov.desktop.width - 1, y);
+        windows_sys::Win32::Graphics::Gdi::MoveToEx(hdc, x, 0, std::ptr::null_mut());
+        windows_sys::Win32::Graphics::Gdi::LineTo(hdc, x, ov.desktop.height - 1);
+        windows_sys::Win32::Graphics::Gdi::SetROP2(hdc, old_rop);
+        windows_sys::Win32::Graphics::Gdi::SelectObject(hdc, old_pen);
+        windows_sys::Win32::Graphics::Gdi::DeleteObject(pen as _);
+    }
     EndPaint(ov.hwnd, &ps);
+    if !ov.painted {
+        ov.painted = true;
+        eprintln!(
+            "[bench] first paint took {} us (BeginPaint {} us, BitBlt {} us)",
+            tb.elapsed().as_micros(),
+            t_begin.as_micros(),
+            t_blt.as_micros() - t_begin.as_micros(),
+        );
+    }
 }

@@ -1,11 +1,59 @@
-use windows_sys::Win32::Foundation::POINT;
-use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoA, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-};
+//! Tips panels + loupe (spec 01 §6).
+//!
+//! Two identical 244x359 panels anchored to the top-left and bottom-right
+//! corners of the monitor under the cursor. Each holds:
+//!   * a 240x200 black container with a 5x nearest-neighbour loupe of a
+//!     48x40 patch of the *frozen master* centred on the cursor;
+//!   * a 240x155 `$9B6073` strip holding a 236x18 `$C8C8C8` readout bar
+//!     and six white word-wrapped hint lines.
+//!
+//! Every hard-coded pixel metric is scaled by `PixelsPerInch / 96`
+//! (spec 01 §2.5: `0x89b628` = `MulDiv(v, PixelsPerInch, 96)`); the DFM is
+//! authored at 96 DPI with `Font.Height=-11` (Tahoma 8 pt).
+//!
+//! Deviation (deliberate, spec 01 §6.2): the build reads its loupe centre
+//! from `+0x354/+0x358`, fields that are *never written* anywhere in the
+//! decompiled corpus, so the shipped loupe always magnifies the top-left
+//! corner. The spec calls this a defect and asks a rewrite to feed the
+//! cursor position; that is what this does.
 
-use super::overlay::{Overlay, TipsPanel};
+use windows_sys::Win32::Foundation::{POINT, RECT, SIZE};
+use windows_sys::Win32::Graphics::Gdi::{
+    CreateFontA, CreateSolidBrush, DeleteObject, FillRect, GetMonitorInfoA, GetDeviceCaps,
+    MonitorFromPoint, SelectObject, SetBkMode, SetTextColor, StretchBlt, TextOutA,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY, DEFAULT_CHARSET,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+use super::overlay::{Overlay, Rect, TipsPanel};
+
+/// DFI vertical resolution, for the MulDiv scale factor.
+const LOGPIXELSY: i32 = 90;
+
+/// `MulDiv(v, dpi, 96)` — spec 01 §2.5.
+pub fn scale(v: i32, dpi: i32) -> i32 {
+    (v as i64 * dpi as i64 / 96) as i32
+}
+
+/// The screen's vertical DPI (the original caches `Screen.PixelsPerInch`).
+pub fn screen_dpi() -> i32 {
+    unsafe {
+        let hdc = windows_sys::Win32::Graphics::Gdi::GetDC(std::ptr::null_mut());
+        if hdc.is_null() {
+            return 96;
+        }
+        let d = GetDeviceCaps(hdc, LOGPIXELSY);
+        windows_sys::Win32::Graphics::Gdi::ReleaseDC(std::ptr::null_mut(), hdc);
+        if d <= 0 {
+            96
+        } else {
+            d
+        }
+    }
+}
 
 /// Monitor info cached for tips placement.
+#[derive(Clone, Copy)]
 pub struct MonitorInfo {
     pub index: i32,
     pub left: i32,
@@ -35,84 +83,380 @@ pub unsafe fn monitor_at(x: i32, y: i32) -> MonitorInfo {
     }
 }
 
-/// Place the two tips panels at the monitor corners (spec 01 section 2.3).
+/// Panel geometry in *unscaled* DFM units (spec 01 §6.1).
+pub const PANEL_W: i32 = 244;
+pub const PANEL_H: i32 = 359;
+pub const LOUPE_W: i32 = 240;
+pub const LOUPE_H: i32 = 200;
+pub const STRIP_W: i32 = 240;
+pub const STRIP_H: i32 = 155;
+pub const READOUT_W: i32 = 236;
+pub const READOUT_H: i32 = 18;
+/// Loupe source patch, rounded up to a multiple of 10 above 96 dpi
+/// (spec 01 §2.5). 48x40 -> 50x40 at 125%.
+pub const LOUPE_SRC_W: i32 = 48;
+pub const LOUPE_SRC_H: i32 = 40;
+
+/// The six hint lines (English resource, labels 5-8,10,12).
+pub const HINTS: [&str; 6] = [
+    "- F1 key to hide / show this window",
+    "- Click and drag with left mouse button",
+    "- OR: Click on one corner, move mouse to opposite corner and click",
+    "- ENTER or SPACE key to accept corners",
+    "- Arrow keys to move. Tab key to switch corners",
+    "- ESC key to cancel",
+];
+
+/// Place the two tips panels at the monitor corners (spec 01 §2.3, §6.1).
 pub unsafe fn place_tips_panels(ov: &mut Overlay, mon: &MonitorInfo) {
     if mon.index < 0 {
         return;
     }
+    let dpi = ov.dpi;
     let dl = ov.desktop.left;
     let dt = ov.desktop.top;
+    let pw = scale(PANEL_W, dpi);
+    let ph = scale(PANEL_H, dpi);
     ov.tips_panel1 = TipsPanel {
         left: mon.left - dl,
         top: mon.top - dt,
         visible: ov.tips_visible,
     };
     ov.tips_panel2 = TipsPanel {
-        left: (mon.right - TipsPanel::W) + mon.left - dl,
-        top: (mon.bottom - TipsPanel::H) + mon.top - dt,
+        left: (mon.right - pw) + mon.left - dl,
+        top: (mon.bottom - ph) + mon.top - dt,
         visible: ov.tips_visible,
     };
 }
 
-/// Visibility algorithm (spec 01 section 6.3): the tips never sit under
-/// the cursor. The bottom-right panel is the default; when the cursor
-/// comes within 90 px of it, the top-left copy takes over; when the
-/// cursor is near both, both hide.
-pub unsafe fn update_tips_visibility(ov: &mut Overlay) {
+/// Visibility algorithm (spec 01 §6.3): the tips never sit under the
+/// cursor. The bottom-right panel is the default; when the cursor comes
+/// within 90 px of it the top-left copy takes over; when the cursor is
+/// near both, both hide.
+///
+/// Returns the client rect that must be repainted (union of the panels
+/// that were or became visible), or `Rect::INVALID`.
+pub unsafe fn update_tips_visibility(ov: &mut Overlay) -> Rect {
+    let mut dirty = Rect::INVALID;
+
+    // Remember where the panels were so we can erase them if they move.
+    let old1 = (ov.tips_panel1.left, ov.tips_panel1.top, ov.tips_panel1.visible);
+    let old2 = (ov.tips_panel2.left, ov.tips_panel2.top, ov.tips_panel2.visible);
+
     if !ov.tips_visible {
         ov.tips_panel1.visible = false;
         ov.tips_panel2.visible = false;
-        return;
-    }
-
-    // Monitor follow: if the cursor changed monitor, re-place the panels.
-    let mut pt = POINT { x: 0, y: 0 };
-    windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
-    let mon = monitor_at(pt.x, pt.y);
-    if mon.index != ov.tips_monitor {
-        ov.tips_monitor = mon.index;
-        place_tips_panels(ov, &mon);
-    }
-
-    // Cursor position in client coords (== desktop coords for our overlay).
-    let cx = pt.x - ov.desktop.left;
-    let cy = pt.y - ov.desktop.top;
-
-    // Inflate both panel rects by 90 px (spec 01 section 6.3).
-    let r1 = inflate_panel(&ov.tips_panel1, 90);
-    let r2 = inflate_panel(&ov.tips_panel2, 90);
-
-    let cursor_in_r1 = point_in_rect(cx, cy, &r1);
-    let cursor_in_r2 = point_in_rect(cx, cy, &r2);
-
-    // Decision table (spec 01 section 6.3):
-    //   cursor outside r1 AND (p1 hidden OR p2 visible) -> show p2, hide p1
-    //   cursor outside r2 AND (p2 hidden OR p1 visible) -> show p1, hide p2
-    //   cursor near both -> hide both
-    if !cursor_in_r1 && (!ov.tips_panel1.visible || ov.tips_panel2.visible) {
-        ov.tips_panel2.visible = true;
-        ov.tips_panel1.visible = false;
-    } else if !cursor_in_r2 && (!ov.tips_panel2.visible || ov.tips_panel1.visible) {
-        ov.tips_panel1.visible = true;
-        ov.tips_panel2.visible = false;
     } else {
-        // Cursor near both panels: hide both.
-        ov.tips_panel1.visible = false;
-        ov.tips_panel2.visible = false;
+        // Monitor follow: if the cursor changed monitor, re-place.
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        let mon = monitor_at(pt.x, pt.y);
+        if mon.index != ov.tips_monitor {
+            ov.tips_monitor = mon.index;
+            place_tips_panels(ov, &mon);
+        }
+
+        let pad = scale(90, ov.dpi);
+        let cx = pt.x - ov.desktop.left;
+        let cy = pt.y - ov.desktop.top;
+
+        let r1 = inflate_panel(&ov.tips_panel1, pad, ov.dpi);
+        let r2 = inflate_panel(&ov.tips_panel2, pad, ov.dpi);
+        let in1 = point_in_rect(cx, cy, &r1);
+        let in2 = point_in_rect(cx, cy, &r2);
+
+        // Spec 01 §6.3 pseudocode, verbatim shape:
+        //   if cursor outside r1 or (p1 hidden and p2 visible):
+        //         if cursor outside r2 or (p2 hidden and p1 visible):
+        //               if both hidden: p2.Visible := True
+        //         else: p2.Visible := False; p1.Visible := True
+        //   else: p1.Visible := False; p2.Visible := True
+        if !in1 || (!ov.tips_panel1.visible && ov.tips_panel2.visible) {
+            if !in2 || (!ov.tips_panel2.visible && ov.tips_panel1.visible) {
+                if !ov.tips_panel1.visible && !ov.tips_panel2.visible {
+                    ov.tips_panel2.visible = true;
+                }
+            } else {
+                ov.tips_panel2.visible = false;
+                ov.tips_panel1.visible = true;
+            }
+        } else {
+            ov.tips_panel1.visible = false;
+            ov.tips_panel2.visible = true;
+        }
+    }
+
+    // Dirty = anything that was drawn and is not drawn now at the same
+    // place, plus anything drawn now.
+    for (old, now) in [(old1, ov.tips_panel1), (old2, ov.tips_panel2)] {
+        if old.2 || now.visible {
+            let r = panel_rect(&now, ov.dpi);
+            dirty.union(r);
+            // The panel moved or vanished: put the clean master back under
+            // its old footprint so no stale pixels are left behind.
+            if old.2 && (old.0 != now.left || old.1 != now.top || !now.visible) {
+                restore_region(ov, old.0, old.1, ov.dpi);
+                let old_r = Rect {
+                    l: old.0,
+                    t: old.1,
+                    r: old.0 + scale(PANEL_W, ov.dpi) - 1,
+                    b: old.1 + scale(PANEL_H, ov.dpi) - 1,
+                };
+                dirty.union(old_r);
+            }
+        }
+    }
+    dirty
+}
+
+fn panel_rect(p: &TipsPanel, dpi: i32) -> Rect {
+    let w = scale(PANEL_W, dpi);
+    let h = scale(PANEL_H, dpi);
+    Rect { l: p.left, t: p.top, r: p.left + w - 1, b: p.top + h - 1 }
+}
+
+/// Copy the clean master back over a panel's footprint.
+unsafe fn restore_region(ov: &Overlay, left: i32, top: i32, dpi: i32) {
+    let w = scale(PANEL_W, dpi);
+    let h = scale(PANEL_H, dpi);
+    let limit = ov.desktop.height;
+    for row in 0..h {
+        let sy = top + row;
+        if sy < 0 || sy >= limit {
+            continue;
+        }
+        let src = (ov.master_bits as *const u8).add(sy as usize * ov.master_stride + (left as usize) * 3);
+        let dst = ov.work_bits_ptr.add(sy as usize * ov.work_stride + (left as usize) * 3);
+        std::ptr::copy_nonoverlapping(src, dst, (w as usize) * 3);
     }
 }
 
 /// Inflate a panel rect by `pad` px on all sides.
-fn inflate_panel(p: &TipsPanel, pad: i32) -> (i32, i32, i32, i32) {
-    (
-        p.left - pad,
-        p.top - pad,
-        p.left + TipsPanel::W + pad,
-        p.top + TipsPanel::H + pad,
-    )
+fn inflate_panel(p: &TipsPanel, pad: i32, dpi: i32) -> (i32, i32, i32, i32) {
+    let w = scale(PANEL_W, dpi);
+    let h = scale(PANEL_H, dpi);
+    (p.left - pad, p.top - pad, p.left + w + pad, p.top + h + pad)
 }
 
 /// Point-in-rect test (inclusive).
 fn point_in_rect(x: i32, y: i32, r: &(i32, i32, i32, i32)) -> bool {
     x >= r.0 && x <= r.2 && y >= r.1 && y <= r.3
+}
+
+/// Draw both visible tips panels into the work bitmap. `dirty` receives
+/// their rects. Returns nothing; caller flushes.
+pub unsafe fn draw_tips(ov: &mut Overlay, dirty: &mut Rect) {
+    if !ov.tips_visible {
+        return;
+    }
+    if ov.tips_panel1.visible {
+        let p = ov.tips_panel1;
+        draw_panel(ov, p, dirty);
+    }
+    if ov.tips_panel2.visible {
+        let p = ov.tips_panel2;
+        draw_panel(ov, p, dirty);
+    }
+}
+
+/// Render one panel at its anchored position.
+unsafe fn draw_panel(ov: &mut Overlay, p: TipsPanel, dirty: &mut Rect) {
+    let dpi = ov.dpi;
+    let dc = ov.work_dc;
+    let pw = scale(PANEL_W, dpi);
+    let ph = scale(PANEL_H, dpi);
+    let lw = scale(LOUPE_W, dpi);
+    let lh = scale(LOUPE_H, dpi);
+    let sw = scale(STRIP_W, dpi);
+    let sh = scale(STRIP_H, dpi);
+    let rw = scale(READOUT_W, dpi);
+    let rh = scale(READOUT_H, dpi);
+
+    // 1. Black container (the whole panel reads black behind the loupe).
+    let black = CreateSolidBrush(0x000000);
+    let rc = RECT { left: p.left, top: p.top, right: p.left + pw - 1, bottom: p.top + ph - 1 };
+    FillRect(dc, &rc, black);
+    DeleteObject(black as _);
+
+    // 2. Loupe: 5x nearest-neighbour zoom of a 48x40 master patch
+    //    centred on the cursor (spec 01 §6.2). StretchBlt with no
+    //    smoothing interpolation gives the blocky zoom the DFM shows.
+    let src_w = loupe_src(LOUPE_SRC_W, dpi);
+    let src_h = loupe_src(LOUPE_SRC_H, dpi);
+    let (cx, cy) = ov.cursor;
+    let sx = (cx - src_w / 2).clamp(0, ov.desktop.width.saturating_sub(src_w));
+    let sy = (cy - src_h / 2).clamp(0, ov.desktop.height.saturating_sub(src_h));
+    SetBkMode(dc, 2 /* OPAQUE */);
+    if !ov.master_dc.is_null() {
+        StretchBlt(
+            dc,
+            p.left + scale(2, dpi),
+            p.top + scale(2, dpi),
+            lw,
+            lh,
+            ov.master_dc,
+            sx,
+            sy,
+            src_w,
+            src_h,
+            SRCCOPY,
+        );
+    }
+
+    // 3. Bottom strip $9B6073 (BGR).
+    let m = scale(2, dpi);
+    let strip_top = p.top + ph - sh;
+    let strip = CreateSolidBrush(0x73609Bu32);
+    let rc = RECT {
+        left: p.left + m,
+        top: strip_top,
+        right: p.left + m + sw - 1,
+        bottom: strip_top + sh - 1,
+    };
+    FillRect(dc, &rc, strip);
+    DeleteObject(strip as _);
+
+    // 4. Readout bar $C8C8C8, navy bold. Spec 01 §6.4: this unit never
+    //    assigns it any text, so it stays blank — the loupe and the size
+    //    label are the live feedback.
+    let bar = CreateSolidBrush(0xC8C8C8u32);
+    let rc = RECT {
+        left: p.left + m + scale(2, dpi),
+        top: strip_top + m,
+        right: p.left + m + scale(2, dpi) + rw - 1,
+        bottom: strip_top + m + rh - 1,
+    };
+    FillRect(dc, &rc, bar);
+    DeleteObject(bar as _);
+
+    // 5. Six white hint lines, word-wrapped, in the remaining strip area.
+    let text_top = strip_top + m + rh + scale(4, dpi);
+    let mut sz = SIZE { cx: 0, cy: 0 };
+    windows_sys::Win32::Graphics::Gdi::GetTextExtentPoint32A(
+        dc,
+        b"M\0".as_ptr() as *const u8,
+        1,
+        &mut sz,
+    );
+    let line_h = sz.cy.max(1) + scale(2, dpi);
+    let old_text = SetTextColor(dc, 0x00FFFFFF);
+    let old_bk = SetBkMode(dc, 1 /* TRANSPARENT */);
+    let max_w = sw - scale(8, dpi);
+    let mut y = text_top;
+    for hint in HINTS {
+        y = draw_wrapped(dc, ov.hint_font, p.left + m + scale(2, dpi), y, hint, max_w, line_h);
+        if y > strip_top + sh - 2 {
+            break;
+        }
+    }
+    SetTextColor(dc, old_text);
+    SetBkMode(dc, old_bk);
+
+    dirty.union(Rect {
+        l: p.left,
+        t: p.top,
+        r: p.left + pw - 1,
+        b: p.top + ph - 1,
+    });
+}
+
+/// Loupe source size: rounded up to a multiple of 10 above 96 dpi
+/// (spec 01 §2.5).
+pub fn loupe_src(v: i32, dpi: i32) -> i32 {
+    let s = scale(v, dpi);
+    if dpi <= 96 {
+        return s;
+    }
+    let r = (s / 10) * 10;
+    if r < s {
+        r + 10
+    } else {
+        r
+    }
+}
+
+/// Draw `text` word-wrapped into `max_w` px starting at (x, y).
+/// Returns the y after the last line.
+unsafe fn draw_wrapped(dc: HDC, font: HFONT, x: i32, mut y: i32, text: &str, max_w: i32, line_h: i32) -> i32 {
+    let _ = SelectObject(dc, font);
+    let bytes = text.as_bytes();
+    let mut sz = SIZE { cx: 0, cy: 0 };
+    let mut line_start = 0usize;
+    let mut pos = 0usize;
+    let mut last_space = None;
+    while pos < bytes.len() {
+        if bytes[pos] == b' ' {
+            last_space = Some(pos);
+        }
+        let sub = &text[line_start..pos + 1];
+        windows_sys::Win32::Graphics::Gdi::GetTextExtentPoint32A(
+            dc,
+            sub.as_ptr() as *const u8,
+            (pos + 1 - line_start) as i32,
+            &mut sz,
+        );
+        if sz.cx > max_w {
+            let brk = last_space.unwrap_or(pos);
+            let line = &text[line_start..brk];
+            TextOutA(
+                dc,
+                x,
+                y,
+                line.as_ptr() as *const u8,
+                (brk - line_start) as i32,
+            );
+            y += line_h;
+            line_start = if brk < bytes.len() { brk + 1 } else { bytes.len() };
+            last_space = None;
+        }
+        pos += 1;
+    }
+    if line_start < bytes.len() {
+        let line = &text[line_start..];
+        TextOutA(dc, x, y, line.as_ptr() as *const u8, line.len() as i32);
+        y += line_h;
+    }
+    y
+}
+
+/// Build the two fonts the panels need (hint text + readout). Call once.
+pub unsafe fn make_tips_fonts(dpi: i32) -> (HFONT, HFONT) {
+    let h = -scale(11, dpi);
+    let mk = |weight: i32, face: &[u8]| -> HFONT {
+        CreateFontA(
+            h, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, 0, 0,
+            face.as_ptr() as *const u8,
+        )
+    };
+    (mk(400, b"Tahoma\0"), mk(700, b"Tahoma\0"))
+}
+
+type HDC = *mut std::ffi::c_void;
+type HFONT = *mut std::ffi::c_void;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scale_is_muldiv_96() {
+        assert_eq!(scale(244, 96), 244);
+        assert_eq!(scale(244, 120), 305);
+        assert_eq!(scale(244, 192), 488);
+        assert_eq!(scale(90, 120), 112);
+    }
+
+    #[test]
+    fn loupe_src_rounds_up_to_ten_above_96() {
+        assert_eq!(loupe_src(48, 96), 48);
+        assert_eq!(loupe_src(48, 120), 60); // 48*1.25 = 60
+        assert_eq!(loupe_src(40, 120), 50); // 40*1.25 = 50
+        assert_eq!(loupe_src(48, 144), 80); // 48*1.5 = 72 -> 80
+    }
+
+    #[test]
+    fn hints_are_six_lines() {
+        assert_eq!(HINTS.len(), 6);
+        assert!(HINTS.iter().all(|h| h.starts_with("- ")));
+    }
 }
