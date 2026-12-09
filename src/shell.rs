@@ -116,11 +116,21 @@ fn mode_for_slot(slot: usize) -> i32 {
 }
 
 fn add_tray(hwnd: HWND) {
+    // NIF_ICON requires a valid hIcon; without one Windows 11 silently
+    // drops the notification. Use the app icon (the original ships one in
+    // the DFM; a placeholder icon is fine for the skeleton).
+    let hicon = unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::LoadIconA(
+            std::ptr::null_mut(),
+            windows_sys::Win32::UI::WindowsAndMessaging::IDI_APPLICATION as *const u8,
+        )
+    };
     let mut nid: NOTIFYICONDATAA = unsafe { mem::zeroed() };
     nid.cbSize = mem::size_of::<NOTIFYICONDATAA>() as u32;
     nid.hWnd = hwnd;
     nid.uID = 1;
     nid.uFlags = NIF_MESSAGE | NIF_TIP | NIF_ICON;
+    nid.hIcon = hicon;
     nid.uCallbackMessage = WM_USER_FSC_TRAY;
     let tip = b"FastStone Capture (Rust skeleton)\0";
     for (i, b) in tip.iter().enumerate() {
