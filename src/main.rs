@@ -1,4 +1,5 @@
 mod config;
+mod capture;
 mod shell;
 
 use std::path::PathBuf;

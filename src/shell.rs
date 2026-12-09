@@ -243,6 +243,7 @@ pub fn run(settings: ProgramSettings) -> Result<(), String> {
 
     // Message loop: hotkeys and tray callbacks both arrive here.
     let mut msg = unsafe { mem::zeroed() };
+    let mut settings_ref = settings;
     loop {
         let r = unsafe { GetMessageA(&mut msg, std::ptr::null_mut(), 0, 0) };
         if r <= 0 {
@@ -253,7 +254,7 @@ pub fn run(settings: ProgramSettings) -> Result<(), String> {
                 let slot = msg.wParam as usize;
                 if let Some(s) = slots.get(slot.wrapping_sub(1)) {
                     if s.registered {
-                        dispatch_mode(s.mode);
+                        dispatch_mode(s.mode, &settings_ref);
                     }
                 }
             }
@@ -288,9 +289,24 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     }
 }
 
-fn dispatch_mode(mode: i32) {
+fn dispatch_mode(mode: i32, settings: &ProgramSettings) {
     match mode {
-        MODE_RECTANGLE => println!("[hotkey] rectangle capture (mode 3) -- not implemented yet"),
+        MODE_RECTANGLE => {
+            println!("[hotkey] rectangle capture (mode 3)");
+            match crate::capture::run(settings) {
+                Some(r) => {
+                    println!(
+                        "[capture] accepted {}x{} at ({},{})",
+                        r.width, r.height, r.left, r.top
+                    );
+                    // Step 3 will open the preview host with this bitmap;
+                    // for now save a PNG next to the executable so the
+                    // crop can be inspected.
+                    save_debug_png(&r);
+                }
+                None => println!("[capture] cancelled"),
+            }
+        }
         MODE_WINDOW_OBJECT => {
             println!("[hotkey] window/object capture (mode 2) -- not implemented yet")
         }
@@ -298,4 +314,28 @@ fn dispatch_mode(mode: i32) {
         0 => println!("[hotkey] slot registered but no handler wired yet"),
         m => println!("[hotkey] mode {m} -- not implemented"),
     }
+}
+
+fn save_debug_png(r: &crate::capture::overlay::CaptureResult) {
+    use image::ColorType;
+    let path = std::env::temp_dir().join("fsc-rs-capture.png");
+    // Pixels are BGR (DIB order); image crate expects RGB.
+    let mut rgb = r.pixels.clone();
+    for px in rgb.chunks_exact_mut(3) {
+        px.swap(0, 2);
+    }
+    let img = image::RgbaImage::from_raw(r.width as u32, r.height as u32, {
+        let mut out = Vec::with_capacity((r.width * r.height * 4) as usize);
+        for p in rgb.chunks_exact(3) {
+            out.extend_from_slice(&[p[0], p[1], p[2], 255]);
+        }
+        out
+    });
+    if let Some(img) = img {
+        match img.save_with_format(&path, image::ImageFormat::Png) {
+            Ok(_) => println!("[capture] saved debug PNG: {}", path.display()),
+            Err(e) => eprintln!("[capture] PNG save failed: {e}"),
+        }
+    }
+    let _ = ColorType::Rgb8;
 }
