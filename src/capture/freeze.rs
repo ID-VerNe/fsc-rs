@@ -271,3 +271,52 @@ unsafe fn composite_cursor(hdc_target: HDC, rect: DesktopRect) -> Option<(i32, i
     }
     Some((x, y))
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Freeze must produce a bitmap at least as large as the virtual
+    /// screen, with a non-null bit pointer and a sane stride.
+    #[test]
+    fn freeze_produces_valid_bitmap() {
+        let f = FrozenDesktop::grab(false).expect("freeze failed");
+        let d = DesktopRect::virtual_screen();
+        assert_eq!(f.rect.width, d.width);
+        assert_eq!(f.rect.height, d.height);
+        assert!(!f.bits.is_null());
+        // 24-bit top-down DIB: stride = (w*3 + 3) & !3
+        let expected_stride = (d.width as usize * 3 + 3) & !3;
+        assert_eq!(f.stride, expected_stride);
+    }
+
+    /// Pixel reads must stay inside the buffer for every corner and the
+    /// centre of the virtual screen.
+    #[test]
+    fn pixel_reads_are_in_bounds() {
+        let f = FrozenDesktop::grab(false).expect("freeze failed");
+        let pts = [
+            (0, 0),
+            (f.rect.width - 1, 0),
+            (0, f.rect.height - 1),
+            (f.rect.width - 1, f.rect.height - 1),
+            (f.rect.width / 2, f.rect.height / 2),
+        ];
+        for &(x, y) in &pts {
+            let (b, g, r) = f.pixel(x, y);
+            // No assertion on values (desktop content varies); the point
+            // is that the read does not panic / read out of bounds.
+            let _ = (b, g, r);
+        }
+    }
+
+    /// Two consecutive freezes must both succeed (no resource leak that
+    /// breaks the second grab).
+    #[test]
+    fn repeated_freeze_succeeds() {
+        let a = FrozenDesktop::grab(false);
+        assert!(a.is_some());
+        drop(a);
+        let b = FrozenDesktop::grab(false);
+        assert!(b.is_some());
+    }
+}

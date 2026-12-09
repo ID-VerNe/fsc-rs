@@ -93,7 +93,24 @@ struct Overlay {
 
 type HDC_ALIAS = *mut std::ffi::c_void;
 
-static mut OVERLAY: Option<Box<Overlay>> = None;
+/// The live overlay, accessed from the window procedure. Single-threaded
+/// by construction: the capture runs on the main thread and the window
+/// procedure only ever fires on that same thread. A `static mut` +
+/// raw-pointer access pattern would be UB in Rust 2024; a thread-local
+/// Cell keeps it sound and still reachable from `wnd_proc`.
+thread_local! {
+    static OVERLAY: std::cell::UnsafeCell<Option<Box<Overlay>>> =
+        const { std::cell::UnsafeCell::new(None) };
+}
+
+/// Run `f` with mutable access to the live overlay, if any.
+fn with_overlay<R>(f: impl FnOnce(&mut Overlay) -> R) -> Option<R> {
+    OVERLAY.with(|cell| {
+        // Safety: see the thread_local comment above.
+        let ov = unsafe { &mut *cell.get() };
+        ov.as_mut().map(|o| f(o))
+    })
+}
 
 /// Run the rectangle capture. Returns the cropped result or None.
 pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
@@ -192,24 +209,28 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
         let tips_master = settings.tips_on_rectangle.unwrap_or(true);
         ov.tips_visible = tips_master;
 
-        OVERLAY = Some(ov);
+        OVERLAY.with(|cell| {
+            // Safety: single-threaded, see thread_local comment.
+            unsafe { *cell.get() = Some(ov) };
+        });
 
-        if create_and_run_overlay(settings) {
-            let box_ = OVERLAY.take();
-            match box_ {
-                Some(mut ov) => {
-                    let r = ov.result.take();
-                    destroy_overlay_resources(&mut ov);
-                    r
-                }
-                None => None,
-            }
-        } else {
-            let box_ = OVERLAY.take();
-            if let Some(mut ov) = box_ {
+        let ran = create_and_run_overlay(settings);
+
+        let box_ = OVERLAY.with(|cell| {
+            // Safety: single-threaded, see thread_local comment.
+            unsafe { (*cell.get()).take() }
+        });
+        match box_ {
+            Some(mut ov) => {
+                let r = ov.result.take();
                 destroy_overlay_resources(&mut ov);
+                if ran {
+                    r
+                } else {
+                    None
+                }
             }
-            None
+            None => None,
         }
     }
 }
@@ -271,7 +292,7 @@ fn create_and_run_overlay(settings: &ProgramSettings) -> bool {
             return false;
         }
 
-        let d = OVERLAY.as_ref().unwrap().desktop;
+        let d = with_overlay(|o| o.desktop).expect("overlay missing");
         let hwnd = CreateWindowExA(
             0, // not topmost ex-style; we force foreground ourselves
             class_name.as_ptr() as *const u8,
@@ -289,7 +310,7 @@ fn create_and_run_overlay(settings: &ProgramSettings) -> bool {
         if hwnd.is_null() {
             return false;
         }
-        OVERLAY.as_mut().unwrap().hwnd = hwnd;
+        with_overlay(|o| o.hwnd = hwnd).expect("overlay missing");
 
         // Custom cross cursor (original uses resource 1780; the system
         // cross cursor is the closest built-in equivalent).
@@ -305,11 +326,13 @@ fn create_and_run_overlay(settings: &ProgramSettings) -> bool {
         force_foreground(hwnd, d);
 
         // Activate now: crosshair appears before the first real move.
-        let ov = OVERLAY.as_mut().unwrap();
-        ov.state = State::Hover;
-        let mut pt = POINT { x: 0, y: 0 };
-        GetCursorPos(&mut pt);
-        ov.cursor = (pt.x - d.left, pt.y - d.top);
+        with_overlay(|o| {
+            o.state = State::Hover;
+            let mut pt = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut pt);
+            o.cursor = (pt.x - d.left, pt.y - d.top);
+        })
+        .expect("overlay missing");
 
         // Message loop.
         let mut msg = mem::zeroed();
@@ -320,7 +343,7 @@ fn create_and_run_overlay(settings: &ProgramSettings) -> bool {
             }
             TranslateMessage(&msg);
             DispatchMessageA(&msg);
-            if OVERLAY.as_ref().map_or(false, |o| o.state == State::Done) {
+            if with_overlay(|o| o.state == State::Done).unwrap_or(false) {
                 break;
             }
         }
@@ -360,51 +383,52 @@ unsafe fn force_foreground(hwnd: HWND, d: DesktopRect) {
 // --- window procedure ---------------------------------------------------
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let ov = match OVERLAY.as_mut() {
-        Some(o) => &mut *o,
-        None => return DefWindowProcA(hwnd, msg, wp, lp),
+    let Some(()) = with_overlay(|_| ()) else {
+        return DefWindowProcA(hwnd, msg, wp, lp);
     };
     match msg {
         WM_PAINT => {
-            handle_paint(ov);
+            with_overlay(|ov| handle_paint(ov));
             0
         }
         WM_MOUSEMOVE => {
             let x = (lp & 0xFFFF) as u16 as i16 as i32;
             let y = ((lp >> 16) & 0xFFFF) as u16 as i16 as i32;
-            handle_mouse_move(ov, x, y);
+            with_overlay(|ov| handle_mouse_move(ov, x, y));
             0
         }
         WM_LBUTTONDOWN => {
             let x = (lp & 0xFFFF) as u16 as i16 as i32;
             let y = ((lp >> 16) & 0xFFFF) as u16 as i16 as i32;
-            handle_mouse_down(ov, x, y);
+            with_overlay(|ov| handle_mouse_down(ov, x, y));
             0
         }
         WM_LBUTTONUP => {
             let x = (lp & 0xFFFF) as u16 as i16 as i32;
             let y = ((lp >> 16) & 0xFFFF) as u16 as i16 as i32;
-            handle_mouse_up(ov, x, y);
+            with_overlay(|ov| handle_mouse_up(ov, x, y));
             0
         }
         WM_KEYDOWN => {
-            handle_key_down(ov, wp as u16);
+            with_overlay(|ov| handle_key_down(ov, wp as u16));
             0
         }
         WM_DESTROY => {
-            ov.state = State::Done;
+            with_overlay(|ov| ov.state = State::Done);
             PostQuitMessage(0);
             0
         }
         WM_CLOSE => {
             // Esc path: cancel (result stays None).
-            ov.state = State::Done;
+            with_overlay(|ov| ov.state = State::Done);
             DestroyWindow(hwnd);
             0
         }
         _ => DefWindowProcA(hwnd, msg, wp, lp),
     }
-}// --- mouse state machine (spec 01 §3) -----------------------------------
+}
+
+// --- mouse state machine (spec 01 §3) -----------------------------------
 
 unsafe fn handle_mouse_move(ov: &mut Overlay, x: i32, y: i32) {
     if ov.state == State::Dormant || ov.state == State::Done {
@@ -463,38 +487,123 @@ unsafe fn finish_selection(ov: &mut Overlay) {
     if ax == NOT_SET || bx == NOT_SET {
         return;
     }
+    // Crop from the CLEAN master, not the XOR-edited work copy
+    // (spec 01 §11.8: a rewrite should crop from a clean master).
+    match crop_rect(
+        &ov.master_bits,
+        ov.master_stride,
+        ax,
+        ay,
+        bx,
+        by,
+    ) {
+        Some((left, top, w, h, pixels)) => {
+            ov.result = Some(CaptureResult {
+                left: ov.desktop.left + left,
+                top: ov.desktop.top + top,
+                width: w,
+                height: h,
+                pixels,
+            });
+            ov.state = State::Done;
+        }
+        None => {}
+    }
+}
+
+/// Pure selection normalisation + crop (spec 01 §8.4).
+///
+/// Given two corner points in master-buffer coordinates, normalise to
+/// (L,T,R,B), compute the inclusive size (+1 each axis), and copy the
+/// rectangle out of `master` (24-bit, `stride` bytes per row) into a
+/// fresh top-down BGR buffer. Returns (left, top, width, height, pixels)
+/// or None when the corners are unset or the rect is empty.
+fn crop_rect(
+    master: &[u8],
+    stride: usize,
+    ax: i32,
+    ay: i32,
+    bx: i32,
+    by: i32,
+) -> Option<(i32, i32, i32, i32, Vec<u8>)> {
+    if ax == NOT_SET || bx == NOT_SET {
+        return None;
+    }
     let left = ax.min(bx);
     let top = ay.min(by);
     let right = ax.max(bx);
     let bottom = ay.max(by);
-    // Inclusive size (spec 01 §8.4: +1 in both axes).
     let w = right - left + 1;
     let h = bottom - top + 1;
     if w <= 0 || h <= 0 {
-        return;
+        return None;
+    }
+    let w_us = w as usize;
+    let h_us = h as usize;
+    let mut pixels = vec![0u8; w_us * h_us * 3];
+    for row in 0..h_us {
+        let start = (top as usize + row) * stride + (left as usize) * 3;
+        let src = master.get(start..start + w_us * 3)?;
+        pixels[row * w_us * 3..(row + 1) * w_us * 3].copy_from_slice(src);
+    }
+    Some((left, top, w, h, pixels))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build a tiny 4x3 master with known pixel values (BGR order).
+    fn sample_master() -> (Vec<u8>, usize) {
+        let stride = 4 * 3; // 4 px wide, 24-bit
+        let mut v = vec![0u8; stride * 3];
+        for y in 0..3 {
+            for x in 0..4 {
+                let i = y * stride + x * 3;
+                v[i] = (x * 10) as u8; // B
+                v[i + 1] = (y * 10) as u8; // G
+                v[i + 2] = ((x + y) * 10) as u8; // R
+            }
+        }
+        (v, stride)
     }
 
-    // Crop from the CLEAN master, not the XOR-edited work copy
-    // (spec 01 §11.8: a rewrite should crop from a clean master).
-    let mut pixels = vec![0u8; (w as usize) * (h as usize) * 3];
-    for row in 0..h as usize {
-        std::ptr::copy_nonoverlapping(
-            ov.master_bits
-                .as_ptr()
-                .add((top as usize + row) * ov.master_stride + (left as usize) * 3),
-            pixels.as_mut_ptr().add(row * (w as usize) * 3),
-            (w as usize) * 3,
-        );
+    #[test]
+    fn crop_normalises_reversed_corners() {
+        let (m, s) = sample_master();
+        // Corners given in reverse order: (3,2) then (1,0).
+        let (l, t, w, h, px) = crop_rect(&m, s, 3, 2, 1, 0).expect("crop failed");
+        assert_eq!((l, t, w, h), (1, 0, 3, 3));
+        assert_eq!(px.len(), 3 * 3 * 3);
+        // Top-left of the crop is master (1,0): B=10 G=0 R=10.
+        assert_eq!(&px[0..3], &[10, 0, 10]);
     }
 
-    ov.result = Some(CaptureResult {
-        left: ov.desktop.left + left,
-        top: ov.desktop.top + top,
-        width: w,
-        height: h,
-        pixels,
-    });
-    ov.state = State::Done;
+    #[test]
+    fn crop_is_inclusive_plus_one() {
+        let (m, s) = sample_master();
+        // Single pixel: (2,1) to (2,1) -> 1x1.
+        let (_, _, w, h, px) = crop_rect(&m, s, 2, 1, 2, 1).expect("crop failed");
+        assert_eq!((w, h), (1, 1));
+        assert_eq!(px.len(), 3);
+        // master (2,1): B=20 G=10 R=30.
+        assert_eq!(&px[0..3], &[20, 10, 30]);
+    }
+
+    #[test]
+    fn crop_rejects_unset_corner() {
+        let (m, s) = sample_master();
+        assert!(crop_rect(&m, s, NOT_SET, 0, 1, 1).is_none());
+        assert!(crop_rect(&m, s, 0, 0, NOT_SET, 1).is_none());
+    }
+
+    #[test]
+    fn crop_full_buffer_round_trips() {
+        let (m, s) = sample_master();
+        let (_, _, w, h, px) = crop_rect(&m, s, 0, 0, 3, 2).expect("crop failed");
+        assert_eq!((w, h), (4, 3));
+        assert_eq!(px, m); // entire buffer, row-for-row
+    }
 }
 
 // --- update tick (spec 01 §3.4) -----------------------------------------
