@@ -2,6 +2,7 @@ mod config;
 mod capture;
 mod dpi;
 mod editor;
+mod image;
 mod shell;
 
 use std::path::PathBuf;

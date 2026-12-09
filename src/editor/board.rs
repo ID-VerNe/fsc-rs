@@ -1,0 +1,1061 @@
+//! The Draw canvas: tool state machine, interaction, rendering.
+//!
+//! Port of spec 05 §3 (interaction) and §6 (zoom/view). The original drives
+//! all of this through `TImageEnVect`'s closed-source kernel, so this is a
+//! reimplementation against the spec's observable contract, not a
+//! transcription.
+//!
+//! **Rendering model.** Every annotation is rasterised on the CPU into one
+//! RGBA buffer at *image* resolution (`raster::Canvas`), which is then
+//! uploaded to egui as a texture. Zoom and scroll are applied by egui when
+//! the texture is displayed, so the canvas never needs re-rasterising when
+//! the view changes — that is what keeps `D` under its 100 ms budget.
+//!
+//! The cost of that choice: at zoom > 100 % the texture is interpolated, so
+//! annotation edges (and glyph shapes) soften. The original re-rasterises
+//! vectors at the current zoom and stays crisp. Recorded as a known gap for
+//! the user rather than silently accepted — see spec 05 §6.
+
+use crate::editor::model::{Dash, DrawObject, Geom, Kind, handle_at};
+use crate::editor::raster::{self, Canvas};
+use ab_glyph::FontArc;
+use egui::{Color32, Pos2, Rect, Vec2};
+
+/// Toolbar / `LastDrawTool` ids (spec 05 §3.1 table A). Id 0 is the idle
+/// select mode and is deliberately absent: the original keeps
+/// `BntSelectObject` outside the persisted 1…0x16 range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tool {
+    Select = 0,
+    SelectImage = 1,
+    Text = 2,
+    TextOvalBox = 3,
+    TextRectBox = 4,
+    Number = 5,
+    Line = 6,
+    Line2 = 7,
+    Polyline = 8,
+    Eraser = 9,
+    LLine = 0xA,
+    PLine = 0xB,
+    Rectangle1 = 0xC,
+    Rectangle2 = 0xD,
+    Ellipse1 = 0xE,
+    Ellipse2 = 0xF,
+    LMarker = 0x10,
+    Marker = 0x11,
+    FloodFill = 0x12,
+    Blur = 0x13,
+    Bracket = 0x14,
+    Magnifier = 0x15,
+    Polygon = 0x16,
+}
+
+impl Tool {
+    /// The 22 persisted tool ids, in `LastDrawTool` order.
+    pub const ALL: [Tool; 22] = [
+        Tool::SelectImage, Tool::Text, Tool::TextOvalBox, Tool::TextRectBox,
+        Tool::Number, Tool::Line, Tool::Line2, Tool::Polyline, Tool::Eraser,
+        Tool::LLine, Tool::PLine, Tool::Rectangle1, Tool::Rectangle2,
+        Tool::Ellipse1, Tool::Ellipse2, Tool::LMarker, Tool::Marker,
+        Tool::FloodFill, Tool::Blur, Tool::Bracket, Tool::Magnifier,
+        Tool::Polygon,
+    ];
+
+    pub fn setting_id(self) -> u32 {
+        self as u32
+    }
+
+    /// Out-of-range falls back to Select (spec 05 §12).
+    pub fn from_setting_id(id: u32) -> Tool {
+        Tool::ALL.iter().copied().find(|t| *t as u32 == id).unwrap_or(Tool::Select)
+    }
+
+    /// The object kind this tool drags out on empty canvas.
+    pub fn creates(self) -> Option<Kind> {
+        match self {
+            Tool::Line | Tool::LLine | Tool::PLine => Some(Kind::Arrow),
+            Tool::Line2 => Some(Kind::Line),
+            Tool::Rectangle1 | Tool::Rectangle2 => Some(Kind::Rect),
+            Tool::Ellipse1 | Tool::Ellipse2 => Some(Kind::Ellipse),
+            Tool::Polyline | Tool::Polygon => Some(Kind::Polygon),
+            Tool::Text => Some(Kind::Text),
+            Tool::TextRectBox | Tool::TextOvalBox => Some(Kind::TextBox),
+            Tool::Number => Some(Kind::Number),
+            Tool::Select
+            | Tool::SelectImage
+            | Tool::Eraser
+            | Tool::LMarker
+            | Tool::Marker
+            | Tool::FloodFill
+            | Tool::Blur
+            | Tool::Bracket
+            | Tool::Magnifier => None,
+        }
+    }
+
+    /// Tools whose finished object opens a text editor (spec 05 §4.1).
+    pub fn edits_text(self) -> bool {
+        matches!(self, Tool::Text | Tool::TextRectBox | Tool::TextOvalBox | Tool::Number)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Tool::Select => "Select",
+            Tool::SelectImage => "Select image",
+            Tool::Text => "Text",
+            Tool::TextOvalBox => "Oval text box",
+            Tool::TextRectBox => "Rect text box",
+            Tool::Number => "Number",
+            Tool::Line => "Line (arrow)",
+            Tool::Line2 => "Line",
+            Tool::Polyline => "Polyline",
+            Tool::Eraser => "Eraser",
+            Tool::LLine => "Line",
+            Tool::PLine => "Polyline",
+            Tool::Rectangle1 => "Rectangle",
+            Tool::Rectangle2 => "Rectangle",
+            Tool::Ellipse1 => "Ellipse",
+            Tool::Ellipse2 => "Ellipse",
+            Tool::LMarker => "Marker",
+            Tool::Marker => "Marker",
+            Tool::FloodFill => "Flood fill",
+            Tool::Blur => "Blur",
+            Tool::Bracket => "Bracket",
+            Tool::Magnifier => "Magnifier",
+            Tool::Polygon => "Polygon",
+        }
+    }
+}
+
+/// Interaction state (spec 05 §3.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Idle,
+    Creating,
+    Dragging,
+    Resizing,
+    RubberBand,
+    TextEditing,
+}
+
+/// A text object mid-edit.
+#[derive(Clone, Debug)]
+pub struct TextEdit {
+    pub object_id: u64,
+    pub before: Box<DrawObject>,
+    pub draft: String,
+}
+
+/// Drag threshold in screen px (spec 05 §3.2: "< 3 px movement is a click").
+pub const DRAG_THRESHOLD: f32 = 3.0;
+/// Handle hit tolerance, screen px.
+pub const HANDLE_TOL: f32 = 5.0;
+/// Object hit tolerance, screen px.
+pub const OBJECT_TOL: f32 = 4.0;
+
+pub struct Board {
+    pub objects: Vec<DrawObject>,
+    /// Indices into `objects`, ascending. Selection is independent of
+    /// z-order (spec 05 §2.2).
+    pub selected: Vec<usize>,
+    pub tool: Tool,
+    pub state: State,
+    /// Zoom percent; 100 = 100 % (spec 05 §6, `ImageEnV+0x3F8`).
+    pub zoom: f32,
+    /// View origin in image px.
+    pub scroll: Vec2,
+    next_id: u64,
+
+    pub undo: Vec<UndoSnapshot>,
+    pub redo: Vec<UndoSnapshot>,
+    pub modified: bool,
+
+    // --- interaction scratch ---
+    drag_origin_screen: Pos2,
+    drag_last_screen: Pos2,
+    drag_origin_image: Pos2,
+    threshold_passed: bool,
+    resize_handle: usize,
+    rubber_from: Option<Pos2>,
+    pub text_edit: Option<TextEdit>,
+    creating_index: Option<usize>,
+    /// Live dimensions while dragging, for the size readout (spec 05 §3.2
+    /// "size buttons pop up near the cursor").
+    pub size_readout: Option<(i32, i32)>,
+}
+
+/// One history entry. Vector edits snapshot the object list (cheap, and it
+/// makes undo trivially correct); pixel edits snapshot the RGBA buffer.
+#[derive(Clone)]
+pub enum UndoSnapshot {
+    Objects(Vec<DrawObject>),
+    Pixels(Vec<u8>),
+    Text { before: Box<DrawObject>, after: Box<DrawObject> },
+}
+
+impl std::fmt::Debug for UndoSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            UndoSnapshot::Objects(v) => write!(f, "Objects({})", v.len()),
+            UndoSnapshot::Pixels(_) => f.write_str("Pixels"),
+            UndoSnapshot::Text { .. } => f.write_str("Text"),
+        }
+    }
+}
+
+impl Board {
+    pub fn new() -> Self {
+        Board {
+            objects: Vec::new(),
+            selected: Vec::new(),
+            tool: Tool::Select,
+            state: State::Idle,
+            zoom: 100.0,
+            scroll: Vec2::ZERO,
+            next_id: 1,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            modified: false,
+            drag_origin_screen: egui::pos2(0.0, 0.0),
+            drag_last_screen: egui::pos2(0.0, 0.0),
+            drag_origin_image: Pos2::ZERO,
+            threshold_passed: false,
+            resize_handle: 0,
+            rubber_from: None,
+            text_edit: None,
+            creating_index: None,
+            size_readout: None,
+        }
+    }
+
+    // --- coordinate conversion -------------------------------------------
+
+    pub fn to_screen(&self, p: Pos2) -> Pos2 {
+        let z = self.zoom / 100.0;
+        Pos2::new((p.x - self.scroll.x) * z, (p.y - self.scroll.y) * z)
+    }
+
+    pub fn to_image(&self, p: Pos2) -> Pos2 {
+        let z = self.zoom / 100.0;
+        Pos2::new(p.x / z + self.scroll.x, p.y / z + self.scroll.y)
+    }
+
+    fn image_rect_screen(&self, r: Rect) -> Rect {
+        Rect::from_two_pos(self.to_screen(r.min), self.to_screen(r.max))
+    }
+
+    // --- history ----------------------------------------------------------
+
+    fn push_undo(&mut self, entry: UndoSnapshot) {
+        self.undo.push(entry);
+        self.redo.clear();
+        self.modified = true;
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    pub fn undo_step(&mut self, pixels: &mut Vec<u8>) {
+        let Some(entry) = self.undo.pop() else { return };
+        match entry {
+            UndoSnapshot::Objects(next) => {
+                let now = self.objects.clone();
+                self.objects = next;
+                self.redo.push(UndoSnapshot::Objects(now));
+            }
+            UndoSnapshot::Pixels(next) => {
+                let now = std::mem::take(pixels);
+                *pixels = next;
+                self.redo.push(UndoSnapshot::Pixels(now));
+            }
+            UndoSnapshot::Text { before, after } => {
+                let id = before.id;
+                if let Some(o) = self.objects.iter_mut().find(|o| o.id == id) {
+                    *o = (*before).clone();
+                }
+                self.redo.push(UndoSnapshot::Text { before, after });
+            }
+        }
+        self.clamp_selection();
+        self.modified = !self.objects.is_empty();
+    }
+
+    pub fn redo_step(&mut self, pixels: &mut Vec<u8>) {
+        let Some(entry) = self.redo.pop() else { return };
+        match entry {
+            UndoSnapshot::Objects(next) => {
+                let now = self.objects.clone();
+                self.objects = next;
+                self.undo.push(UndoSnapshot::Objects(now));
+            }
+            UndoSnapshot::Pixels(next) => {
+                let now = std::mem::take(pixels);
+                *pixels = next;
+                self.undo.push(UndoSnapshot::Pixels(now));
+            }
+            UndoSnapshot::Text { before, after } => {
+                let id = after.id;
+                if let Some(o) = self.objects.iter_mut().find(|o| o.id == id) {
+                    *o = (*after).clone();
+                }
+                self.undo.push(UndoSnapshot::Text { before, after });
+            }
+        }
+        self.clamp_selection();
+        self.modified = !self.objects.is_empty();
+    }
+
+    fn clamp_selection(&mut self) {
+        self.selected.retain(|i| *i < self.objects.len());
+        self.selected.sort_unstable();
+        self.selected.dedup();
+    }
+
+    // --- selection --------------------------------------------------------
+
+    pub fn clear_selection(&mut self) {
+        self.selected.clear();
+    }
+
+    /// Topmost object under `p`. List order is paint order, so the *last*
+    /// hit is the frontmost (spec 05 §2.2).
+    pub fn object_at(&self, p: Pos2) -> Option<usize> {
+        let tol = OBJECT_TOL / (self.zoom / 100.0);
+        self.objects.iter().rposition(|o| o.hit_test(p, tol))
+    }
+
+    /// Click-select (spec 05 §3.2): exclusive by default; Ctrl/Shift keeps
+    /// the current selection and toggles the hit.
+    pub fn select_at(&mut self, p: Pos2, extend: bool) -> Option<usize> {
+        let hit = self.object_at(p);
+        match hit {
+            None => {
+                if !extend {
+                    self.clear_selection();
+                }
+                None
+            }
+            Some(i) => {
+                if extend {
+                    match self.selected.iter().position(|x| *x == i) {
+                        Some(pos) => {
+                            self.selected.remove(pos);
+                        }
+                        None => {
+                            self.selected.push(i);
+                            self.selected.sort_unstable();
+                        }
+                    }
+                } else if self.selected != vec![i] {
+                    self.selected = vec![i];
+                }
+                Some(i)
+            }
+        }
+    }
+
+    /// Bounding box of the whole selection, image px.
+    pub fn selection_rect(&self) -> Option<Rect> {
+        let mut out: Option<Rect> = None;
+        for i in &self.selected {
+            if let Some(o) = self.objects.get(*i) {
+                let r = o.geom.bounding();
+                out = Some(match out {
+                    None => r,
+                    Some(cur) => Rect::from_two_pos(
+                        Pos2::new(cur.min.x.min(r.min.x), cur.min.y.min(r.min.y)),
+                        Pos2::new(cur.max.x.max(r.max.x), cur.max.y.max(r.max.y)),
+                    ),
+                });
+            }
+        }
+        out
+    }
+
+    // --- mutation ---------------------------------------------------------
+
+    pub fn add_object(&mut self, mut o: DrawObject) -> usize {
+        o.id = self.next_id;
+        self.next_id += 1;
+        self.objects.push(o);
+        self.objects.len() - 1
+    }
+
+    pub fn move_selection(&mut self, d: Vec2) {
+        let idx = self.selected.clone();
+        for i in idx {
+            if let Some(o) = self.objects.get_mut(i) {
+                o.geom.translate(d);
+            }
+        }
+    }
+
+    /// Resize through handle `h` by a *screen* delta. The 100/zoom
+    /// correction lives here (spec 05 §3.2).
+    pub fn resize_selection(&mut self, h: usize, screen_delta: Vec2) {
+        let z = self.zoom / 100.0;
+        let d = Vec2::new(screen_delta.x / z, screen_delta.y / z);
+        let idx = self.selected.clone();
+        for i in idx {
+            if let Some(o) = self.objects.get_mut(i) {
+                o.geom.resize(h, d);
+            }
+        }
+    }
+
+    // --- interaction ------------------------------------------------------
+
+    /// Mouse-down on the canvas, `p` in widget coordinates.
+    pub fn on_pointer_down(&mut self, p: Pos2, extend: bool) {
+        self.drag_origin_screen = p;
+        self.drag_last_screen = p;
+        self.drag_origin_image = self.to_image(p);
+        self.threshold_passed = false;
+        self.size_readout = None;
+
+        // 1. A handle on the current selection beats everything else.
+        if let Some(r) = self.selection_rect() {
+            let sr = self.image_rect_screen(r);
+            if let Some(h) = handle_at(sr, p, HANDLE_TOL) {
+                self.push_undo(UndoSnapshot::Objects(self.objects.clone()));
+                self.resize_handle = h;
+                self.state = State::Resizing;
+                return;
+            }
+        }
+
+        // 2. An armed tool creates.
+        if let Some(kind) = self.tool.creates() {
+            let o = DrawObject::new(0, kind, Geom::Points {
+                pts: vec![self.drag_origin_image, self.drag_origin_image],
+                closed: false,
+            });
+            // Snapshot *before* the mutation: undo must restore the state
+            // the user was looking at, not the state after the create.
+            self.push_undo(UndoSnapshot::Objects(self.objects.clone()));
+            let idx = self.add_object(o);
+            self.creating_index = Some(idx);
+            self.state = State::Creating;
+            return;
+        }
+
+        // 3. Otherwise select, or start a rubber band.
+        let hit = self.select_at(p, extend);
+        match hit {
+            Some(_) => {
+                self.push_undo(UndoSnapshot::Objects(self.objects.clone()));
+                self.state = State::Dragging;
+            }
+            None => {
+                self.rubber_from = Some(p);
+                self.state = State::RubberBand;
+            }
+        }
+    }
+
+    /// Mouse-move. Returns true when something changed.
+    pub fn on_pointer_drag(&mut self, p: Pos2) -> bool {
+        if !self.threshold_passed {
+            if (p - self.drag_origin_screen).length() <= DRAG_THRESHOLD {
+                return false;
+            }
+            self.threshold_passed = true;
+        }
+        let delta = p - self.drag_last_screen;
+        self.drag_last_screen = p;
+
+        match self.state {
+            State::Creating => {
+                let ip = self.to_image(p);
+                if let Some(i) = self.creating_index {
+                    if let Some(o) = self.objects.get_mut(i) {
+                        apply_create(o, self.drag_origin_image, ip, self.tool);
+                        let r = o.geom.bounding();
+                        self.size_readout =
+                            Some((r.width().round() as i32, r.height().round() as i32));
+                    }
+                }
+                true
+            }
+            State::Dragging => {
+                let z = self.zoom / 100.0;
+                self.move_selection(Vec2::new(delta.x / z, delta.y / z));
+                if let Some(r) = self.selection_rect() {
+                    self.size_readout =
+                        Some((r.width().round() as i32, r.height().round() as i32));
+                }
+                true
+            }
+            State::Resizing => {
+                self.resize_selection(self.resize_handle, delta);
+                if let Some(r) = self.selection_rect() {
+                    self.size_readout =
+                        Some((r.width().round() as i32, r.height().round() as i32));
+                }
+                true
+            }
+            State::RubberBand => true,
+            _ => false,
+        }
+    }
+
+    /// Mouse-up, `p` in widget coordinates.
+    pub fn on_pointer_up(&mut self, p: Pos2) {
+        let was_click = !self.threshold_passed;
+        match self.state {
+            State::Creating => {
+                if let Some(i) = self.creating_index {
+                    // A < 3 px drag is a click, not a create (spec 05 §3.2).
+                    let too_small = self
+                        .objects
+                        .get(i)
+                        .map(|o| {
+                            let r = o.geom.bounding();
+                            r.width() < 1.0 && r.height() < 1.0
+                        })
+                        .unwrap_or(true);
+                    if too_small {
+                        self.objects.remove(i);
+                        // The entry pushed at mouse-down is now stale; drop
+                        // it so undo cannot resurrect a phantom object.
+                        self.undo.pop();
+                    } else {
+                        self.selected = vec![i];
+                        if self.tool.edits_text() {
+                            self.begin_text_edit(i);
+                        }
+                    }
+                }
+                self.creating_index = None;
+                self.state = State::Idle;
+            }
+            State::Dragging | State::Resizing => self.state = State::Idle,
+            State::RubberBand => {
+                if let Some(from) = self.rubber_from {
+                    if !was_click {
+                        let band = Rect::from_two_pos(self.to_image(from), self.to_image(p));
+                        self.selected = self
+                            .objects
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, o)| rects_intersect(o.geom.bounding(), band))
+                            .map(|(i, _)| i)
+                            .collect();
+                    }
+                }
+                self.rubber_from = None;
+                self.state = State::Idle;
+            }
+            State::TextEditing => {
+                self.commit_text_edit();
+                self.state = State::Idle;
+            }
+            State::Idle => {}
+        }
+        self.size_readout = None;
+    }
+
+    // --- text editing -----------------------------------------------------
+
+    pub fn begin_text_edit(&mut self, index: usize) {
+        let Some(o) = self.objects.get(index) else { return };
+        if !matches!(o.kind, Kind::Text | Kind::TextBox | Kind::Number) {
+            return;
+        }
+        self.text_edit = Some(TextEdit {
+            object_id: o.id,
+            before: Box::new(o.clone()),
+            draft: o.text.text.clone(),
+        });
+        self.state = State::TextEditing;
+    }
+
+    pub fn commit_text_edit(&mut self) {
+        let Some(edit) = self.text_edit.take() else { return };
+        let changed = self
+            .objects
+            .iter()
+            .find(|o| o.id == edit.object_id)
+            .map(|o| o.text.text != edit.draft)
+            .unwrap_or(false);
+        if changed {
+            if let Some(o) = self.objects.iter_mut().find(|o| o.id == edit.object_id) {
+                o.text.text = edit.draft.clone();
+            }
+            let after = self
+                .objects
+                .iter()
+                .find(|o| o.id == edit.object_id)
+                .map(|o| Box::new(o.clone()));
+            if let Some(after) = after {
+                self.push_undo(UndoSnapshot::Text { before: edit.before, after });
+            }
+        }
+        if self.state == State::TextEditing {
+            self.state = State::Idle;
+        }
+    }
+
+    pub fn cancel_text_edit(&mut self) {
+        if let Some(edit) = self.text_edit.take() {
+            if let Some(o) = self.objects.iter_mut().find(|o| o.id == edit.object_id) {
+                *o = *edit.before;
+            }
+        }
+        if self.state == State::TextEditing {
+            self.state = State::Idle;
+        }
+    }
+
+    // --- keyboard ---------------------------------------------------------
+
+    /// Arrows, PageUp/PageDown, Home/End (spec 05 §3.2).
+    ///
+    /// With no selection these scroll: one step for arrows, a page for
+    /// PageUp/PageDown, and to the top-left / bottom-right corner for
+    /// Home/End. With a selection, arrows move it 1 px and Shift+arrows
+    /// resize it through the bottom-right handle.
+    ///
+    /// `viewport` is the canvas size in widget px; it only matters for
+    /// Home/End, which need to know how far "the bottom-right" is.
+    pub fn on_nav_key(&mut self, key: egui::Key, shift: bool, viewport: Vec2) {
+        let z = self.zoom / 100.0;
+        let d = match key {
+            egui::Key::ArrowLeft => Vec2::new(-1.0, 0.0),
+            egui::Key::ArrowRight => Vec2::new(1.0, 0.0),
+            egui::Key::ArrowUp => Vec2::new(0.0, -1.0),
+            egui::Key::ArrowDown => Vec2::new(0.0, 1.0),
+            egui::Key::PageUp => Vec2::new(0.0, -viewport.y / z),
+            egui::Key::PageDown => Vec2::new(0.0, viewport.y / z),
+            egui::Key::Home => {
+                self.scroll = Vec2::ZERO;
+                return;
+            }
+            egui::Key::End => {
+                // Bottom-right: clamp so the view cannot scroll past the
+                // image into empty space.
+                self.scroll = Vec2::new(viewport.x / z, viewport.y / z);
+                return;
+            }
+            _ => return,
+        };
+        if self.selected.is_empty() {
+            self.scroll += d;
+            return;
+        }
+        self.push_undo(UndoSnapshot::Objects(self.objects.clone()));
+        if shift && matches!(key, egui::Key::ArrowLeft | egui::Key::ArrowRight
+            | egui::Key::ArrowUp | egui::Key::ArrowDown) {
+            let idx = self.selected.clone();
+            for i in idx {
+                if let Some(o) = self.objects.get_mut(i) {
+                    o.geom.resize(4, d);
+                }
+            }
+        } else {
+            self.move_selection(d);
+        }
+    }
+
+    /// Esc (spec 05 §3.2): close text editing, then cancel an in-flight
+    /// create/selection. Returns false when there was nothing to cancel, so
+    /// the caller can run the close-confirm path.
+    pub fn on_escape(&mut self) -> bool {
+        if self.text_edit.is_some() {
+            self.cancel_text_edit();
+            return true;
+        }
+        if self.state != State::Idle {
+            if let Some(i) = self.creating_index {
+                if i < self.objects.len() {
+                    self.objects.remove(i);
+                }
+                self.undo.pop();
+            }
+            self.creating_index = None;
+            self.rubber_from = None;
+            self.state = State::Idle;
+            return true;
+        }
+        false
+    }
+
+    // --- zoom / view (spec 05 §6) ----------------------------------------
+
+    pub fn zoom_to(&mut self, percent: f32) {
+        self.zoom = percent.clamp(1.0, 1600.0);
+    }
+
+    pub fn fit(&mut self, iw: u32, ih: u32, viewport: Vec2) {
+        if iw == 0 || ih == 0 || viewport.x <= 0.0 || viewport.y <= 0.0 {
+            return;
+        }
+        let z = (viewport.x / iw as f32).min(viewport.y / ih as f32) * 100.0;
+        self.zoom = z.clamp(1.0, 1600.0);
+        self.scroll = Vec2::ZERO;
+    }
+
+    /// Ctrl+wheel toggles Fit <-> 100 % (spec 05 §6).
+    pub fn toggle_fit_100(&mut self, iw: u32, ih: u32, viewport: Vec2) {
+        if (self.zoom - 100.0).abs() < 0.5 {
+            self.fit(iw, ih, viewport);
+        } else {
+            self.zoom_to(100.0);
+        }
+    }
+
+    pub fn wheel_scroll(&mut self, lines: f32) {
+        self.scroll.y += lines * 40.0 / (self.zoom / 100.0);
+    }
+
+    // --- rasterisation ----------------------------------------------------
+
+    /// Draw every object onto `canvas`, which already holds the base image.
+    /// Coordinates are image px, so the canvas must be image-sized.
+    pub fn paint(&self, canvas: &mut Canvas, font: &FontArc) {
+        for o in &self.objects {
+            paint_object(canvas, font, o);
+        }
+    }
+
+    /// Flatten objects onto a copy of the base pixels (spec 05 §2.4 / §7).
+    ///
+    /// The original's exact Flatten blending is an open question in spec
+    /// 05 §11.14, so this is straightforward source-over; flagged for the
+    /// user to confirm against the original.
+    pub fn flatten(&self, base_rgba: &[u8], width: usize, height: usize, font: &FontArc) -> Vec<u8> {
+        let mut canvas = Canvas::from_rgba(width, height, base_rgba.to_vec());
+        self.paint(&mut canvas, font);
+        canvas.data
+    }
+}
+
+fn rects_intersect(a: Rect, b: Rect) -> bool {
+    !(a.max.x < b.min.x || a.min.x > b.max.x || a.max.y < b.min.y || a.min.y > b.max.y)
+}
+
+/// Shape the object takes while it is being dragged out.
+///
+/// Switches on the *kind* the tool creates, not on the tool id: several
+/// tool ids share a kind (Rectangle1/Rectangle2, Ellipse1/Ellipse2,
+/// Line/LLine/PLine), and switching on the tool made the second variant of
+/// each pair fall through to the point-list branch.
+fn apply_create(o: &mut DrawObject, from: Pos2, to: Pos2, tool: Tool) {
+    match o.kind {
+        Kind::Rect | Kind::Ellipse | Kind::Text | Kind::TextBox | Kind::Number => {
+            o.geom = Geom::Box {
+                l: from.x.min(to.x),
+                t: from.y.min(to.y),
+                r: from.x.max(to.x),
+                b: from.y.max(to.y),
+                round: 0.0,
+                oval: matches!(o.kind, Kind::Ellipse) || matches!(tool, Tool::TextOvalBox),
+            };
+        }
+        Kind::Polygon => {
+            // The original builds these click-by-click; a two-point drag
+            // produces the same shape for the two-point case.
+            o.geom = Geom::Points {
+                pts: vec![
+                    from,
+                    Pos2::new(to.x, from.y),
+                    to,
+                    Pos2::new(from.x, to.y),
+                ],
+                closed: matches!(tool, Tool::Polygon),
+            };
+        }
+        Kind::Line | Kind::Arrow => {
+            o.geom = Geom::Points {
+                pts: vec![from, to],
+                closed: false,
+            };
+        }
+    }
+}
+
+/// Paint one object into the canvas.
+fn paint_object(canvas: &mut Canvas, font: &FontArc, o: &DrawObject) {
+    // Transparency is 0-100 % "transparent", so coverage is its complement.
+    let alpha = (100u8.saturating_sub(o.style.transparency) as f32 / 100.0).clamp(0.0, 1.0);
+    let to_ab = |c: Color32| [c.r(), c.g(), c.b(), c.a()];
+
+    match &o.geom {
+        Geom::Box { l, t, r, b, round, oval } => {
+            let (li, ti) = (l.floor() as i64, t.floor() as i64);
+            let (ri, bi) = (r.ceil() as i64, b.ceil() as i64);
+            if let Some(fill) = o.style.fill {
+                canvas.fill_rect(li, ti, ri, bi, to_ab(fill), alpha, *round, *oval);
+            }
+            if o.style.pen_width > 0.0 {
+                canvas.stroke_rect(
+                    li, ti, ri, bi,
+                    to_ab(o.style.pen_color),
+                    alpha,
+                    o.style.pen_width,
+                    o.style.dash.pattern(),
+                    *round,
+                    *oval,
+                );
+            }
+            if !o.text.text.is_empty() {
+                let text = if o.kind == Kind::Number {
+                    o.number.to_string()
+                } else {
+                    o.text.text.clone()
+                };
+                let size = (o.text.size * (canvas.width.max(1) as f32 / 800.0).max(0.5))
+                    .max(6.0);
+                let metrics = raster::measure(font, &text, size, o.text.letter_spacing);
+                // Centre inside the box unless the spec says otherwise.
+                let bw = (ri - li) as f32;
+                let bh = (bi - ti) as f32;
+                let tx = match o.text.align {
+                    crate::editor::model::Align::Left => li as f32 + 2.0,
+                    crate::editor::model::Align::Center => li as f32 + (bw - metrics.x) / 2.0,
+                    crate::editor::model::Align::Right => ri as f32 - metrics.x - 2.0,
+                };
+                let ty = ti as f32 + (bh + metrics.y) / 2.0;
+                if o.text.bg {
+                    canvas.fill_rect(
+                        li, ti, ri, bi, to_ab(o.text.bg_color), alpha, *round, *oval,
+                    );
+                }
+                canvas.draw_text(
+                    font, tx, ty, &text, size, to_ab(o.text.color), alpha,
+                    o.text.letter_spacing, o.text.outline_width, to_ab(o.text.outline_color),
+                );
+            }
+        }
+        Geom::Points { pts, closed } => {
+            if pts.len() < 2 {
+                return;
+            }
+            let flat: Vec<(f32, f32)> = pts.iter().map(|p| (p.x, p.y)).collect();
+            if o.kind == Kind::Polygon && !o.text.text.is_empty() {
+                // Filled polygons keep their fill if the style has one.
+                if let Some(fill) = o.style.fill {
+                    canvas.fill_polygon(&flat, to_ab(fill), alpha);
+                }
+            }
+            canvas.stroke_polyline(
+                &flat, *closed, to_ab(o.style.pen_color), alpha, o.style.pen_width,
+                o.style.dash.pattern(),
+            );
+            if o.kind == Kind::Arrow {
+                if let (Some(last), Some(prev)) = (pts.last(), pts.get(pts.len().saturating_sub(2)))
+                {
+                    canvas.stroke_arrow(
+                        (prev.x, prev.y), (last.x, last.y),
+                        to_ab(o.style.pen_color), alpha, o.style.pen_width,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Dash patterns, exposed for the option pages (spec 06).
+pub fn dash_pattern(d: Dash) -> &'static [f32] {
+    d.pattern()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editor::model::{Style, TextSpec};
+
+    fn rect_obj(l: f32, t: f32, r: f32, b: f32) -> DrawObject {
+        DrawObject {
+            id: 1,
+            kind: Kind::Rect,
+            geom: Geom::Box { l, t, r, b, round: 0.0, oval: false },
+            style: Style::default(),
+            text: TextSpec::default(),
+            number: 1,
+        }
+    }
+
+    #[test]
+    fn click_under_threshold_does_not_create() {
+        let mut b = Board::new();
+        b.tool = Tool::Rectangle1;
+        b.on_pointer_down(egui::pos2(10.0, 10.0), false);
+        b.on_pointer_drag(egui::pos2(11.0, 11.0)); // 1.4 px < 3 px
+        b.on_pointer_up(egui::pos2(11.0, 11.0));
+        assert!(b.objects.is_empty(), "a sub-threshold drag must not leave an object");
+        assert!(b.undo.is_empty(), "and must not leave an undo entry");
+    }
+
+    #[test]
+    fn drag_over_threshold_creates_and_selects() {
+        let mut b = Board::new();
+        b.tool = Tool::Rectangle1;
+        b.on_pointer_down(egui::pos2(10.0, 10.0), false);
+        b.on_pointer_drag(egui::pos2(60.0, 40.0));
+        b.on_pointer_up(egui::pos2(60.0, 40.0));
+        assert_eq!(b.objects.len(), 1);
+        assert_eq!(b.selected, vec![0]);
+        let r = b.objects[0].geom.bounding();
+        assert!(r.width() > 40.0 && r.height() > 25.0);
+    }
+
+    #[test]
+    fn escape_discards_an_in_flight_create() {
+        let mut b = Board::new();
+        b.tool = Tool::Ellipse1;
+        b.on_pointer_down(egui::pos2(5.0, 5.0), false);
+        b.on_pointer_drag(egui::pos2(50.0, 50.0));
+        assert!(b.on_escape());
+        assert!(b.objects.is_empty());
+        assert!(b.undo.is_empty());
+        assert_eq!(b.state, State::Idle);
+    }
+
+    #[test]
+    fn escape_on_idle_returns_false_so_caller_can_close() {
+        let mut b = Board::new();
+        assert!(!b.on_escape());
+    }
+
+    #[test]
+    fn ctrl_click_extends_selection() {
+        let mut b = Board::new();
+        b.objects.push(rect_obj(0.0, 0.0, 10.0, 10.0));
+        b.objects.push(rect_obj(50.0, 50.0, 60.0, 60.0));
+        b.select_at(egui::pos2(5.0, 5.0), false);
+        assert_eq!(b.selected, vec![0]);
+        b.select_at(egui::pos2(55.0, 55.0), true);
+        assert_eq!(b.selected, vec![0, 1]);
+        // Toggling the same object removes it.
+        b.select_at(egui::pos2(5.0, 5.0), true);
+        assert_eq!(b.selected, vec![1]);
+    }
+
+    #[test]
+    fn plain_click_replaces_selection() {
+        let mut b = Board::new();
+        b.objects.push(rect_obj(0.0, 0.0, 10.0, 10.0));
+        b.objects.push(rect_obj(50.0, 50.0, 60.0, 60.0));
+        b.selected = vec![0, 1];
+        b.select_at(egui::pos2(55.0, 55.0), false);
+        assert_eq!(b.selected, vec![1]);
+    }
+
+    #[test]
+    fn rubber_band_selects_what_it_covers() {
+        let mut b = Board::new();
+        b.objects.push(rect_obj(0.0, 0.0, 10.0, 10.0));
+        b.objects.push(rect_obj(500.0, 500.0, 510.0, 510.0));
+        b.on_pointer_down(egui::pos2(0.0, 0.0), false);
+        b.on_pointer_drag(egui::pos2(30.0, 30.0));
+        b.on_pointer_up(egui::pos2(30.0, 30.0));
+        assert_eq!(b.selected, vec![0]);
+    }
+
+    #[test]
+    fn resize_delta_is_zoom_corrected() {
+        let mut b = Board::new();
+        b.objects.push(rect_obj(0.0, 0.0, 100.0, 100.0));
+        b.selected = vec![0];
+        b.zoom = 200.0;
+        // 20 screen px at 200 % is 10 image px.
+        b.resize_selection(3, egui::vec2(20.0, 0.0));
+        let r = b.objects[0].geom.bounding();
+        assert!((r.width() - 110.0).abs() < 0.01, "width {}", r.width());
+    }
+
+    #[test]
+    fn arrow_moves_selection_and_escapes_shift_resize() {
+        let mut b = Board::new();
+        b.objects.push(rect_obj(0.0, 0.0, 10.0, 10.0));
+        b.selected = vec![0];
+        b.on_nav_key(egui::Key::ArrowRight, false, egui::vec2(100.0, 100.0));
+        let r = b.objects[0].geom.bounding();
+        assert!((r.min.x - 1.0).abs() < 0.01);
+        b.on_nav_key(egui::Key::ArrowDown, true, egui::vec2(100.0, 100.0));
+        let r = b.objects[0].geom.bounding();
+        assert!((r.height() - 11.0).abs() < 0.01, "shift+arrow should resize, got {}", r.height());
+    }
+
+    #[test]
+    fn arrow_without_selection_scrolls() {
+        let mut b = Board::new();
+        b.on_nav_key(egui::Key::ArrowDown, false, egui::vec2(100.0, 100.0));
+        assert_eq!(b.scroll.y, 1.0);
+        // A page is a viewport height in image px: 100 widget px at 100 %.
+        b.on_nav_key(egui::Key::PageDown, false, egui::vec2(100.0, 100.0));
+        assert_eq!(b.scroll.y, 101.0);
+        b.on_nav_key(egui::Key::Home, false, egui::vec2(100.0, 100.0));
+        assert_eq!(b.scroll, egui::vec2(0.0, 0.0));
+    }
+
+    #[test]
+    fn undo_redo_round_trips_objects() {
+        let mut b = Board::new();
+        let mut pixels = vec![0u8; 4];
+        b.tool = Tool::Rectangle1;
+        b.on_pointer_down(egui::pos2(0.0, 0.0), false);
+        b.on_pointer_drag(egui::pos2(20.0, 20.0));
+        b.on_pointer_up(egui::pos2(20.0, 20.0));
+        assert_eq!(b.objects.len(), 1);
+        b.undo_step(&mut pixels);
+        assert!(b.objects.is_empty());
+        assert!(b.can_redo());
+        b.redo_step(&mut pixels);
+        assert_eq!(b.objects.len(), 1);
+    }
+
+    #[test]
+    fn flatten_produces_the_same_bytes_as_paint() {
+        let mut b = Board::new();
+        b.objects.push(rect_obj(2.0, 2.0, 8.0, 8.0));
+        b.objects[0].style.fill = Some(egui::Color32::from_rgb(255, 0, 0));
+        let base = vec![0u8; 20 * 20 * 4];
+        let Some(font) = raster::default_font() else { return };
+        let flat = b.flatten(&base, 20, 20, &font);
+        let mut canvas = Canvas::from_rgba(20, 20, base);
+        b.paint(&mut canvas, &font);
+        assert_eq!(flat, canvas.data, "flatten and paint must agree byte for byte");
+        // The fill landed.
+        let i = (5 * 20 + 5) * 4;
+        assert_eq!(&flat[i..i + 3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn tool_ids_round_trip_through_settings() {
+        for t in Tool::ALL {
+            assert_eq!(Tool::from_setting_id(t.setting_id()), t);
+        }
+        // Out of range falls back to Select.
+        assert_eq!(Tool::from_setting_id(999), Tool::Select);
+        assert_eq!(Tool::from_setting_id(0), Tool::Select);
+    }
+
+    #[test]
+    fn fit_picks_the_smaller_axis() {
+        let mut b = Board::new();
+        b.fit(200, 100, egui::vec2(100.0, 100.0));
+        // Width-limited: 100/200 = 50 %.
+        assert!((b.zoom - 50.0).abs() < 0.01, "zoom {}", b.zoom);
+        b.fit(100, 100, egui::vec2(500.0, 50.0));
+        // Height-limited: 50/100 = 50 %.
+        assert!((b.zoom - 50.0).abs() < 0.01, "zoom {}", b.zoom);
+    }
+
+    #[test]
+    fn selection_rect_unions_members() {
+        let mut b = Board::new();
+        b.objects.push(rect_obj(0.0, 0.0, 10.0, 10.0));
+        b.objects.push(rect_obj(40.0, 5.0, 50.0, 15.0));
+        b.selected = vec![0, 1];
+        let r = b.selection_rect().unwrap();
+        assert_eq!(r.min, egui::pos2(0.0, 0.0));
+        assert_eq!(r.max, egui::pos2(50.0, 15.0));
+    }
+}

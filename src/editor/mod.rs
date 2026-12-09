@@ -4,4 +4,6 @@
 //! reused (spec 05 §1.2 — "singleton per app; re-opening reuses the same
 //! form"), so the `D` key never pays window-creation cost.
 
+pub mod board;
 pub mod model;
+pub mod raster;

@@ -1,0 +1,567 @@
+//! CPU rasteriser for the Draw canvas.
+//!
+//! Everything the editor shows — the base image and every annotation — is
+//! rasterised here into one RGBA buffer, which is then uploaded to egui as
+//! a texture. That gives one code path for "what is on screen" and "what
+//! flatten() produces", so the two can never disagree. The original keeps
+//! these separate (ImageEn draws vectors on the GPU, `0x59C840` flattens
+//! them separately), which is where its flatten-blending unknown comes from
+//! (spec 05 §11.14).
+//!
+//! Text goes through `ab_glyph` so glyph shapes come from a real font file
+//! (Tahoma, the original's default per spec 04 §5.1) rather than a
+//! hand-rolled bitmap face.
+
+use ab_glyph::{point, Font, FontArc, PxScale, ScaleFont};
+use egui::{Color32, Pos2, Rect, Vec2};
+
+/// An RGBA canvas, top-left origin, row-major, 4 bytes per pixel.
+#[derive(Clone, Debug)]
+pub struct Canvas {
+    pub width: usize,
+    pub height: usize,
+    pub data: Vec<u8>,
+}
+
+impl Canvas {
+    pub fn new(width: usize, height: usize) -> Self {
+        Canvas {
+            width,
+            height,
+            data: vec![0; width.saturating_mul(height).saturating_mul(4)],
+        }
+    }
+
+    pub fn from_rgba(width: usize, height: usize, data: Vec<u8>) -> Self {
+        debug_assert_eq!(data.len(), width * height * 4);
+        Canvas { width, height, data }
+    }
+
+    #[inline]
+    fn inside(&self, x: i64, y: i64) -> bool {
+        x >= 0 && y >= 0 && (x as usize) < self.width && (y as usize) < self.height
+    }
+
+    /// Source-over blend one pixel. `a` is the *coverage* (0..1) applied on
+    /// top of the colour's own alpha.
+    #[inline]
+    pub fn blend(&mut self, x: i64, y: i64, c: [u8; 4], a: f32) {
+        if !self.inside(x, y) {
+            return;
+        }
+        let ca = (c[3] as f32 / 255.0) * a;
+        if ca <= 0.0 {
+            return;
+        }
+        let i = ((y as usize) * self.width + (x as usize)) * 4;
+        if ca >= 0.999 {
+            self.data[i..i + 4].copy_from_slice(&c);
+            return;
+        }
+        let inv = 1.0 - ca;
+        for k in 0..3 {
+            self.data[i + k] =
+                (c[k] as f32 * ca + self.data[i + k] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+        }
+        // Alpha accumulates so a later semi-transparent pass compounds.
+        self.data[i + 3] =
+            (c[3] as f32 * ca + self.data[i + 3] as f32).round().clamp(0.0, 255.0) as u8;
+    }
+
+    // --- shapes ------------------------------------------------------------
+
+    pub fn fill_rect(
+        &mut self,
+        x0: i64,
+        y0: i64,
+        x1: i64,
+        y1: i64,
+        c: [u8; 4],
+        a: f32,
+        corner_radius: f32,
+        oval: bool,
+    ) {
+        let (l, t) = (x0.min(x1), y0.min(y1));
+        let (r, b) = (x0.max(x1), y0.max(y1));
+        if r < l || b < t {
+            return;
+        }
+        let cx = (l + r) as f32 / 2.0;
+        let cy = (t + b) as f32 / 2.0;
+        let rx = (((r - l) as f32 + 1.0) / 2.0).max(0.5);
+        let ry = (((b - t) as f32 + 1.0) / 2.0).max(0.5);
+        let rad = corner_radius.max(0.0);
+        for y in t..=b {
+            for x in l..=r {
+                if oval {
+                    let nx = (x as f32 + 0.5 - cx) / rx;
+                    let ny = (y as f32 + 0.5 - cy) / ry;
+                    if nx * nx + ny * ny > 1.0 {
+                        continue;
+                    }
+                } else if rad > 0.0 {
+                    // Quarter-ellipse corner cuts.
+                    let qx = (rx - rad).max(0.0);
+                    let qy = (ry - rad).max(0.0);
+                    let dx = (x as f32 + 0.5 - cx).abs();
+                    let dy = (y as f32 + 0.5 - cy).abs();
+                    if dx > qx && dy > qy {
+                        let ux = (dx - qx) / rad.max(1.0);
+                        let uy = (dy - qy) / rad.max(1.0);
+                        if ux * ux + uy * uy > 1.0 {
+                            continue;
+                        }
+                    }
+                }
+                self.blend(x, y, c, a);
+            }
+        }
+    }
+
+    pub fn stroke_rect(
+        &mut self,
+        x0: i64,
+        y0: i64,
+        x1: i64,
+        y1: i64,
+        c: [u8; 4],
+        a: f32,
+        width: f32,
+        dash: &[f32],
+        corner_radius: f32,
+        oval: bool,
+    ) {
+        if oval {
+            let cx = (x0 + x1) as f32 / 2.0;
+            let cy = (y0 + y1) as f32 / 2.0;
+            let rx = ((x1 - x0) as f32 / 2.0).max(0.5);
+            let ry = ((y1 - y0) as f32 / 2.0).max(0.5);
+            let mut prev = (cx + rx, cy);
+            for i in 1..=ELLIPSE_SEGMENTS {
+                let th = i as f32 / ELLIPSE_SEGMENTS as f32 * std::f32::consts::TAU;
+                let p = (cx + rx * th.cos(), cy + ry * th.sin());
+                self.stroke_line(prev.0, prev.1, p.0, p.1, c, a, width, dash);
+                prev = p;
+            }
+            return;
+        }
+        let _ = corner_radius;
+        let pts = [
+            (x0 as f32, y0 as f32),
+            (x1 as f32, y0 as f32),
+            (x1 as f32, y1 as f32),
+            (x0 as f32, y1 as f32),
+        ];
+        for i in 0..4 {
+            let (ax, ay) = pts[i];
+            let (bx, by) = pts[(i + 1) % 4];
+            self.stroke_line(ax, ay, bx, by, c, a, width, dash);
+        }
+    }
+
+    /// Bresenham line stamped as a `width`-wide square, with an optional
+    /// dash pattern expressed in units of the pen width.
+    pub fn stroke_line(
+        &mut self,
+        ax: f32,
+        ay: f32,
+        bx: f32,
+        by: f32,
+        c: [u8; 4],
+        a: f32,
+        width: f32,
+        dash: &[f32],
+    ) {
+        let mut x = ax.round() as i64;
+        let mut y = ay.round() as i64;
+        let x2 = bx.round() as i64;
+        let y2 = by.round() as i64;
+        let dx = (x2 - x).abs();
+        let dy = (y2 - y).abs();
+        let sx = if x < x2 { 1 } else { -1 };
+        let sy = if y < y2 { 1 } else { -1 };
+        let mut err = dx - dy;
+        let half = ((width.max(1.0) - 1.0) / 2.0) as i64;
+        let period: f32 = dash.iter().sum();
+        let mut step = 0i64;
+        loop {
+            let on = if period <= 0.0 {
+                true
+            } else {
+                let mut pos = (step as f32).rem_euclid(period);
+                let mut lit = true;
+                for (i, seg) in dash.iter().enumerate() {
+                    if pos < *seg {
+                        lit = i % 2 == 0;
+                        break;
+                    }
+                    pos -= *seg;
+                }
+                lit
+            };
+            if on {
+                for yy in y - half..=y + half {
+                    for xx in x - half..=x + half {
+                        self.blend(xx, yy, c, a);
+                    }
+                }
+            }
+            if x == x2 && y == y2 {
+                break;
+            }
+            let e2 = 2 * err;
+            if e2 > -dy {
+                err -= dy;
+                x += sx;
+            }
+            if e2 < dx {
+                err += dx;
+                y += sy;
+            }
+            step += 1;
+        }
+    }
+
+    pub fn stroke_polyline(
+        &mut self,
+        pts: &[(f32, f32)],
+        closed: bool,
+        c: [u8; 4],
+        a: f32,
+        width: f32,
+        dash: &[f32],
+    ) {
+        if pts.len() < 2 {
+            return;
+        }
+        let n = if closed { pts.len() } else { pts.len() - 1 };
+        for i in 0..n {
+            let (ax, ay) = pts[i];
+            let (bx, by) = pts[(i + 1) % pts.len()];
+            self.stroke_line(ax, ay, bx, by, c, a, width, dash);
+        }
+    }
+
+    /// Filled polygon by even-odd scanline.
+    pub fn fill_polygon(&mut self, pts: &[(f32, f32)], c: [u8; 4], a: f32) {
+        if pts.len() < 3 {
+            return;
+        }
+        let min_y = pts.iter().map(|p| p.1).fold(f32::MAX, f32::min).floor() as i64;
+        let max_y = pts.iter().map(|p| p.1).fold(f32::MIN, f32::max).ceil() as i64;
+        for y in min_y..=max_y {
+            let fy = y as f32 + 0.5;
+            let mut xs: Vec<f32> = Vec::new();
+            for i in 0..pts.len() {
+                let (x1, y1) = pts[i];
+                let (x2, y2) = pts[(i + 1) % pts.len()];
+                if (y1 <= fy && y2 > fy) || (y2 <= fy && y1 > fy) {
+                    let t = (fy - y1) / (y2 - y1);
+                    xs.push(x1 + t * (x2 - x1));
+                }
+            }
+            xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            for pair in xs.chunks_exact(2) {
+                let l = pair[0].ceil() as i64;
+                let r = pair[1].floor() as i64;
+                for x in l..=r {
+                    self.blend(x, y, c, a);
+                }
+            }
+        }
+    }
+
+    pub fn stroke_arrow(
+        &mut self,
+        from: (f32, f32),
+        to: (f32, f32),
+        c: [u8; 4],
+        a: f32,
+        width: f32,
+    ) {
+        let dx = to.0 - from.0;
+        let dy = to.1 - from.1;
+        let len = (dx * dx + dy * dy).sqrt();
+        if len < 1.0 {
+            return;
+        }
+        let head = (len * 0.25).clamp(6.0, 24.0);
+        let ux = dx / len;
+        let uy = dy / len;
+        let nx = -uy;
+        let ny = ux;
+        let p1 = (to.0 - ux * head + nx * head * 0.4, to.1 - uy * head + ny * head * 0.4);
+        let p2 = (to.0 - ux * head - nx * head * 0.4, to.1 - uy * head - ny * head * 0.4);
+        self.stroke_line(to.0, to.1, p1.0, p1.1, c, a, width, &[]);
+        self.stroke_line(to.0, to.1, p2.0, p2.1, c, a, width, &[]);
+    }
+
+    // --- text --------------------------------------------------------------
+
+    /// Draw `text` with its **baseline** at `baseline_y` and its left edge
+    /// at `pos.x`. Returns the advance width in pixels.
+    ///
+    /// `letter_spacing` is added after every glyph (spec 05 §4.2).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text(
+        &mut self,
+        font: &FontArc,
+        x: f32,
+        baseline_y: f32,
+        text: &str,
+        size: f32,
+        c: [u8; 4],
+        a: f32,
+        letter_spacing: f32,
+        outline_width: f32,
+        outline_color: [u8; 4],
+    ) -> f32 {
+        if text.is_empty() || size <= 0.0 {
+            return 0.0;
+        }
+        let scale = PxScale::from(size);
+        let sf = font.as_scaled(scale);
+        let mut pen = x;
+        let mut prev = ab_glyph::GlyphId(0);
+        for ch in text.chars() {
+            let id = font.glyph_id(ch);
+            let advance = sf.h_advance(id);
+            if prev.0 != 0 {
+                pen += sf.kern(prev, id);
+            }
+            if ch != ' ' {
+                let glyph = id.with_scale_and_position(scale, point(pen, baseline_y));
+                self.blit_glyph(font, glyph, c, a, outline_width, outline_color);
+            }
+            pen += advance + letter_spacing;
+            prev = id;
+        }
+        pen - x - letter_spacing.max(0.0)
+    }
+
+    /// Rasterise one glyph's outline and blend it in.
+    fn blit_glyph(
+        &mut self,
+        font: &FontArc,
+        glyph: ab_glyph::Glyph,
+        c: [u8; 4],
+        a: f32,
+        outline_width: f32,
+        outline_color: [u8; 4],
+    ) {
+        let Some(outlined) = font.outline_glyph(glyph) else {
+            return;
+        };
+        let bounds = outlined.px_bounds();
+        let min_x = bounds.min.x.floor() as i64;
+        let min_y = bounds.min.y.floor() as i64;
+        let w = (bounds.max.x.ceil() - bounds.min.x.floor()).ceil() as i64;
+        let h = (bounds.max.y.ceil() - bounds.min.y.floor()).ceil() as i64;
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        // Collect coverage per pixel. `draw` hands us coordinates relative
+        // to `px_bounds.min`, so the mask index is exactly (x, y).
+        let mut mask = vec![0u8; (w as usize) * (h as usize)];
+        outlined.draw(|x, y, coverage| {
+            let cov = (coverage.clamp(0.0, 1.0) * 255.0).round() as u8;
+            if cov == 0 {
+                return;
+            }
+            let i = y as usize * w as usize + x as usize;
+            if i < mask.len() && cov > mask[i] {
+                mask[i] = cov;
+            }
+        });
+
+        if outline_width > 0.0 {
+            // Dilate the mask by the outline width and paint that first, so
+            // the fill lands on top.
+            let r = outline_width.ceil() as i64;
+            let mut ring = mask.clone();
+            for gy in 0..h {
+                for gx in 0..w {
+                    if mask[gy as usize * w as usize + gx as usize] == 0 {
+                        continue;
+                    }
+                    for dy in -r..=r {
+                        for dx in -r..=r {
+                            let nx = gx + dx;
+                            let ny = gy + dy;
+                            if nx < 0 || ny < 0 || nx >= w || ny >= h {
+                                continue;
+                            }
+                            let i = ny as usize * w as usize + nx as usize;
+                            ring[i] = ring[i].max(255);
+                        }
+                    }
+                }
+            }
+            for gy in 0..h {
+                for gx in 0..w {
+                    if ring[gy as usize * w as usize + gx as usize] == 0 {
+                        continue;
+                    }
+                    // Skip pixels that the fill covers; they get the fill
+                    // colour anyway.
+                    if mask[gy as usize * w as usize + gx as usize] > 0 {
+                        continue;
+                    }
+                    self.blend(min_x + gx, min_y + gy, outline_color, a);
+                }
+            }
+        }
+
+        for gy in 0..h {
+            for gx in 0..w {
+                let cov = mask[gy as usize * w as usize + gx as usize];
+                if cov == 0 {
+                    continue;
+                }
+                self.blend(min_x + gx, min_y + gy, c, a * (cov as f32 / 255.0));
+            }
+        }
+    }
+}
+
+const ELLIPSE_SEGMENTS: i32 = 64;
+
+/// Load a font from a `.ttf`/`.otf` file.
+pub fn load_font(path: &std::path::Path) -> Option<FontArc> {
+    let bytes = std::fs::read(path).ok()?;
+    FontArc::try_from_vec(bytes).ok()
+}
+
+/// The original's default UI/editor face is Tahoma (spec 04 §5.1:
+/// "Font: Tahoma, height -11"). Fall back through the usual Windows names
+/// so the editor still has *a* font on machines without Tahoma.
+pub fn default_font() -> Option<FontArc> {
+    const CANDIDATES: [&str; 6] = [
+        "tahomabd.ttf",
+        "tahomai.ttf",
+        "tahomau.ttf",
+        "tahomauz.ttf",
+        "tahoma.ttf",
+        "arial.ttf",
+    ];
+    let dir = std::env::var("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from(r"C:\Windows"));
+    let fonts = dir.join("Fonts");
+    for name in CANDIDATES {
+        if let Some(f) = load_font(&fonts.join(name)) {
+            return Some(f);
+        }
+    }
+    None
+}
+
+/// Text metrics for `text` at `size`, used for layout and hit-testing.
+pub fn measure(font: &FontArc, text: &str, size: f32, letter_spacing: f32) -> Vec2 {
+    use ab_glyph::ScaleFont;
+    if text.is_empty() {
+        return Vec2::ZERO;
+    }
+    let scale = PxScale::from(size);
+    let sf = font.as_scaled(scale);
+    let mut w = 0.0;
+    let mut prev = ab_glyph::GlyphId(0);
+    for ch in text.chars() {
+        let id = font.glyph_id(ch);
+        if prev.0 != 0 {
+            w += sf.kern(prev, id);
+        }
+        w += sf.h_advance(id) + letter_spacing;
+        prev = id;
+    }
+    Vec2::new((w - letter_spacing).max(0.0), sf.height())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blend_is_opaque_then_translucent() {
+        let mut c = Canvas::new(4, 4);
+        c.blend(1, 1, [255, 0, 0, 255], 1.0);
+        let i = (1 * 4 + 1) * 4;
+        assert_eq!(&c.data[i..i + 4], &[255, 0, 0, 255]);
+
+        // A 50 % white pass over red lands near the midpoint.
+        let mut d = Canvas::new(2, 2);
+        d.data.copy_from_slice(&[255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        d.blend(0, 0, [255, 255, 255, 255], 0.5);
+        // White over red: red stays 255, green and blue land near 127.
+        assert_eq!(d.data[0], 255, "red channel: {}", d.data[0]);
+        assert!((120..=135).contains(&d.data[1]), "green channel: {}", d.data[1]);
+        assert!((120..=135).contains(&d.data[2]), "blue channel: {}", d.data[2]);
+    }
+
+    #[test]
+    fn fill_rect_respects_bounds() {
+        let mut c = Canvas::new(4, 4);
+        c.fill_rect(-5, -5, 1, 1, [255, 255, 255, 255], 1.0, 0.0, false);
+        // Only the in-bounds corner is painted.
+        assert_eq!(c.data[0], 255);
+        assert_eq!(c.data[(3 * 4 + 3) * 4], 0);
+    }
+
+    #[test]
+    fn oval_fill_leaves_corners_empty() {
+        let mut c = Canvas::new(9, 9);
+        c.fill_rect(0, 0, 8, 8, [255, 255, 255, 255], 1.0, 0.0, true);
+        // Centre painted, corner not.
+        assert_eq!(c.data[(4 * 9 + 4) * 4], 255);
+        assert_eq!(c.data[0], 0);
+    }
+
+    #[test]
+    fn stroke_line_hits_both_endpoints() {
+        let mut c = Canvas::new(16, 16);
+        c.stroke_line(0.0, 0.0, 15.0, 0.0, [255, 255, 255, 255], 1.0, 1.0, &[]);
+        assert_eq!(c.data[0], 255);
+        assert_eq!(c.data[15 * 4], 255);
+        // Midpoint too.
+        assert_eq!(c.data[7 * 4], 255);
+    }
+
+    #[test]
+    fn dash_pattern_leaves_gaps() {
+        let mut c = Canvas::new(32, 4);
+        c.stroke_line(0.0, 1.0, 31.0, 1.0, [255, 255, 255, 255], 1.0, 1.0, &[2.0, 2.0]);
+        let row = 1;
+        let mut painted = 0;
+        let mut blank = 0;
+        for x in 0..32 {
+            if c.data[(row * 32 + x) * 4] > 128 {
+                painted += 1;
+            } else {
+                blank += 1;
+            }
+        }
+        assert!(painted > 0 && blank > 0, "dash produced neither lit nor dark pixels");
+    }
+
+    #[test]
+    fn polygon_fill_is_scanline_correct() {
+        let mut c = Canvas::new(10, 10);
+        let tri = [(0.0, 0.0), (9.0, 0.0), (4.5, 9.0)];
+        c.fill_polygon(&tri, [255, 255, 255, 255], 1.0);
+        // Row 4 spans x = 3..6, so (4, 4) is inside.
+        assert_eq!(c.data[(4 * 10 + 4) * 4], 255);
+        // Row 0 spans x = 1..8, so (0, 0) is outside.
+        assert_eq!(c.data[0], 0);
+        // Below the apex there is nothing at all.
+        assert_eq!(c.data[(9 * 10 + 5) * 4], 0);
+    }
+
+    #[test]
+    fn measure_is_zero_for_empty_and_grows_with_text() {
+        let Some(f) = default_font() else { return };
+        assert_eq!(measure(&f, "", 16.0, 0.0), Vec2::ZERO);
+        let a = measure(&f, "i", 16.0, 0.0);
+        let b = measure(&f, "iiii", 16.0, 0.0);
+        assert!(b.x > a.x);
+    }
+}

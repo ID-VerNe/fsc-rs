@@ -1,0 +1,168 @@
+//! The pixel buffer every stage of the pipeline shares.
+//!
+//! The capture produces a 24-bit DIB; the preview displays it; the Draw
+//! page rasterises annotations onto it; save/clipboard read it. Keeping one
+//! RGBA layout means no conversion happens between stages — the original
+//! converts between `TIEBitmap` pixel formats at every hand-off
+//! (spec 04 §4.2), which is where its 143 ms post-capture stall comes from.
+
+use image::{ImageBuffer, Rgba};
+
+/// Premultiplied-free 8-bit RGBA, top-left origin, row-major.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RgbaImage {
+    pub width: usize,
+    pub height: usize,
+    pub data: Vec<u8>,
+}
+
+impl RgbaImage {
+    pub fn new(width: usize, height: usize) -> Self {
+        RgbaImage {
+            width,
+            height,
+            data: vec![0; width * height * 4],
+        }
+    }
+
+    pub fn idx(&self, x: usize, y: usize) -> usize {
+        (y * self.width + x) * 4
+    }
+
+    /// Copy one pixel out as `RGB` (alpha forced opaque — the screen never
+    /// has meaningful alpha).
+    pub fn get_rgb(&self, x: usize, y: usize) -> [u8; 3] {
+        let i = self.idx(x, y);
+        [self.data[i], self.data[i + 1], self.data[i + 2]]
+    }
+
+    /// Fill the whole buffer with one colour.
+    pub fn fill(&mut self, c: [u8; 4]) {
+        for px in self.data.chunks_exact_mut(4) {
+            px.copy_from_slice(&c);
+        }
+    }
+
+    /// Cropped copy. Out-of-range coordinates are clamped; an empty result
+    /// is returned rather than panicking, so a selection that slid off the
+    /// screen degrades instead of crashing (spec 04 §4.2 records the
+    /// original's `EInvalidImageSize` here).
+    pub fn crop(&self, x0: i64, y0: i64, w: i64, h: i64) -> RgbaImage {
+        let x0 = x0.clamp(0, self.width as i64);
+        let y0 = y0.clamp(0, self.height as i64);
+        let w = w.clamp(0, self.width as i64 - x0);
+        let h = h.clamp(0, self.height as i64 - y0);
+        let mut out = RgbaImage::new(w.max(0) as usize, h.max(0) as usize);
+        for row in 0..h.max(0) as usize {
+            let src = ((y0 + row as i64) as usize) * self.width + x0 as usize;
+            let dst = row * out.width;
+            out.data[dst * 4..dst * 4 + out.width * 4]
+                .copy_from_slice(&self.data[src * 4..src * 4 + out.width * 4]);
+        }
+        out
+    }
+
+    /// PNG bytes. Only PNG output is required (locked stack decision).
+    pub fn save_png(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
+            ImageBuffer::from_raw(self.width as u32, self.height as u32, self.data.clone())
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "zero-sized image",
+                    )
+                })?;
+        img.save(path).map_err(|e| std::io::Error::other(e.to_string()))
+    }
+}
+
+/// Convert a bottom-up 24-bit DIB (what `CreateDIBSection` with a negative
+/// `biHeight` gives, and what the capture path produces) into top-down RGBA.
+///
+/// `stride` is the DIB's row stride in bytes, which GDI pads to a
+/// 4-byte boundary — reading `width * 3` per row is the classic way to get
+/// a diagonally-skewed screenshot.
+pub fn dib24_to_rgba(bits: *const u8, width: usize, height: usize, stride: usize) -> RgbaImage {
+    let mut out = RgbaImage::new(width, height);
+    for y in 0..height {
+        // biHeight < 0 means bottom-up, so row 0 of the output is the last
+        // row of the DIB.
+        let src_row = if stride == width * 3 { height - 1 - y } else { height - 1 - y };
+        let src = unsafe { std::slice::from_raw_parts(bits.add(src_row * stride), width * 3) };
+        for x in 0..width {
+            let b = src[x * 3] as u8;
+            let g = src[x * 3 + 1] as u8;
+            let r = src[x * 3 + 2] as u8;
+            let i = out.idx(x, y);
+            out.data[i] = r;
+            out.data[i + 1] = g;
+            out.data[i + 2] = b;
+            out.data[i + 3] = 255;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crop_clamps_and_never_panics() {
+        let img = RgbaImage::new(4, 4);
+        assert_eq!(img.crop(-10, -10, 100, 100).data.len(), 4 * 4 * 4);
+        assert!(img.crop(100, 100, 10, 10).data.is_empty());
+        assert_eq!(img.crop(1, 1, 2, 2).data.len(), 2 * 2 * 4);
+    }
+
+    #[test]
+    fn crop_is_the_right_pixels() {
+        let mut img = RgbaImage::new(4, 4);
+        // Mark (2,3) distinctly.
+        let i = img.idx(2, 3);
+        img.data[i..i + 4].copy_from_slice(&[1, 2, 3, 255]);
+        let c = img.crop(2, 3, 1, 1);
+        assert_eq!(c.data, vec![1, 2, 3, 255]);
+    }
+
+    /// A bottom-up DIB must come out the right way up. This is the bug that
+    /// produces an upside-down screenshot, and the stride padding is the
+    /// bug that produces a sheared one.
+    #[test]
+    fn dib24_is_unflipped_and_stride_aware() {
+        let w = 3;
+        let h = 2;
+        let stride = 16; // 3*3 = 9 padded up to 16, as GDI does
+        let mut dib = vec![0u8; stride * h];
+        // DIB row 0 (bottom of the image) = pixel (0,1) red.
+        dib[0] = 0; // B
+        dib[1] = 0; // G
+        dib[2] = 255; // R
+        // DIB row 1 (top of the image) = pixel (0,0) green.
+        dib[stride + 0] = 0;
+        dib[stride + 1] = 255;
+        dib[stride + 2] = 0;
+
+        let img = unsafe { dib24_to_rgba(dib.as_ptr(), w, h, stride) };
+        assert_eq!(img.get_rgb(0, 0), [0, 255, 0], "row 0 must be the DIB's last row");
+        assert_eq!(img.get_rgb(0, 1), [255, 0, 0]);
+        // Padding bytes must not leak into the image.
+        assert_eq!(img.get_rgb(1, 0), [0, 0, 0]);
+    }
+
+    #[test]
+    fn png_round_trips_through_disk() {
+        let dir = std::env::temp_dir();
+        let path = dir.join("fsc_rs_image_test.png");
+        let mut img = RgbaImage::new(2, 2);
+        img.data[0] = 10;
+        img.data[1] = 20;
+        img.data[2] = 30;
+        img.data[3] = 255;
+        img.save_png(&path).expect("save");
+        let loaded = image::open(&path).expect("load").to_rgba8();
+        assert_eq!(loaded.width() as usize, 2);
+        assert_eq!(loaded.get_pixel(0, 0).0, [10, 20, 30, 255]);
+        let _ = std::fs::remove_file(&path);
+    }
+}

@@ -164,7 +164,7 @@ pub const HANDLES: [(f32, f32); 8] = [
 ];
 
 /// Which of the eight handles is under `p`, if any. `tol` is in screen px.
-pub fn handle_at(rect: Rect, p: Vec2, tol: f32) -> Option<usize> {
+pub fn handle_at(rect: Rect, p: Pos2, tol: f32) -> Option<usize> {
     let w = rect.width().max(1.0);
     let h = rect.height().max(1.0);
     for (i, &(fx, fy)) in HANDLES.iter().enumerate() {
@@ -301,8 +301,7 @@ impl DrawObject {
     /// The original's hit maths lives in the closed-source ImageEn DLL, so
     /// this is a behavioural reimplementation: bbox test for filled shapes,
     /// distance-to-segment for lines/polylines, bbox for text.
-    pub fn hit_test(&self, p: Vec2, tol: f32) -> bool {
-        let p = Pos2::new(p.x, p.y);
+    pub fn hit_test(&self, p: Pos2, tol: f32) -> bool {
         match &self.geom {
             Geom::Box { .. } => {
                 let r = self.geom.bounding();
@@ -390,12 +389,12 @@ mod tests {
     #[test]
     fn handle_at_finds_corners_and_edges() {
         let r = Rect::from_two_pos(Pos2::new(0.0, 0.0), Pos2::new(100.0, 50.0));
-        assert_eq!(handle_at(r, Vec2::new(0.0, 0.0), 5.0), Some(0));
-        assert_eq!(handle_at(r, Vec2::new(100.0, 0.0), 5.0), Some(2));
-        assert_eq!(handle_at(r, Vec2::new(100.0, 50.0), 5.0), Some(4));
-        assert_eq!(handle_at(r, Vec2::new(0.0, 50.0), 5.0), Some(6));
-        assert_eq!(handle_at(r, Vec2::new(50.0, 0.0), 5.0), Some(1));
-        assert_eq!(handle_at(r, Vec2::new(50.0, 25.0), 5.0), None);
+        assert_eq!(handle_at(r, Pos2::new(0.0, 0.0), 5.0), Some(0));
+        assert_eq!(handle_at(r, Pos2::new(100.0, 0.0), 5.0), Some(2));
+        assert_eq!(handle_at(r, Pos2::new(100.0, 50.0), 5.0), Some(4));
+        assert_eq!(handle_at(r, Pos2::new(0.0, 50.0), 5.0), Some(6));
+        assert_eq!(handle_at(r, Pos2::new(50.0, 0.0), 5.0), Some(1));
+        assert_eq!(handle_at(r, Pos2::new(50.0, 25.0), 5.0), None);
     }
 
     #[test]
@@ -413,9 +412,9 @@ mod tests {
         let mut o = DrawObject::new(1, Kind::Rect, Geom::Box {
             l: 0.0, t: 0.0, r: 10.0, b: 10.0, round: 0.0, oval: false,
         });
-        assert!(o.hit_test(Vec2::new(5.0, 5.0), 0.0));
-        assert!(!o.hit_test(Vec2::new(15.0, 5.0), 0.0));
-        assert!(o.hit_test(Vec2::new(15.0, 5.0), 6.0));
+        assert!(o.hit_test(Pos2::new(5.0, 5.0), 0.0));
+        assert!(!o.hit_test(Pos2::new(15.0, 5.0), 0.0));
+        assert!(o.hit_test(Pos2::new(15.0, 5.0), 6.0));
         let _ = &mut o;
     }
 

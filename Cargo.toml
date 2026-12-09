@@ -26,6 +26,13 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow"] }
 egui = "0.38"
 
+# Glyph rasterisation for the Draw canvas. The editor rasterises every
+# annotation on the CPU into one RGBA buffer and uploads that as a texture,
+# so "what is on screen" and "what flatten() produces" are the same code
+# path. ab_glyph is already in the tree via epaint; pinning it here keeps
+# the API stable across egui updates.
+ab_glyph = "0.2"
+
 [profile.dev]
 opt-level = 1
 
