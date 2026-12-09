@@ -55,7 +55,7 @@ pub fn probe_environment() {
 ///
 /// Returns the crop rect and the PNG path on success.
 pub fn run_headless_test(out_png: &std::path::Path) -> Result<(i32, i32, i32, i32), String> {
-    use freeze::{DesktopRect, FrozenDesktop};
+    use freeze::FrozenDesktop;
 
     let frozen = FrozenDesktop::grab(false).ok_or("freeze failed")?;
     let d = frozen.rect;

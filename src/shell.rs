@@ -243,7 +243,7 @@ pub fn run(settings: ProgramSettings) -> Result<(), String> {
 
     // Message loop: hotkeys and tray callbacks both arrive here.
     let mut msg = unsafe { mem::zeroed() };
-    let mut settings_ref = settings;
+    let settings_ref = settings;
     loop {
         let r = unsafe { GetMessageA(&mut msg, std::ptr::null_mut(), 0, 0) };
         if r <= 0 {

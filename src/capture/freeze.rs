@@ -5,7 +5,7 @@
 //! filled white first (single monitor is never pre-filled). Optionally
 //! composites the live cursor at its hotspot (`0x775f18`).
 
-use windows_sys::Win32::Foundation::{COLORREF, POINT, RECT, TRUE};
+use windows_sys::Win32::Foundation::{COLORREF, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, CreateSolidBrush, DeleteDC, DeleteObject,
     EnumDisplayMonitors, FillRect, GetDC, GetMonitorInfoA, GetWindowDC, ReleaseDC, SelectObject,
@@ -13,7 +13,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     RGBQUAD, BI_RGB,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, DrawIconEx, GetCursorInfo, GetDesktopWindow, GetIconInfo, GetSystemMetrics,
+    DrawIconEx, GetCursorInfo, GetDesktopWindow, GetIconInfo, GetSystemMetrics,
     CURSORINFO, DI_NORMAL, SM_CMONITORS, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
@@ -169,8 +169,8 @@ impl FrozenDesktop {
                 hmon: windows_sys::Win32::Graphics::Gdi::HMONITOR,
                 _dc: HDC,
                 _clip: *mut RECT,
-                data: LPARAM_ALIAS,
-            ) -> BOOL_ALIAS {
+                data: LparamAlias,
+            ) -> BoolAlias {
                 let mut mi: MONITORINFO = std::mem::zeroed();
                 mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
                 if GetMonitorInfoA(hmon, &mut mi) == 0 {
@@ -197,7 +197,7 @@ impl FrozenDesktop {
                 std::ptr::null_mut(),
                 std::ptr::null(),
                 Some(collect_cb),
-                &mut mons as *mut Vec<MonitorRect> as LPARAM_ALIAS,
+                &mut mons as *mut Vec<MonitorRect> as LparamAlias,
             );
             // Destination coords are relative to the virtual-screen origin,
             // source coords are absolute screen coords.
@@ -253,11 +253,13 @@ impl FrozenDesktop {
             let hdc_desktop = GetWindowDC(desktop_hwnd);
             let t_pre = t0.elapsed();
             if !hdc_desktop.is_null() {
-                // CAPTUREBLT costs a DWM recomposite of every layered
-                // window; FSC_RS_NO_CAPTUREBLT=1 measures the difference.
-                let capture_blt = std::env::var_os("FSC_RS_NO_CAPTUREBLT").is_none();
-                let rop = if capture_blt { SRCCOPY | CAPTUREBLT } else { SRCCOPY };
-                if monitor_count <= 1 || std::env::var_os("FSC_RS_SERIAL").is_some() {
+                // CAPTUREBLT makes the blit include layered windows
+                // (spec 01 section 2.4). Measured: it is not the cost --
+                // without it the blit is still 122-142 ms, because the
+                // real work is the software rasterisation of a 12 Mpx
+                // surface through the virtual display adapter.
+                let rop = SRCCOPY | CAPTUREBLT;
+                if monitor_count <= 1 {
                     BitBlt(
                         mem_dc,
                         0,
@@ -377,8 +379,8 @@ impl Drop for FrozenDesktop {
     }
 }
 
-type LPARAM_ALIAS = windows_sys::Win32::Foundation::LPARAM;
-type BOOL_ALIAS = windows_sys::core::BOOL;
+type LparamAlias = windows_sys::Win32::Foundation::LPARAM;
+type BoolAlias = windows_sys::core::BOOL;
 
 /// Composite the live cursor into the frozen bitmap at its hotspot.
 /// Returns the hotspot position in desktop coords. Best-effort: hidden

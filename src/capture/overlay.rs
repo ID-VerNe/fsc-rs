@@ -18,6 +18,9 @@
 use std::mem;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+
+/// Short alias so the window procedure reads like the original's C.
+type HdcAlias = windows_sys::Win32::Graphics::Gdi::HDC;
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontA, DeleteDC, DeleteObject,
     EndPaint, GetDC, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS,
@@ -75,7 +78,7 @@ pub struct Overlay {
     pub work_bits_ptr: *mut u8,
     pub work_stride: usize,
     work_hbmp: windows_sys::Win32::Graphics::Gdi::HBITMAP,
-    pub work_dc: HDC_ALIAS,
+    pub work_dc: HdcAlias,
     state: State,
     anchor: (i32, i32),
     corner2: (i32, i32),
@@ -105,7 +108,7 @@ pub struct Overlay {
     /// 8-pt Tahoma for the tips hint lines.
     pub hint_font: windows_sys::Win32::Graphics::Gdi::HFONT,
     /// Clean master as a DIB section, so the loupe can StretchBlt from it.
-    pub master_dc: HDC_ALIAS,
+    pub master_dc: HdcAlias,
     pub master_hbmp: windows_sys::Win32::Graphics::Gdi::HBITMAP,
     result: Option<CaptureResult>,
     hwnd: HWND,
@@ -113,7 +116,6 @@ pub struct Overlay {
     prev_foreground: HWND,
 }
 
-type HDC_ALIAS = *mut std::ffi::c_void;
 
 /// One tips panel: 244x359, positioned at a monitor corner (spec 01 §6.1).
 #[derive(Clone, Copy)]
@@ -133,11 +135,11 @@ impl TipsPanel {
     }
 }
 
-/// The live overlay, accessed from the window procedure. Single-threaded
-/// by construction: the capture runs on the main thread and the window
-/// procedure only ever fires on that same thread. A `static mut` +
-/// raw-pointer access pattern would be UB in Rust 2024; a thread-local
-/// Cell keeps it sound and still reachable from `wnd_proc`.
+// The live overlay, accessed from the window procedure. Single-threaded by
+// construction: the capture runs on the main thread and the window procedure
+// only ever fires on that same thread. A `static mut` + raw-pointer access
+// pattern would be UB in Rust 2024; a thread-local cell keeps it sound and
+// still reachable from `wnd_proc`.
 thread_local! {
     static OVERLAY: std::cell::UnsafeCell<Option<Box<Overlay>>> =
         const { std::cell::UnsafeCell::new(None) };
@@ -352,16 +354,16 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
 
         OVERLAY.with(|cell| {
             // Safety: single-threaded, see thread_local comment.
-            unsafe { *cell.get() = Some(ov) };
+            *cell.get() = Some(ov);
         });
 
         eprintln!("[bench] freeze {} us", t_freeze.as_micros());
         let t_shown = std::time::Instant::now();
-        let ran = create_and_run_overlay(settings, t_shown);
+        let ran = create_and_run_overlay(t_shown);
 
         let box_ = OVERLAY.with(|cell| {
             // Safety: single-threaded, see thread_local comment.
-            unsafe { (*cell.get()).take() }
+            (*cell.get()).take()
         });
         match box_ {
             Some(mut ov) => {
@@ -421,7 +423,7 @@ fn get_dpi() -> i32 {
 
 // --- window creation and message loop ----------------------------------
 
-fn create_and_run_overlay(settings: &ProgramSettings, t_start: std::time::Instant) -> bool {
+fn create_and_run_overlay(t_start: std::time::Instant) -> bool {
     unsafe {
         let class_name = b"FSCaptureRectOverlay\0";
         let hinstance = windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(std::ptr::null());
@@ -515,7 +517,7 @@ unsafe fn force_foreground(hwnd: HWND, d: DesktopRect) {
     let start = windows_sys::Win32::System::SystemInformation::GetTickCount();
     let mut msg = mem::zeroed();
     loop {
-        let mut pt = POINT {
+        let pt = POINT {
             x: d.left + d.width - 1,
             y: d.top + d.height - 1,
         };
@@ -1187,10 +1189,8 @@ unsafe fn handle_paint(ov: &mut Overlay) {
     // Stripped: a single 7680x1600 BitBlt into a window DC is ~2x slower
     // than 256-row strips on this desktop (DWM tiles a surface wider than
     // any monitor). Measured: 32.5 ms -> 16.7 ms.
-    let strips: i32 = std::env::var("FSC_RS_STRIPS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(256);
+    const STRIP_ROWS: i32 = 256;
+    let strips = STRIP_ROWS;
     let mut y = 0;
     while y < ov.desktop.height {
         let h = strips.min(ov.desktop.height - y);
