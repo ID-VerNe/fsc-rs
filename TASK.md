@@ -1,0 +1,184 @@
+# 任务：用 Rust 重写 FastStone Capture 9.7 的四个功能
+
+> 本文档是任务说明的权威版本，含当前进度。每次完成一个步骤后更新「进度」一节。
+
+## 1. 目标与范围
+
+只还原四个功能，**功能不能丢**：
+
+1. 截图（矩形区域）— 默认快捷键 Alt+A
+2. 长截图（滚动窗口）— 默认快捷键见 §6
+3. 窗口截图（窗口/对象）— 默认快捷键见 §6
+4. 编辑页（Draw）— 在预览窗口里按 `D` 启动
+
+重写的动机是**性能**：原程序启动正常（360–540 ms），慢的是这三条路径——热键到选框出现 770–880 ms（含约 300 ms 硬编码 `Sleep`）、鼠标松开到预览窗 620–720 ms、按 `D` 到编辑页 2.6–3.2 s（其中 1.8–2.0 s 是主线程在 win32k 里重建 53 个窗口 / 15 个类）。重写的验收目标是：选框出现 < 100 ms，`D` 打开编辑页远低于 100 ms（编辑页窗口树只建一次并复用，不要模仿原程序每次关闭就销毁子窗口的行为）。
+
+## 2. 硬约束
+
+- `C:\Users\VerNe\Desktop\FSCapture`（原程序和它的 `fsc.db`）**只读**，只允许读取，不要写入。
+- **不要启动 `FSCapture.exe`**。行为对照只依据逆向规格；需要真人验证的地方，列清单让用户去验。
+- 这是个人学习项目，**不要外传**：不要把源码、逆向规格、`fsc.db` 推到任何 GitHub 仓库或第三方服务。
+- `fsc-rs` 本地 git 仓库（master 分支，无远端）。每完成一个小步骤 commit 一次，做好 commit 节点方便回滚。
+
+## 3. 已锁定的技术决策（用户确认过，不要重新讨论）
+
+- **UI 栈**：混合——原生 Win32（`windows-sys`）做热键、叠层、屏幕抓取；**egui/eframe** 做编辑页。
+- **预览窗口范围**：最小宿主 + 常用操作，并且要还原出标注（框选、打字等常用标注操作）。
+- **另存为格式**：只支持 PNG。
+- 依赖已在 `Cargo.toml` 就位并验证可编译（`windows-sys 0.101`、`image 0.25` 仅 png、`eframe 0.38` glow、`egui 0.38`、`ab_glyph 0.2`、`winit 0.30`；`[profile.dev] opt-level = 1`）。
+- **热键映射按 `fsc.db` 实际映射**（2026-12-10 用户确认，见 §6）。
+
+## 4. 逆向产物地图（全部已落盘）
+
+规格（每份都带「必须保留的行为」清单，用它当验收标准）：
+
+| 文件 | 内容 | 行数 |
+|---|---|---|
+| `fsc-reverse/spec/01-region-capture.md` | 矩形区域截图：`TCaptureRectangle`(VMT `0x6b3830`) + `TScreenMagnifier`(`0x70e15c`) | 717 |
+| `fsc-reverse/spec/02-scrolling-capture.md` | 滚动截图：`TCaptureWeb`(VMT `0x6c3604`)，主循环 `0x6d8648` | 1000 |
+| `fsc-reverse/spec/03-window-capture.md` | 窗口/对象截图：`TCaptureWindows` | 534 |
+| `fsc-reverse/spec/04-app-shell-and-preview.md` | `TMainPanel`(`0x760e80`) 热键注册与分发、抓取→预览管线、`TMainWin`(`0x89e5c4`)+`TImgFrame`(`0x834694`)、`D` 交接 | 633 |
+| `fsc-reverse/spec/05-draw-core.md` | 编辑页核心：`TTextBoard`(VMT `0x78cb0c`) 生命周期、矢量对象模型、撤销/重做、文本编辑、缩放、输出 | 796 |
+| `fsc-reverse/spec/06-draw-shape-tools.md` | 线条/形状工具 + 每工具选项系统 + 阴影系统 | 1078 |
+| `fsc-reverse/spec/07-draw-annotation-tools.md` | 文本框、步骤编号、表情、放大镜、橡皮、填充、模糊、聚光灯、选区操作、插入图片/鼠标指针、扩展画布、颜色/字体面板 | 1118 |
+
+支撑材料（`C:\Users\VerNe\Desktop\fsc-reverse\`）：
+
+- `symbols\<Class>.md` + `symbols\_index.json` — 713 个 Delphi 类的 VMT、696 个 published 方法名→地址、published 字段偏移
+- `decompiled\functions\<0xaddr>.c` — 12496 个 Ghidra 反编译文件（76 MB），已全部标注 `// delphi: Class.Method`
+- `dfm\` — 52 个窗体的 DFM 文本/JSON
+- `vmt.json`、`classes.json`
+- `ghidra-proj\fscproj.gpr` — 已分析好的 Ghidra 工程，可 `analyzeHeadless ... -process -noanalysis` 复用
+
+读规格时的引用约定：地址是 VA（image base `0x400000`）；函数体在 `decompiled/functions/<0xaddr>.c`；`param_1` 恒为 `Self`（Delphi `register` 约定：前三个参数走 EAX/EDX/ECX）。
+
+各份规格的置信度标签不统一，读之前先看每份开头的图例：`01` 用 `[UNVERIFIED]`；`03` 用 A/B/C；`04` 用 `[V]`/`[I]`/`[?]`；`05` 用 (verified)/(inferred)/(unknown)；`06` 用 `[C]`/`[B]`/`[I]`/`[U]`。**标了非 verified 的条目不要当需求实现，要么补验证，要么显式列为待确认。**
+
+## 5. 已完成并验证的部分（不要重做）
+
+### 5.1 步骤 0：配置编解码（baseline 提交 `461cee0`）
+
+- `src/config/tpf0.rs` — Delphi `TPF0`/DFM 二进制编解码（`Props`、`Value` 全类型、`parse`/`encode`、访问器），2 个单元测试
+- `src/config/settings.rs` — 由脚本从 `fsc.db` 生成的 `ProgramSettings`：498 个 `Option<T>` 字段 + `extra: Props`，带 `from_props`/`to_props`。**不要手改**，重新生成用：
+  `node C:/Users/VerNe/AppData/Local/Temp/gen-settings.mjs C:/Users/VerNe/Desktop/FSCapture/fsc.db C:/Users/VerNe/Desktop/fsc-rs/src/config/settings.rs`
+- `src/config/mod.rs` — `load(path)` / `to_bytes(s)` / `save(path, s)`
+
+### 5.2 步骤 1：主面板骨架（提交 `831562b`、`0e71222`）
+
+- `src/shell.rs` — 主面板窗口（`WS_EX_NOACTIVATE`）+ 托盘图标 + 15 组热键槽从 settings 读取并 `RegisterHotKey`（id = 槽号）。已注册 5 个：Alt+A(矩形)、Alt+Shift+A(窗口)、Ctrl+Alt+Shift+A(滚动)、PrtSc、Ctrl+Alt+Shift+PrtSc。冲突处理遵循 spec 04 §1.6。
+- `src/dpi.rs` — PerMonitorV2 DPI 感知，进程启动即声明（提交 `62d1c5a` 修复：无 manifest 时 Windows 会把坐标虚拟化，所有抓取/叠层/鼠标坐标都建立在缩小像素上）
+
+### 5.3 步骤 2：矩形区域截图（提交 `30f9329`→`82e5bd1`）
+
+- `src/capture/freeze.rs` — 冻结虚拟桌面：每显示器一线程 BitBlt（避开软件光栅化回退，130→45 ms）、矩形减法预填白（只填真实布局缺口）、可选光标合成（`GetCursorInfo`+`DrawIconEx`，spec 01 §11.14）
+- `src/capture/overlay.rs` — 叠层窗口 + 状态机：S1 HOVER 全屏十字光标 / S2 DRAG 橡皮筋 / S3 CLICKWAIT 点击-移动-点击；键盘 Esc/Enter/Space/方向键/Tab/F1；dirty-rect 增量重绘（spec 01 §3.4）；尺寸标签（含 +1，spec 01 §8.4）；从干净 master 裁剪（spec 01 §11.8）
+- `src/capture/tips.rs` — tips 面板：244x359、角落放置、光标避让可见性、5x 最近邻放大镜（喂光标位置）、DPI 缩放（spec 01 §6.1-6.3）
+- `src/image.rs` — `RgbaImage` + `dib24_to_rgba` + PNG 保存
+- 实测：热键→首帧 75–95 ms（目标 < 100 ms）
+
+### 5.4 步骤 3：预览窗口宿主（提交 `41eeeb2`）
+
+- `src/preview.rs` — Win32 预览窗口：DIB 绘制、灰色 mat（`EditorBackgroundColor`）、fit/zoom/scroll、键位 D/Ctrl+S/F/W/1-9/方向键/Esc；页面复用（D 第二次不重建，e2e-roundtrip 验证）
+
+### 5.5 步骤 4：编辑页核心（提交 `1745783`→`2893c99`）
+
+- `src/editor/model.rs` — 矢量对象模型（spec 05 §2）：`DrawObject`（id/kind/geom/style/text/number），ImageEn kind 枚举（1/2/3/5/0x0A）+ FSC 自定义（100 Text、200 Number）+ Arrow；Box/Points 几何；8 个缩放把手（原编号）；命中测试（ImageEn 闭源内核的行为重实现）
+- `src/editor/raster.rs` — CPU 光栅化器：所有标注光栅化进一张 RGBA 缓冲（图像分辨率），上传为 egui 纹理——屏幕与 flatten() 同一路径，不可能不一致；ab_glyph 对真实 Tahoma 文件渲染字形
+- `src/editor/board.rs` — board 状态机（spec 05 §3/§6）：3 px 拖拽阈值、8 缩放把手、Ctrl/Shift 选择、橡皮筋、文本编辑会话、撤销/重做（对象列表快照 + 像素快照 + 文本会话）、Esc 级联、缩放/fit/1:1
+- `src/editor/host.rs` — eframe 页面宿主：**进程启动时建一次隐藏窗口**（首帧 205–260 ms 落在启动期），D 只翻转可见性（22–29 ms）；双纹理（base 一次 + annot 按需）；空矢量层快速路径；OK 把 flatten 结果烘为新 base 并清矢量层（spec 04 §6.4 in-place 契约）；`FSC_RS_TRACE` 追踪布局供 e2e 点击
+- 架构依据（`examples/spike_eframe.rs` 实测）：eframe 窗口创建 205–260 ms，复用显示 22–29 ms —— 所以必须启动时建一次
+
+### 5.6 测试基建
+
+- 52 个单元测试（配置 2 + freeze/crop/rect 9 + model 6 + raster 8 + board 5 + preview 3 + 其它）
+- `tests/run-tests.sh` — 自动化回归：unit + `--verify` + headless capture + PNG 校验 + pixel-consistency
+- 8 个 PowerShell e2e 脚本：`e2e-rect`（真实热键+拖拽，断言 (W+1)x(H+1)）、`e2e-draw`（D 延迟 < 100 ms）、`e2e-roundtrip`（D#2 复用不重建）、`e2e-annot`（标注往返，前后像素差仅矩形处）、`e2e-preview`、`shot-draw`、`diag-focus`、`winlist`
+- 已知坑（已解决）：PostMessage 的 WM_MOUSE* 不进 winit 事件流（键可以），e2e 用真实光标注入（SetCursorPos+mouse_event）；eframe 首帧强制显示需 countered_show 抵消
+
+### 5.7 验收命令与已验证输出
+
+```
+cd C:/Users/VerNe/Desktop/fsc-rs
+cargo test --quiet                          # 52 passed
+cargo run --quiet -- --verify               # loaded 498 known keys, 0 unknown / round-trip OK (9079 bytes)
+cargo run --quiet -- --capture-test <out>   # headless freeze+crop+PNG
+cargo run --quiet -- --pixel-consistency    # 两次冻结像素一致
+bash tests/run-tests.sh                     # 全部通过
+```
+
+## 6. 热键映射（已确认：按 fsc.db 实际映射）
+
+从 `fsc.db` 字节 + 工具栏映射验证出的实际映射（2026-12-10 用户确认按此执行，不采用口述映射）：
+
+| slot | 设置键 | 值 | 实际指向 |
+|---|---|---|---|
+| 3 | `HotkeyCtrl3`/`HotkeyCode3` | 1 / 0x41 | 矩形区域截图 → **Alt+A** |
+| 2 | `HotkeyCtrl2`/`HotkeyCode2` | 5 / 0x41 | **窗口/对象**截图 → Alt+Shift+A |
+| 6 | `HotkeyCtrl6`/`HotkeyCode6` | 7 / 0x41 | **滚动窗口**截图 → Ctrl+Alt+Shift+A |
+
+修饰键位约定（`0x88aa90` 验证）：bit0(1)=Alt，bit1(2)=Ctrl，bit2(4)=Shift，bit3(8)=Win。
+
+实现要点：从 settings 读 15 组 (`HotkeyCtrlN`,`HotkeyCodeN`)，一个都不硬编码（`ProgramSettings` 里就是 `hotkey_ctrl1..15` / `hotkey_code1..15`）。slot→模式 id 表见 spec 04 §1.4。当前 `src/shell.rs` 的 `mode_for_slot` 已按此实现。
+
+## 7. 已知的缺口与不确定项（不要猜）
+
+- **WM_HOTKEY → slot → pending mode** 的入口函数没有反编译体（04 §1.5/§12.1）。只证明了接收端约定：`CaptureTimerTimer`(0x7740c8) 读 `TMainPanel+0x824` 的 pending mode，然后 `switch` 调对应 handler，且以 `Sender = CaptureTimer` 区分「非鼠标触发」。定时器间隔和 `NotShowHotkeyConflict` 的交互需要按行为重新推导。
+- **区域选框叠层本身**在 04 范围内无函数体（04 §12.2），但 01 独立覆盖了它——以 01 为准。
+- **滚动截图的「自动模式」在本 build 里没有启动路径**（02 §4.3/§18 D1）：`+0x3ae1e` 只由 CTRL 路径写，滚动主循环只在 `+0x3ae1e && +0x3ae1f` 都非零时调用。实现前必须显式决定：只做 CTRL 自定义模式，还是把自动模式按「点击高亮窗口 → 用该窗口矩形跑同一个循环」补上。
+- **滚动截图循环结束后没有 Close/Show 路径**（02 §18 D2），关闭逻辑在未打印的 SEH 路径里。
+- **图像编辑内核是闭源 `TImageEnVect`**（ImageEn 2.2.0）：填充连通性/容差、放大镜采样、模糊核、聚光灯滤镜 `func_0x005f4088`、对象命中测试数学都在 DLL/闭源侧，规格只给了 app 侧契约（07 §15 末尾）。这些要按行为自行实现。
+- 06 §14 列了 11 个未解问题（端点样式字形、虚线模式表、花式线样式数、8 种括号几何、标记形状字形、阴影渲染数学、`TShadowSettings` 6 个缺失方法等）——实现时不要凭想象填。
+- 05 §11.14：Flatten 的实现不在反编译里，混合规则未知。
+- 01 §11.7/§11.8：标签重绘顺序和「接受时把橡皮筋画进 master 再裁剪」两点标了 `[UNVERIFIED]`，规格明确要求在真实程序上核对——列给用户去验。
+- 03 附录列了 7 条 C 级未解项（含一个辅助 DLL 的名字与加载点未知）。
+- spec 06 §1.4/§3.1/§3.2 中虚线 code→pattern 表、端点样式字形等标注 [U]/[C]，实现时不得凭想象填。
+
+## 8. 进度与下一步
+
+### 当前进度（2026-12-10）
+
+| 步骤 | 状态 | 备注 |
+|---|---|---|
+| 0 配置编解码 | 完成 | 498 键往返一致 |
+| 1 主面板骨架 | 完成 | 15 热键槽、托盘、PerMonitorV2 |
+| 2 矩形区域截图 | 完成 | 75–95 ms 达标，e2e-rect 通过 |
+| 3 预览窗口宿主 | 完成 | D 复用不重建 |
+| 4 编辑页核心 | 完成 | 对象模型/光栅化/状态机/撤销/文本，e2e-annot 通过 |
+| 5 形状工具选项系统 | **进行中** | 见下 |
+| 6 标注工具（spec 07） | 未开始 | |
+| 7 窗口截图 + 滚动截图 | 未开始 | shell 里是 `not implemented yet` 占位 |
+| 放大镜（TScreenMagnifier，spec 01 §5） | 未开始 | 可选窗口模式，不在四功能内但属 01 范围 |
+
+### 步骤 5 的范围（下一步，2026-12-10 用户确认）
+
+按 spec 06 实现形状工具选项系统，让现有 8 种创建工具（线/矩形/椭圆/多边形/文本等）真正可配置：
+
+1. **选项页模型**：spec 06 §1.4 的 26 页映射收敛到已实现的工具集（先做线/矩形/椭圆/多边形/文本这几类，Page1-8/15/16/19/20/21/25 中对应的页）
+2. **每工具选项控件**：线宽/颜色/填充/虚线/透明度/端点样式（spec 06 §3.1 的 10 项映射已验证 [C]）、文本样式（字体/大小/对齐/轮廓/背景，spec 05 §2.1）
+3. **应用规则**（spec 06 §0.4 三处应用）：选中对象 + 模板对象（下一个形状继承）+ 绘制中的 live 对象
+4. **虚线模式表**：spec 06 §3.2 的 code→pattern 映射是 [U] 假设（Solid/Dash/Dot/DashDot/DashDotDot 的 Delphi TPenStyle 顺序），实现时显式标注为假设，列入真人验证清单
+5. **不实现**：§14 的 11 个未解问题（端点字形、括号几何、标记字形、阴影渲染数学等）不得凭想象填；阴影按当前 model.rs 的偏移副本实现并标注待确认
+
+### 之后
+
+- 步骤 6：spec 07 标注工具（文本框、步骤编号、表情、放大镜、橡皮、填充、模糊、聚光灯、选区操作、插入图片/鼠标指针、扩展画布、颜色/字体面板）
+- 步骤 7：spec 03 窗口截图 + spec 02 滚动截图（依赖步骤 2 的冻结/叠层基建）
+- 放大镜（spec 01 §5）随步骤 7 或单独做
+
+## 9. 环境与坑
+
+- Rust：`cargo 1.97.0` / `rustc 1.97.0`；首次冷编译约 3 分 25 秒。
+- Ghidra 12.2 在 `C:/tools/ghidra_12.2_PUBLIC`；**shell 默认 `JAVA_HOME` 指向 jdk-21，Ghidra 12.2 需要 JDK 25**，跑 headless 必须在同一条命令里 `export JAVA_HOME="C:/tools/jdk-25.0.5.1+2"`，否则报「JDK 25+ could not be found」。
+- 复用脚本在 `C:\Users\VerNe\AppData\Local\Temp\`：`fsc-vmt.mjs`（VMT/字段/方法表提取）、`fsc-symbols.mjs`、`fsc-annotate.mjs`、`fsc-nav.mjs`（`node fsc-nav.mjs <decompiledDir> <symbolsDir> <methods|fields|show|callees|callers> <arg>`）、`gen-settings.mjs`，以及 `ghidra-scripts\{DecompileAll,DecompileAddrs,ProbeAddr,ForceAddr}.java`。
+- Ghidra 坑：地址未被识别为函数时，先 `clearCodeUnits(a, a.add(0x400), false)` 再反汇编 + `createFunction(a, null)`，否则 `createFunction` 静默失败。
+- `vmtParent`(−36) 在这个 build 里不是可用的 VMT 指针，父类链已放弃（不影响：published 方法表已经给出全部 DFM 事件处理器）。
+- 遍历 12496 个文件的目录时 `ls | wc -l` 会超时，用 `find . -maxdepth 1 -name '*.c' | wc -l`。
+- Windows 长路径：构建中间产物目录名尽量短，避免 MAX_PATH。
+- e2e 测试注入鼠标必须用真实光标（SetCursorPos + mouse_event），PostMessage 的 WM_MOUSE* 不进 winit 事件流。
+
+## 10. 协作方式
+
+- 一次只做一个功能，先读对应的规格再动手；规格里的「checklist — must not lose」直接当验收清单。
+- 遇到 `[UNVERIFIED]` / `[?]` / `[C]` / `[U]` 标记的条目：不要猜。要么去 `decompiled/functions/` 读原始反编译体，要么列成问题给用户。
+- 需要真人验证行为（尤其是 §7 里点名的那几条），整理成一份可执行的验证清单交给用户，不要自行启动原程序。
+- 每个功能做完先自测，再向用户汇报能验证的结论。
