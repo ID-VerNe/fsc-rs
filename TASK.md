@@ -105,15 +105,28 @@
 - 两个 e2e 暴露的 egui 坑（已修）：popup 打开当帧色块无 hover 历史，`Response::clicked()` 丢首击——改用 `pointer.button_released` + `interact_pos` 判定；popup 内控件改动不反映在触发 swatch 的 Response 上——变更检测必须用值比较
 - 真人验证清单（不得自行启动原程序）：虚线 code→pattern 假设、端点 cap 占位几何、阴影偏移副本、端点样式字形
 
-### 5.8 验收命令与已验证输出
+### 5.8 步骤 6：标注工具（spec 07，提交 `7a42a13`→`31f24a0`）
+
+- **6A 文本框选项**：边框色/背景色+Background 复选框/圆角/边框宽 1..60/行距 1..60/透明度 0..100（共享 style/text 字段）；椭圆文本框（`Geom::Box.oval`）；纯文本选项（颜色/轮廓宽 0..10/透明度/大小/粗斜体/对齐）。字体名下列表未做（6.4）
+- **6B 步骤编号**：Number 对象模型（数字 0..99 / 字母 A..Z 变体，record flags）；计数器种子 `value = count + 1`（spec 07 §3.3），放置后回落 Select；NumberValueChange 重编号所有编号对象；徽章渲染（圆/方徽章 + 边框/背景/字形三色 + 阴影，FUN_007be3b0 app 侧契约）
+- **6C 像素编辑工具**（闭源 ImageEn 内核行为自实现并标 [U]）：橡皮（模糊/像素化互斥 radio，笔画记为对象可撤销，Composite undo）；填充（4-连通 + 曼哈顿颜色距离，容差 0..255 默认 32，Reset 仅当 ≠32 启用）；模糊（smooth/pixelated 每对象，强度 25/50/75/100 → 核宽 2/4/6/8，矩形/圆角/椭圆，style 切换重写全页对象）；聚光灯（选区变 spotlight，破坏性 + Pixels undo，暗度/背景模糊/边缘羽化/灰度/Reset/Spot Light 按钮，参数未接 settings 持久化）
+- **6D 选区与画布操作**：Select Canvas 五形状（矩形/椭圆/自由/多边形/圆角矩形）+ Shift 多选 toggle + 双击裁剪；多边形被 crop/spotlight 拒绝（spec 07 §10.2）；选区操作 Crop/Cut/Copy/Paste/Delete/Fill/Flatten（剪贴板 Win32 CF_DIB，`editor/clipboard.rs`；Paste 叠加到画布中心 [U]）；插入图片（文件对话框 + `Kind::Picture` 对象，最近邻缩放，背景/透明度/阴影走共享 style；角柄保比例未做 [U]）；扩展画布（modeless 面板，九宫格锚点，背景色，实时应用，像素层同步回 base；边缘效果未做）
+- **6E 验证**：124 单元测试；3 个 e2e（`e2e-number` 三次 stamp → 3 对象 → 4039 px 变化；`e2e-textopt` 文本框 + 调色板改蓝 → 变化区 474 蓝像素；`e2e-crop` 400x300 选区裁剪 → 预览与原图 (200,150)-(602,452) 窗口逐像素一致）
+- e2e 过程修出的真 bug：on_pointer_up Creating 分支无条件置 Idle 冲掉 TextEditing；内联文本编辑无键盘输入路径（补 `egui_key_to_char` + draft 实时渲染）；flatten_current 用 base 尺寸而非像素层尺寸（crop/expand 后预览尺寸错）
+- 真人验证清单（累积）：虚线 code→pattern、端点 cap 几何、阴影偏移副本、Number 计数器 count 语义、erase_disc/flood fill/blur 核、聚光灯参数默认值与映射、picture 最近邻缩放、picture 角柄保比例（未做）、文本编辑字符映射（仅 US 布局，IME 未接）
+
+### 5.9 验收命令与已验证输出
 
 ```
 cd C:/Users/VerNe/Desktop/fsc-rs
-cargo test --quiet                          # 61 passed
+cargo test --quiet                          # 124 passed
 cargo run --quiet -- --verify               # loaded 498 known keys, 0 unknown / round-trip OK (9079 bytes)
 cargo run --quiet -- --capture-test <out>   # headless freeze+crop+PNG
 cargo run --quiet -- --pixel-consistency    # 两次冻结像素一致
 bash tests/run-tests.sh                     # 全部通过
+powershell -NoProfile -File tests/e2e-number.ps1    # PASS: 3 placements, 3 objects, 4039 px
+powershell -NoProfile -File tests/e2e-textopt.ps1   # PASS: DIFF 1024 BLUE 474
+powershell -NoProfile -File tests/e2e-crop.ps1      # PASS: preview == (200,150)-(602,452) window
 ```
 
 ## 6. 热键映射（已确认：按 fsc.db 实际映射）
@@ -155,7 +168,7 @@ bash tests/run-tests.sh                     # 全部通过
 | 3 预览窗口宿主 | 完成 | D 复用不重建 |
 | 4 编辑页核心 | 完成 | 对象模型/光栅化/状态机/撤销/文本，e2e-annot 通过 |
 | 5 形状工具选项系统 | 完成 | 见 §5.7，e2e-option 通过 |
-| 6 标注工具（spec 07） | 未开始 | |
+| 6 标注工具（spec 07） | 完成 | 见 §5.8 / TASKLIST.md；124 单元测试 + 3 个 e2e（number/textopt/crop）通过 |
 | 7 窗口截图 + 滚动截图 | 未开始 | shell 里是 `not implemented yet` 占位 |
 | 放大镜（TScreenMagnifier，spec 01 §5） | 未开始 | 可选窗口模式，不在四功能内但属 01 范围 |
 
@@ -171,9 +184,10 @@ bash tests/run-tests.sh                     # 全部通过
 
 ### 之后
 
-- 步骤 6：spec 07 标注工具（文本框、步骤编号、表情、放大镜、橡皮、填充、模糊、聚光灯、选区操作、插入图片/鼠标指针、扩展画布、颜色/字体面板）
 - 步骤 7：spec 03 窗口截图 + spec 02 滚动截图（依赖步骤 2 的冻结/叠层基建）
+- 步骤 6 遗留：6.4 字体名下拉（spec 07 §13.5，Size/B/I/Align 已在文本面板）
 - 放大镜（spec 01 §5）随步骤 7 或单独做
+- audit 修复（issue #2，用户明确推后）
 
 ## 9. 环境与坑
 
