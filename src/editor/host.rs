@@ -1014,6 +1014,46 @@ impl eframe::App for Page {
                     }
                 }
 
+                // Font family (spec 07 §13.5 FontNameList): a drop-down
+                // list, not editable (the original swallows KeyPress), and
+                // selecting an entry applies the name immediately through
+                // the same dispatcher path as every other text option.
+                // The list is refreshed when the panel opens (the original's
+                // DropDown handler refreshes before dropping); here that is
+                // the first paint of the text-tool panel, cached per frame
+                // batch via egui's memory so it is not rebuilt every frame.
+                ui.label("Font");
+                // Enumerating the installed families is a GDI round trip;
+                // do it once per process and keep the list in egui's
+                // memory (the original refreshes on DropDown, which for a
+                // static install set is indistinguishable from caching).
+                let families: Vec<String> = ui.ctx().memory_mut(|m| {
+                    let slot = m
+                        .data
+                        .get_temp_mut_or_default::<Vec<String>>(egui::Id::unique(
+                            "fsc-rs-font-families",
+                        ));
+                    if slot.is_empty() {
+                        *slot = raster::font_families();
+                    }
+                    slot.clone()
+                });
+                let mut cur = ts.font.clone();
+                let preview = if cur.is_empty() { "(default)".to_string() } else { cur.clone() };
+                egui::ComboBox::from_id_salt("text font family")
+                    .selected_text(preview)
+                    .width(160.0)
+                    .show_ui(ui, |ui| {
+                        for f in families.iter() {
+                            if ui.selectable_label(*f == ts.font, f).clicked() {
+                                cur = f.clone();
+                            }
+                        }
+                    });
+                if cur != ts.font {
+                    ts.font = cur;
+                }
+
                 // Font size (page 20 PTextFontSize, default 10).
                 ui.label("Size");
                 let mut sz = ts.size;

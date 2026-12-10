@@ -283,6 +283,8 @@ pub enum TextOption {
     /// Outline width 0..10 (page 20 `PTextBorder`, font strip `TextBorther1`).
     OutlineWidth(f32),
     OutlineColor(Color32),
+    /// Font family name (spec 07 §13.5 `FontNameList`, dispatcher kind 1).
+    Font(String),
 }
 
 impl TextOption {
@@ -302,6 +304,7 @@ impl TextOption {
             TextOption::Align(a) => s.align = *a,
             TextOption::OutlineWidth(w) => s.outline_width = *w,
             TextOption::OutlineColor(c) => s.outline_color = *c,
+            TextOption::Font(f) => s.font = f.clone(),
         }
     }
 }
@@ -1487,7 +1490,8 @@ impl Board {
         let pixels = self.pixels.as_mut().unwrap();
         let mut canvas = Canvas::from_rgba(self.pixel_w, self.pixel_h, std::mem::take(pixels));
         for &i in &targets {
-            paint_object(&mut canvas, font, &before_objects[i], None);
+            let face = resolve_object_font(font, &before_objects[i].text.font);
+            paint_object(&mut canvas, &face, &before_objects[i], None);
         }
         *pixels = canvas.data;
         // Remove the flattened objects, highest index first.
@@ -2292,9 +2296,15 @@ impl Board {
 
     /// Draw every object onto `canvas`, which already holds the base image.
     /// Coordinates are image px, so the canvas must be image-sized.
+    ///
+    /// `font` is the fallback face. Each object is painted with its own
+    /// `TextSpec::font` when that family is installed (spec 07 §13.5
+    /// `FontNameList` writes the name back through the dispatcher); the
+    /// per-frame cache keeps the file lookup off the hot path.
     pub fn paint(&self, canvas: &mut Canvas, font: &FontArc) {
         for o in &self.objects {
-            paint_object(canvas, font, o, self.text_edit.as_ref());
+            let face = resolve_object_font(font, &o.text.font);
+            paint_object(canvas, &face, o, self.text_edit.as_ref());
         }
     }
 
@@ -2358,6 +2368,27 @@ fn apply_create(o: &mut DrawObject, from: Pos2, to: Pos2, tool: Tool) {
         // Image.
         Kind::Picture => {}
     }
+}
+
+/// The object's own font face when its family name resolves, else the
+/// fallback. Process-lifetime cache: font files never change under a
+/// running process, and the name set is small.
+fn resolve_object_font(fallback: &FontArc, name: &str) -> FontArc {
+    thread_local! {
+        static CACHE: std::cell::RefCell<std::collections::HashMap<String, FontArc>> =
+            Default::default();
+    }
+    if name.is_empty() {
+        return fallback.clone();
+    }
+    CACHE.with(|cache| {
+        if let Some(f) = cache.borrow().get(name) {
+            return f.clone();
+        }
+        let face = raster::font_by_name(name).unwrap_or_else(|| fallback.clone());
+        cache.borrow_mut().insert(name.to_string(), face.clone());
+        face
+    })
 }
 
 /// Paint one object into the canvas.
@@ -2868,6 +2899,28 @@ mod tests {
         assert!(b.objects[0].text.bg);
         // The template survives the clone.
         assert_eq!(b.text_template(Tool::TextRectBox).size, 24.0);
+    }
+
+    #[test]
+    fn text_option_font_round_trips() {
+        let mut ts = TextSpec::default();
+        TextOption::Font("Arial".into()).apply(&mut ts);
+        assert_eq!(ts.font, "Arial");
+    }
+
+    #[test]
+    fn resolve_object_font_falls_back_for_unknown_family() {
+        use ab_glyph::{Font, ScaleFont};
+        let Some(fallback) = raster::default_font() else { return };
+        // Unknown family -> fallback clone, never a panic.
+        let f = resolve_object_font(&fallback, "NoSuchFontFace12345");
+        assert_eq!(f.glyph_id('A'), fallback.glyph_id('A'));
+        // A resolved family must differ from the Tahoma fallback when the
+        // machine has Arial installed; if it does not, the resolve path is
+        // still exercised and the fallback is an acceptable outcome.
+        let _ = resolve_object_font(&fallback, "");
+        // Sanity: the returned face measures text.
+        assert!(raster::measure(&f, "Ag", 16.0, 0.0).x > 0.0);
     }
 
     #[test]

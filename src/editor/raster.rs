@@ -872,6 +872,109 @@ pub fn load_font(path: &std::path::Path) -> Option<FontArc> {
     FontArc::try_from_vec(bytes).ok()
 }
 
+/// Enumerate the installed font *faces* (GDI typeface names, e.g. "Tahoma",
+/// "Arial Unicode MS"), sorted, for the editor's font-name dropdown
+/// (spec 07 §13.5 `FontNameList`).
+///
+/// `EnumFontFamiliesExA` with a zeroed LOGFONT and the default charset is
+/// the standard way; the callback receives one entry per face.
+pub fn font_families() -> Vec<String> {
+    use windows_sys::Win32::Foundation::LPARAM;
+    use windows_sys::Win32::Graphics::Gdi::{
+        EnumFontFamiliesExA, GetDC, ReleaseDC, LOGFONTA, TEXTMETRICA,
+    };
+
+    unsafe extern "system" fn cb(
+        logfont: *const LOGFONTA,
+        metrics: *const TEXTMETRICA,
+        _type_: u32,
+        param: LPARAM,
+    ) -> i32 {
+        unsafe {
+            let out = &mut *(param as *mut Vec<String>);
+            // GDI raster fonts (System, Terminal, ...) report tmHeight <= 0
+            // and cannot be loaded as face files; the dropdown only wants
+            // loadable families.
+            if (*metrics).tmHeight > 0 {
+                // Offset of lfFaceName within LOGFONTA, taken from the
+                // field itself so it cannot drift from the binding.
+                let face = std::ptr::addr_of!((*logfont).lfFaceName);
+                let name: Vec<u8> = std::slice::from_raw_parts(face.cast::<u8>(), 32)
+                    .iter()
+                    .take_while(|b| **b != 0)
+                    .copied()
+                    .collect();
+                if let Ok(s) = String::from_utf8(name) {
+                    // "@..." names are the vertical-writing variants of
+                    // the preceding face; not useful as editor fonts.
+                    if !s.is_empty() && !s.starts_with('@') {
+                        out.push(s);
+                    }
+                }
+            }
+            1 // keep enumerating
+        }
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    unsafe {
+        // CreateDCA with all-null arguments fails on current Windows; the
+        // screen DC is the enumeration source the docs intend anyway.
+        let hdc = GetDC(std::ptr::null_mut());
+        if hdc.is_null() {
+            return out;
+        }
+        let mut lf: LOGFONTA = std::mem::zeroed();
+        lf.lfCharSet = windows_sys::Win32::Graphics::Gdi::DEFAULT_CHARSET;
+        EnumFontFamiliesExA(hdc, &lf, Some(cb), &mut out as *mut Vec<String> as LPARAM, 0);
+        ReleaseDC(std::ptr::null_mut(), hdc);
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Resolve a font *family name* (as the dropdown lists it) to a loadable
+/// `FontArc`. Tries the name as a file stem under `%SystemRoot%\Fonts`, then
+/// the common file-name forms the Windows fonts directory actually uses.
+/// Returns `None` when the family is not installed under a loadable name;
+/// callers fall back to the default face.
+pub fn font_by_name(name: &str) -> Option<FontArc> {
+    let dir = std::env::var("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from(r"C:\Windows"));
+    let fonts = dir.join("Fonts");
+    let lower = name.to_lowercase();
+    let stem = lower.replace(' ', "");
+    for candidate in [
+        format!("{lower}.ttf"),
+        format!("{stem}.ttf"),
+        format!("{lower}.ttc"),
+        format!("{lower}.otf"),
+    ] {
+        if let Some(f) = load_font(&fonts.join(&candidate)) {
+            return Some(f);
+        }
+    }
+    // A few families ship under names that match neither form (e.g.
+    // "Microsoft YaHei" -> msyh.ttc). Scan the directory for a case- and
+    // space-insensitive stem match instead of hardcoding a table.
+    if let Ok(entries) = std::fs::read_dir(&fonts) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(file_stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if file_stem.to_lowercase().replace(' ', "") == stem {
+                if let Some(f) = load_font(&path) {
+                    return Some(f);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// The original's default UI/editor face is Tahoma (spec 04 §5.1:
 /// "Font: Tahoma, height -11"). Fall back through the usual Windows names
 /// so the editor still has *a* font on machines without Tahoma.
@@ -1003,5 +1106,26 @@ mod tests {
         let a = measure(&f, "i", 16.0, 0.0);
         let b = measure(&f, "iiii", 16.0, 0.0);
         assert!(b.x > a.x);
+    }
+
+    #[test]
+    fn font_families_lists_installed_faces_sorted() {
+        let families = font_families();
+        assert!(!families.is_empty(), "no font families enumerated");
+        // The default editor face must be among them on any Windows box.
+        assert!(
+            families.iter().any(|f| f.eq_ignore_ascii_case("tahoma")),
+            "Tahoma missing from {families:?}"
+        );
+        let mut sorted = families.clone();
+        sorted.sort();
+        assert_eq!(families, sorted, "families must come back sorted");
+    }
+
+    #[test]
+    fn font_by_name_resolves_tahoma_and_rejects_garbage() {
+        let f = font_by_name("Tahoma");
+        assert!(f.is_some(), "Tahoma should resolve on Windows");
+        assert!(font_by_name("NoSuchFontFace12345").is_none());
     }
 }
