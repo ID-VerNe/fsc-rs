@@ -170,7 +170,7 @@ powershell -NoProfile -File tests/e2e-crop.ps1      # PASS: preview == (200,150)
 | 5 形状工具选项系统 | 完成 | 见 §5.7，e2e-option 通过 |
 | 6 标注工具（spec 07） | 完成 | 见 §5.8 / TASKLIST.md；124 单元测试 + 3 个 e2e（number/textopt/crop）通过；6.4 字体名下拉见 §5.10 |
 | 7 窗口截图 + 滚动截图 | 完成 | 7.1 窗口截图完成（见下）；7.2 滚动截图完成（见下，待真人验证） |
-| 放大镜（TScreenMagnifier，spec 01 §5） | 未开始 | 可选窗口模式，不在四功能内但属 01 范围 |
+| 放大镜（TScreenMagnifier，spec 01 §5） | 完成 | 见 §5.11；不在四功能内但属 01 范围，已实现待真人验证 |
 
 ### 步骤 5 的范围（已完成，2026-12-10）
 
@@ -237,9 +237,22 @@ powershell -NoProfile -File tests/e2e-crop.ps1      # PASS: preview == (200,150)
 
 未决点（真人验证）：下拉列表实际观感（宽度 160、选中项高亮）；解析失败的族回退 Tahoma 是否符合预期（原版 FontNameList 允许任意已安装族名，这里只加载能拿到文件的）。
 
+### 5.11 放大镜 TScreenMagnifier（已完成，2026-12-10，提交 `714254f`，待真人验证）
+
+按 spec 01 §5 实现独立 Screen Magnifier 工具（`capture/magnifier.rs`，热键槽 1 = shell mode 1）：
+
+1. **窗口**：全虚拟桌面 TOPMOST、`WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT`（真点击穿透），自身消息泵；面板几何按 §5.3：源 = Ceil(面板/zoom)、光标居中、源 rect clamp 到显示器后面板反向平移保持光标像素居中；形状 0..3（矩形/圆角/椭圆/竖条），竖条贴显示器右缘全高；半高与 1px $808080 边框标志
+2. **渲染**：实时桌面 1:1 BitBlt 打底 + StretchBlt 放大面板（默认 COLORONCOLOR = 原版 blocky 效果，§5.5）；十字准星 XOR 画在面板内（§5.4，hair type 1 横/2 竖/其余双，thin 标志定 pen 宽）
+3. **输入**：低级鼠标+键盘钩子（窗口真穿透，无需原版 ClickTimer 合成点击）：左键开/关面板、右键开着时关闭、方向键/PageUp/PageDown/Home/End 移动光标（50px 或 MagnifierPixelMove 1px）、Esc 关闭、开着时任意其他键关闭、tap-Alt 退出（§5.6）
+4. **settings 默认值**（fsc.db 字节实读，只读）：MagnifierSize=9（超出 0..4 → spec「default/other = 3.0」）、MagnifierShape=2（椭圆）、MagnifierHairThin=True、其余 False/0；`settings_for` 的 unwrap_or 回退与之一致
+5. **验证**：153 单元测试通过（新增 6 个：settings-vs-fscdb 默认、zoom 越界回退、三个 layout 不变量——源=面板/zoom、竖条贴边、半高翻倍）
+
+[S] 简化（模块头已记录）：实时桌面而非冻结快照（放大镜本质是实时工具，且本机输入栈阻止绝对光标注入）；无展开动画；MagnifierRatio 不消费（spec 标 low-med 置信度、无验证公式）；形状应用于面板边框绘制而非窗口 region（窗口是点击穿透面）。
+
+未决点（真人验证）：槽 1 的放大镜热键映射（原版从主面板启动 `FUN_00778ad8`，非捕获热键槽；槽位分配 [S] 未对 fsc.db 验证）；点击穿透钩子与全局热键的交互；各形状/十字准星/边框观感；tap-Alt 退出时机。
+
 ### 之后
 
-- 放大镜（spec 01 §5）随步骤 7 或单独做
 - audit 修复（issue #2，用户明确推后）
 
 ## 9. 环境与坑
