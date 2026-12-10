@@ -251,9 +251,22 @@ powershell -NoProfile -File tests/e2e-crop.ps1      # PASS: preview == (200,150)
 
 未决点（真人验证）：槽 1 的放大镜热键映射（原版从主面板启动 `FUN_00778ad8`，非捕获热键槽；槽位分配 [S] 未对 fsc.db 验证）；点击穿透钩子与全局热键的交互；各形状/十字准星/边框观感；tap-Alt 退出时机。
 
+### 5.12 Draw 页布局重做（issue #2，实施完成 2026-12-10，PR #5 评审中）
+
+issue #2 的 UX audit（2/10）在最新 master 上重核，12 项全部仍存在。本步修复其中布局/标签类 9 项：
+
+- 工具栏拆双区：动作区钉右（OK/Cancel 上排，Undo/Redo + 缩放下排），工具区按家族分组 wrap；band 120px（3 行工具 + 2 行动作，80px 会裁掉 Insert Image/Expand Canvas）。
+- canvas 与状态栏改视口钉扎子矩形（new_child + max_rect），修复 `allocate_at_least(available_size())` 把后续面板推出视口的根因。
+- 滚动钳制/居中、mat 0xC8C8C8（spec 04 §5.2）+ 1px 边界、Fit 用 canvas 尺寸。
+- 23 工具 label 唯一化 + tooltip，新测试锚定唯一性；e2e 的 `Rectangle ` 前缀匹配保留。
+
+教训（记入 §9）：冒烟脚本坐标映射必须用 ClientToScreen（e2e-annot.ps1:158 同法），GetWindowRect 含非客户区偏移（本机 9,38 @1.25）导致点击系统性落偏。
+
+剩余项（放大镜语义、字体下拉、虚线 code、端点 cap 等）属行为对照，列入真人验证清单。
+
 ### 之后
 
-- audit 修复（issue #2，用户明确推后）
+- issue #2 收尾：PR #5 评审/合并/回签/关单
 
 ## 9. 环境与坑
 
@@ -265,6 +278,8 @@ powershell -NoProfile -File tests/e2e-crop.ps1      # PASS: preview == (200,150)
 - 遍历 12496 个文件的目录时 `ls | wc -l` 会超时，用 `find . -maxdepth 1 -name '*.c' | wc -l`。
 - Windows 长路径：构建中间产物目录名尽量短，避免 MAX_PATH。
 - e2e 测试注入鼠标必须用真实光标（SetCursorPos + mouse_event），PostMessage 的 WM_MOUSE* 不进 winit 事件流。
+- 冒烟/e2e 脚本把 egui trace 坐标映射到屏幕必须用 ClientToScreen（客户区原点），GetWindowRect 含非客户区（本机标题栏/边框偏移 9,38 @1.25），会让点击系统性落偏命中相邻控件——issue #2 调试期间曾误判为 app bug。
+- egui 0.38：`Ui::new_child(UiBuilder::new().max_rect(r))` 返回的子 Ui 不占父 Ui 空间、用 r 绝对定位；但子 Ui 的 max_rect **不限制父 cursor**——在父流里「先量 wrap 再 reserve」会把流推爆（canvas 钉扎子矩形随之出屏）。要么父流自己 allocate 固定 band，要么全部钉扎。
 
 ## 10. 协作方式
 
