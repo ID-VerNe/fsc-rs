@@ -393,6 +393,19 @@ impl Page {
             }
         }
 
+        // Canvas selection rectangle (spec 07 §10, Select Canvas).
+        if let Some(r) = self.board.canvas_selection {
+            let o = rect.min.to_vec2() + off;
+            let sr = Rect::from_two_pos(
+                (o + r.min.to_vec2()).to_pos2(),
+                (o + r.max.to_vec2()).to_pos2(),
+            );
+            let blue = Color32::from_rgb(0, 120, 215);
+            painter.rect_stroke(
+                sr, 0.0, egui::Stroke::new(1.0, blue), egui::StrokeKind::Inside,
+            );
+        }
+
         // Rubber band.
         if self.board.state == State::RubberBand {
             if let Some(from) = self.board.rubber_from_screen() {
@@ -1062,6 +1075,60 @@ impl eframe::App for Page {
                     egui::Button::new("Reset"),
                 ).clicked() {
                     self.board.fill_tolerance = 32;
+                }
+            });
+        }
+
+        // --- select-canvas + spotlight (spec 07 §9-§10) --------------------
+        // The Select Canvas tool draws the selection rectangle; the
+        // spotlight command darkens everything outside it.
+        if self.board.tool == Tool::SelectImage {
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Spotlight");
+                ui.separator();
+                ui.label("Dark");
+                let mut d = self.board.spotlight_dark;
+                if ui
+                    .add(egui::DragValue::new(&mut d).range(0..=100u8).speed(1.0))
+                    .changed()
+                {
+                    self.board.spotlight_dark = d;
+                }
+                ui.label("Blur");
+                let mut b = self.board.spotlight_blur;
+                if ui
+                    .add(egui::DragValue::new(&mut b).range(0..=100u8).speed(1.0))
+                    .changed()
+                {
+                    self.board.spotlight_blur = b;
+                }
+                ui.label("Edge");
+                let mut e = self.board.spotlight_edge;
+                if ui
+                    .add(egui::DragValue::new(&mut e).range(0..=100u8).speed(1.0))
+                    .changed()
+                {
+                    self.board.spotlight_edge = e;
+                }
+                if ui.checkbox(&mut self.board.spotlight_gray, "Gray").changed() {}
+                // Reset returns the parameters to their defaults.
+                if ui.button("Reset").clicked() {
+                    self.board.spotlight_dark = 50;
+                    self.board.spotlight_blur = 0;
+                    self.board.spotlight_edge = 0;
+                    self.board.spotlight_gray = false;
+                }
+                // The spotlight command needs a selection and a pixel layer.
+                let ready = self.board.canvas_selection.is_some()
+                    && self.base.is_some();
+                if ui.add_enabled(ready, egui::Button::new("Spot Light")).clicked() {
+                    if let Some(b) = self.base.as_ref() {
+                        self.board.init_pixel_layer(&b.data, b.width, b.height);
+                    }
+                    if self.board.spotlight() {
+                        self.dirty = true;
+                    }
                 }
             });
         }

@@ -281,6 +281,19 @@ pub struct Board {
     /// Flood-fill match tolerance 0..255 (spec 07 §7.2 `FillWithTolerance`,
     /// default 32).
     pub fill_tolerance: u8,
+    /// The canvas selection rectangle in image px (spec 07 §10, Select
+    /// Canvas). `None` = no selection. The original keeps a full selection
+    /// shape (rectangle / oval / freehand / polygon / rounded); this is the
+    /// rectangle-only first version, extended in step 6.13.
+    pub canvas_selection: Option<Rect>,
+    /// Spotlight parameters (spec 07 §9 `TSpotlightOptions`): background
+    /// darkness 0..100, background blur 0..100, edge feather 0..100,
+    /// greyscale flag. The original's filter maths is ImageEn's; the
+    /// values here drive a behavioural reimplementation.
+    pub spotlight_dark: u8,
+    pub spotlight_blur: u8,
+    pub spotlight_edge: u8,
+    pub spotlight_gray: bool,
     pub state: State,
     /// Zoom percent; 100 = 100 % (spec 05 §6, `ImageEnV+0x3F8`).
     pub zoom: f32,
@@ -346,6 +359,14 @@ impl Board {
             pixel_h: 0,
             fill_color: Color32::from_rgb(255, 0, 0),
             fill_tolerance: 32,
+            canvas_selection: None,
+            // Spec 07 §9: the DFM's slider defaults are not published; the
+            // behavioural contract is "background darkened, inside lit".
+            // These are placeholder defaults, flagged [U] for verification.
+            spotlight_dark: 50,
+            spotlight_blur: 0,
+            spotlight_edge: 0,
+            spotlight_gray: false,
             state: State::Idle,
             zoom: 100.0,
             scroll: Vec2::ZERO,
@@ -825,6 +846,90 @@ impl Board {
         self.modified = true;
     }
 
+    /// Destructive spotlight of the canvas selection (spec 07 §9): the
+    /// area inside the selection stays lit while the rest is darkened
+    /// (and optionally blurred / greyscaled) per the parameters. One undo
+    /// checkpoint for the whole edit.
+    ///
+    /// The original's filter (`func_0x005f4088`, both args -85) is
+    /// ImageEn's closed-source kernel; the darkening / blur / greyscale
+    /// maths here is a behavioural reimplementation, flagged [U].
+    pub fn spotlight(&mut self) -> bool {
+        let Some(rect) = self.canvas_selection else {
+            return false;
+        };
+        let (w, h) = (self.pixel_w, self.pixel_h);
+        if w == 0 || h == 0 {
+            return false;
+        }
+        // Clip the selection to the pixel layer.
+        let l = (rect.min.x.floor() as i64).max(0);
+        let t = (rect.min.y.floor() as i64).max(0);
+        let r = (rect.max.x.ceil() as i64).min(w as i64 - 1);
+        let b = (rect.max.y.ceil() as i64).min(h as i64 - 1);
+        if r < l || b < t {
+            return false;
+        }
+        let before = self.pixels.clone().unwrap_or_default();
+        self.push_undo(UndoSnapshot::Pixels(before));
+        let Some(pixels) = self.pixels.as_mut() else {
+            return false;
+        };
+        // Dark factor: 0 % dark = unchanged, 100 % dark = black. The
+        // original's constant -85 maps to roughly half brightness [U].
+        let dark = self.spotlight_dark.min(100) as f32 / 100.0;
+        let keep = 1.0 - dark;
+        // Background blur kernel: 0..100 maps to 0..12 px [U].
+        let k = (self.spotlight_blur.min(100) as i64 * 12 / 100).max(0);
+        // Edge feather: pixels near the selection edge blend toward the
+        // darkened background over this many px [U].
+        let feather = (self.spotlight_edge.min(100) as i64 * 12 / 100).max(0);
+        for y in 0..h as i64 {
+            for x in 0..w as i64 {
+                let i = ((y as usize) * w + (x as usize)) * 4;
+                let inside = x >= l && x <= r && y >= t && y <= b;
+                if inside {
+                    // Inside the selection: unchanged (lit). With feather,
+                    // blend toward dark near the edge.
+                    if feather > 0 {
+                        let dx = (x - l).min(r - x);
+                        let dy = (y - t).min(b - y);
+                        let d = dx.min(dy);
+                        if d < feather {
+                            let f = d as f32 / feather as f32;
+                            for ch in 0..3 {
+                                let v = pixels[i + ch] as f32;
+                                pixels[i + ch] = (v * (keep + (1.0 - keep) * f)) as u8;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                // Outside: darken (and optionally greyscale).
+                let (mut rr, mut gg, mut bb) =
+                    (pixels[i] as f32, pixels[i + 1] as f32, pixels[i + 2] as f32);
+                if self.spotlight_gray {
+                    let g = 0.299 * rr + 0.587 * gg + 0.114 * bb;
+                    rr = g;
+                    gg = g;
+                    bb = g;
+                }
+                pixels[i] = (rr * keep) as u8;
+                pixels[i + 1] = (gg * keep) as u8;
+                pixels[i + 2] = (bb * keep) as u8;
+            }
+        }
+        // Optional background blur, applied after the darkening so the
+        // kernel sees the final values.
+        if k > 0 {
+            let mut c = raster::Canvas::from_rgba(w, h, std::mem::take(pixels));
+            c.blur_region(0, 0, w as i64 - 1, h as i64 - 1, k, true, 0, None);
+            *pixels = c.data;
+        }
+        self.modified = true;
+        true
+    }
+
     /// Arm a tool. Arming the Number tool re-seeds the step counter to
     /// `count + 1` (spec 07 §3.3 step 7): `count` is the total object
     /// count, which is the reading the spec records as definite for the
@@ -1007,6 +1112,15 @@ impl Board {
             let ip = self.to_image(p);
             self.flood_fill(ip.x as i64, ip.y as i64);
             self.state = State::Idle;
+            return;
+        }
+
+        // 3b. Select Canvas (spec 07 §10): a drag draws the canvas
+        // selection rectangle. The rectangle-only first version; the
+        // five shapes and Shift multi-select come in step 6.13.
+        if self.tool == Tool::SelectImage {
+            self.rubber_from = Some(p);
+            self.state = State::RubberBand;
             return;
         }
 
@@ -1228,13 +1342,18 @@ impl Board {
                 if let Some(from) = self.rubber_from {
                     if !was_click {
                         let band = Rect::from_two_pos(self.to_image(from), self.to_image(p));
-                        self.selected = self
-                            .objects
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, o)| rects_intersect(o.geom.bounding(), band))
-                            .map(|(i, _)| i)
-                            .collect();
+                        if self.tool == Tool::SelectImage {
+                            // Select Canvas: the band *is* the selection.
+                            self.canvas_selection = Some(band);
+                        } else {
+                            self.selected = self
+                                .objects
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, o)| rects_intersect(o.geom.bounding(), band))
+                                .map(|(i, _)| i)
+                                .collect();
+                        }
                     }
                 }
                 self.rubber_from = None;
@@ -2383,6 +2502,77 @@ mod tests {
         c.blur_region(0, 0, 7, 7, 2, true, 0, None);
         let nb = c.data[((4 * 8 + 3)) * 4];
         assert!(nb > 0, "neighbour must pick up the dot's light, got {}", nb);
+    }
+
+    // --- spotlight (spec 07 §9) ---------------------------------------------
+
+    /// A uniform grey board, opaque, for spotlight tests.
+    fn grey_board() -> Board {
+        let mut b = Board::new();
+        let mut base = vec![120u8; 12 * 12 * 4];
+        for p in base.chunks_mut(4) {
+            p[3] = 255;
+        }
+        b.init_pixel_layer(&base, 12, 12);
+        b
+    }
+
+    #[test]
+    fn spotlight_darkens_outside_the_selection() {
+        let mut b = grey_board();
+        b.canvas_selection = Some(egui::Rect::from_two_pos(
+            egui::pos2(3.0, 3.0),
+            egui::pos2(8.0, 8.0),
+        ));
+        b.spotlight_dark = 100; // fully black outside
+        assert!(b.spotlight());
+        let pixels = b.pixels.as_ref().unwrap();
+        // Inside stays lit.
+        assert_eq!(pixels[(5 * 12 + 5) * 4], 120);
+        // Outside is darkened to black.
+        assert_eq!(pixels[(0 * 12 + 0) * 4], 0);
+        assert_eq!(pixels[(11 * 12 + 11) * 4], 0);
+    }
+
+    #[test]
+    fn spotlight_greyscale_option_desaturates() {
+        let mut b = grey_board();
+        // Give it some colour to desaturate.
+        let pixels = b.pixels.as_mut().unwrap();
+        let i = (0 * 12 + 0) * 4;
+        pixels[i] = 255; // pure red corner
+        drop(pixels);
+        b.canvas_selection = Some(egui::Rect::from_two_pos(
+            egui::pos2(3.0, 3.0),
+            egui::pos2(8.0, 8.0),
+        ));
+        b.spotlight_dark = 0; // no darkening, only greyscale
+        b.spotlight_gray = true;
+        assert!(b.spotlight());
+        let pixels = b.pixels.as_ref().unwrap();
+        // Red 255 greyscales to ~76 (0.299 * 255), not 255.
+        let v = pixels[(0 * 12 + 0) * 4];
+        assert!(v < 200, "red must desaturate, got {}", v);
+    }
+
+    #[test]
+    fn spotlight_undo_restores_pixels() {
+        let mut b = grey_board();
+        let before = b.pixels.clone().unwrap();
+        b.canvas_selection = Some(egui::Rect::from_two_pos(
+            egui::pos2(3.0, 3.0),
+            egui::pos2(8.0, 8.0),
+        ));
+        b.spotlight();
+        b.undo_step();
+        assert_eq!(b.pixels.as_ref().unwrap(), &before);
+    }
+
+    #[test]
+    fn spotlight_without_selection_is_a_no_op() {
+        let mut b = grey_board();
+        assert!(!b.spotlight(), "no selection must refuse");
+        assert!(b.undo.is_empty(), "and must not create a checkpoint");
     }
 }
 
