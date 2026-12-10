@@ -105,15 +105,28 @@
 - 两个 e2e 暴露的 egui 坑（已修）：popup 打开当帧色块无 hover 历史，`Response::clicked()` 丢首击——改用 `pointer.button_released` + `interact_pos` 判定；popup 内控件改动不反映在触发 swatch 的 Response 上——变更检测必须用值比较
 - 真人验证清单（不得自行启动原程序）：虚线 code→pattern 假设、端点 cap 占位几何、阴影偏移副本、端点样式字形
 
-### 5.8 验收命令与已验证输出
+### 5.8 步骤 6：标注工具（spec 07，提交 `7a42a13`→`31f24a0`）
+
+- **6A 文本框选项**：边框色/背景色+Background 复选框/圆角/边框宽 1..60/行距 1..60/透明度 0..100（共享 style/text 字段）；椭圆文本框（`Geom::Box.oval`）；纯文本选项（颜色/轮廓宽 0..10/透明度/大小/粗斜体/对齐）。字体名下列表见 5.10（6.4 已完成）
+- **6B 步骤编号**：Number 对象模型（数字 0..99 / 字母 A..Z 变体，record flags）；计数器种子 `value = count + 1`（spec 07 §3.3），放置后回落 Select；NumberValueChange 重编号所有编号对象；徽章渲染（圆/方徽章 + 边框/背景/字形三色 + 阴影，FUN_007be3b0 app 侧契约）
+- **6C 像素编辑工具**（闭源 ImageEn 内核行为自实现并标 [U]）：橡皮（模糊/像素化互斥 radio，笔画记为对象可撤销，Composite undo）；填充（4-连通 + 曼哈顿颜色距离，容差 0..255 默认 32，Reset 仅当 ≠32 启用）；模糊（smooth/pixelated 每对象，强度 25/50/75/100 → 核宽 2/4/6/8，矩形/圆角/椭圆，style 切换重写全页对象）；聚光灯（选区变 spotlight，破坏性 + Pixels undo，暗度/背景模糊/边缘羽化/灰度/Reset/Spot Light 按钮，参数未接 settings 持久化）
+- **6D 选区与画布操作**：Select Canvas 五形状（矩形/椭圆/自由/多边形/圆角矩形）+ Shift 多选 toggle + 双击裁剪；多边形被 crop/spotlight 拒绝（spec 07 §10.2）；选区操作 Crop/Cut/Copy/Paste/Delete/Fill/Flatten（剪贴板 Win32 CF_DIB，`editor/clipboard.rs`；Paste 叠加到画布中心 [U]）；插入图片（文件对话框 + `Kind::Picture` 对象，最近邻缩放，背景/透明度/阴影走共享 style；角柄保比例未做 [U]）；扩展画布（modeless 面板，九宫格锚点，背景色，实时应用，像素层同步回 base；边缘效果未做）
+- **6E 验证**：124 单元测试；3 个 e2e（`e2e-number` 三次 stamp → 3 对象 → 4039 px 变化；`e2e-textopt` 文本框 + 调色板改蓝 → 变化区 474 蓝像素；`e2e-crop` 400x300 选区裁剪 → 预览与原图 (200,150)-(602,452) 窗口逐像素一致）
+- e2e 过程修出的真 bug：on_pointer_up Creating 分支无条件置 Idle 冲掉 TextEditing；内联文本编辑无键盘输入路径（补 `egui_key_to_char` + draft 实时渲染）；flatten_current 用 base 尺寸而非像素层尺寸（crop/expand 后预览尺寸错）
+- 真人验证清单（累积）：虚线 code→pattern、端点 cap 几何、阴影偏移副本、Number 计数器 count 语义、erase_disc/flood fill/blur 核、聚光灯参数默认值与映射、picture 最近邻缩放、picture 角柄保比例（未做）、文本编辑字符映射（仅 US 布局，IME 未接）
+
+### 5.9 验收命令与已验证输出
 
 ```
 cd C:/Users/VerNe/Desktop/fsc-rs
-cargo test --quiet                          # 61 passed
+cargo test --quiet                          # 124 passed
 cargo run --quiet -- --verify               # loaded 498 known keys, 0 unknown / round-trip OK (9079 bytes)
 cargo run --quiet -- --capture-test <out>   # headless freeze+crop+PNG
 cargo run --quiet -- --pixel-consistency    # 两次冻结像素一致
 bash tests/run-tests.sh                     # 全部通过
+powershell -NoProfile -File tests/e2e-number.ps1    # PASS: 3 placements, 3 objects, 4039 px
+powershell -NoProfile -File tests/e2e-textopt.ps1   # PASS: DIFF 1024 BLUE 474
+powershell -NoProfile -File tests/e2e-crop.ps1      # PASS: preview == (200,150)-(602,452) window
 ```
 
 ## 6. 热键映射（已确认：按 fsc.db 实际映射）
@@ -155,9 +168,9 @@ bash tests/run-tests.sh                     # 全部通过
 | 3 预览窗口宿主 | 完成 | D 复用不重建 |
 | 4 编辑页核心 | 完成 | 对象模型/光栅化/状态机/撤销/文本，e2e-annot 通过 |
 | 5 形状工具选项系统 | 完成 | 见 §5.7，e2e-option 通过 |
-| 6 标注工具（spec 07） | 未开始 | |
-| 7 窗口截图 + 滚动截图 | 未开始 | shell 里是 `not implemented yet` 占位 |
-| 放大镜（TScreenMagnifier，spec 01 §5） | 未开始 | 可选窗口模式，不在四功能内但属 01 范围 |
+| 6 标注工具（spec 07） | 完成 | 见 §5.8 / TASKLIST.md；124 单元测试 + 3 个 e2e（number/textopt/crop）通过；6.4 字体名下拉见 §5.10 |
+| 7 窗口截图 + 滚动截图 | 完成 | 7.1 窗口截图完成（见下）；7.2 滚动截图完成（见下，待真人验证） |
+| 放大镜（TScreenMagnifier，spec 01 §5） | 完成 | 见 §5.11；不在四功能内但属 01 范围，已实现待真人验证 |
 
 ### 步骤 5 的范围（已完成，2026-12-10）
 
@@ -169,11 +182,78 @@ bash tests/run-tests.sh                     # 全部通过
 4. **虚线模式表**：spec 06 §3.2 的 code→pattern 映射是 [U] 假设（Solid/Dash/Dot/DashDot/DashDotDot 的 Delphi TPenStyle 顺序），实现时显式标注为假设，列入真人验证清单
 5. **不实现**：§14 的 11 个未解问题（端点字形、括号几何、标记字形、阴影渲染数学等）不得凭想象填；阴影按当前 model.rs 的偏移副本实现并标注待确认
 
+### 步骤 7.1 窗口截图（已完成，2026-12-10）
+
+按 spec 03 实现窗口/对象截图（热键槽 2 = Alt+Shift+A）：
+
+1. **拾取原语**（`capture/hit.rs`）：`WindowFromPoint` 唯一拾取（无 EnumChildWindows，spec 03 §3.5）；DWM `DWMWA_EXTENDED_FRAME_BOUNDS` 仅用于 `WS_DLGFRAME && !WS_EX_TOOLWINDOW`（§3.2）；最大化窗口 DWM 边界 clamp 到显示器矩形；`GetWindowRgn` 失败合成 RectRgn；Win7 Aero 圆角在本目标死代码（保留记录）
+2. **叠层**（`capture/window_overlay.rs`）：覆盖整个虚拟桌面、TOPMOST、无调暗无 alpha、1:1 重贴冻结快照；红 FrameRgn 4px（≥144dpi 为 5px）；Ctrl+click 多选标记 + photo-negative(0x330008)；Shift 白底真像素预览并抑制全部输入；Enter/Space 接受、Esc/右键取消；F1 切 tips 面板（252×103 钢蓝 0x9B6733，五行 DFM 原文）；多选 10fps 自 rearm 定时器；单选右/下 -1（inclusive）；多选合成一张图（union rect、backdrop 白或 RGB(0x11,0x4D,0xB1)、上限 50 窗口）
+3. **shell 接线**：MODE_WINDOW_OBJECT → `capture::run_window` → open_preview
+4. **验证**：126 单元测试通过；e2e-window.ps1（headless `--window-test` 模式：冻结 → pick/item_for → accept_single → PNG，尺寸对账 DWM bounds）PASS
+
+未决点（[U]，真人验证）：F1 不写回持久 settings；backdrop effect 开关用 use_drop_shadow 代理；info 面板内容占位。
+
+环境事实（本轮实测）：这台机器的输入栈阻止绝对光标注入（SetCursorPos / SendInput ABSOLUTE 返回成功但光标钉死），真实光标 e2e 不可用，故 e2e 走 headless 路径；overlay 交互路径（Alt+Shift+A → hover → click → accept）需真人验证。
+
+### 步骤 7.2 滚动截图（已完成，2026-12-10，待真人验证）
+
+按 spec 02 实现滚动截图（热键槽 6 = Ctrl+Alt+Shift+A），分两层：
+
+1. **引擎层**（`capture/scroll_engine.rs`，纯几何/数学，17 个单测）：
+   - `delay_ms`：DelayBeforeScroll Int8 0..12 → 25/50/.../5000ms，默认 50（§7.1/§16）
+   - `click_batch`：前两次成功步单点击 mode 0；第 3 次成功步从当时 maxD 锁存 k（maxD*60<H → 15 递减表 → 2，否则 1；H<=50 或 maxD<=0 保持 1）（§6.1）
+   - `margin_and_bonus` / `margin2`：sticky-header margin 表（§9.1）与 ESC 尾部补丁表（§10.2，<150 折入 <300）
+   - `clip_rect` / `clamp_arrow`：3x3 指针钉扎矩形、箭头点 clamp 到 [l+1,r-1]x[t+1,b-1]（§5.3）
+   - `micro_stall`：第二条 stall 规则 `stepCnt>3 && delta<=dpi(1) && maxD>dpi(2)`（§9.2）
+   - `stitch_block` / `tail_block` / `copy_block`：文档坐标拼接，dest y = d8+margin 使每块写到真实文档行，顶部 margin 行永不重写；copy_block 双端裁剪
+   - delta 检测 [S] 简化：原版 12+10 扫描线 + 5+5 profile 四族探针多数投票；这里 4 band 结构门控（>=0.125）+ 失配预算 20% + 投票（>=2 票多数；无多数取最接近上次 delta，平票取大）。形状相同（1px 分辨率、噪声容忍、最接近上次回退），探针数不同
+2. **叠层 + 循环**（`capture/scroll.rs`）：
+   - 冻结桌面 → 叠层 1:1 贴图；自动模式 hover 红框（FrameRgn 4px）；CTRL 进自定义模式（rubber-band，20px slop 区分 click-click 与 drag，anchor 跨 within-slop 点击保留——§5.2）；第二次点击 >=300ms debounce 后启动，点击点 clamp 后即回放箭头点（§5.3）
+   - **窗口网格**（§3.4/§4.1）：叠层显示前用 WindowFromPoint 在 32px 网格上预计算窗口分布（叠层一旦显示，WindowFromPoint 处处返回它自己，hover 将永远无法高亮——7.1 window_overlay 有同样的潜在 bug，本轮一并修复：window_overlay 也改用网格拾取，并排除 prev_foreground  shell 面板）
+   - D1 拍板：自动模式点击高亮窗口 → 用该窗口矩形启动；回放箭头点取窗口右下角内缩 10px（原版无自动启动路径，无 spec 点；无滚动条时循环自然 stall 返回单帧）
+   - D2 拍板：循环结束（自然停止或 ESC/SPACE）→ 叠层销毁 → 结果直接进预览
+   - 启动序列（§5.3）：Hide 叠层 → Sleep(300) → ClipCursor 3x3 → RegisterHotKey(hwnd, GlobalAddAtomA id, 0, VK_ESCAPE/VK_SPACE) 无修饰键（失败回滚，销毁反注册）→ tip window → ShowCursor(FALSE) 隐藏系统光标 → 循环 → ClipCursor(nil) + ShowCursor 恢复 + 反注册 + 销毁 tip
+   - 点击批量（§6）：SetCursorPos(arrow) + ClipCursor(3x3) + mouse_event（无 ABSOLUTE flag）；delay = mode>=2?10:(count<6?50:25)；settle mode 0 → 100/200ms、mode 1 → 50ms
+   - 主循环（§7.2）：帧在点击前抓取；首迭代 ClickBatch+Sleep(delay+150)；每迭代 Sleep(50) → grab → ClickBatch → Sleep(delay) → DetectDelta → stitch → 50ms 帧间隔门 → stall/stop 检查；PeekMessage 泵送保持全局热键响应
+   - stall：delta<1 或 micro_stall 计 stall，>=5 停止 [S] 简化：空白页放宽到 20 的规则未实现（简化检测器无「全部 profile 失败」信号）
+   - ESC/SPACE 尾部补丁（§10.2）：tail_block 把最后一帧 margin2 以下整段贴到文档尾
+   - settings：`delay_before_scroll`（settings.rs 已有字段）接 `eng::delay_ms`
+3. **接线**：`capture/mod.rs` run_scrolling → scroll::run；`shell.rs` MODE_SCROLLING → run_scrolling + open_preview
+4. **验证**：143 单元测试通过（含 scroll_engine 17 个）；滚动全流程需真实点击注入（本机被阻止），**整体留真人验证**
+
+顺带修复（window_overlay.rs）：(1) destroy_resources 对 marked 项的 region 先 DeleteObject 再 clear，与 WindowItem::Drop 双重释放——改为只 clear 让 Drop 释放；(2) hover 拾取改用窗口网格（同 scroll 的 build_grid），修复叠层显示后 WindowFromPoint 处处返回叠层自身导致 hover 永不高亮的潜在 bug。
+
+未决点（[U]/真人验证）：滚动全流程（自动模式、自定义模式、ESC/SPACE 停止、拼接质量、sticky header 只出现一次、尾部补丁）；空白页 stall limit 5 vs 20；delta 检测简化版对噪声页面（视频、动画）的稳定性。
+
+### 5.10 步骤 6.4：字体名下拉（已完成，2026-12-10，提交 `26ac34b`）
+
+按 spec 07 §13.5 实现 `FontNameList` 等价物（文本样式面板「Font」下拉）：
+
+1. **面板控件**（`editor/host.rs`）：不可编辑 ComboBox（原版 KeyPress 吞字符 = 下拉列表非可编辑）；选择即应用，走与其他文本选项相同的 dispatcher 路径（`TextOption::Font` → `apply_text_option` → 选中对象 + 模板，对应原版 kind 1 语义）；字体族列表缓存在 egui memory（每进程枚举一次，等价于原版 DropDown 前刷新——安装集静态时不可区分）
+2. **族枚举**（`raster::font_families`）：屏幕 DC 上 `EnumFontFamiliesExA`（零 LOGFONT + DEFAULT_CHARSET）；过滤 GDI 位图字体（tmHeight<=0：System/Terminal 等）与 `@` 开头的竖排变体；排序去重。**坑**：`CreateDCA` 全空参数在当前 Windows 返回 NULL（gle 6），必须用 `GetDC(null)`——独立探针实测确认
+3. **族名解析**（`raster::font_by_name`）：`%SystemRoot%\Fonts` 下按文件名形式尝试（小写/去空格 stem/.ttf/.ttc/.otf），再目录扫描兜底（文件名与族名不一致的字体，如 Microsoft YaHei → msyh.ttc）；解析失败回退默认 Tahoma face
+4. **渲染接线**：`Board::paint` 与 `flatten_objects` 按对象自己的 `TextSpec::font` 解析 face（thread_local 缓存，字体文件进程生命周期内不变），未安装则回退默认 face；Number 徽章仍用默认 face（徽章字形不随文本字体变化）
+5. **验证**：147 单元测试通过（新增 4 个：族枚举排序+Tahoma 在列、Tahoma 可解析/垃圾名拒绝、TextOption::Font 往返、未知族回退）
+
+未决点（真人验证）：下拉列表实际观感（宽度 160、选中项高亮）；解析失败的族回退 Tahoma 是否符合预期（原版 FontNameList 允许任意已安装族名，这里只加载能拿到文件的）。
+
+### 5.11 放大镜 TScreenMagnifier（已完成，2026-12-10，提交 `714254f`，待真人验证）
+
+按 spec 01 §5 实现独立 Screen Magnifier 工具（`capture/magnifier.rs`，热键槽 1 = shell mode 1）：
+
+1. **窗口**：全虚拟桌面 TOPMOST、`WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT`（真点击穿透），自身消息泵；面板几何按 §5.3：源 = Ceil(面板/zoom)、光标居中、源 rect clamp 到显示器后面板反向平移保持光标像素居中；形状 0..3（矩形/圆角/椭圆/竖条），竖条贴显示器右缘全高；半高与 1px $808080 边框标志
+2. **渲染**：实时桌面 1:1 BitBlt 打底 + StretchBlt 放大面板（默认 COLORONCOLOR = 原版 blocky 效果，§5.5）；十字准星 XOR 画在面板内（§5.4，hair type 1 横/2 竖/其余双，thin 标志定 pen 宽）
+3. **输入**：低级鼠标+键盘钩子（窗口真穿透，无需原版 ClickTimer 合成点击）：左键开/关面板、右键开着时关闭、方向键/PageUp/PageDown/Home/End 移动光标（50px 或 MagnifierPixelMove 1px）、Esc 关闭、开着时任意其他键关闭、tap-Alt 退出（§5.6）
+4. **settings 默认值**（fsc.db 字节实读，只读）：MagnifierSize=9（超出 0..4 → spec「default/other = 3.0」）、MagnifierShape=2（椭圆）、MagnifierHairThin=True、其余 False/0；`settings_for` 的 unwrap_or 回退与之一致
+5. **验证**：153 单元测试通过（新增 6 个：settings-vs-fscdb 默认、zoom 越界回退、三个 layout 不变量——源=面板/zoom、竖条贴边、半高翻倍）
+
+[S] 简化（模块头已记录）：实时桌面而非冻结快照（放大镜本质是实时工具，且本机输入栈阻止绝对光标注入）；无展开动画；MagnifierRatio 不消费（spec 标 low-med 置信度、无验证公式）；形状应用于面板边框绘制而非窗口 region（窗口是点击穿透面）。
+
+未决点（真人验证）：槽 1 的放大镜热键映射（原版从主面板启动 `FUN_00778ad8`，非捕获热键槽；槽位分配 [S] 未对 fsc.db 验证）；点击穿透钩子与全局热键的交互；各形状/十字准星/边框观感；tap-Alt 退出时机。
+
 ### 之后
 
-- 步骤 6：spec 07 标注工具（文本框、步骤编号、表情、放大镜、橡皮、填充、模糊、聚光灯、选区操作、插入图片/鼠标指针、扩展画布、颜色/字体面板）
-- 步骤 7：spec 03 窗口截图 + spec 02 滚动截图（依赖步骤 2 的冻结/叠层基建）
-- 放大镜（spec 01 §5）随步骤 7 或单独做
+- audit 修复（issue #2，用户明确推后）
 
 ## 9. 环境与坑
 

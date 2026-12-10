@@ -7,6 +7,11 @@
 pub mod overlay;
 pub mod freeze;
 pub mod tips;
+pub mod hit;
+pub mod window_overlay;
+pub mod scroll;
+pub mod scroll_engine;
+pub mod magnifier;
 
 use crate::config::ProgramSettings;
 
@@ -14,6 +19,29 @@ use crate::config::ProgramSettings;
 /// Returns Some(cropped 24-bit RGB pixels) on accept, None on cancel.
 pub fn run(settings: &ProgramSettings) -> Option<overlay::CaptureResult> {
     overlay::run(settings)
+}
+
+/// Entry point called by the shell when hotkey slot 2 fires (spec 03).
+/// Returns Some(captured 24-bit BGR pixels) on accept, None on cancel.
+pub fn run_window(settings: &ProgramSettings) -> Option<overlay::CaptureResult> {
+    window_overlay::run(settings)
+}
+
+/// Headless window capture for the e2e harness: capture `hwnd` (or pick
+/// the window under `pt` when hwnd is null) without the overlay UI.
+/// See window_overlay::capture_at.
+pub fn run_window_headless(
+    settings: &ProgramSettings,
+    pt: windows_sys::Win32::Foundation::POINT,
+    hwnd: windows_sys::Win32::Foundation::HWND,
+) -> Option<overlay::CaptureResult> {
+    window_overlay::capture_at(pt, hwnd, settings)
+}
+
+/// Entry point called by the shell when hotkey slot 6 fires (spec 02).
+/// Returns Some(stitched tall image, 24-bit BGR) on accept, None on cancel.
+pub fn run_scrolling(settings: &ProgramSettings) -> Option<overlay::CaptureResult> {
+    scroll::run(settings)
 }
 
 /// Print the process's view of DPI awareness and the virtual screen.

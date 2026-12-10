@@ -392,6 +392,306 @@ impl Canvas {
         pen - x - letter_spacing.max(0.0)
     }
 
+    /// Draw a multi-line text block. Lines are split on `\n`; each line is
+    /// drawn with `draw_text`. `line_spacing` is the extra px between
+    /// baselines on top of the font's own line height (spec 07 §2.4
+    /// `TextSpace`). `align` positions each line inside `box_w`.
+    ///
+    /// Returns the total block height in px.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_block(
+        &mut self,
+        font: &FontArc,
+        x: f32,
+        top_y: f32,
+        text: &str,
+        size: f32,
+        c: [u8; 4],
+        a: f32,
+        letter_spacing: f32,
+        line_spacing: f32,
+        outline_width: f32,
+        outline_color: [u8; 4],
+        align: crate::editor::model::Align,
+        box_w: f32,
+    ) -> f32 {
+        if text.is_empty() || size <= 0.0 {
+            return 0.0;
+        }
+        let scale = PxScale::from(size);
+        let sf = font.as_scaled(scale);
+        let line_h = sf.height() + line_spacing.max(0.0);
+        let lines: Vec<&str> = text.split('\n').collect();
+        let mut y = top_y + sf.ascent();
+        for line in &lines {
+            // Measure this line for alignment.
+            let mut w = 0.0f32;
+            let mut prev = ab_glyph::GlyphId(0);
+            for ch in line.chars() {
+                let id = font.glyph_id(ch);
+                if prev.0 != 0 {
+                    w += sf.kern(prev, id);
+                }
+                w += sf.h_advance(id) + letter_spacing;
+                prev = id;
+            }
+            let w = (w - letter_spacing).max(0.0);
+            let lx = match align {
+                crate::editor::model::Align::Left => x,
+                crate::editor::model::Align::Center => x + (box_w - w) / 2.0,
+                crate::editor::model::Align::Right => x + box_w - w,
+            };
+            self.draw_text(font, lx, y, line, size, c, a, letter_spacing, outline_width, outline_color);
+            y += line_h;
+        }
+        y - top_y - line_spacing.max(0.0)
+    }
+
+    /// Draw a step badge: an optional shadow offset copy, the badge face
+    /// (circle or square, `round`), its border stroke, and the centred
+    /// glyph. Spec 07 §3.1's renderer contract is three colours
+    /// (border / background / glyph) plus the shadow record; the exact
+    /// glyph geometry is placeholder (spec 07 §3.7 [U]), flagged for
+    /// human verification.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_badge(
+        &mut self,
+        font: &FontArc,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        glyph: &str,
+        font_size: f32,
+        round: bool,
+        border: [u8; 4],
+        bg: [u8; 4],
+        font_color: [u8; 4],
+        border_width: f32,
+        shadow: Option<([u8; 4], f32, f32)>,
+        a: f32,
+    ) {
+        let (l, t) = (x0.min(x1), y0.min(y1));
+        let (r, b) = (x0.max(x1), y0.max(y1));
+        if r < l || b < t {
+            return;
+        }
+        // Shadow: an offset copy of the face, drawn first.
+        if let Some((sc, dx, dy)) = shadow {
+            self.fill_rect(
+                (l + dx) as i64,
+                (t + dy) as i64,
+                (r + dx) as i64,
+                (b + dy) as i64,
+                sc,
+                a * 0.5,
+                0.0,
+                round,
+            );
+        }
+        // Face.
+        self.fill_rect(l as i64, t as i64, r as i64, b as i64, bg, a, 0.0, round);
+        // Border.
+        if border_width > 0.0 {
+            self.stroke_rect(
+                l as i64, t as i64, r as i64, b as i64, border, a, border_width, &[], 0.0, round,
+            );
+        }
+        // Centred glyph.
+        if glyph.is_empty() || font_size <= 0.0 {
+            return;
+        }
+        let w = r - l;
+        let h = b - t;
+        let scale = PxScale::from(font_size);
+        let sf = font.as_scaled(scale);
+        let gw = measure(font, glyph, font_size, 0.0).x;
+        let gh = sf.height();
+        let gx = l + (w - gw) / 2.0;
+        let gy = t + (h - gh) / 2.0 + sf.ascent();
+        self.draw_text(font, gx, gy, glyph, font_size, font_color, a, 0.0, 0.0, [0, 0, 0, 0]);
+    }
+
+    /// Blit a top-down RGBA bitmap into the canvas, scaling it to the
+    /// box `l..r` × `t..b`. Source-over blend; the bitmap's own alpha is
+    /// scaled by the object's coverage `a`. Used by picture objects
+    /// (spec 07 §11.1).
+    ///
+    /// Scaling is nearest-neighbour: the Draw canvas rasterises at image
+    /// resolution, and the original's ImageEn picture objects do the same
+    /// (their bitmap is a TIEBitmap, not a GPU texture), so a placeholder
+    /// resampler is the honest choice. A better resampler is listed for
+    /// human verification, not silently upgraded.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit(
+        &mut self,
+        l: i64,
+        t: i64,
+        r: i64,
+        b: i64,
+        rgba: &[u8],
+        src_w: usize,
+        src_h: usize,
+        a: f32,
+    ) {
+        if src_w == 0 || src_h == 0 || r < l || b < t || a <= 0.0 {
+            return;
+        }
+        let dw = (r - l + 1) as f32;
+        let dh = (b - t + 1) as f32;
+        let sx = src_w as f32 / dw;
+        let sy = src_h as f32 / dh;
+        for y in t..=b {
+            let src_y = ((y - t) as f32 * sy).min(src_h as f32 - 1.0) as usize;
+            for x in l..=r {
+                let src_x = ((x - l) as f32 * sx).min(src_w as f32 - 1.0) as usize;
+                let i = (src_y * src_w + src_x) * 4;
+                self.blend(x, y, [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]], a);
+            }
+        }
+    }
+
+    /// Eraser effect over a disc of `radius` centred on `(cx, cy)`.
+    ///
+    /// `blur` = box blur of the disc region (radius = brush size / 2);
+    /// `pixelate` = block average with block size = brush size. The
+    /// original's kernel maths lives in the closed-source ImageEn DLL, so
+    /// these are behavioural reimplementations (spec 07 §6.1), flagged for
+    /// human verification.
+    pub fn erase_disc(&mut self, cx: i64, cy: i64, radius: i64, blur: bool) {
+        let l = (cx - radius).max(0);
+        let t = (cy - radius).max(0);
+        let r = (cx + radius).min(self.width as i64 - 1);
+        let b = (cy + radius).min(self.height as i64 - 1);
+        if r < l || b < t {
+            return;
+        }
+        let w = (r - l + 1) as usize;
+        let h = (b - t + 1) as usize;
+        let mut mask = vec![false; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let dx = x as i64 - radius;
+                let dy = y as i64 - radius;
+                mask[y * w + x] = dx * dx + dy * dy <= radius * radius;
+            }
+        }
+        // Box-blur radius = brush size / 2 (at least 1); pixelate block
+        // size = brush size.
+        let k = if blur { (radius / 2).max(1) } else { radius.max(1) };
+        // The eraser is always the rectangle shape; the disc mask does the
+        // shaping.
+        self.blur_region(l, t, r, b, k, blur, 0, Some(&mask));
+    }
+
+    /// Blur (smooth) or pixelate (pixelated) a region, per spec 07 §8.
+    ///
+    /// `k` is the kernel width: smooth averages a k-wide window around
+    /// each pixel, pixelated snaps to k-aligned blocks. `shape` cuts the
+    /// rectangle (0), the rounded rectangle (1) or the oval (2); outside
+    /// the shape the pixels are untouched. `mask` optionally restricts the
+    /// effect to a subset of the region (the eraser's disc, or a canvas
+    /// selection); `None` blurs the whole region.
+    ///
+    /// The original's kernel maths is ImageEn's closed-source code
+    /// (spec 07 §8.5); this is a behavioural reimplementation, flagged
+    /// for human verification.
+    pub fn blur_region(
+        &mut self,
+        l: i64,
+        t: i64,
+        r: i64,
+        b: i64,
+        k: i64,
+        smooth: bool,
+        shape: u8,
+        mask: Option<&[bool]>,
+    ) {
+        if k <= 0 || r < l || b < t {
+            return;
+        }
+        let w = (r - l + 1) as usize;
+        let h = (b - t + 1) as usize;
+        // Copy the region out so the source never aliases the write.
+        let mut src = vec![0u8; w * h * 4];
+        for y in 0..h {
+            let sy = ((t + y as i64) as usize) * self.width + l as usize;
+            src[y * w * 4..(y + 1) * w * 4]
+                .copy_from_slice(&self.data[sy * 4..sy * 4 + w * 4]);
+        }
+        let px = |x: usize, y: usize| (y * w + x) * 4;
+        let k = k as usize;
+        for y in 0..h {
+            for x in 0..w {
+                // Shape mask: 0 = rectangle (always), 1 = rounded, 2 = oval.
+                if !shape_inside(shape, x as f32, y as f32, w, h) {
+                    continue;
+                }
+                // Optional subset mask (eraser disc / canvas selection).
+                if let Some(m) = mask {
+                    if !m[y * w + x] {
+                        continue;
+                    }
+                }
+                // Kernel origin: smooth averages a k-wide window centred on
+                // the pixel; pixelated snaps to a k-aligned block.
+                let (bx, by) = if smooth {
+                    (x.saturating_sub(k / 2), y.saturating_sub(k / 2))
+                } else {
+                    ((x / k) * k, (y / k) * k)
+                };
+                let mut sr = 0u32;
+                let mut sg = 0u32;
+                let mut sb = 0u32;
+                let mut n = 0u32;
+                for yy in by..(by + k).min(h) {
+                    for xx in bx..(bx + k).min(w) {
+                        let i = px(xx, yy);
+                        sr += src[i] as u32;
+                        sg += src[i + 1] as u32;
+                        sb += src[i + 2] as u32;
+                        n += 1;
+                    }
+                }
+                if n > 0 {
+                    let di = (((t + y as i64) as usize) * self.width
+                        + ((l + x as i64) as usize))
+                        * 4;
+                    self.data[di] = (sr / n) as u8;
+                    self.data[di + 1] = (sg / n) as u8;
+                    self.data[di + 2] = (sb / n) as u8;
+                }
+            }
+        }
+    }
+
+    /// Paint the pixels inside a region to transparent. `mask` restricts
+    /// the edit to a subset of the region (the canvas selection shapes).
+    pub fn clear_region(&mut self, l: i64, t: i64, r: i64, b: i64, mask: Option<&[bool]>) {
+        let l = l.max(0);
+        let t = t.max(0);
+        let r = r.min(self.width as i64 - 1);
+        let b = b.min(self.height as i64 - 1);
+        if r < l || b < t {
+            return;
+        }
+        for y in t..=b {
+            for x in l..=r {
+                if let Some(m) = mask {
+                    let mi = ((y - t) as usize) * ((r - l + 1) as usize) + (x - l) as usize;
+                    if !m[mi] {
+                        continue;
+                    }
+                }
+                let i = ((y as usize) * self.width + (x as usize)) * 4;
+                self.data[i] = 0;
+                self.data[i + 1] = 0;
+                self.data[i + 2] = 0;
+                self.data[i + 3] = 0;
+            }
+        }
+    }
+
     /// Rasterise one glyph's outline and blend it in.
     fn blit_glyph(
         &mut self,
@@ -477,12 +777,202 @@ impl Canvas {
     }
 }
 
+/// Shape mask for one pixel of a `w`x`h` region: 0 = rectangle (always
+/// true), 1 = rounded rectangle (quarter-ellipse corner cuts, radius =
+/// a quarter of the short side), 2 = oval.
+pub fn shape_inside(shape: u8, x: f32, y: f32, w: usize, h: usize) -> bool {
+    match shape {
+        1 => {
+            let rad = ((w.min(h) as f32) / 4.0).floor().max(1.0);
+            let cx = (w as f32 - 1.0) / 2.0;
+            let cy = (h as f32 - 1.0) / 2.0;
+            let rx = (cx + 0.5).max(0.5);
+            let ry = (cy + 0.5).max(0.5);
+            let dx = (x + 0.5 - cx).abs();
+            let dy = (y + 0.5 - cy).abs();
+            let qx = rx - rad;
+            let qy = ry - rad;
+            if dx <= qx.max(0.0) || dy <= qy.max(0.0) {
+                true
+            } else {
+                let ux = (dx - qx) / rad;
+                let uy = (dy - qy) / rad;
+                ux * ux + uy * uy <= 1.0
+            }
+        }
+        2 => {
+            let cx = (w as f32 - 1.0) / 2.0;
+            let cy = (h as f32 - 1.0) / 2.0;
+            let rx = (cx + 0.5).max(0.5);
+            let ry = (cy + 0.5).max(0.5);
+            let nx = (x + 0.5 - cx) / rx;
+            let ny = (y + 0.5 - cy) / ry;
+            nx * nx + ny * ny <= 1.0
+        }
+        _ => true,
+    }
+}
+
+/// Rasterise one canvas-selection shape into a `w`x`h` boolean mask.
+/// `pts` are pixel coords inside the region; `Ellipse` / `RoundRect`
+/// ignore them and use the whole region.
+pub fn selection_mask(shape: u8, pts: &[(f32, f32)], w: usize, h: usize) -> Vec<bool> {
+    let mut mask = vec![true; w * h];
+    match shape {
+        2 => {
+            // Oval: normalised ellipse test.
+            let cx = (w as f32 - 1.0) / 2.0;
+            let cy = (h as f32 - 1.0) / 2.0;
+            let rx = (cx + 0.5).max(0.5);
+            let ry = (cy + 0.5).max(0.5);
+            for y in 0..h {
+                for x in 0..w {
+                    let nx = (x as f32 + 0.5 - cx) / rx;
+                    let ny = (y as f32 + 0.5 - cy) / ry;
+                    mask[y * w + x] = nx * nx + ny * ny <= 1.0;
+                }
+            }
+        }
+        3 => {
+            // Freehand / polygon: even-odd scanline fill over `pts`.
+            mask = vec![false; w * h];
+            for y in 0..h {
+                let fy = y as f32 + 0.5;
+                let mut xs: Vec<f32> = Vec::new();
+                for i in 0..pts.len() {
+                    let (x1, y1) = pts[i];
+                    let (x2, y2) = pts[(i + 1) % pts.len()];
+                    if (y1 <= fy && y2 > fy) || (y2 <= fy && y1 > fy) {
+                        let t = (fy - y1) / (y2 - y1);
+                        xs.push(x1 + t * (x2 - x1));
+                    }
+                }
+                xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                for pair in xs.chunks_exact(2) {
+                    let l = pair[0].ceil() as i64;
+                    let r = pair[1].floor() as i64;
+                    for x in l..=r {
+                        if x >= 0 && (x as usize) < w {
+                            mask[y * w + x as usize] = true;
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    mask
+}
+
 const ELLIPSE_SEGMENTS: i32 = 64;
 
 /// Load a font from a `.ttf`/`.otf` file.
 pub fn load_font(path: &std::path::Path) -> Option<FontArc> {
     let bytes = std::fs::read(path).ok()?;
     FontArc::try_from_vec(bytes).ok()
+}
+
+/// Enumerate the installed font *faces* (GDI typeface names, e.g. "Tahoma",
+/// "Arial Unicode MS"), sorted, for the editor's font-name dropdown
+/// (spec 07 §13.5 `FontNameList`).
+///
+/// `EnumFontFamiliesExA` with a zeroed LOGFONT and the default charset is
+/// the standard way; the callback receives one entry per face.
+pub fn font_families() -> Vec<String> {
+    use windows_sys::Win32::Foundation::LPARAM;
+    use windows_sys::Win32::Graphics::Gdi::{
+        EnumFontFamiliesExA, GetDC, ReleaseDC, LOGFONTA, TEXTMETRICA,
+    };
+
+    unsafe extern "system" fn cb(
+        logfont: *const LOGFONTA,
+        metrics: *const TEXTMETRICA,
+        _type_: u32,
+        param: LPARAM,
+    ) -> i32 {
+        unsafe {
+            let out = &mut *(param as *mut Vec<String>);
+            // GDI raster fonts (System, Terminal, ...) report tmHeight <= 0
+            // and cannot be loaded as face files; the dropdown only wants
+            // loadable families.
+            if (*metrics).tmHeight > 0 {
+                // Offset of lfFaceName within LOGFONTA, taken from the
+                // field itself so it cannot drift from the binding.
+                let face = std::ptr::addr_of!((*logfont).lfFaceName);
+                let name: Vec<u8> = std::slice::from_raw_parts(face.cast::<u8>(), 32)
+                    .iter()
+                    .take_while(|b| **b != 0)
+                    .copied()
+                    .collect();
+                if let Ok(s) = String::from_utf8(name) {
+                    // "@..." names are the vertical-writing variants of
+                    // the preceding face; not useful as editor fonts.
+                    if !s.is_empty() && !s.starts_with('@') {
+                        out.push(s);
+                    }
+                }
+            }
+            1 // keep enumerating
+        }
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    unsafe {
+        // CreateDCA with all-null arguments fails on current Windows; the
+        // screen DC is the enumeration source the docs intend anyway.
+        let hdc = GetDC(std::ptr::null_mut());
+        if hdc.is_null() {
+            return out;
+        }
+        let mut lf: LOGFONTA = std::mem::zeroed();
+        lf.lfCharSet = windows_sys::Win32::Graphics::Gdi::DEFAULT_CHARSET;
+        EnumFontFamiliesExA(hdc, &lf, Some(cb), &mut out as *mut Vec<String> as LPARAM, 0);
+        ReleaseDC(std::ptr::null_mut(), hdc);
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Resolve a font *family name* (as the dropdown lists it) to a loadable
+/// `FontArc`. Tries the name as a file stem under `%SystemRoot%\Fonts`, then
+/// the common file-name forms the Windows fonts directory actually uses.
+/// Returns `None` when the family is not installed under a loadable name;
+/// callers fall back to the default face.
+pub fn font_by_name(name: &str) -> Option<FontArc> {
+    let dir = std::env::var("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from(r"C:\Windows"));
+    let fonts = dir.join("Fonts");
+    let lower = name.to_lowercase();
+    let stem = lower.replace(' ', "");
+    for candidate in [
+        format!("{lower}.ttf"),
+        format!("{stem}.ttf"),
+        format!("{lower}.ttc"),
+        format!("{lower}.otf"),
+    ] {
+        if let Some(f) = load_font(&fonts.join(&candidate)) {
+            return Some(f);
+        }
+    }
+    // A few families ship under names that match neither form (e.g.
+    // "Microsoft YaHei" -> msyh.ttc). Scan the directory for a case- and
+    // space-insensitive stem match instead of hardcoding a table.
+    if let Ok(entries) = std::fs::read_dir(&fonts) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(file_stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if file_stem.to_lowercase().replace(' ', "") == stem {
+                if let Some(f) = load_font(&path) {
+                    return Some(f);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// The original's default UI/editor face is Tahoma (spec 04 §5.1:
@@ -616,5 +1106,26 @@ mod tests {
         let a = measure(&f, "i", 16.0, 0.0);
         let b = measure(&f, "iiii", 16.0, 0.0);
         assert!(b.x > a.x);
+    }
+
+    #[test]
+    fn font_families_lists_installed_faces_sorted() {
+        let families = font_families();
+        assert!(!families.is_empty(), "no font families enumerated");
+        // The default editor face must be among them on any Windows box.
+        assert!(
+            families.iter().any(|f| f.eq_ignore_ascii_case("tahoma")),
+            "Tahoma missing from {families:?}"
+        );
+        let mut sorted = families.clone();
+        sorted.sort();
+        assert_eq!(families, sorted, "families must come back sorted");
+    }
+
+    #[test]
+    fn font_by_name_resolves_tahoma_and_rejects_garbage() {
+        let f = font_by_name("Tahoma");
+        assert!(f.is_some(), "Tahoma should resolve on Windows");
+        assert!(font_by_name("NoSuchFontFace12345").is_none());
     }
 }

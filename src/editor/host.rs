@@ -31,8 +31,8 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
 
-use crate::editor::board::{Board, OptionChange, State, Tool};
-use crate::editor::model::{DASH_ORDER, Dash};
+use crate::editor::board::{self, Board, OptionChange, State, TextOption, Tool};
+use crate::editor::model::{Align, DASH_ORDER, Dash, Geom, Kind, SelShape};
 use crate::editor::raster;
 use crate::image::RgbaImage;
 use egui::{Color32, ColorImage, Rect, TextureOptions, Vec2};
@@ -175,7 +175,41 @@ struct Page {
     /// painted something"), which defeats `with_visible(false)`. Without
     /// this the Draw window would sit on the desktop from process start.
     countered_show: bool,
+    /// Last-used image directory (spec 07 §11.1 `Watermark*` persistence
+    /// family, simplified to the path only): pre-selects the Insert Image
+    /// dialog's initial folder. Process-lifetime; the original persists
+    /// it in fsc.db.
+    last_image_dir: Option<PathBuf>,
+    /// Expand-canvas panel state (spec 07 §12 `TExpandCanvas`): the
+    /// modeless panel's live parameters. The original keeps them on the
+    /// dialog; the board owns the applied result.
+    expand: ExpandState,
+    /// Whether the Expand Canvas panel is shown (spec 07 §12: modeless).
+    show_expand: bool,
     status: String,
+}
+
+/// The Expand Canvas panel's live state (spec 07 §12).
+#[derive(Clone)]
+struct ExpandState {
+    /// Pixels to add (positive) or remove (negative) on each axis.
+    width: i64,
+    height: i64,
+    /// Nine-anchor grid position, row-major 0..8 (spec 07 §12 Tag 444).
+    anchor: usize,
+    /// Fill colour for the new area (`ExpandCanvasColor`).
+    color: Color32,
+}
+
+impl Default for ExpandState {
+    fn default() -> Self {
+        ExpandState {
+            width: 0,
+            height: 0,
+            anchor: 4,
+            color: Color32::WHITE,
+        }
+    }
 }
 
 fn run(rx: Receiver<Cmd>, tx: Sender<Result>) {
@@ -216,6 +250,9 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Result>) {
                 visible: false,
                 dirty: false,
                 countered_show: false,
+                last_image_dir: None,
+                expand: ExpandState::default(),
+                show_expand: false,
                 log_once: false,
                 trace_ui: false,
                 trace_io: std::env::var_os("FSC_RS_TRACE").is_some(),
@@ -296,18 +333,97 @@ impl Page {
     fn flatten_current(&self) -> Option<(Vec<u8>, u32, u32)> {
         let base = self.base.as_ref()?;
         let font = self.font.clone()?;
-        let pixels = self
-            .board
-            .flatten(&base.data, base.width, base.height, &font);
-        Some((pixels, base.width as u32, base.height as u32))
+        // Pixel tools edit the layer in place; flatten from it when present
+        // so the edited pixels are what gets handed to the caller. The
+        // crop resizes the pixel layer, so its dimensions — not the base
+        // grab's — are what the result must carry.
+        let (data, w, h) = match self.board.pixels.as_deref() {
+            Some(pixels) => (pixels, self.board.pixel_w, self.board.pixel_h),
+            None => (&base.data[..], base.width, base.height),
+        };
+        let pixels = self.board.flatten(data, w, h, &font);
+        Some((pixels, w as u32, h as u32))
+    }
+
+    /// Insert Image (spec 07 §11.1): open the file dialog, load the
+    /// chosen image, and place it as a picture object at the canvas
+    /// centre. The chosen file's directory becomes the dialog's initial
+    /// folder next time.
+    fn insert_image(&mut self) {
+        let path = match crate::editor::filedialog::open_image(
+            self.last_image_dir.as_deref(),
+            std::ptr::null_mut(),
+        ) {
+            Some(p) => p,
+            None => {
+                self.status = "Insert Image cancelled".into();
+                return;
+            }
+        };
+        // Remember the folder for the next dialog.
+        if let Some(dir) = path.parent() {
+            self.last_image_dir = Some(dir.to_path_buf());
+        }
+        // Only PNG decodes in this build (locked stack: image crate with
+        // the png feature only).
+        let loaded = image::open(&path).ok().map(|img| img.to_rgba8());
+        let Some(img) = loaded else {
+            self.status = format!("could not load {}", path.display());
+            return;
+        };
+        let (w, h) = (img.width() as usize, img.height() as usize);
+        let pic = crate::editor::model::Picture::new(w, h, img.into_raw());
+        // Canvas centre in image px.
+        let cx = (self.board.pixel_w as f32 / 2.0).max(1.0);
+        let cy = (self.board.pixel_h as f32 / 2.0).max(1.0);
+        self.board.insert_picture(pic, cx, cy);
+        self.dirty = true;
+        self.status = format!("inserted {}", path.display());
+    }
+
+    /// Apply the Expand Canvas panel live (spec 07 §12): resize the pixel
+    /// layer and re-sync `base` so the re-rasteriser, the canvas painter
+    /// and the flatten path all see the new dimensions. The panel is
+    /// modeless, so this runs on every parameter change.
+    fn apply_expand(&mut self) {
+        // The pixel layer is the canvas the expand operates on; create it
+        // from the base grab on first use.
+        if let Some(b) = self.base.as_ref() {
+            self.board.init_pixel_layer(&b.data, b.width, b.height);
+        }
+        if self.board.expand_canvas(
+            self.expand.width,
+            self.expand.height,
+            self.expand.anchor,
+            self.expand.color,
+        ) {
+            // Re-sync base from the resized pixel layer so every consumer
+            // (retexture, draw_canvas, flatten_current) sees the new size.
+            if let (Some(pixels), Some(b)) = (self.board.pixels.clone(), self.base.as_mut()) {
+                b.width = self.board.pixel_w;
+                b.height = self.board.pixel_h;
+                b.data = pixels;
+            }
+            self.dirty = true;
+        }
     }
 
     // --- textures --------------------------------------------------------
 
-    /// Re-rasterise the annotation layer and upload it.
+    /// Re-rasterise the annotation layer and upload it. When a pixel layer
+    /// exists (a pixel tool has run), the base texture is re-uploaded from
+    /// it so the edited pixels are what the canvas shows.
     fn retexture(&mut self, ctx: &egui::Context) {
         let Some(base) = self.base.as_ref() else { return };
         let Some(font) = self.font.clone() else { return };
+        // Pixel layer: re-upload the base texture from it when present.
+        if let Some(pixels) = self.board.pixels.as_ref() {
+            let img = ColorImage::from_rgba_unmultiplied(
+                [self.board.pixel_w, self.board.pixel_h],
+                pixels,
+            );
+            self.base_tex = Some(ctx.load_texture("base", img, TextureOptions::LINEAR));
+        }
         // An empty vector layer must not cost a full-size texture. The
         // annotation layer is transparent until something is drawn, and
         // uploading a zeroed image the size of the grab dominated the first
@@ -376,6 +492,44 @@ impl Page {
             }
         }
 
+        // Canvas selection (spec 07 §10, Select Canvas): one outline per
+        // region, in the region's shape.
+        let blue = Color32::from_rgb(0, 120, 215);
+        if let Some(regions) = self.board.canvas_selection.as_ref() {
+            let o = rect.min.to_vec2() + off;
+            let to_screen = |p: egui::Pos2| (o + p.to_vec2()).to_pos2();
+            for region in regions {
+                match region.shape {
+                    SelShape::Rectangle | SelShape::RoundRect => {
+                        let sr = Rect::from_two_pos(to_screen(region.rect.min), to_screen(region.rect.max));
+                        painter.rect_stroke(
+                            sr,
+                            if region.shape == SelShape::RoundRect { 6.0 } else { 0.0 },
+                            egui::Stroke::new(1.0, blue),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    SelShape::Oval => {
+                        let sr = Rect::from_two_pos(to_screen(region.rect.min), to_screen(region.rect.max));
+                        painter.circle_stroke(
+                            sr.center(),
+                            sr.width().min(sr.height()) / 2.0,
+                            egui::Stroke::new(1.0, blue),
+                        );
+                    }
+                    SelShape::Freehand | SelShape::Polygon => {
+                        let pts: Vec<egui::Pos2> = region.pts.iter().map(|p| to_screen(*p)).collect();
+                        if pts.len() >= 2 {
+                            painter.add(egui::Shape::line(
+                                pts,
+                                egui::Stroke::new(1.0, blue),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
         // Rubber band.
         if self.board.state == State::RubberBand {
             if let Some(from) = self.board.rubber_from_screen() {
@@ -398,7 +552,28 @@ impl Page {
 /// egui 0.38 has no built-in colour picker widget, so this is a swatch
 /// button plus a 16-colour palette popup — the simplest thing that meets
 /// the requirement. (The original opens the Win32 colour dialog.)
-fn color_swatch(ui: &mut egui::Ui, color: &mut Color32) -> egui::Response {
+/// The 16-colour palette the original's fly-out uses (spec 07 §13), in
+/// the same order for every swatch so the e2e harness can address palette
+/// entries by name (`pal red ...`).
+const PALETTE: [Color32; 16] = [
+    Color32::BLACK, Color32::WHITE, Color32::RED, Color32::GREEN,
+    Color32::BLUE, Color32::YELLOW, Color32::CYAN, Color32::MAGENTA,
+    Color32::GRAY, Color32::DARK_GRAY, Color32::LIGHT_RED,
+    Color32::LIGHT_GREEN, Color32::LIGHT_BLUE, Color32::ORANGE,
+    Color32::PURPLE, Color32::BROWN,
+];
+
+const PALETTE_NAMES: [&str; 16] = [
+    "black", "white", "red", "green", "blue", "yellow", "cyan", "magenta",
+    "gray", "dark gray", "light red", "light green", "light blue",
+    "orange", "purple", "brown",
+];
+
+/// A colour swatch. `name` labels the swatch in the `FSC_RS_TRACE` log
+/// ("" = unlabelled, as before); palette entries are always traced with
+/// their colour name, so a harness can click e.g. `pal red` after opening
+/// the `opt pen color` swatch.
+fn color_swatch(ui: &mut egui::Ui, color: &mut Color32, name: &str) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0, 18.0), egui::Sense::click());
     let painter = ui.painter();
     painter.rect_filled(rect, 2.0, *color);
@@ -408,29 +583,26 @@ fn color_swatch(ui: &mut egui::Ui, color: &mut Color32) -> egui::Response {
     // interaction outside, and we also close explicitly on pick).
     let popup = egui::Popup::from_toggle_button_response(&resp);
     let trace = std::env::var_os("FSC_RS_TRACE").is_some();
+    // Only the swatch itself is traced under `FSC_RS_TRACE`; palette
+    // entries are traced when their popup opens (see below), so a harness
+    // can address `pal red` after clicking the named swatch.
+    if trace && !name.is_empty() {
+        eprintln!(
+            "[draw] swatch {name} {:.2} {:.2} {:.2} {:.2}",
+            rect.min.x, rect.min.y, rect.max.x, rect.max.y
+        );
+    }
     popup.show(|ui| {
-        const PALETTE: [Color32; 16] = [
-            Color32::BLACK, Color32::WHITE, Color32::RED, Color32::GREEN,
-            Color32::BLUE, Color32::YELLOW, Color32::CYAN, Color32::MAGENTA,
-            Color32::GRAY, Color32::DARK_GRAY, Color32::LIGHT_RED,
-            Color32::LIGHT_GREEN, Color32::LIGHT_BLUE, Color32::ORANGE,
-            Color32::PURPLE, Color32::BROWN,
-        ];
-        let names = [
-            "black", "white", "red", "green", "blue", "yellow", "cyan", "magenta",
-            "gray", "dark gray", "light red", "light green", "light blue",
-            "orange", "purple", "brown",
-        ];
         ui.horizontal_wrapped(|ui| {
             for (i, c) in PALETTE.iter().enumerate() {
-                let (r, resp) =
+                let (r, _) =
                     ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
                 ui.painter().rect_filled(r, 2.0, *c);
                 ui.painter().rect_stroke(r, 2.0, egui::Stroke::new(1.0, Color32::GRAY), egui::StrokeKind::Middle);
                 if trace {
                     eprintln!(
                         "[draw] pal {} {:.2} {:.2} {:.2} {:.2}",
-                        names[i], r.min.x, r.min.y, r.max.x, r.max.y
+                        PALETTE_NAMES[i], r.min.x, r.min.y, r.max.x, r.max.y
                     );
                 }
                 // `resp.clicked()` needs the pointer to have been hovering
@@ -497,6 +669,41 @@ impl eframe::App for Page {
         let mut cancel = false;
         let mut accepted = false;
         let events: Vec<egui::Event> = ctx.input(|i| i.events.clone());
+
+        // Character input into the in-progress text edit (spec 05 §4.1):
+        // egui gives no built-in editor, so the board owns the draft and
+        // the host appends printable keys to it. The draft renders on the
+        // object while editing; Enter commits, Esc cancels.
+        let mut typed = false;
+        if self.board.text_edit.is_some() {
+            for ev in &events {
+                if let egui::Event::Key { key, pressed: true, modifiers, .. } = ev {
+                    let ctrl = modifiers.command || modifiers.ctrl;
+                    match key {
+                        egui::Key::Backspace => {
+                            if let Some(edit) = self.board.text_edit.as_mut() {
+                                edit.draft.pop();
+                                typed = true;
+                            }
+                        }
+                        egui::Key::Enter | egui::Key::Escape | egui::Key::Tab => {}
+                        _ if ctrl => {}
+                        egui::Key::ArrowLeft | egui::Key::ArrowRight
+                        | egui::Key::ArrowUp | egui::Key::ArrowDown => {}
+                        k => {
+                            let Some(c) = board::egui_key_to_char(*k) else { continue };
+                            if let Some(edit) = self.board.text_edit.as_mut() {
+                                edit.draft.push(c);
+                                typed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if typed {
+                self.dirty = true;
+            }
+        }
         for ev in &events {
             if let egui::Event::Key {
                 key,
@@ -508,18 +715,12 @@ impl eframe::App for Page {
                 let ctrl = modifiers.command || modifiers.ctrl;
                 match key {
                     egui::Key::Z if ctrl => {
-                        if let Some(base) = self.base.as_ref() {
-                            let mut px = base.data.clone();
-                            self.board.undo_step(&mut px);
-                            self.dirty = true;
-                        }
+                        self.board.undo_step();
+                        self.dirty = true;
                     }
                     egui::Key::Y if ctrl => {
-                        if let Some(base) = self.base.as_ref() {
-                            let mut px = base.data.clone();
-                            self.board.redo_step(&mut px);
-                            self.dirty = true;
-                        }
+                        self.board.redo_step();
+                        self.dirty = true;
                     }
                     egui::Key::Escape => {
                         // Esc first backs out of whatever is in flight; only
@@ -529,7 +730,17 @@ impl eframe::App for Page {
                         }
                     }
                     egui::Key::Enter => {
-                        if self.board.state == State::TextEditing {
+                        if self.trace_io {
+                            eprintln!(
+                                "[draw] enter state={:?} editing={}",
+                                self.board.state,
+                                self.board.text_edit.is_some()
+                            );
+                        }
+                        // Editing is signalled by the draft, not the state:
+                        // a second pointer event can flip the state while
+                        // the edit is still open.
+                        if self.board.text_edit.is_some() {
                             self.board.commit_text_edit();
                             self.dirty = true;
                         } else {
@@ -538,7 +749,7 @@ impl eframe::App for Page {
                     }
                     egui::Key::Delete | egui::Key::Backspace => {
                         if !self.board.selected.is_empty()
-                            && self.board.state != State::TextEditing
+                            && self.board.text_edit.is_none()
                         {
                             self.board.delete_selected();
                             self.dirty = true;
@@ -583,23 +794,17 @@ impl eframe::App for Page {
                     if self.trace_io {
                         eprintln!("[draw] tool -> {}", t.label());
                     }
-                    self.board.tool = t;
+                    self.board.set_tool(t);
                 }
             }
             ui.separator();
             if ui.add_enabled(self.board.can_undo(), egui::Button::new("Undo")).clicked() {
-                if let Some(base) = self.base.as_ref() {
-                    let mut px = base.data.clone();
-                    self.board.undo_step(&mut px);
-                    self.dirty = true;
-                }
+                self.board.undo_step();
+                self.dirty = true;
             }
             if ui.add_enabled(self.board.can_redo(), egui::Button::new("Redo")).clicked() {
-                if let Some(base) = self.base.as_ref() {
-                    let mut px = base.data.clone();
-                    self.board.redo_step(&mut px);
-                    self.dirty = true;
-                }
+                self.board.redo_step();
+                self.dirty = true;
             }
             ui.separator();
             ui.label(format!("{:.0}%", self.board.zoom));
@@ -611,6 +816,17 @@ impl eframe::App for Page {
             }
             if ui.button("1:1").clicked() {
                 self.board.zoom_to(100.0);
+            }
+            ui.separator();
+            // Insert Image (spec 07 §11.1 `BntWatermark`): pick a file and
+            // place it as a picture object at the canvas centre.
+            if ui.button("Insert Image").clicked() {
+                self.insert_image();
+            }
+            // Expand Canvas (spec 07 §12 `BntExpandCanvas`): toggle the
+            // modeless panel.
+            if ui.button("Expand Canvas").clicked() {
+                self.show_expand = !self.show_expand;
             }
             ui.separator();
             if ui.button("Cancel").clicked() {
@@ -632,6 +848,10 @@ impl eframe::App for Page {
         // Traced control rects for the e2e harness (FSC_RS_TRACE), same
         // mechanism as the toolbar buttons.
         let mut opt_traced: Vec<(&'static str, egui::Rect)> = Vec::new();
+        // Panel buttons traced every frame: the selection panel appears only
+        // once the Select image tool is active, long after the one-shot
+        // toolbar trace has fired.
+        let mut btn_traced: Vec<(&'static str, egui::Rect)> = Vec::new();
         ui.horizontal_wrapped(|ui| {
             ui.strong("Style");
             ui.separator();
@@ -655,7 +875,7 @@ impl eframe::App for Page {
             ui.label("Color");
             let pc_prev = style.pen_color;
             let mut pc = pc_prev;
-            let sw = color_swatch(ui, &mut pc);
+            let sw = color_swatch(ui, &mut pc, "opt pen color");
             if self.trace_ui {
                 opt_traced.push(("opt color", sw.rect));
             }
@@ -676,7 +896,7 @@ impl eframe::App for Page {
             if let Some(fill) = style.fill.as_mut() {
                 let f_prev = *fill;
                 let mut f = f_prev;
-                color_swatch(ui, &mut f);
+                color_swatch(ui, &mut f, "opt fill color");
                 if f != f_prev {
                     opt_changed = true;
                     OptionChange::Fill(Some(f)).apply(&mut style);
@@ -730,7 +950,7 @@ impl eframe::App for Page {
             if style.outline_width > 0 {
                 let oc_prev = style.outline_color;
                 let mut oc = oc_prev;
-                color_swatch(ui, &mut oc);
+                color_swatch(ui, &mut oc, "opt outline color");
                 if oc != oc_prev {
                     opt_changed = true;
                     OptionChange::OutlineColor(oc).apply(&mut style);
@@ -738,10 +958,665 @@ impl eframe::App for Page {
             }
         });
 
+        // --- text options (spec 07 §2.3/§2.4/§13.5) -----------------------
+        // Shown for text-family tools or a single selected text object.
+        // Text options live on TextSpec, so they travel through
+        // apply_text_option, not apply_option.
+        let text_tool = matches!(
+            self.board.tool,
+            Tool::Text | Tool::TextRectBox | Tool::TextOvalBox
+        );
+        let single_text = self.board.selected.len() == 1
+            && self.board.objects.get(self.board.selected[0]).map(
+                |o| matches!(o.kind, Kind::Text | Kind::TextBox),
+            ).unwrap_or(false);
+        if text_tool || single_text {
+            ui.separator();
+            let mut ts = self.board.option_text();
+            let ts_prev = ts.clone();
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Text");
+                ui.separator();
+
+                // Text colour.
+                ui.label("Color");
+                let c_prev = ts.color;
+                let mut c = c_prev;
+                color_swatch(ui, &mut c, "opt text color");
+                if c != c_prev {
+                    TextOption::Color(c).apply(&mut ts);
+                }
+
+                // Background on/off + colour (page 1).
+                ui.checkbox(&mut ts.bg, "bg");
+                if ts.bg {
+                    let bc_prev = ts.bg_color;
+                    let mut bc = bc_prev;
+                    color_swatch(ui, &mut bc, "opt text bg color");
+                    if bc != bc_prev {
+                        ts.bg_color = bc;
+                    }
+                }
+
+                // Border / outline width 0..10 (page 20 PTextBorder).
+                ui.label("Outline");
+                let ow_prev = ts.outline_width;
+                let mut ow = ow_prev;
+                if ui.add(egui::DragValue::new(&mut ow).range(0.0..=10.0)).changed() {
+                    ts.outline_width = ow;
+                }
+                if ts.outline_width > 0.0 {
+                    let oc_prev = ts.outline_color;
+                    let mut oc = oc_prev;
+                    color_swatch(ui, &mut oc, "opt text outline color");
+                    if oc != oc_prev {
+                        ts.outline_color = oc;
+                    }
+                }
+
+                // Font family (spec 07 §13.5 FontNameList): a drop-down
+                // list, not editable (the original swallows KeyPress), and
+                // selecting an entry applies the name immediately through
+                // the same dispatcher path as every other text option.
+                // The list is refreshed when the panel opens (the original's
+                // DropDown handler refreshes before dropping); here that is
+                // the first paint of the text-tool panel, cached per frame
+                // batch via egui's memory so it is not rebuilt every frame.
+                ui.label("Font");
+                // Enumerating the installed families is a GDI round trip;
+                // do it once per process and keep the list in egui's
+                // memory (the original refreshes on DropDown, which for a
+                // static install set is indistinguishable from caching).
+                let families: Vec<String> = ui.ctx().memory_mut(|m| {
+                    let slot = m
+                        .data
+                        .get_temp_mut_or_default::<Vec<String>>(egui::Id::unique(
+                            "fsc-rs-font-families",
+                        ));
+                    if slot.is_empty() {
+                        *slot = raster::font_families();
+                    }
+                    slot.clone()
+                });
+                let mut cur = ts.font.clone();
+                let preview = if cur.is_empty() { "(default)".to_string() } else { cur.clone() };
+                egui::ComboBox::from_id_salt("text font family")
+                    .selected_text(preview)
+                    .width(160.0)
+                    .show_ui(ui, |ui| {
+                        for f in families.iter() {
+                            if ui.selectable_label(*f == ts.font, f).clicked() {
+                                cur = f.clone();
+                            }
+                        }
+                    });
+                if cur != ts.font {
+                    ts.font = cur;
+                }
+
+                // Font size (page 20 PTextFontSize, default 10).
+                ui.label("Size");
+                let mut sz = ts.size;
+                if ui.add(egui::DragValue::new(&mut sz).range(6.0..=72.0).speed(1.0)).changed() {
+                    ts.size = sz;
+                }
+
+                // Bold / italic.
+                if ui.checkbox(&mut ts.bold, "B").changed() {}
+                if ui.checkbox(&mut ts.italic, "I").changed() {}
+
+                // Alignment (font strip L/C/R).
+                ui.label("Align");
+                for (label, a) in [
+                    ("L", Align::Left),
+                    ("C", Align::Center),
+                    ("R", Align::Right),
+                ] {
+                    if ui.selectable_label(ts.align == a, label).clicked() {
+                        ts.align = a;
+                    }
+                }
+
+                // Corner radius (page 1 TextRoundCorner, rectangular boxes).
+                if matches!(self.board.tool, Tool::TextRectBox) || !single_text {
+                    ui.label("Round");
+                    let mut r = ts.round;
+                    if ui.add(egui::DragValue::new(&mut r).range(0.0..=40.0).speed(0.5)).changed() {
+                        ts.round = r;
+                    }
+                }
+
+                // Line spacing (page 1 TextSpace, 0..60).
+                ui.label("Spacing");
+                let mut ls = ts.line_spacing;
+                if ui.add(egui::DragValue::new(&mut ls).range(0.0..=60.0).speed(0.5)).changed() {
+                    ts.line_spacing = ls;
+                }
+            });
+            if ts != ts_prev {
+                self.board.apply_text_option(&ts);
+                self.dirty = true;
+            }
+        }
+
+        // --- step-badge options (spec 07 §3.7) -----------------------------
+        // Shown for the Number tool or a single selected Number object.
+        let number_tool = self.board.tool == Tool::Number;
+        let single_number = self.board.selected.len() == 1
+            && self.board.objects.get(self.board.selected[0])
+                .map(|o| o.kind == Kind::Number)
+                .unwrap_or(false);
+        if number_tool || single_number {
+            ui.separator();
+            let mut bs = self.board.option_badge();
+            let bs_prev = bs.clone();
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Step");
+                ui.separator();
+
+                // Variant: numeric vs alphabetic (spec 07 §3.2).
+                if ui.selectable_label(!bs.is_letter, "123").clicked() {
+                    bs.is_letter = false;
+                }
+                if ui.selectable_label(bs.is_letter, "ABC").clicked() {
+                    bs.is_letter = true;
+                }
+
+                // Value: number 0..99 or letter A..Z.
+                if bs.is_letter {
+                    ui.label("Letter");
+                    let mut idx = bs.letter as u32;
+                    if ui
+                        .add(egui::DragValue::new(&mut idx).range(0..=25u32).speed(1.0))
+                        .changed()
+                    {
+                        bs.letter = (b'A' as u32 + idx) as u8 as char;
+                    }
+                } else {
+                    ui.label("Value");
+                    let mut v = bs.value;
+                    if ui.add(egui::DragValue::new(&mut v).range(0..=99u32).speed(1.0)).changed()
+                    {
+                        bs.value = v;
+                    }
+                }
+
+                // Size level 0..2 (spec 07 §3.7 NumberSize).
+                ui.label("Size");
+                for (label, lvl) in [("S", 0u8), ("M", 1), ("L", 2)] {
+                    if ui.selectable_label(bs.size_level == lvl, label).clicked() {
+                        bs.size_level = lvl;
+                    }
+                }
+
+                // Shape: round or square (spec 07 §3.7 NumberStyle).
+                if ui.selectable_label(bs.round, "Round").clicked() {
+                    bs.round = true;
+                }
+                if ui.selectable_label(!bs.round, "Square").clicked() {
+                    bs.round = false;
+                }
+
+                // Three colours: border / background / glyph (spec 07 §3.7).
+                ui.label("Border");
+                let mut bc = bs.border;
+                color_swatch(ui, &mut bc, "opt badge border");
+                if bc != bs.border {
+                    bs.border = bc;
+                }
+                ui.label("BG");
+                let mut bgc = bs.bg;
+                color_swatch(ui, &mut bgc, "opt badge bg");
+                if bgc != bs.bg {
+                    bs.bg = bgc;
+                }
+                ui.label("Glyph");
+                let mut fc = bs.font;
+                color_swatch(ui, &mut fc, "opt badge glyph");
+                if fc != bs.font {
+                    bs.font = fc;
+                }
+
+                // Shadow toggle.
+                if ui.checkbox(&mut bs.shadow.on, "Shadow").changed() {}
+            });
+            if bs != bs_prev {
+                self.board.apply_badge_option(&bs);
+                self.dirty = true;
+            }
+        }
+
+        // --- picture options (spec 07 §11.1) ---------------------------------
+        // Shown when a single picture object is selected. The options are
+        // the shared style record: background (the matte behind a
+        // transparent PNG), transparency and shadow.
+        let single_picture = self.board.selected.len() == 1
+            && self.board.objects.get(self.board.selected[0])
+                .map(|o| o.kind == Kind::Picture)
+                .unwrap_or(false);
+        if single_picture {
+            ui.separator();
+            let mut ps = self.board.option_style();
+            let ps_prev = ps.clone();
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Picture");
+                ui.separator();
+                // Background colour (WatermarkBackground): the matte
+                // behind a transparent PNG.
+                ui.label("BG");
+                let mut bg = ps.fill.unwrap_or(Color32::WHITE);
+                color_swatch(ui, &mut bg, "opt picture bg");
+                if bg != ps.fill.unwrap_or(Color32::WHITE) {
+                    ps.fill = Some(bg);
+                }
+                // Opacity (WatermarkTrans, 0..100 % transparent).
+                ui.label("Trans");
+                let mut tr = ps.transparency;
+                if ui
+                    .add(egui::DragValue::new(&mut tr).range(0..=100u8).speed(1.0))
+                    .changed()
+                {
+                    ps.transparency = tr;
+                }
+                // Shadow.
+                if ui.checkbox(&mut ps.shadow.on, "Shadow").changed() {}
+            });
+            if ps != ps_prev {
+                self.board.apply_option(&ps);
+                self.dirty = true;
+            }
+        }
+
+        // --- expand canvas (spec 07 §12) ------------------------------------
+        // A modeless panel (the original's `TExpandCanvas`): the user can
+        // keep working while it is open, and it applies live.
+        if self.show_expand {
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Expand");
+                ui.separator();
+                // "Expand by: Width x Height (pixels)" (spec 07 §12).
+                ui.label("Width");
+                if ui
+                    .add(egui::DragValue::new(&mut self.expand.width).range(-4000..=4000).speed(1.0))
+                    .changed()
+                {
+                    self.apply_expand();
+                }
+                ui.label("Height");
+                if ui
+                    .add(egui::DragValue::new(&mut self.expand.height).range(-4000..=4000).speed(1.0))
+                    .changed()
+                {
+                    self.apply_expand();
+                }
+                // Live readout of the resulting size.
+                let nw = (self.board.pixel_w as i64 + self.expand.width).max(0);
+                let nh = (self.board.pixel_h as i64 + self.expand.height).max(0);
+                ui.label(format!("New Canvas Size: {} x {}", nw, nh));
+                // Nine-anchor grid (spec 07 §12 Tag 444): which edge/corner
+                // stays fixed while the canvas grows.
+                ui.label("Anchor");
+                let grid = egui::Grid::new("expand_anchor").min_col_width(28.0).max_col_width(28.0);
+                grid.show(ui, |ui| {
+                    for row in 0..3 {
+                        for col in 0..3 {
+                            let idx = row * 3 + col;
+                            let selected = self.expand.anchor == idx;
+                            let label = if selected { "*" } else { "." };
+                            if ui
+                                .selectable_label(selected, label)
+                                .on_hover_text(format!("anchor {idx}"))
+                                .clicked()
+                            {
+                                self.expand.anchor = idx;
+                                self.apply_expand();
+                            }
+                        }
+                    }
+                });
+                // Fill colour for the new area (ExpandCanvasColor).
+                ui.label("BG");
+                let mut bg = self.expand.color;
+                color_swatch(ui, &mut bg, "opt expand bg");
+                if bg != self.expand.color {
+                    self.expand.color = bg;
+                    self.apply_expand();
+                }
+                // The edge-effect frame (UseDropShadow) is not implemented;
+                // the spec's observable behaviour is re-alloc + anchored
+                // paste + fill, which is what the panel drives.
+            });
+        }
+
+        // --- eraser options (spec 07 §6) -----------------------------------
+        // Shown for the eraser tool. Size 1..60, blur/pixelate radio.
+        if self.board.tool == Tool::Eraser {
+            ui.separator();
+            let mut es = self.board.template(self.board.tool);
+            let es_prev = es.clone();
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Eraser");
+                ui.separator();
+                ui.label("Size");
+                let mut sz = es.eraser_size;
+                if ui
+                    .add(egui::DragValue::new(&mut sz).range(1.0..=60.0).speed(1.0))
+                    .changed()
+                {
+                    es.eraser_size = sz;
+                }
+                // Blur / pixelate radio (spec 07 §6.1).
+                if ui.selectable_label(es.eraser_blur, "Blur").clicked() {
+                    es.eraser_blur = true;
+                }
+                if ui.selectable_label(!es.eraser_blur, "Pixelate").clicked() {
+                    es.eraser_blur = false;
+                }
+            });
+            if es != es_prev {
+                self.board.apply_option(&es);
+                self.dirty = true;
+            }
+        }
+
+        // --- blur options (spec 07 §8) --------------------------------------
+        // Shown for the blur tool: smooth/pixelated radio, 25/50/75/100
+        // strength, rectangle/rounded/oval shape.
+        if self.board.tool == Tool::Blur {
+            ui.separator();
+            let mut bs = self.board.option_blur();
+            let bs_prev = bs.clone();
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Blur");
+                ui.separator();
+                if ui.selectable_label(bs.blur_style, "Smooth").clicked() {
+                    bs.blur_style = true;
+                }
+                if ui.selectable_label(!bs.blur_style, "Pixelated").clicked() {
+                    bs.blur_style = false;
+                }
+                ui.label("Strength");
+                // 25% / 50% / 75% / 100% (spec 07 §8.2), level 0..3.
+                let names = ["25%", "50%", "75%", "100%"];
+                egui::ComboBox::from_id_salt("blur_strength")
+                    .selected_text(names[bs.blur_strength.min(3) as usize])
+                    .show_ui(ui, |ui| {
+                        for (i, n) in names.iter().enumerate() {
+                            if ui.selectable_label(bs.blur_strength as usize == i, *n).clicked() {
+                                bs.blur_strength = i as u8;
+                            }
+                        }
+                    });
+                // Shape group: absent-first-two means oval (spec 07 §8.3).
+                ui.label("Shape");
+                if ui.selectable_label(bs.blur_shape == 0, "Rect").clicked() {
+                    bs.blur_shape = 0;
+                }
+                if ui.selectable_label(bs.blur_shape == 1, "Round").clicked() {
+                    bs.blur_shape = 1;
+                }
+                if ui.selectable_label(bs.blur_shape == 2, "Oval").clicked() {
+                    bs.blur_shape = 2;
+                }
+            });
+            if bs != bs_prev {
+                if bs.blur_style != bs_prev.blur_style {
+                    // Style toggles apply to every blur object on the page
+                    // (spec 07 §8.2), then the template follows.
+                    self.board.apply_blur_style(bs.blur_style);
+                    let mut t = self.board.template(Tool::Blur);
+                    t.blur_style = bs.blur_style;
+                    self.board.set_template(Tool::Blur, &t);
+                } else {
+                    // Strength / shape: write the selection when one exists,
+                    // else the template; re-apply live to a selected region.
+                    self.board.apply_option(&bs);
+                    if self.board.selected.len() == 1
+                        && self.board.objects[self.board.selected[0]].kind == Kind::Blur
+                    {
+                        if let Some(o) = self.board.objects.get(self.board.selected[0]) {
+                            let (style, geom) = (o.style.clone(), o.geom.clone());
+                            if let Geom::Box { l, t, r, b, .. } = geom {
+                                self.board.blur_rect(
+                                    (l.floor() as i64).max(0),
+                                    (t.floor() as i64).max(0),
+                                    (r.ceil() as i64).min(self.board.pixel_w as i64 - 1),
+                                    (b.ceil() as i64).min(self.board.pixel_h as i64 - 1),
+                                    &style,
+                                );
+                            }
+                        }
+                    }
+                }
+                self.dirty = true;
+            }
+        }
+
+        // --- flood-fill options (spec 07 §7.2) ------------------------------
+        if self.board.tool == Tool::FloodFill {
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Fill");
+                ui.separator();
+                ui.label("Color");
+                let mut fc = self.board.fill_color;
+                color_swatch(ui, &mut fc, "opt shadow color");
+                if fc != self.board.fill_color {
+                    self.board.fill_color = fc;
+                }
+                ui.label("Tolerance");
+                let mut tol = self.board.fill_tolerance;
+                if ui
+                    .add(egui::DragValue::new(&mut tol).range(0..=255u8).speed(1.0))
+                    .changed()
+                {
+                    self.board.fill_tolerance = tol;
+                }
+                // Reset is enabled only when the tolerance differs from the
+                // default 32 (spec 07 §7.2 ToleranceReset).
+                if ui.add_enabled(
+                    self.board.fill_tolerance != 32,
+                    egui::Button::new("Reset"),
+                ).clicked() {
+                    self.board.fill_tolerance = 32;
+                }
+            });
+        }
+
+        // --- select-canvas + spotlight (spec 07 §9-§10) --------------------
+        // The Select Canvas tool draws the selection in the chosen shape;
+        // the selection commands operate on it.
+        if self.board.tool == Tool::SelectImage {
+            ui.separator();
+            // Shape picker (spec 07 §10.1 SelectionMenu tags).
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Shape");
+                ui.separator();
+                let shapes = [
+                    (crate::editor::model::SelShape::Rectangle, "Rect"),
+                    (crate::editor::model::SelShape::Oval, "Oval"),
+                    (crate::editor::model::SelShape::Freehand, "Freehand"),
+                    (crate::editor::model::SelShape::Polygon, "Polygon"),
+                    (crate::editor::model::SelShape::RoundRect, "Round"),
+                ];
+                for (shape, label) in shapes {
+                    if ui
+                        .selectable_label(self.board.sel_shape == shape, label)
+                        .clicked()
+                    {
+                        self.board.sel_shape = shape;
+                    }
+                }
+            });
+            // Spotlight parameters (spec 07 §9).
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Spotlight");
+                ui.separator();
+                ui.label("Dark");
+                let mut d = self.board.spotlight_dark;
+                if ui
+                    .add(egui::DragValue::new(&mut d).range(0..=100u8).speed(1.0))
+                    .changed()
+                {
+                    self.board.spotlight_dark = d;
+                }
+                ui.label("Blur");
+                let mut b = self.board.spotlight_blur;
+                if ui
+                    .add(egui::DragValue::new(&mut b).range(0..=100u8).speed(1.0))
+                    .changed()
+                {
+                    self.board.spotlight_blur = b;
+                }
+                ui.label("Edge");
+                let mut e = self.board.spotlight_edge;
+                if ui
+                    .add(egui::DragValue::new(&mut e).range(0..=100u8).speed(1.0))
+                    .changed()
+                {
+                    self.board.spotlight_edge = e;
+                }
+                if ui.checkbox(&mut self.board.spotlight_gray, "Gray").changed() {}
+                // Reset returns the parameters to their defaults.
+                if ui.button("Reset").clicked() {
+                    self.board.spotlight_dark = 50;
+                    self.board.spotlight_blur = 0;
+                    self.board.spotlight_edge = 0;
+                    self.board.spotlight_gray = false;
+                }
+            });
+            // Selection commands (spec 07 §10.2).
+            let has_sel = self
+                .board
+                .canvas_selection
+                .as_ref()
+                .map(|r| !r.is_empty())
+                .unwrap_or(false);
+            let polygon_sel = self
+                .board
+                .canvas_selection
+                .as_ref()
+                .map(|r| r.iter().any(|x| x.shape == crate::editor::model::SelShape::Polygon))
+                .unwrap_or(false);
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Selection");
+                ui.separator();
+                let mut needs_layer = false;
+                let crop_resp = ui.add_enabled(has_sel, egui::Button::new("Crop"));
+                if self.trace_io {
+                    btn_traced.push(("Crop", crop_resp.rect));
+                }
+                if crop_resp.clicked() {
+                    if let Some(b) = self.base.as_ref() {
+                        self.board.init_pixel_layer(&b.data, b.width, b.height);
+                    }
+                    if self.board.crop_selection() {
+                        self.dirty = true;
+                        if self.trace_io {
+                            eprintln!(
+                                "[draw] crop -> {}x{}",
+                                self.board.pixel_w, self.board.pixel_h
+                            );
+                        }
+                    }
+                }
+                if ui.add_enabled(has_sel, egui::Button::new("Delete")).clicked() {
+                    if let Some(b) = self.base.as_ref() {
+                        self.board.init_pixel_layer(&b.data, b.width, b.height);
+                    }
+                    needs_layer = true;
+                    if self.board.clear_selection() {
+                        self.dirty = true;
+                    }
+                }
+                if ui.add_enabled(has_sel, egui::Button::new("Fill")).clicked() {
+                    if let Some(b) = self.base.as_ref() {
+                        self.board.init_pixel_layer(&b.data, b.width, b.height);
+                    }
+                    needs_layer = true;
+                    let c = self.board.fill_color;
+                    if self.board.fill_selection(c) {
+                        self.dirty = true;
+                    }
+                }
+                let _ = needs_layer;
+                // The spotlight / crop commands refuse the polygon shape.
+                let spot_ok = has_sel && !polygon_sel;
+                if ui.add_enabled(spot_ok, egui::Button::new("Spot Light")).clicked() {
+                    if let Some(b) = self.base.as_ref() {
+                        self.board.init_pixel_layer(&b.data, b.width, b.height);
+                    }
+                    if self.board.spotlight() {
+                        self.dirty = true;
+                    }
+                }
+                if ui.add_enabled(has_sel, egui::Button::new("Clear Sel")).clicked() {
+                    self.board.canvas_selection = None;
+                }
+                if ui.add_enabled(has_sel, egui::Button::new("Copy")).clicked() {
+                    if self.board.copy_selection() {
+                        self.status = "Selection copied".into();
+                    }
+                }
+                if ui.add_enabled(has_sel, egui::Button::new("Cut")).clicked() {
+                    if let Some(b) = self.base.as_ref() {
+                        self.board.init_pixel_layer(&b.data, b.width, b.height);
+                    }
+                    if self.board.cut_selection() {
+                        self.dirty = true;
+                        self.status = "Selection cut".into();
+                    }
+                }
+            });
+            // Paste / Flatten do not need a selection.
+            let has_clip = crate::editor::clipboard::get_image().is_some();
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(has_clip, egui::Button::new("Paste"))
+                    .clicked()
+                {
+                    if let Some(img) = crate::editor::clipboard::get_image() {
+                        if let Some(b) = self.base.as_ref() {
+                            self.board.init_pixel_layer(&b.data, b.width, b.height);
+                        }
+                        // "Current position": centre of the canvas.
+                        let x = (self.board.pixel_w as i64 - img.width as i64) / 2;
+                        let y = (self.board.pixel_h as i64 - img.height as i64) / 2;
+                        if self.board.paste_at(&img, x.max(0), y.max(0)) {
+                            self.dirty = true;
+                            self.status = "Pasted".into();
+                        }
+                    }
+                }
+                let has_obj = !self.board.objects.is_empty();
+                if ui
+                    .add_enabled(has_obj, egui::Button::new("Flatten All"))
+                    .clicked()
+                {
+                    if let (Some(b), Some(font)) = (self.base.as_ref(), self.font.as_ref()) {
+                        self.board.init_pixel_layer(&b.data, b.width, b.height);
+                        if self.board.flatten_objects(font, None) {
+                            self.dirty = true;
+                            self.status = "Objects flattened".into();
+                        }
+                    }
+                }
+            });
+        }
+
         if self.trace_ui {
             for (label, r) in &opt_traced {
                 eprintln!(
                     "[draw] opt {label} {:.2} {:.2} {:.2} {:.2}",
+                    r.min.x, r.min.y, r.max.x, r.max.y
+                );
+            }
+        }
+        if self.trace_io {
+            for (label, r) in &btn_traced {
+                eprintln!(
+                    "[draw] btn {label} {:.2} {:.2} {:.2} {:.2}",
                     r.min.x, r.min.y, r.max.x, r.max.y
                 );
             }
@@ -765,19 +1640,40 @@ impl eframe::App for Page {
                     r.min.x, r.min.y, r.max.x, r.max.y
                 );
             }
+        }
+        // Canvas geometry every frame under `FSC_RS_TRACE`: the e2e
+        // harness needs it to map image coordinates to screen coordinates
+        // (zoom and scroll change as the user pans/zooms, and the
+        // one-shot trace above fires before the first image is drawn).
+        if self.trace_io && self.base.is_some() {
             eprintln!(
-                "[draw] canvas {:.2} {:.2} {:.2} {:.2} @ {:.2}",
+                "[draw] canvas {:.2} {:.2} {:.2} {:.2} @ {:.2} zoom={:.2}",
                 rect.min.x,
                 rect.min.y,
                 rect.max.x,
                 rect.max.y,
-                ctx.pixels_per_point()
+                ctx.pixels_per_point(),
+                self.board.zoom
             );
         }
 
         if self.base.is_some() {
             let shift = ctx.input(|i| i.modifiers.shift);
             let ctrl = ctx.input(|i| i.modifiers.ctrl);
+
+            // Double-click = apply the current selection as a crop
+            // (spec 07 §10.2, `ImageEnVDblClick`).
+            if self.board.tool == Tool::SelectImage
+                && self.board.canvas_selection.is_some()
+                && response.double_clicked()
+            {
+                if let Some(b) = self.base.as_ref() {
+                    self.board.init_pixel_layer(&b.data, b.width, b.height);
+                }
+                if self.board.crop_selection() {
+                    self.dirty = true;
+                }
+            }
 
             if let Some(p) = response.interact_pointer_pos() {
                 let local = (p - rect.min).to_pos2();
@@ -790,6 +1686,16 @@ impl eframe::App for Page {
                             self.board.tool,
                             self.board.objects.len()
                         );
+                    }
+                    // Pixel tools need the editable layer; create it from
+                    // the base grab on first use (spec 07 §6).
+                    if matches!(
+                        self.board.tool,
+                        Tool::Eraser | Tool::FloodFill | Tool::Blur
+                    ) {
+                        if let Some(b) = self.base.as_ref() {
+                            self.board.init_pixel_layer(&b.data, b.width, b.height);
+                        }
                     }
                     self.board.on_pointer_down(local, shift || ctrl);
                     self.dirty = true;
@@ -839,7 +1745,13 @@ impl eframe::App for Page {
                 ui.label(format!("{w} x {h}"));
                 ui.separator();
             }
-            ui.label(format!("{} object(s)", self.board.objects.len()));
+            let nobj = self.board.objects.len();
+            ui.label(format!("{nobj} object(s)"));
+            // Traced every frame under `FSC_RS_TRACE`: the e2e harness
+            // watches the object count to know when a placement landed.
+            if self.trace_io {
+                eprintln!("[draw] objects {nobj}");
+            }
             if !self.status.is_empty() {
                 ui.separator();
                 ui.label(&self.status);

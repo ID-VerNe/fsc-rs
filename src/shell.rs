@@ -29,6 +29,11 @@ use crate::editor::host::EditorHandle;
 pub const MODE_WINDOW_OBJECT: i32 = 2;
 pub const MODE_RECTANGLE: i32 = 3;
 pub const MODE_SCROLLING: i32 = 6;
+/// Standalone Screen Magnifier (spec 01 §5). The original launches it from
+/// the main panel (`FUN_00778ad8`), not a capture hotkey slot; slot 1 is
+/// claimed here as its toggle. [S] slot assignment unverified against
+/// fsc.db -- see TASK.md.
+pub const MODE_MAGNIFIER: i32 = 1;
 
 /// One hotkey slot. RegisterHotKey id = slot index (the original uses
 /// GlobalAddAtom ids, an implementation detail unobservable to us).
@@ -109,6 +114,7 @@ fn mods_to_win32(ctrl: u32) -> u32 {
 
 fn mode_for_slot(slot: usize) -> i32 {
     match slot {
+        1 => MODE_MAGNIFIER,
         2 => MODE_WINDOW_OBJECT,
         3 => MODE_RECTANGLE,
         6 => MODE_SCROLLING,
@@ -321,9 +327,38 @@ fn dispatch_mode(mode: i32, settings: &ProgramSettings, editor: &Option<EditorHa
             }
         }
         MODE_WINDOW_OBJECT => {
-            println!("[hotkey] window/object capture (mode 2) -- not implemented yet")
+            println!("[hotkey] window/object capture (mode 2)");
+            if std::env::var_os("FSC_RS_TRACE").is_some() {
+                crate::capture::probe_environment();
+            }
+            match crate::capture::run_window(settings) {
+                Some(r) => {
+                    println!(
+                        "[capture] accepted {}x{} at ({},{})",
+                        r.width, r.height, r.left, r.top
+                    );
+                    open_preview(settings, &r, editor);
+                }
+                None => println!("[capture] cancelled"),
+            }
         }
-        MODE_SCROLLING => println!("[hotkey] scrolling capture (mode 6) -- not implemented yet"),
+        MODE_SCROLLING => {
+            println!("[hotkey] scrolling capture (mode 6)");
+            match crate::capture::run_scrolling(settings) {
+                Some(r) => {
+                    println!(
+                        "[capture] accepted {}x{} at ({},{})",
+                        r.width, r.height, r.left, r.top
+                    );
+                    open_preview(settings, &r, editor);
+                }
+                None => println!("[capture] cancelled"),
+            }
+        }
+        MODE_MAGNIFIER => {
+            println!("[hotkey] screen magnifier (mode 1)");
+            crate::capture::magnifier::run(settings);
+        }
         0 => println!("[hotkey] slot registered but no handler wired yet"),
         m => println!("[hotkey] mode {m} -- not implemented"),
     }

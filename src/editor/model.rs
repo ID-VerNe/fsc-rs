@@ -23,6 +23,12 @@ pub struct DrawObject {
     pub text: TextSpec,
     /// Step-marker number (kind == Number only).
     pub number: u32,
+    /// Step-badge appearance (kind == Number only, spec 07 §3).
+    pub badge: BadgeSpec,
+    /// Picture bitmap (kind == Picture only, spec 07 §11.1): top-down
+    /// RGBA at the object's natural size, scaled to the geom box when
+    /// painted.
+    pub picture: Option<Picture>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +49,20 @@ pub enum Kind {
     Number,
     /// FSC extension of kind 1: line with an arrow head.
     Arrow,
+    /// FSC eraser stroke (spec 07 §6): a pixel-edit stroke recorded as an
+    /// object for undo / re-styling; the effect itself is applied to the
+    /// pixel layer, not rendered as a shape.
+    Eraser,
+    /// FSC blur region (spec 07 §8): a rectangular drag creates a region
+    /// that blurs / pixelates the pixels beneath it. Like the eraser, the
+    /// effect is applied to the pixel layer; the object keeps the
+    /// parameters so re-styling is possible.
+    Blur,
+    /// FSC picture object (spec 07 §11.1 Insert Image): a loaded image
+    /// placed on the board as an object. Like the eraser and blur, the
+    /// effect is rasterised, but unlike them the object keeps its bitmap
+    /// (`picture`) so it can be moved / resized / re-styled until flatten.
+    Picture,
 }
 
 impl Kind {
@@ -56,6 +76,10 @@ impl Kind {
             Kind::TextBox => 0x0A,
             Kind::Text => 100,
             Kind::Number => 200,
+            // The eraser stroke, the blur region and the picture object
+            // are app-side records, not ImageEn shapes; 0 marks "no
+            // vector face".
+            Kind::Eraser | Kind::Blur | Kind::Picture => 0,
         }
     }
 }
@@ -147,6 +171,26 @@ impl Geom {
                 }
             }
         }
+    }
+}
+
+/// Canvas-selection shape (spec 07 §10.1 `SelectionMenu`): the global
+/// shape tag `+0x15ac` decides how a Select Canvas drag draws and how
+/// every selection operation (crop / fill / spotlight) interprets the
+/// region. `Polygon` refuses the crop and spotlight operations in the
+/// original, matched here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelShape {
+    Rectangle,
+    Oval,
+    Freehand,
+    Polygon,
+    RoundRect,
+}
+
+impl Default for SelShape {
+    fn default() -> Self {
+        SelShape::Rectangle
     }
 }
 
@@ -316,6 +360,23 @@ pub struct Style {
     /// Outline colour (object record `+0x1a4`). The original's template
     /// reset writes `0x00ffffff` = white, so that is the default here.
     pub outline_color: Color32,
+    /// Eraser brush diameter 1..60 (spec 07 §6.3 `EraserSize`). Only the
+    /// eraser tool reads it.
+    pub eraser_size: f32,
+    /// Eraser effect: `true` = blur, `false` = pixelate. The two are a
+    /// mutually exclusive radio group (spec 07 §6.1).
+    pub eraser_blur: bool,
+    /// Blur style: `true` = smooth, `false` = pixelated. Per-object bool
+    /// (object record `+0x6b8`, spec 07 §8.2); the toolbar button glyph
+    /// reflects the template's value.
+    pub blur_style: bool,
+    /// Blur strength level 0..3, rendered as 25% / 50% / 75% / 100%
+    /// (object record `+0x6bc`, spec 07 §8.2). Maps to a kernel width in
+    /// the rasteriser; the exact kernel maths is ImageEn's ([U]).
+    pub blur_strength: u8,
+    /// Blur shape: 0 = rectangle, 1 = rounded rectangle, 2 = oval
+    /// (spec 07 §8.3, object record `+0x2e0`).
+    pub blur_shape: u8,
 }
 
 impl Default for Style {
@@ -331,6 +392,13 @@ impl Default for Style {
             end_style: 0,
             outline_width: 0,
             outline_color: Color32::WHITE,
+            eraser_size: 8.0,
+            eraser_blur: true,
+            // Spec 07 §8.2: the DFM has no ItemIndex, so the code's
+            // fallback clamps to 1 (= 50%) — the default follows suit.
+            blur_style: true,
+            blur_strength: 1,
+            blur_shape: 0,
         }
     }
 }
@@ -373,7 +441,7 @@ pub enum Align {
     Right,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TextSpec {
     pub text: String,
     pub font: String,
@@ -388,6 +456,9 @@ pub struct TextSpec {
     pub bg_color: Color32,
     pub align: Align,
     pub letter_spacing: f32,
+    /// Line spacing in px between baselines (spec 07 §2.4 `TextSpace`,
+    /// 0..60). 0 = font-driven line height.
+    pub line_spacing: f32,
     /// Rectangular text box corner radius (spec 05 §2.1 `TextRoundCorner`).
     pub round: f32,
 }
@@ -408,14 +479,103 @@ impl Default for TextSpec {
             bg_color: Color32::WHITE,
             align: Align::Left,
             letter_spacing: 0.0,
+            line_spacing: 0.0,
             round: 0.0,
         }
     }
 }
 
+/// Step-badge appearance (spec 07 §3.7). The stamp face is a glyph baked
+/// into a bitmap; the renderer (`FUN_007be3b0`) receives three colours —
+/// border, background, glyph — plus the shadow record.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BadgeSpec {
+    /// `true` = alphabetic variant (A..Z), `false` = numeric (0..99).
+    /// The two record flags are mutually exclusive (spec 07 §3.2).
+    pub is_letter: bool,
+    /// Numeric value 0..99 (spec 07 §3.2 `NumberValue.Max`).
+    pub value: u32,
+    /// Letter 'A'..='Z' for the alphabetic variant (spec 07 §3.5).
+    pub letter: char,
+    /// Size level 0..2 (Small/Medium/Large, spec 07 §3.7 `NumberSize`).
+    pub size_level: u8,
+    /// Badge shape: circle or square (spec 07 §3.7 `NumberStyle`).
+    pub round: bool,
+    pub border: Color32,
+    pub bg: Color32,
+    pub font: Color32,
+    pub shadow: Shadow,
+}
+
+impl Default for BadgeSpec {
+    fn default() -> Self {
+        BadgeSpec {
+            is_letter: false,
+            value: 1,
+            letter: 'A',
+            size_level: 1,
+            round: true,
+            border: Color32::WHITE,
+            bg: Color32::from_rgb(0, 0, 255),
+            font: Color32::WHITE,
+            shadow: Shadow::default(),
+        }
+    }
+}
+
+impl BadgeSpec {
+    /// The glyph the badge renders: the number or the letter.
+    pub fn glyph(&self) -> String {
+        if self.is_letter {
+            self.letter.to_string()
+        } else {
+            self.value.to_string()
+        }
+    }
+
+    /// Glyph font size for the given size level, in px at 100 % zoom.
+    /// The original's three scale sets are emoji/stamp sizes; these are
+    /// placeholder values pending human verification (spec 07 §3.7).
+    pub fn font_size(&self) -> f32 {
+        match self.size_level {
+            0 => 12.0,
+            2 => 28.0,
+            _ => 18.0,
+        }
+    }
+}
+
+/// A picture object's bitmap (spec 07 §11.1). Kept separate from the
+/// pixel layer so the object stays vector-ish until flatten: it can be
+/// moved, resized (aspect-preserving on corners) and re-styled.
+#[derive(Clone, Debug)]
+pub struct Picture {
+    /// Natural width in px.
+    pub width: usize,
+    /// Natural height in px.
+    pub height: usize,
+    /// Top-down RGBA, row-major, `width * height * 4` bytes.
+    pub rgba: Vec<u8>,
+}
+
+impl Picture {
+    pub fn new(width: usize, height: usize, rgba: Vec<u8>) -> Self {
+        Picture { width, height, rgba }
+    }
+}
+
 impl DrawObject {
     pub fn new(id: u64, kind: Kind, geom: Geom) -> Self {
-        DrawObject { id, kind, geom, style: Style::default(), text: TextSpec::default(), number: 1 }
+        DrawObject {
+            id,
+            kind,
+            geom,
+            style: Style::default(),
+            text: TextSpec::default(),
+            number: 1,
+            badge: BadgeSpec::default(),
+            picture: None,
+        }
     }
 
     /// Does `p` land on this object? Used for hit-testing (spec 05 §3.3).
@@ -429,6 +589,7 @@ impl DrawObject {
                 let r = self.geom.bounding();
                 r.expand(tol).contains(p)
             }
+            // Picture objects carry a bitmap; the same bbox test as boxes.
             Geom::Points { pts, closed } => {
                 let n = pts.len();
                 if n == 0 {
