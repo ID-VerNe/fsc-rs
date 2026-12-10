@@ -205,6 +205,12 @@ struct Page {
     themed: bool,
     /// Canvas rect size from the last frame, used by the rail's Fit button.
     canvas_size: Vec2,
+    /// Emoji picker visibility (DFM `BntEmoji`).
+    emoji_picker: bool,
+    /// Cursor picker visibility (DFM `CursorPopupMenu`).
+    cursor_picker: bool,
+    /// Shadow Options dialog visibility (DFM `BntShadowSettingsClick`).
+    show_shadow: bool,
 }
 
 /// The Expand Canvas panel's live state (spec 07 §12).
@@ -282,6 +288,9 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Result>, theme: Theme) {
                 theme,
                 themed: false,
                 canvas_size: Vec2::new(900.0, 480.0),
+                emoji_picker: false,
+                cursor_picker: false,
+                show_shadow: false,
             };
             Ok(Box::new(page) as Box<dyn eframe::App>)
         }),
@@ -671,7 +680,7 @@ impl Page {
 /// The 16-colour palette the original's fly-out uses (spec 07 §13), in
 /// the same order for every swatch so the e2e harness can address palette
 /// entries by name (`pal red ...`).
-const PALETTE: [Color32; 16] = [
+const PALETTE: [Color32; 19] = [
     Color32::BLACK,
     Color32::WHITE,
     Color32::RED,
@@ -688,9 +697,12 @@ const PALETTE: [Color32; 16] = [
     Color32::ORANGE,
     Color32::PURPLE,
     Color32::BROWN,
+    Color32::from_rgb(0xFF, 0xD7, 0x00), // gold
+    Color32::from_rgb(0xC0, 0xC0, 0xC0), // silver
+    Color32::from_rgb(0x00, 0x80, 0x80), // teal
 ];
 
-const PALETTE_NAMES: [&str; 16] = [
+const PALETTE_NAMES: [&str; 19] = [
     "black",
     "white",
     "red",
@@ -707,6 +719,9 @@ const PALETTE_NAMES: [&str; 16] = [
     "orange",
     "purple",
     "brown",
+    "gold",
+    "silver",
+    "teal",
 ];
 
 /// A colour swatch. `name` labels the swatch in the `FSC_RS_TRACE` log
@@ -774,6 +789,55 @@ fn color_swatch(ui: &mut egui::Ui, color: &mut Color32, name: &str) -> egui::Res
                     ui.close();
                 }
             }
+        });
+        // Inline editor (spec 07 §13: the fly-out carries a 19-swatch
+        // list plus an edit panel, not just a fixed palette).
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label("RGB");
+            let mut r = color.r() as u32;
+            let mut g = color.g() as u32;
+            let mut b = color.b() as u32;
+            let mut changed = false;
+            changed |= ui
+                .add(egui::DragValue::new(&mut r).range(0..=255))
+                .changed();
+            changed |= ui
+                .add(egui::DragValue::new(&mut g).range(0..=255))
+                .changed();
+            changed |= ui
+                .add(egui::DragValue::new(&mut b).range(0..=255))
+                .changed();
+            if changed {
+                *color = Color32::from_rgb(r as u8, g as u8, b as u8);
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Hex");
+            let mut hex = format!("{:02X}{:02X}{:02X}", color.r(), color.g(), color.b());
+            if ui
+                .add(egui::TextEdit::singleline(&mut hex).desired_width(70.0))
+                .changed()
+            {
+                let h = hex.trim_start_matches('#');
+                if h.len() == 6 {
+                    if let (Ok(r), Ok(g), Ok(b)) = (
+                        u8::from_str_radix(&h[0..2], 16),
+                        u8::from_str_radix(&h[2..4], 16),
+                        u8::from_str_radix(&h[4..6], 16),
+                    ) {
+                        *color = Color32::from_rgb(r, g, b);
+                    }
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("More");
+            egui::color_picker::color_edit_button_srgba(
+                ui,
+                color,
+                egui::color_picker::Alpha::Opaque,
+            );
         });
     });
     resp

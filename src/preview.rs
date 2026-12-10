@@ -15,22 +15,23 @@ use std::cell::Cell;
 
 use crate::config::ProgramSettings;
 use crate::image::RgbaImage;
+use windows_sys::Win32::Foundation::HINSTANCE;
 use windows_sys::Win32::Foundation::{COLORREF, FALSE, HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CreateCompatibleDC, CreateDIBSection,
-    CreateSolidBrush, DeleteDC, DeleteObject, DIB_RGB_COLORS, FillRect, GetObjectA, HBITMAP, HDC,
-    HALFTONE, ReleaseDC, SelectObject, SetStretchBltMode, SRCCOPY, StretchBlt,
+    CreateCompatibleDC, CreateDIBSection, CreateSolidBrush, DeleteDC, DeleteObject, FillRect,
+    GetObjectA, GetStockObject, ReleaseDC, SelectObject, SetBkMode, SetStretchBltMode,
+    SetTextColor, StretchBlt, TextOutA, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    DEFAULT_GUI_FONT, DIB_RGB_COLORS, HALFTONE, HBITMAP, HDC, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, BringWindowToTop, CreateWindowExA, DestroyWindow,
-    DispatchMessageA, GetClientRect, GetForegroundWindow, GetMessageA, GetSystemMetrics,
-    GetWindowThreadProcessId, IsWindowVisible, LoadCursorA, RegisterClassExA,
-    SetForegroundWindow, SetTimer, ShowWindow, TranslateMessage, UnregisterClassA, CS_HREDRAW,
-    CS_VREDRAW, IDC_ARROW, MSG, SM_CYVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    AdjustWindowRectEx, BringWindowToTop, CreateWindowExA, DestroyWindow, DispatchMessageA,
+    GetClientRect, GetForegroundWindow, GetMessageA, GetSystemMetrics, GetWindowThreadProcessId,
+    IsWindowVisible, LoadCursorA, MessageBoxA, RegisterClassExA, SetForegroundWindow, SetTimer,
+    ShowWindow, TranslateMessage, UnregisterClassA, CS_HREDRAW, CS_VREDRAW, IDC_ARROW,
+    MB_ICONWARNING, MB_OK, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
     SM_YVIRTUALSCREEN, SW_SHOW, WS_EX_ACCEPTFILES, WS_OVERLAPPEDWINDOW,
 };
-use windows_sys::Win32::Foundation::HINSTANCE;
 
 use crate::editor::host::{EditorHandle, Result as DrawResult};
 
@@ -43,12 +44,20 @@ const POLL_TIMER: usize = 1;
 /// Mat colour behind the image (`EditorBackgroundColor`, `0xC8C8C8` in
 /// `fsc.db`; spec 04 §5.2).
 const MAT_COLOR: COLORREF = 0x00C8C8C8;
+/// Top action band ("ImgFrame.MainDock" in `TIMGFRAME.json`, simplified
+/// to the operations this shell implements) and bottom status strip.
+const TOOLBAR_H: i32 = 34;
+const STATUS_H: i32 = 20;
+const TOOLBAR_BG: COLORREF = 0x00F0F0F0;
+const TOOLBAR_EDGE: COLORREF = 0x00A0A0A0;
 
 const CAPTION: &[u8] = b"FastStone Editor\0";
 const CLASS_NAME: &[u8] = b"FscRsPreview\0";
 
 /// Zoom presets the number keys bind to (spec 04 §7: `1`..`9` = 100 %..900 %).
-const ZOOM_STEPS: [f32; 9] = [100.0, 200.0, 300.0, 400.0, 500.0, 600.0, 700.0, 800.0, 900.0];
+const ZOOM_STEPS: [f32; 9] = [
+    100.0, 200.0, 300.0, 400.0, 500.0, 600.0, 700.0, 800.0, 900.0,
+];
 
 fn trace(on: bool, msg: std::fmt::Arguments<'_>) {
     if on {
@@ -113,9 +122,8 @@ impl Preview {
             let wc = windows_sys::Win32::UI::WindowsAndMessaging::WNDCLASSEXA {
                 // cbSize is mandatory: leaving it zero makes
                 // RegisterClassExA fail with ERROR_INVALID_PARAMETER (87).
-                cbSize: std::mem::size_of::<
-                    windows_sys::Win32::UI::WindowsAndMessaging::WNDCLASSEXA,
-                >() as u32,
+                cbSize: std::mem::size_of::<windows_sys::Win32::UI::WindowsAndMessaging::WNDCLASSEXA>(
+                ) as u32,
                 lpfnWndProc: Some(wnd_proc),
                 hInstance: hinstance as _,
                 hCursor: LoadCursorA(std::ptr::null_mut(), IDC_ARROW as *const u8)
@@ -153,7 +161,12 @@ impl Preview {
 
             let style = WS_OVERLAPPEDWINDOW;
             let exstyle = WS_EX_ACCEPTFILES;
-            let mut rc = RECT { left: 0, top: 0, right: w, bottom: h };
+            let mut rc = RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            };
             AdjustWindowRectEx(&mut rc, style, 0, exstyle);
             let hwnd = CreateWindowExA(
                 exstyle,
@@ -249,9 +262,7 @@ impl Preview {
         // RGBA -> BGRA. The DIB is top-down (negative biHeight), so no flip.
         let (w, h) = (image.width, image.height);
         let stride = w * 4;
-        let dst = unsafe {
-            std::slice::from_raw_parts_mut(self.bits, stride * h)
-        };
+        let dst = unsafe { std::slice::from_raw_parts_mut(self.bits, stride * h) };
         for y in 0..h {
             let src = y * stride;
             let d = y * stride;
@@ -283,17 +294,20 @@ impl Preview {
         let ch = (rc.bottom - rc.top).max(1) as f32;
         let iw = image.width.max(1) as f32;
         let ih = image.height.max(1) as f32;
+        let band = (TOOLBAR_H + STATUS_H) as f32;
+        let vy = TOOLBAR_H as f32;
+        let vh = (ch - band).max(1.0);
         let z = if self.fit {
             // Fitted never enlarges: a 200x100 grab in a 2000x1000 window
             // is shown at 100 %, not stretched to fill.
-            (cw / iw).min(ch / ih).min(1.0)
+            (cw / iw).min(vh / ih).min(1.0)
         } else {
             self.zoom / 100.0
         };
         let dw = iw * z;
         let dh = ih * z;
         let mut left = (cw - dw) / 2.0;
-        let mut top = (ch - dh) / 2.0;
+        let mut top = vy + (vh - dh) / 2.0;
         if !self.fit {
             left -= self.scroll.0 as f32 * z;
             top -= self.scroll.1 as f32 * z;
@@ -320,6 +334,7 @@ impl Preview {
         let brush = CreateSolidBrush(MAT_COLOR);
         FillRect(hdc, &rc, brush);
         DeleteObject(brush as *mut _);
+        self.paint_chrome(hdc, &rc);
 
         if let Some((dst, _z)) = self.view_rect() {
             if !self.hbmp.is_null() && !self.mem_dc.is_null() {
@@ -340,6 +355,138 @@ impl Preview {
             }
         }
         ReleaseDC(self.hwnd, hdc);
+    }
+
+    /// Top action band and bottom status strip. The original's
+    /// `MainDock` carries three docked toolbars; this is the subset with
+    /// real commands here, so every button does something.
+    unsafe fn paint_chrome(&self, hdc: HDC, rc: &RECT) {
+        let tb = RECT {
+            left: 0,
+            top: 0,
+            right: rc.right,
+            bottom: TOOLBAR_H,
+        };
+        let brush = CreateSolidBrush(TOOLBAR_BG);
+        FillRect(hdc, &tb, brush);
+        DeleteObject(brush as *mut _);
+        let edge = RECT {
+            left: 0,
+            top: TOOLBAR_H - 1,
+            right: rc.right,
+            bottom: TOOLBAR_H,
+        };
+        let brush = CreateSolidBrush(TOOLBAR_EDGE);
+        FillRect(hdc, &edge, brush);
+        DeleteObject(brush as *mut _);
+
+        let old = SelectObject(hdc, GetStockObject(DEFAULT_GUI_FONT));
+        SetBkMode(hdc, TRANSPARENT as i32);
+        SetTextColor(hdc, 0x0000_0000);
+        let mut x = 8;
+        for (label, w) in Self::toolbar_buttons() {
+            let r = RECT {
+                left: x,
+                top: 5,
+                right: x + w,
+                bottom: TOOLBAR_H - 5,
+            };
+            let brush = CreateSolidBrush(0x00FF_FFFF);
+            FillRect(hdc, &r, brush);
+            DeleteObject(brush as *mut _);
+            let brush = CreateSolidBrush(TOOLBAR_EDGE);
+            windows_sys::Win32::Graphics::Gdi::FrameRect(hdc, &r, brush);
+            DeleteObject(brush as *mut _);
+            let text = label.as_bytes();
+            TextOutA(hdc, x + 7, 10, text.as_ptr(), text.len() as i32);
+            x += w + 6;
+        }
+
+        let sb = RECT {
+            left: 0,
+            top: rc.bottom - STATUS_H,
+            right: rc.right,
+            bottom: rc.bottom,
+        };
+        let brush = CreateSolidBrush(TOOLBAR_BG);
+        FillRect(hdc, &sb, brush);
+        DeleteObject(brush as *mut _);
+        let zoom = if self.fit {
+            "Fit".to_string()
+        } else {
+            format!("{:.0}%", self.zoom)
+        };
+        let status =
+            format!("  {zoom}   |   D Draw   Ctrl+S Save   F Fit   W Fit Width   Esc Close");
+        let bytes = status.as_bytes();
+        TextOutA(
+            hdc,
+            6,
+            rc.bottom - STATUS_H + 2,
+            bytes.as_ptr(),
+            bytes.len() as i32,
+        );
+        SelectObject(hdc, old);
+    }
+
+    fn toolbar_buttons() -> [(&'static str, i32); 7] {
+        [
+            ("Save", 46),
+            ("Draw", 46),
+            ("-", 26),
+            ("+", 26),
+            ("Fit", 38),
+            ("1:1", 38),
+            ("Close", 46),
+        ]
+    }
+
+    /// Hit-test a click in the action band; returns the button index.
+    fn toolbar_hit(x: i32, y: i32) -> Option<usize> {
+        if !(5..TOOLBAR_H - 5).contains(&y) {
+            return None;
+        }
+        let mut left = 8;
+        for (i, (_, w)) in Self::toolbar_buttons().iter().enumerate() {
+            if (left..left + w).contains(&x) {
+                return Some(i);
+            }
+            left += w + 6;
+        }
+        None
+    }
+
+    fn toolbar_click(&mut self, x: i32, y: i32) {
+        match Self::toolbar_hit(x, y) {
+            Some(0) => self.save_png(),
+            Some(1) => self.open_draw(),
+            Some(2) => self.zoom_to(self.zoom / 1.25),
+            Some(3) => self.zoom_to(self.zoom * 1.25),
+            Some(4) => self.fit_to_window(),
+            Some(5) => self.actual_size(),
+            Some(6) => {
+                self.closed = true;
+                unsafe { DestroyWindow(self.hwnd) };
+            }
+            _ => {}
+        }
+    }
+
+    /// Save through `FSC_RS_OUT` (the shell owns the file dialog).
+    fn save_png(&mut self) {
+        match std::env::var_os("FSC_RS_OUT") {
+            Some(out) => {
+                let _ = self.save_to(std::path::Path::new(&out));
+            }
+            None => unsafe {
+                MessageBoxA(
+                    std::ptr::null_mut(),
+                    "Set FSC_RS_OUT to a .png path to save.\0".as_ptr() as *const u8,
+                    CAPTION.as_ptr() as *const u8,
+                    MB_OK | MB_ICONWARNING,
+                );
+            },
+        }
     }
 
     fn image_width(&self) -> i32 {
@@ -367,7 +514,9 @@ impl Preview {
     }
 
     pub fn fit_to_width(&mut self) {
-        let Some(image) = self.image.as_ref() else { return };
+        let Some(image) = self.image.as_ref() else {
+            return;
+        };
         let mut rc = RECT::default();
         unsafe {
             GetClientRect(self.hwnd, &mut rc);
@@ -438,7 +587,9 @@ impl Preview {
 
     /// Drain the page's replies. Called from `WM_TIMER`.
     fn poll_draw(&mut self) {
-        let Some(editor) = self.editor.clone() else { return };
+        let Some(editor) = self.editor.clone() else {
+            return;
+        };
         for r in editor.poll() {
             match r {
                 DrawResult::Accepted {
@@ -448,16 +599,10 @@ impl Preview {
                 } => {
                     // The page flattens base + annotations into one buffer;
                     // reload it exactly like a fresh capture.
-                    match crate::image::RgbaImage::from_raw(
-                        width as usize,
-                        height as usize,
-                        pixels,
-                    ) {
+                    match crate::image::RgbaImage::from_raw(width as usize, height as usize, pixels)
+                    {
                         Some(img) => {
-                            println!(
-                                "[preview] draw accepted {}x{}",
-                                img.width, img.height
-                            );
+                            println!("[preview] draw accepted {}x{}", img.width, img.height);
                             self.reload_image(img);
                         }
                         None => eprintln!("[preview] draw returned a bad buffer"),
@@ -495,7 +640,10 @@ impl Preview {
             loop {
                 let ret = GetMessageA(&mut msg, HWND::default(), 0, 0);
                 if on {
-                    trace(on, format_args!("GetMessageA -> {ret} (msg={:#x})", msg.message));
+                    trace(
+                        on,
+                        format_args!("GetMessageA -> {ret} (msg={:#x})", msg.message),
+                    );
                 }
                 if ret <= 0 {
                     break;
@@ -549,8 +697,7 @@ unsafe fn force_foreground(hwnd: HWND) {
     }
     let fg_thread = GetWindowThreadProcessId(fg, std::ptr::null_mut());
     let my_thread = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
-    let attached = fg_thread != my_thread
-        && AttachThreadInput(my_thread, fg_thread, TRUE) != 0;
+    let attached = fg_thread != my_thread && AttachThreadInput(my_thread, fg_thread, TRUE) != 0;
     SetForegroundWindow(hwnd);
     BringWindowToTop(hwnd);
     if attached {
@@ -612,10 +759,19 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         // paint() fills the whole client area, so erasing is wasted work.
         WM_ERASEBKGND => 1,
+        WM_LBUTTONDOWN => {
+            let x = (lp & 0xFFFF) as i16 as i32;
+            let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
+            let _ = with_live(|p| p.toolbar_click(x, y));
+            0
+        }
         WM_KEYDOWN => {
             let vk = wp as u32;
             if tracing() {
-                trace(true, format_args!("WM_KEYDOWN vk={vk:#04x} wp={wp:#x} lp={lp:#x}"));
+                trace(
+                    true,
+                    format_args!("WM_KEYDOWN vk={vk:#04x} wp={wp:#x} lp={lp:#x}"),
+                );
             }
             let ctrl = GetKeyState(VK_CONTROL as i32) as u32 & 0x8000 != 0;
             // windows-sys exposes the VK codes as `i32` consts, which Rust
@@ -635,26 +791,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     true
                 }
                 b'S' | b's' if ctrl => {
-                    // A real Save As needs comdlg32's GetSaveFileNameA. The
-                    // shell owns that dependency, so the preview honours
-                    // FSC_RS_OUT when it is set and otherwise reports that
-                    // there is nowhere to write. PNG-only is a locked stack
-                    // decision, so no format picker.
-                    match std::env::var_os("FSC_RS_OUT") {
-                        Some(out) => {
-                            let _ = p.save_to(std::path::Path::new(&out));
-                            true
-                        }
-                        None => {
-                            MessageBoxA(
-                                std::ptr::null_mut(),
-                                "Set FSC_RS_OUT to a .png path to save.\0".as_ptr() as *const u8,
-                                CAPTION.as_ptr() as *const u8,
-                                MB_OK | MB_ICONWARNING,
-                            );
-                            true
-                        }
-                    }
+                    p.save_png();
+                    true
                 }
                 b'F' | b'f' => {
                     p.fit_to_window();
@@ -799,6 +937,25 @@ mod tests {
         assert!(!p.fit, "an explicit zoom must leave fit mode");
         p.fit_to_window();
         assert!(p.fit);
+    }
+
+    #[test]
+    fn toolbar_hit_reaches_every_button_and_ignores_the_image() {
+        let mut left = 8;
+        for (i, (_, w)) in Preview::toolbar_buttons().iter().enumerate() {
+            assert_eq!(Preview::toolbar_hit(left + 2, 16), Some(i));
+            left += w + 6;
+        }
+        assert_eq!(
+            Preview::toolbar_hit(4, 16),
+            None,
+            "left margin is not a button"
+        );
+        assert_eq!(
+            Preview::toolbar_hit(10, TOOLBAR_H + 4),
+            None,
+            "image area is not the toolbar"
+        );
     }
 
     #[test]

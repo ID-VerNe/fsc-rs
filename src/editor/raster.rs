@@ -34,7 +34,11 @@ impl Canvas {
 
     pub fn from_rgba(width: usize, height: usize, data: Vec<u8>) -> Self {
         debug_assert_eq!(data.len(), width * height * 4);
-        Canvas { width, height, data }
+        Canvas {
+            width,
+            height,
+            data,
+        }
     }
 
     #[inline]
@@ -60,12 +64,14 @@ impl Canvas {
         }
         let inv = 1.0 - ca;
         for k in 0..3 {
-            self.data[i + k] =
-                (c[k] as f32 * ca + self.data[i + k] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+            self.data[i + k] = (c[k] as f32 * ca + self.data[i + k] as f32 * inv)
+                .round()
+                .clamp(0.0, 255.0) as u8;
         }
         // Alpha accumulates so a later semi-transparent pass compounds.
-        self.data[i + 3] =
-            (c[3] as f32 * ca + self.data[i + 3] as f32).round().clamp(0.0, 255.0) as u8;
+        self.data[i + 3] = (c[3] as f32 * ca + self.data[i + 3] as f32)
+            .round()
+            .clamp(0.0, 255.0) as u8;
     }
 
     // --- shapes ------------------------------------------------------------
@@ -281,15 +287,7 @@ impl Canvas {
     /// * cap 0 — nothing (flat end)
     /// * cap 1 — a square of side `2*width` centred on the endpoint
     /// * cap 2 — a disc of radius `width` (round end)
-    pub fn stroke_cap(
-        &mut self,
-        kind: u8,
-        x: f32,
-        y: f32,
-        width: f32,
-        c: [u8; 4],
-        a: f32,
-    ) {
+    pub fn stroke_cap(&mut self, kind: u8, x: f32, y: f32, width: f32, c: [u8; 4], a: f32) {
         let w = width.max(1.0);
         match kind {
             1 => {
@@ -343,8 +341,14 @@ impl Canvas {
         let uy = dy / len;
         let nx = -uy;
         let ny = ux;
-        let p1 = (to.0 - ux * head + nx * head * 0.4, to.1 - uy * head + ny * head * 0.4);
-        let p2 = (to.0 - ux * head - nx * head * 0.4, to.1 - uy * head - ny * head * 0.4);
+        let p1 = (
+            to.0 - ux * head + nx * head * 0.4,
+            to.1 - uy * head + ny * head * 0.4,
+        );
+        let p2 = (
+            to.0 - ux * head - nx * head * 0.4,
+            to.1 - uy * head - ny * head * 0.4,
+        );
         self.stroke_line(to.0, to.1, p1.0, p1.1, c, a, width, &[]);
         self.stroke_line(to.0, to.1, p2.0, p2.1, c, a, width, &[]);
     }
@@ -441,7 +445,18 @@ impl Canvas {
                 crate::editor::model::Align::Center => x + (box_w - w) / 2.0,
                 crate::editor::model::Align::Right => x + box_w - w,
             };
-            self.draw_text(font, lx, y, line, size, c, a, letter_spacing, outline_width, outline_color);
+            self.draw_text(
+                font,
+                lx,
+                y,
+                line,
+                size,
+                c,
+                a,
+                letter_spacing,
+                outline_width,
+                outline_color,
+            );
             y += line_h;
         }
         y - top_y - line_spacing.max(0.0)
@@ -494,7 +509,16 @@ impl Canvas {
         // Border.
         if border_width > 0.0 {
             self.stroke_rect(
-                l as i64, t as i64, r as i64, b as i64, border, a, border_width, &[], 0.0, round,
+                l as i64,
+                t as i64,
+                r as i64,
+                b as i64,
+                border,
+                a,
+                border_width,
+                &[],
+                0.0,
+                round,
             );
         }
         // Centred glyph.
@@ -509,7 +533,18 @@ impl Canvas {
         let gh = sf.height();
         let gx = l + (w - gw) / 2.0;
         let gy = t + (h - gh) / 2.0 + sf.ascent();
-        self.draw_text(font, gx, gy, glyph, font_size, font_color, a, 0.0, 0.0, [0, 0, 0, 0]);
+        self.draw_text(
+            font,
+            gx,
+            gy,
+            glyph,
+            font_size,
+            font_color,
+            a,
+            0.0,
+            0.0,
+            [0, 0, 0, 0],
+        );
     }
 
     /// Blit a top-down RGBA bitmap into the canvas, scaling it to the
@@ -551,6 +586,42 @@ impl Canvas {
         }
     }
 
+    /// Blit a sub-rectangle of `rgba` into the destination box, scaling
+    /// nearest-neighbour. Used by the Draw magnifier, which samples the
+    /// pixels under its lens and enlarges them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_region(
+        &mut self,
+        l: i64,
+        t: i64,
+        r: i64,
+        b: i64,
+        rgba: &[u8],
+        src_w: usize,
+        src_h: usize,
+        sx0: f32,
+        sy0: f32,
+        sx1: f32,
+        sy1: f32,
+        a: f32,
+    ) {
+        if src_w == 0 || src_h == 0 || r < l || b < t || a <= 0.0 {
+            return;
+        }
+        let sw = (sx1 - sx0).max(1.0);
+        let sh = (sy1 - sy0).max(1.0);
+        let dw = (r - l + 1) as f32;
+        let dh = (b - t + 1) as f32;
+        for y in t..=b {
+            let src_y = (sy0 + (y - t) as f32 / dh * sh).clamp(0.0, src_h as f32 - 1.0);
+            for x in l..=r {
+                let src_x = (sx0 + (x - l) as f32 / dw * sw).clamp(0.0, src_w as f32 - 1.0);
+                let i = (src_y as usize * src_w + src_x as usize) * 4;
+                self.blend(x, y, [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]], a);
+            }
+        }
+    }
+
     /// Eraser effect over a disc of `radius` centred on `(cx, cy)`.
     ///
     /// `blur` = box blur of the disc region (radius = brush size / 2);
@@ -578,7 +649,11 @@ impl Canvas {
         }
         // Box-blur radius = brush size / 2 (at least 1); pixelate block
         // size = brush size.
-        let k = if blur { (radius / 2).max(1) } else { radius.max(1) };
+        let k = if blur {
+            (radius / 2).max(1)
+        } else {
+            radius.max(1)
+        };
         // The eraser is always the rectangle shape; the disc mask does the
         // shaping.
         self.blur_region(l, t, r, b, k, blur, 0, Some(&mask));
@@ -616,8 +691,7 @@ impl Canvas {
         let mut src = vec![0u8; w * h * 4];
         for y in 0..h {
             let sy = ((t + y as i64) as usize) * self.width + l as usize;
-            src[y * w * 4..(y + 1) * w * 4]
-                .copy_from_slice(&self.data[sy * 4..sy * 4 + w * 4]);
+            src[y * w * 4..(y + 1) * w * 4].copy_from_slice(&self.data[sy * 4..sy * 4 + w * 4]);
         }
         let px = |x: usize, y: usize| (y * w + x) * 4;
         let k = k as usize;
@@ -654,9 +728,8 @@ impl Canvas {
                     }
                 }
                 if n > 0 {
-                    let di = (((t + y as i64) as usize) * self.width
-                        + ((l + x as i64) as usize))
-                        * 4;
+                    let di =
+                        (((t + y as i64) as usize) * self.width + ((l + x as i64) as usize)) * 4;
                     self.data[di] = (sr / n) as u8;
                     self.data[di + 1] = (sg / n) as u8;
                     self.data[di + 2] = (sb / n) as u8;
@@ -926,12 +999,44 @@ pub fn font_families() -> Vec<String> {
         }
         let mut lf: LOGFONTA = std::mem::zeroed();
         lf.lfCharSet = windows_sys::Win32::Graphics::Gdi::DEFAULT_CHARSET;
-        EnumFontFamiliesExA(hdc, &lf, Some(cb), &mut out as *mut Vec<String> as LPARAM, 0);
+        EnumFontFamiliesExA(
+            hdc,
+            &lf,
+            Some(cb),
+            &mut out as *mut Vec<String> as LPARAM,
+            0,
+        );
         ReleaseDC(std::ptr::null_mut(), hdc);
     }
     out.sort();
     out.dedup();
     out
+}
+
+/// Load the system colour-emoji face. Windows ships it as
+/// `seguiemj.ttf`; the generic family resolver does not map the GDI name
+/// "Segoe UI Emoji" to that file, so try the known names explicitly.
+pub fn emoji_font() -> Option<FontArc> {
+    static EMOJI: std::sync::OnceLock<Option<FontArc>> = std::sync::OnceLock::new();
+    if let Some(cached) = EMOJI.get() {
+        return cached.clone();
+    }
+    let loaded = load_emoji_font();
+    let _ = EMOJI.set(loaded.clone());
+    loaded
+}
+
+fn load_emoji_font() -> Option<FontArc> {
+    let dir = std::env::var("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from(r"C:\Windows"))
+        .join("Fonts");
+    for name in ["seguiemj.ttf", "seguisym.ttf", "arialuni.ttf"] {
+        if let Some(f) = load_font(&dir.join(name)) {
+            return Some(f);
+        }
+    }
+    None
 }
 
 /// Resolve a font *family name* (as the dropdown lists it) to a loadable
@@ -1033,12 +1138,21 @@ mod tests {
 
         // A 50 % white pass over red lands near the midpoint.
         let mut d = Canvas::new(2, 2);
-        d.data.copy_from_slice(&[255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        d.data
+            .copy_from_slice(&[255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         d.blend(0, 0, [255, 255, 255, 255], 0.5);
         // White over red: red stays 255, green and blue land near 127.
         assert_eq!(d.data[0], 255, "red channel: {}", d.data[0]);
-        assert!((120..=135).contains(&d.data[1]), "green channel: {}", d.data[1]);
-        assert!((120..=135).contains(&d.data[2]), "blue channel: {}", d.data[2]);
+        assert!(
+            (120..=135).contains(&d.data[1]),
+            "green channel: {}",
+            d.data[1]
+        );
+        assert!(
+            (120..=135).contains(&d.data[2]),
+            "blue channel: {}",
+            d.data[2]
+        );
     }
 
     #[test]
@@ -1072,7 +1186,16 @@ mod tests {
     #[test]
     fn dash_pattern_leaves_gaps() {
         let mut c = Canvas::new(32, 4);
-        c.stroke_line(0.0, 1.0, 31.0, 1.0, [255, 255, 255, 255], 1.0, 1.0, &[2.0, 2.0]);
+        c.stroke_line(
+            0.0,
+            1.0,
+            31.0,
+            1.0,
+            [255, 255, 255, 255],
+            1.0,
+            1.0,
+            &[2.0, 2.0],
+        );
         let row = 1;
         let mut painted = 0;
         let mut blank = 0;
@@ -1083,7 +1206,10 @@ mod tests {
                 blank += 1;
             }
         }
-        assert!(painted > 0 && blank > 0, "dash produced neither lit nor dark pixels");
+        assert!(
+            painted > 0 && blank > 0,
+            "dash produced neither lit nor dark pixels"
+        );
     }
 
     #[test]
