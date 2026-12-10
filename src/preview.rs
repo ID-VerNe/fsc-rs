@@ -12,6 +12,7 @@
 //! preview just wraps it in a DIB section and blits.
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::config::ProgramSettings;
 use crate::image::RgbaImage;
@@ -36,7 +37,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, AppendMenuA, BringWindowToTop, CreatePopupMenu, CreateWindowExA,
     DestroyMenu, DestroyWindow, DispatchMessageA, GetClientRect, GetCursorPos, GetForegroundWindow,
     GetMessageA, GetSystemMetrics, GetWindowThreadProcessId, IsWindowVisible, LoadCursorA,
-    MessageBoxA, RegisterClassExA, SetForegroundWindow, SetTimer, ShowWindow, TrackPopupMenu,
+    MessageBoxA, PostMessageW, RegisterClassExA, SetForegroundWindow, SetTimer, ShowWindow, TrackPopupMenu,
     TranslateMessage, UnregisterClassA, CS_HREDRAW, CS_VREDRAW, IDC_ARROW, MB_ICONERROR, MB_OK,
     MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SM_CXVIRTUALSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
@@ -119,6 +120,14 @@ fn tracing() -> bool {
 thread_local! {
     static LIVE: Cell<Option<*mut Preview>> = const { Cell::new(None) };
 }
+
+/// Cross-thread "a preview is open" flag + target. Captures run on a worker
+/// thread, while the preview loop lives on whichever thread created it, so a
+/// thread-local alone cannot tell the shell that a new capture belongs in a
+/// tab. The pointer is only used to `PostMessage` to its window; the image is
+/// boxed and owned by that message.
+static OPEN_PREVIEW: AtomicPtr<Preview> = AtomicPtr::new(std::ptr::null_mut());
+const WM_APP_ADD_TAB: u32 = 0x8000 + 0x51;
 
 fn with_live<R>(f: impl FnOnce(&mut Preview) -> R) -> Option<R> {
     LIVE.with(|c| {
@@ -1567,6 +1576,7 @@ impl Preview {
         // makes a directly constructed `Preview` (the --preview-test /
         // --preview-demo harnesses) paint through the same path.
         LIVE.with(|c| c.set(Some(self as *mut Preview)));
+        OPEN_PREVIEW.store(self as *mut Preview, Ordering::Release);
         unsafe {
             ShowWindow(self.hwnd, SW_SHOW);
             let mut msg: MSG = std::mem::zeroed();
@@ -1592,6 +1602,7 @@ impl Preview {
             }
         }
         LIVE.with(|c| c.set(None));
+        OPEN_PREVIEW.store(std::ptr::null_mut(), Ordering::Release);
     }
 
     pub fn hwnd(&self) -> HWND {
@@ -1693,6 +1704,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         // paint() fills the whole client area, so erasing is wasted work.
         WM_ERASEBKGND => 1,
+        // A capture finished while this editor was open: add it as a tab.
+        WM_APP_ADD_TAB => {
+            if lp != 0 {
+                let image = *unsafe { Box::from_raw(lp as *mut RgbaImage) };
+                let _ = with_live(|p| p.open(image));
+            }
+            0
+        }
         WM_LBUTTONDOWN => {
             let x = (lp & 0xFFFF) as i16 as i32;
             let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
@@ -1883,11 +1902,48 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 ///
 /// `editor` is the Draw page handle from
 /// [`crate::editor::host::spawn_once`]; `None` disables `D`.
+/// True while a preview message loop is live on this thread. The shell uses
+/// this to reuse the window: a new capture becomes a new tab, not a new
+/// top-level window (spec 04 §11 Tabs).
+pub fn is_open() -> bool {
+    !OPEN_PREVIEW.load(Ordering::Acquire).is_null()
+}
+
+/// Add a capture to the live preview as a new tab. Returns false when no
+/// preview is open, so the caller can fall back to `run_preview`.
+pub fn add_capture(image: RgbaImage) -> bool {
+    let ptr = OPEN_PREVIEW.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return false;
+    }
+    let hwnd = unsafe { (*ptr).hwnd };
+    let payload = Box::into_raw(Box::new(image));
+    let posted = unsafe {
+        PostMessageW(
+            hwnd,
+            WM_APP_ADD_TAB,
+            payload as usize,
+            0,
+        )
+    } != 0;
+    if !posted {
+        // The target died between the check and the post; reclaim the image.
+        unsafe {
+            drop(Box::from_raw(payload));
+        }
+        return false;
+    }
+    true
+}
+
 pub fn run_preview(
     settings: ProgramSettings,
     image: RgbaImage,
     editor: Option<EditorHandle>,
 ) -> Option<Preview> {
+    if add_capture(image.clone()) {
+        return None;
+    }
     let preview = Preview::new(settings, editor)?;
     let boxed: Box<Preview> = Box::new(preview);
     let ptr = Box::into_raw(boxed);

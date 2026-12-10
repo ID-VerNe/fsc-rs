@@ -771,6 +771,12 @@ fn open_preview(
     // preview is interactive, and a test run must not depend on anyone
     // clicking Save.
     save_debug_png(r);
+    if crate::preview::is_open() {
+        // A capture while the editor is open becomes a new tab (spec 04 §11).
+        crate::preview::add_capture(image);
+        println!("[preview] added capture as a new editor tab");
+        return;
+    }
     let t = std::time::Instant::now();
     match crate::preview::run_preview(settings.clone(), image, editor.clone()) {
         Some(preview) => {
@@ -784,7 +790,7 @@ fn open_preview(
                 }
             );
         }
-        None => eprintln!("[preview] window creation failed"),
+        None => eprintln!("[preview] no preview returned (reused tab or creation failed)"),
     }
 }
 
