@@ -1225,6 +1225,99 @@ impl Board {
         true
     }
 
+    /// Expand (or shrink) the canvas by `(dw, dh)` px (spec 07 §12
+    /// `BntExpandCanvas`): the old image is pasted at the anchored
+    /// position and the new area is filled with `color`. One undo
+    /// checkpoint (Crop restores pixels + dimensions + objects).
+    ///
+    /// `anchor` is one of the nine grid positions, row-major:
+    /// 0 = top-left, 1 = top-centre, 2 = top-right, 3 = middle-left,
+    /// 4 = centre, 5 = middle-right, 6 = bottom-left, 7 = bottom-centre,
+    /// 8 = bottom-right. It decides which edge/corner stays fixed while
+    /// the canvas grows.
+    ///
+    /// The edge-effect frame (UseDropShadow) is not implemented; the
+    /// contract's observable behaviour is the re-alloc + anchored paste +
+    /// fill, which is what this does.
+    pub fn expand_canvas(&mut self, dw: i64, dh: i64, anchor: usize, color: Color32) -> bool {
+        let (w, h) = (self.pixel_w as i64, self.pixel_h as i64);
+        if w == 0 || h == 0 {
+            return false;
+        }
+        let nw = w + dw;
+        let nh = h + dh;
+        if nw <= 0 || nh <= 0 {
+            return false;
+        }
+        if self.pixels.is_none() {
+            return false;
+        }
+        // Anchor position of the old image inside the new canvas.
+        // Row-major grid: row 0 = top, row 2 = bottom; column 0 = left.
+        let (ax, ay) = match anchor.min(8) {
+            0 => (0, 0),
+            1 => ((nw - w) / 2, 0),
+            2 => (nw - w, 0),
+            3 => (0, (nh - h) / 2),
+            4 => ((nw - w) / 2, (nh - h) / 2),
+            5 => (nw - w, (nh - h) / 2),
+            6 => (0, nh - h),
+            7 => ((nw - w) / 2, nh - h),
+            _ => (nw - w, nh - h),
+        };
+        let before = self.pixels.clone().unwrap_or_default();
+        let before_objects = self.objects.clone();
+        self.push_undo(UndoSnapshot::Crop {
+            pixels: before,
+            w: self.pixel_w,
+            h: self.pixel_h,
+            objects: before_objects,
+        });
+        let fill = [color.r(), color.g(), color.b(), color.a()];
+        let pixels = self.pixels.as_mut().unwrap();
+        let mut out = vec![0u8; (nw * nh * 4) as usize];
+        // Fill the whole new canvas with the background colour.
+        for p in out.chunks_exact_mut(4) {
+            p.copy_from_slice(&fill);
+        }
+        // Paste the old image at the anchored position, clipped to the new
+        // canvas (a shrink crops the part that falls outside).
+        for y in 0..h {
+            let dy = ay + y;
+            if dy < 0 || dy >= nh {
+                continue;
+            }
+            let src = ((y as usize) * w as usize) * 4;
+            let dst = ((dy as usize) * nw as usize) * 4;
+            // Clip the row horizontally too.
+            let mut x = 0i64;
+            while x < w {
+                let dx = ax + x;
+                if dx < 0 {
+                    x += 1;
+                    continue;
+                }
+                if dx >= nw {
+                    break;
+                }
+                let si = src + (x as usize) * 4;
+                let di = dst + (dx as usize) * 4;
+                out[di..di + 4].copy_from_slice(&pixels[si..si + 4]);
+                x += 1;
+            }
+        }
+        *pixels = out;
+        // Objects move with the canvas so annotations stay on their pixels.
+        let d = Vec2::new(ax as f32, ay as f32);
+        for o in self.objects.iter_mut() {
+            o.geom.translate(d);
+        }
+        self.pixel_w = nw as usize;
+        self.pixel_h = nh as usize;
+        self.modified = true;
+        true
+    }
+
     /// Copy the canvas selection to the clipboard (spec 07 §10.2
     /// `Copy1Click`). The selection's bounding box is copied with its
     /// transparency preserved; pixels outside the selection inside the box
@@ -3599,6 +3692,90 @@ mod tests {
         assert!(b.can_redo());
         b.redo_step();
         assert_eq!(b.objects.len(), 1);
+    }
+
+    // --- expand canvas (spec 07 §12) ---------------------------------------
+
+    /// A board with a 12x12 grey pixel layer and one red object.
+    fn expand_board() -> Board {
+        let mut b = grey_board();
+        let mut o = DrawObject::new(0, Kind::Rect, Geom::Box {
+            l: 2.0, t: 2.0, r: 6.0, b: 6.0, round: 0.0, oval: false,
+        });
+        o.style.fill = Some(Color32::from_rgb(255, 0, 0));
+        b.objects.push(o);
+        b
+    }
+
+    #[test]
+    fn expand_grows_the_canvas_and_fills_the_new_area() {
+        let mut b = expand_board();
+        // Grow by 4x4 anchored top-left: the new area is on the right / bottom.
+        assert!(b.expand_canvas(4, 4, 0, Color32::from_rgb(0, 255, 0)));
+        assert_eq!(b.pixel_w, 16);
+        assert_eq!(b.pixel_h, 16);
+        let pixels = b.pixels.as_ref().unwrap();
+        // The old image stays at (0, 0): pixel (5, 5) is still grey.
+        let i = (5 * 16 + 5) * 4;
+        assert_eq!(pixels[i], 120, "old image must stay put");
+        // The new area is filled green: pixel (13, 13).
+        let j = (13 * 16 + 13) * 4;
+        assert_eq!(&pixels[j..j + 3], &[0, 255, 0]);
+    }
+
+    #[test]
+    fn expand_anchor_moves_the_old_image() {
+        let mut b = expand_board();
+        // Grow by 4x4 anchored bottom-right: the old image lands at (4, 4).
+        assert!(b.expand_canvas(4, 4, 8, Color32::from_rgb(0, 0, 0)));
+        assert_eq!(b.pixel_w, 16);
+        assert_eq!(b.pixel_h, 16);
+        let pixels = b.pixels.as_ref().unwrap();
+        // The old image's top-left is now at (4, 4): grey.
+        let i = (4 * 16 + 4) * 4;
+        assert_eq!(pixels[i], 120);
+        // The new area at (0, 0) is black.
+        let j = 0;
+        assert_eq!(&pixels[j..j + 3], &[0, 0, 0]);
+        // The object moved with the canvas.
+        let r = b.objects[0].geom.bounding();
+        assert!((r.min.x - 6.0).abs() < 0.01 && (r.min.y - 6.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn expand_undo_restores_pixels_dimensions_and_objects() {
+        let mut b = expand_board();
+        let before_pixels = b.pixels.clone().unwrap();
+        let before_objects = b.objects.clone();
+        b.expand_canvas(4, 4, 4, Color32::WHITE);
+        b.undo_step();
+        assert_eq!(b.pixels.as_ref().unwrap(), &before_pixels);
+        assert_eq!(b.pixel_w, 12);
+        assert_eq!(b.pixel_h, 12);
+        assert_eq!(b.objects.len(), before_objects.len());
+    }
+
+    #[test]
+    fn expand_to_zero_is_refused() {
+        let mut b = expand_board();
+        assert!(!b.expand_canvas(-12, -12, 4, Color32::WHITE));
+        assert_eq!(b.pixel_w, 12);
+        assert!(b.undo.is_empty());
+    }
+
+    #[test]
+    fn shrink_clips_the_old_image() {
+        let mut b = expand_board();
+        // Shrink by 4x4 anchored top-left: the old image keeps its
+        // top-left 8x8, the rest is cropped.
+        assert!(b.expand_canvas(-4, -4, 0, Color32::WHITE));
+        assert_eq!(b.pixel_w, 8);
+        assert_eq!(b.pixel_h, 8);
+        let pixels = b.pixels.as_ref().unwrap();
+        // Pixel (3, 3) is still the old grey.
+        let i = (3 * 8 + 3) * 4;
+        assert_eq!(pixels[i], 120);
+        // The object moved out of the way: nothing to assert beyond no panic.
     }
 }
 

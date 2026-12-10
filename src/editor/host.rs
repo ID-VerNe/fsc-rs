@@ -180,7 +180,36 @@ struct Page {
     /// dialog's initial folder. Process-lifetime; the original persists
     /// it in fsc.db.
     last_image_dir: Option<PathBuf>,
+    /// Expand-canvas panel state (spec 07 §12 `TExpandCanvas`): the
+    /// modeless panel's live parameters. The original keeps them on the
+    /// dialog; the board owns the applied result.
+    expand: ExpandState,
+    /// Whether the Expand Canvas panel is shown (spec 07 §12: modeless).
+    show_expand: bool,
     status: String,
+}
+
+/// The Expand Canvas panel's live state (spec 07 §12).
+#[derive(Clone)]
+struct ExpandState {
+    /// Pixels to add (positive) or remove (negative) on each axis.
+    width: i64,
+    height: i64,
+    /// Nine-anchor grid position, row-major 0..8 (spec 07 §12 Tag 444).
+    anchor: usize,
+    /// Fill colour for the new area (`ExpandCanvasColor`).
+    color: Color32,
+}
+
+impl Default for ExpandState {
+    fn default() -> Self {
+        ExpandState {
+            width: 0,
+            height: 0,
+            anchor: 4,
+            color: Color32::WHITE,
+        }
+    }
 }
 
 fn run(rx: Receiver<Cmd>, tx: Sender<Result>) {
@@ -222,6 +251,8 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Result>) {
                 dirty: false,
                 countered_show: false,
                 last_image_dir: None,
+                expand: ExpandState::default(),
+                show_expand: false,
                 log_once: false,
                 trace_ui: false,
                 trace_io: std::env::var_os("FSC_RS_TRACE").is_some(),
@@ -349,6 +380,33 @@ impl Page {
         self.board.insert_picture(pic, cx, cy);
         self.dirty = true;
         self.status = format!("inserted {}", path.display());
+    }
+
+    /// Apply the Expand Canvas panel live (spec 07 §12): resize the pixel
+    /// layer and re-sync `base` so the re-rasteriser, the canvas painter
+    /// and the flatten path all see the new dimensions. The panel is
+    /// modeless, so this runs on every parameter change.
+    fn apply_expand(&mut self) {
+        // The pixel layer is the canvas the expand operates on; create it
+        // from the base grab on first use.
+        if let Some(b) = self.base.as_ref() {
+            self.board.init_pixel_layer(&b.data, b.width, b.height);
+        }
+        if self.board.expand_canvas(
+            self.expand.width,
+            self.expand.height,
+            self.expand.anchor,
+            self.expand.color,
+        ) {
+            // Re-sync base from the resized pixel layer so every consumer
+            // (retexture, draw_canvas, flatten_current) sees the new size.
+            if let (Some(pixels), Some(b)) = (self.board.pixels.clone(), self.base.as_mut()) {
+                b.width = self.board.pixel_w;
+                b.height = self.board.pixel_h;
+                b.data = pixels;
+            }
+            self.dirty = true;
+        }
     }
 
     // --- textures --------------------------------------------------------
@@ -703,6 +761,11 @@ impl eframe::App for Page {
             if ui.button("Insert Image").clicked() {
                 self.insert_image();
             }
+            // Expand Canvas (spec 07 §12 `BntExpandCanvas`): toggle the
+            // modeless panel.
+            if ui.button("Expand Canvas").clicked() {
+                self.show_expand = !self.show_expand;
+            }
             ui.separator();
             if ui.button("Cancel").clicked() {
                 cancel = true;
@@ -1056,6 +1119,68 @@ impl eframe::App for Page {
                 self.board.apply_option(&ps);
                 self.dirty = true;
             }
+        }
+
+        // --- expand canvas (spec 07 §12) ------------------------------------
+        // A modeless panel (the original's `TExpandCanvas`): the user can
+        // keep working while it is open, and it applies live.
+        if self.show_expand {
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Expand");
+                ui.separator();
+                // "Expand by: Width x Height (pixels)" (spec 07 §12).
+                ui.label("Width");
+                if ui
+                    .add(egui::DragValue::new(&mut self.expand.width).range(-4000..=4000).speed(1.0))
+                    .changed()
+                {
+                    self.apply_expand();
+                }
+                ui.label("Height");
+                if ui
+                    .add(egui::DragValue::new(&mut self.expand.height).range(-4000..=4000).speed(1.0))
+                    .changed()
+                {
+                    self.apply_expand();
+                }
+                // Live readout of the resulting size.
+                let nw = (self.board.pixel_w as i64 + self.expand.width).max(0);
+                let nh = (self.board.pixel_h as i64 + self.expand.height).max(0);
+                ui.label(format!("New Canvas Size: {} x {}", nw, nh));
+                // Nine-anchor grid (spec 07 §12 Tag 444): which edge/corner
+                // stays fixed while the canvas grows.
+                ui.label("Anchor");
+                let grid = egui::Grid::new("expand_anchor").min_col_width(28.0).max_col_width(28.0);
+                grid.show(ui, |ui| {
+                    for row in 0..3 {
+                        for col in 0..3 {
+                            let idx = row * 3 + col;
+                            let selected = self.expand.anchor == idx;
+                            let label = if selected { "*" } else { "." };
+                            if ui
+                                .selectable_label(selected, label)
+                                .on_hover_text(format!("anchor {idx}"))
+                                .clicked()
+                            {
+                                self.expand.anchor = idx;
+                                self.apply_expand();
+                            }
+                        }
+                    }
+                });
+                // Fill colour for the new area (ExpandCanvasColor).
+                ui.label("BG");
+                let mut bg = self.expand.color;
+                color_swatch(ui, &mut bg);
+                if bg != self.expand.color {
+                    self.expand.color = bg;
+                    self.apply_expand();
+                }
+                // The edge-effect frame (UseDropShadow) is not implemented;
+                // the spec's observable behaviour is re-alloc + anchored
+                // paste + fill, which is what the panel drives.
+            });
         }
 
         // --- eraser options (spec 07 §6) -----------------------------------
