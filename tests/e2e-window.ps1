@@ -94,6 +94,7 @@ Write-Host ("click point    : {0},{1}" -f $cx, $cy)
 # with the user's real windows, so a point pick may land on something
 # else entirely. The hwnd path is deterministic.
 $hwndHex = "0x{0:X}" -f $target.ToInt64()
+$errLog = Join-Path $outDir 'win-stderr.txt'
 Remove-Item $errLog -ErrorAction SilentlyContinue
 $proc = Start-Process -FilePath (Join-Path $root 'target\debug\fsc-rs.exe') `
     -WorkingDirectory $root -PassThru -Wait -NoNewWindow `

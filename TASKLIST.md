@@ -56,3 +56,4 @@
 - [x] 6.28 Bracket / 花线 / 马克笔字形：Bracket 八种臂布局可实现；花线与马克笔的 DFM 字形位图缺失，按 [U] 以线段/半透明块行为实现并标注- [x] 6.29 主面板：`src/main_panel.rs` 309×192 置顶无边框面板，Window/Object、Active、Rectangle、Scrolling、Magnifier、Exit 六个命令；托盘左键恢复、右键菜单同集；命令与热键共用 `dispatch_mode`
 - [x] 6.30 精确几何：画布 479 + 3 px 间隔 + 页面板 80 + 底部 10 = 572；页面板横跨 x=61..1180，动作列在 y=479 结束
 - [x] 6.31 Active Window：`GetForegroundWindow` + `run_window_headless`，不弹窗口选择层；捕获前隐藏面板并等焦点回落
+- [x] 6.32 窗口截图 e2e：修复 `e2e-window.ps1` 的 `$errLog` 未定义，Notepad 1586×921 截图 SIZE/PIXEL 双 PASS
