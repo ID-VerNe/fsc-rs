@@ -817,6 +817,46 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let _ = with_live(|p| p.toolbar_click(x, y));
             0
         }
+        // TIMGFRAME.PopupMenu: the original preview exposes Save / Draw /
+        // Close on right-click. Keep the same three actions, without the
+        // object-edit items that belong to the Draw page.
+        WM_RBUTTONUP => {
+            let menu = CreatePopupMenu();
+            if menu.is_null() {
+                return 0;
+            }
+            AppendMenuA(menu, MF_STRING, 1, b"Save...\0".as_ptr());
+            AppendMenuA(menu, MF_STRING, 2, b"Draw...\0".as_ptr());
+            AppendMenuA(menu, MF_SEPARATOR, 0, std::ptr::null());
+            AppendMenuA(menu, MF_STRING, 3, b"Close\0".as_ptr());
+            let mut pt = std::mem::zeroed();
+            GetCursorPos(&mut pt);
+            SetForegroundWindow(hwnd);
+            let cmd = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                pt.x,
+                pt.y,
+                0,
+                hwnd,
+                std::ptr::null(),
+            );
+            DestroyMenu(menu);
+            match cmd {
+                1 => {
+                    let _ = with_live(|p| p.save_png());
+                }
+                2 => {
+                    let _ = with_live(|p| p.open_draw());
+                }
+                3 => {
+                    let _ = with_live(|p| p.closed = true);
+                    DestroyWindow(hwnd);
+                }
+                _ => {}
+            }
+            0
+        }
         WM_KEYDOWN => {
             let vk = wp as u32;
             if tracing() {

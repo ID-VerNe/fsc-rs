@@ -37,7 +37,7 @@
 | 表面 | DFM / SPEC | 当前实现 |
 | --- | --- | --- |
 | 预览外壳 | `TIMGFRAME` 994×450，`MainDock` 三条 dock、`StatusBar`、`MPanel` | `preview.rs` 顶部 98 px 三行命令带（File / View / image info）+ 22 px 标签条 + 20 px 状态条；图像区按剩余高度 Fit/居中 |
-| 预览动作 | Open/Save/Draw/Zoom/Fit/Close | Save 打开 Win32 另存为对话框（`FSC_RS_OUT` 保留为测试钩子）；Draw、−、+、Fit、1:1、Width、Close 与 Ctrl+S、D、F、W、Esc 共用动作 |
+| 预览动作 | Open/Save/Draw/Zoom/Fit/Close | Save 打开 Win32 另存为对话框（`FSC_RS_OUT` 保留为测试钩子）；右键菜单 Save…/Draw…/Close（`TIMGFRAME.PopupMenu`）；Draw、−、+、Fit、1:1、Width、Close 与 Ctrl+S、D、F、W、Esc 共用动作 |
 | 选区层 | `TCAPTURERECTANGLE`：XOR 黄十字、橡皮筋、`W x H` 标签、双角 tips | `capture/overlay.rs` 的 `draw_crosshair`、`draw_band_rect`、`draw_size_label`、`draw_tips`；十字线宽 1/3、颜色 `0x00FFFF` 与 DFM 一致 |
 | 尺寸标签 | 选区外 `W x H`、淡黄底 | `draw_size_label` 在选区右下/左上避让，字号随 DPI |
 
@@ -69,7 +69,7 @@
   - `e2e-textopt`：文本 + 蓝色字，DIFF 850 / BLUE 283，PASS
   - `e2e-number`：3 个序号图章，DIFF 4017，PASS
   - `e2e-crop`：选区裁剪 401×302 @ (247,149) 与源图窗口逐像素一致，PASS
-  - `e2e-roundtrip`：D → OK / Cancel 往返，D#1=326 ms / D#2=650 ms，PASS
+  - `e2e-roundtrip`：D → OK / Cancel 往返，D#1=100 ms / D#2=61 ms，PASS
 - `pipeline-check.ps1 -Repo . -Level L1`：不符合 0。
 
 ## 5. SPEC [U] 项的实现口径
