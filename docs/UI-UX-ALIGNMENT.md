@@ -45,9 +45,10 @@
 
 `TMainPanel` 是 309×192 的无边框浮动工具条；旧实现只有托盘图标和全局热键，窗口截图、滚动截图、屏幕放大镜没有任何可见入口。新增 `src/main_panel.rs`：
 
-- 309×192 置顶无边框面板，标题带可拖动，6 个大按钮：Window / Object、Active、Rectangle、Scrolling、Magnifier、Exit。
+- 309×192 置顶无边框面板，标题带可拖动，5×5 网格完整列出 `TBXToolbar2` 的 23 个顶层命令：Open、Active、Window、Rect、Free、Full、Scroll、Fixed、Auto、Record、Focus、Magnify、Picker、Cross、Ruler、Repeat、Scan、PDF、Join、Delay、Output、Setup、Exit。
+- 有后端的 8 项可点：Active、Window/Object、Rectangle、Full Screen、Scrolling、Magnifier、Repeat、Exit；其余按 DFM 布尔状态灰显，保留命令位置而不是删短工具栏。
 - 按钮通过 `WM_USER_FSC_PANEL` 回到 shell 的 `dispatch_mode`，与热键走同一路径；捕获期间面板隐藏，预览关闭后恢复。
-- 托盘左键/双击恢复面板；右键菜单提供 Active Window、Window / Object、Rectangle、Scrolling、Magnifier、Exit（`TMainPanel.TrayMenu` 的可实现子集）。
+- 托盘左键/双击恢复面板；右键菜单由同一 `ITEMS` 表生成全部 23 项（灰显项仍可见），不再是手写的 6 项子集。
 - `Active` 走 `GetForegroundWindow` + `run_window_headless`，不弹出窗口选择层；所有入口最终都进同一个预览窗口。
 
 ![main-panel](img/main-panel.png)

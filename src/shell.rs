@@ -19,9 +19,9 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuA, CreatePopupMenu, CreateWindowExA, DefWindowProcA, DestroyMenu, DestroyWindow,
     DispatchMessageA, GetCursorPos, GetMessageA, PostQuitMessage, RegisterClassExA, SetForegroundWindow,
-    ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW, MF_SEPARATOR, MF_STRING,
-    SW_HIDE, SW_SHOW, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DESTROY, WM_HOTKEY, WNDCLASSEXA,
-    WS_EX_NOACTIVATE, WS_POPUP,
+    ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW, MF_GRAYED, MF_SEPARATOR,
+    MF_STRING, SW_HIDE, SW_SHOW, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DESTROY, WM_HOTKEY,
+    WNDCLASSEXA, WS_EX_NOACTIVATE, WS_POPUP,
 };
 
 use crate::config::ProgramSettings;
@@ -39,6 +39,8 @@ pub const MODE_MAGNIFIER: i32 = 1;
 /// Capture the foreground window without the picker overlay; the panel's
 /// "Active" button needs a one-click path distinct from Window / Object.
 pub const MODE_ACTIVE_WINDOW: i32 = 20;
+/// Full virtual screen, no overlay (`BntFullScreen`).
+pub const MODE_FULL_SCREEN: i32 = 5;
 
 /// One hotkey slot. RegisterHotKey id = slot index (the original uses
 /// GlobalAddAtom ids, an implementation detail unobservable to us).
@@ -349,10 +351,6 @@ pub fn run(settings: ProgramSettings) -> Result<(), String> {
 /// Tray menu, the subset of `TMainPanel.TrayMenu` this build implements.
 /// Returns the capture command, or handles panel/exit locally.
 fn tray_menu(owner: HWND, panel: HWND) -> Option<i32> {
-    use crate::main_panel::{
-        CMD_ACTIVE_WINDOW, CMD_EXIT, CMD_MAGNIFIER, CMD_RECTANGLE, CMD_SCROLLING,
-        CMD_WINDOW_OBJECT,
-    };
     unsafe {
         let menu = CreatePopupMenu();
         if menu.is_null() {
@@ -360,13 +358,11 @@ fn tray_menu(owner: HWND, panel: HWND) -> Option<i32> {
         }
         AppendMenuA(menu, MF_STRING, 1001, b"Show Capture Panel\0".as_ptr());
         AppendMenuA(menu, MF_SEPARATOR, 0, std::ptr::null());
-        AppendMenuA(menu, MF_STRING, 1002, b"Capture Active Window\0".as_ptr());
-        AppendMenuA(menu, MF_STRING, 1003, b"Capture Window / Object\0".as_ptr());
-        AppendMenuA(menu, MF_STRING, 1004, b"Capture Rectangular Region\0".as_ptr());
-        AppendMenuA(menu, MF_STRING, 1005, b"Capture Scrolling Window\0".as_ptr());
-        AppendMenuA(menu, MF_STRING, 1006, b"Screen Magnifier\0".as_ptr());
-        AppendMenuA(menu, MF_SEPARATOR, 0, std::ptr::null());
-        AppendMenuA(menu, MF_STRING, 1007, b"Exit\0".as_ptr());
+        for item in crate::main_panel::ITEMS {
+            let flags = if item.enabled { MF_STRING } else { MF_STRING | MF_GRAYED };
+            let label = format!("{}\0", item.label);
+            AppendMenuA(menu, flags, item.cmd as usize, label.as_ptr());
+        }
         let mut pt = mem::zeroed();
         GetCursorPos(&mut pt);
         SetForegroundWindow(owner);
@@ -387,20 +383,16 @@ fn tray_menu(owner: HWND, panel: HWND) -> Option<i32> {
                 }
                 None
             }
-            1002 => Some(CMD_ACTIVE_WINDOW),
-            1003 => Some(CMD_WINDOW_OBJECT),
-            1004 => Some(CMD_RECTANGLE),
-            1005 => Some(CMD_SCROLLING),
-            1006 => Some(CMD_MAGNIFIER),
-            1007 => Some(CMD_EXIT),
-            _ => None,
+            0 => None,
+            c => Some(c),
         }
     }
 }
 
 fn run_panel_command(cmd: i32, settings: &ProgramSettings, editor: &Option<EditorHandle>) {
     use crate::main_panel::{
-        CMD_ACTIVE_WINDOW, CMD_MAGNIFIER, CMD_RECTANGLE, CMD_SCROLLING, CMD_WINDOW_OBJECT,
+        CMD_ACTIVE_WINDOW, CMD_FULL_SCREEN, CMD_MAGNIFIER, CMD_RECTANGLE, CMD_REPEAT,
+        CMD_SCROLLING, CMD_WINDOW_OBJECT,
     };
     match cmd {
         CMD_WINDOW_OBJECT => dispatch_mode(MODE_WINDOW_OBJECT, settings, editor),
@@ -408,9 +400,19 @@ fn run_panel_command(cmd: i32, settings: &ProgramSettings, editor: &Option<Edito
         CMD_SCROLLING => dispatch_mode(MODE_SCROLLING, settings, editor),
         CMD_MAGNIFIER => dispatch_mode(MODE_MAGNIFIER, settings, editor),
         CMD_ACTIVE_WINDOW => capture_active_window(settings, editor),
+        CMD_FULL_SCREEN => dispatch_mode(MODE_FULL_SCREEN, settings, editor),
+        CMD_REPEAT => {
+            let mode = LAST_MODE.load(std::sync::atomic::Ordering::Relaxed);
+            if mode != 0 {
+                dispatch_mode(mode, settings, editor);
+            }
+        }
         _ => {}
     }
 }
+
+/// Last capture mode for `BntRepeat`; 0 means nothing captured yet.
+static LAST_MODE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 fn capture_active_window(settings: &ProgramSettings, editor: &Option<EditorHandle>) {
     // The panel hid itself in the caller; let focus return to the window the
@@ -451,6 +453,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 }
 
 fn dispatch_mode(mode: i32, settings: &ProgramSettings, editor: &Option<EditorHandle>) {
+    if matches!(mode, MODE_MAGNIFIER | MODE_WINDOW_OBJECT | MODE_RECTANGLE | MODE_SCROLLING | MODE_ACTIVE_WINDOW | MODE_FULL_SCREEN) {
+        LAST_MODE.store(mode, std::sync::atomic::Ordering::Relaxed);
+    }
     match mode {
         MODE_RECTANGLE => {
             println!("[hotkey] rectangle capture (mode 3)");
@@ -497,6 +502,13 @@ fn dispatch_mode(mode: i32, settings: &ProgramSettings, editor: &Option<EditorHa
         MODE_MAGNIFIER => {
             println!("[hotkey] screen magnifier (mode 1)");
             crate::capture::magnifier::run(settings);
+        }
+        MODE_FULL_SCREEN => {
+            println!("[hotkey] full screen (mode 5)");
+            match crate::capture::run_full_screen(settings) {
+                Some(r) => open_preview(settings, &r, editor),
+                None => eprintln!("[fullscreen] capture failed"),
+            }
         }
         MODE_ACTIVE_WINDOW => {
             println!("[hotkey] active window (mode 20)");

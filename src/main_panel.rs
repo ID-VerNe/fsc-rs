@@ -36,52 +36,69 @@ pub const CMD_RECTANGLE: i32 = 3;
 pub const CMD_SCROLLING: i32 = 6;
 pub const CMD_MAGNIFIER: i32 = 1;
 pub const CMD_ACTIVE_WINDOW: i32 = 20;
+pub const CMD_OPEN_FILE: i32 = 10;
+pub const CMD_FREEHAND: i32 = 4;
+pub const CMD_FULL_SCREEN: i32 = 5;
+pub const CMD_FIXED_REGION: i32 = 7;
+pub const CMD_INTERVAL: i32 = 8;
+pub const CMD_RECORDER: i32 = 9;
+pub const CMD_FOCUS: i32 = 11;
+pub const CMD_PICKER: i32 = 12;
+pub const CMD_CROSSHAIR: i32 = 13;
+pub const CMD_RULER: i32 = 14;
+pub const CMD_REPEAT: i32 = 15;
+pub const CMD_SCAN: i32 = 16;
+pub const CMD_PDF: i32 = 17;
+pub const CMD_JOIN: i32 = 18;
+pub const CMD_DELAY: i32 = 21;
+pub const CMD_OUTPUT: i32 = 22;
+pub const CMD_SETTINGS: i32 = 23;
 pub const CMD_EXIT: i32 = 99;
 
-struct Item {
-    label: &'static str,
-    cmd: i32,
+pub struct Item {
+    pub label: &'static str,
+    pub cmd: i32,
+    pub enabled: bool,
 }
 
-/// DFM order reduced to the commands the shell implements; the remaining
-/// DFM items (fixed region, recorder, PDF, ...) are not exposed as dead
-/// buttons, because a toolbar full of nothing is worse than a shorter one.
-const ITEMS: &[Item] = &[
-    Item {
-        label: "Window",
-        cmd: CMD_WINDOW_OBJECT,
-    },
-    Item {
-        label: "Active",
-        cmd: CMD_ACTIVE_WINDOW,
-    },
-    Item {
-        label: "Rectangle",
-        cmd: CMD_RECTANGLE,
-    },
-    Item {
-        label: "Scrolling",
-        cmd: CMD_SCROLLING,
-    },
-    Item {
-        label: "Magnifier",
-        cmd: CMD_MAGNIFIER,
-    },
-    Item {
-        label: "Exit",
-        cmd: CMD_EXIT,
-    },
+/// The 23 top-level commands of `TMainPanel.TBXToolbar2`, in DFM order.
+/// Commands whose backend is not in this build stay visible but disabled:
+/// the panel must not invent a shorter toolbar than the original.
+pub const ITEMS: &[Item] = &[
+    Item { label: "Open", cmd: CMD_OPEN_FILE, enabled: false },
+    Item { label: "Active", cmd: CMD_ACTIVE_WINDOW, enabled: true },
+    Item { label: "Win", cmd: CMD_WINDOW_OBJECT, enabled: true },
+    Item { label: "Rect", cmd: CMD_RECTANGLE, enabled: true },
+    Item { label: "Free", cmd: CMD_FREEHAND, enabled: false },
+    Item { label: "Full", cmd: CMD_FULL_SCREEN, enabled: true },
+    Item { label: "Scroll", cmd: CMD_SCROLLING, enabled: true },
+    Item { label: "Fixed", cmd: CMD_FIXED_REGION, enabled: false },
+    Item { label: "Auto", cmd: CMD_INTERVAL, enabled: false },
+    Item { label: "Rec", cmd: CMD_RECORDER, enabled: false },
+    Item { label: "Focus", cmd: CMD_FOCUS, enabled: false },
+    Item { label: "Magni", cmd: CMD_MAGNIFIER, enabled: true },
+    Item { label: "Picker", cmd: CMD_PICKER, enabled: false },
+    Item { label: "Cross", cmd: CMD_CROSSHAIR, enabled: false },
+    Item { label: "Ruler", cmd: CMD_RULER, enabled: false },
+    Item { label: "Rep", cmd: CMD_REPEAT, enabled: true },
+    Item { label: "Scan", cmd: CMD_SCAN, enabled: false },
+    Item { label: "PDF", cmd: CMD_PDF, enabled: false },
+    Item { label: "Join", cmd: CMD_JOIN, enabled: false },
+    Item { label: "Delay", cmd: CMD_DELAY, enabled: false },
+    Item { label: "Out", cmd: CMD_OUTPUT, enabled: false },
+    Item { label: "Setup", cmd: CMD_SETTINGS, enabled: false },
+    Item { label: "Exit", cmd: CMD_EXIT, enabled: true },
 ];
 
 fn rects() -> Vec<(RECT, &'static Item)> {
-    let margin = 8;
-    let gap = 6;
-    let btn_w = (PANEL_W - margin * 2 - gap * 2) / 3;
-    let btn_h = (PANEL_H - HEADER_H - margin * 2 - gap) / 2;
-    let mut out = Vec::with_capacity(6);
+    let margin = 6;
+    let gap = 4;
+    let btn_w = (PANEL_W - margin * 2 - gap * 4) / 5;
+    let btn_h = (PANEL_H - HEADER_H - margin * 2 - gap * 4) / 5;
+    let mut out = Vec::with_capacity(ITEMS.len());
     for (i, item) in ITEMS.iter().enumerate() {
-        let col = i as i32 % 3;
-        let row = i as i32 / 3;
+        let col = i as i32 % 5;
+        let row = i as i32 / 5;
         let left = margin + col * (btn_w + gap);
         let top = HEADER_H + margin + row * (btn_h + gap);
         out.push((
@@ -100,7 +117,9 @@ fn rects() -> Vec<(RECT, &'static Item)> {
 fn hit(x: i32, y: i32) -> Option<i32> {
     rects()
         .into_iter()
-        .find(|(r, _)| (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y))
+        .find(|(r, item)| {
+            item.enabled && (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y)
+        })
         .map(|(_, item)| item.cmd)
 }
 
@@ -130,15 +149,16 @@ fn paint(hwnd: HWND) {
         TextOutA(hdc, 12, 8, title.as_ptr(), title.len() as i32);
 
         for (r, item) in rects() {
-            let white = CreateSolidBrush(0x00FF_FFFF);
+            let bg = if item.enabled { 0x00FF_FFFF } else { 0x00E8_E8E8 };
+            let white = CreateSolidBrush(bg);
             FillRect(hdc, &r, white);
             DeleteObject(white as *mut _);
             let edge = CreateSolidBrush(0x00C8_C8C8);
             windows_sys::Win32::Graphics::Gdi::FrameRect(hdc, &r, edge);
             DeleteObject(edge as *mut _);
-            SetTextColor(hdc, 0x0020_2020);
+            SetTextColor(hdc, if item.enabled { 0x0020_2020 } else { 0x0090_9090 });
             let label = item.label.as_bytes();
-            let tw = label.len() as i32 * 7;
+            let tw = label.len() as i32 * 6;
             TextOutA(
                 hdc,
                 r.left + ((r.right - r.left) - tw) / 2,
@@ -241,7 +261,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_six_buttons_have_distinct_rects() {
+    fn all_dfm_buttons_have_distinct_rects() {
+        assert_eq!(ITEMS.len(), 23, "TMainPanel top-level command count");
         let rs = rects();
         for (i, (a, _)) in rs.iter().enumerate() {
             assert!(a.right > a.left && a.bottom > a.top);
@@ -256,11 +277,11 @@ mod tests {
     }
 
     #[test]
-    fn hit_test_finds_each_button() {
+    fn hit_test_finds_each_enabled_button_and_rejects_disabled() {
         for (r, item) in rects() {
             let x = (r.left + r.right) / 2;
             let y = (r.top + r.bottom) / 2;
-            assert_eq!(hit(x, y), Some(item.cmd));
+            assert_eq!(hit(x, y), item.enabled.then_some(item.cmd));
         }
         assert_eq!(hit(2, 2), None, "header is not a button");
     }

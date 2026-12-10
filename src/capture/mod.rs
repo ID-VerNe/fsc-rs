@@ -21,6 +21,37 @@ pub fn run(settings: &ProgramSettings) -> Option<overlay::CaptureResult> {
     overlay::run(settings)
 }
 
+/// Full-screen capture (`BntFullScreen`): freeze the virtual desktop and
+/// hand the whole bitmap to the same accept path. No overlay is needed, so
+/// this also gives the floating panel a one-click command that works without
+/// cursor injection.
+pub fn run_full_screen(_settings: &ProgramSettings) -> Option<overlay::CaptureResult> {
+    let frozen = freeze::FrozenDesktop::grab(false)?;
+    let d = frozen.rect;
+    if d.width <= 0 || d.height <= 0 {
+        return None;
+    }
+    let mut pixels = vec![0u8; (d.width as usize) * (d.height as usize) * 3];
+    for row in 0..d.height as usize {
+        let src = row * frozen.stride + 0;
+        let dst = row * d.width as usize * 3;
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                frozen.bits.add(src),
+                pixels.as_mut_ptr().add(dst),
+                d.width as usize * 3,
+            );
+        }
+    }
+    Some(overlay::CaptureResult {
+        left: d.left,
+        top: d.top,
+        width: d.width,
+        height: d.height,
+        pixels,
+    })
+}
+
 /// Entry point called by the shell when hotkey slot 2 fires (spec 03).
 /// Returns Some(captured 24-bit BGR pixels) on accept, None on cancel.
 pub fn run_window(settings: &ProgramSettings) -> Option<overlay::CaptureResult> {
