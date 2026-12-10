@@ -164,6 +164,26 @@ impl Geom {
     }
 }
 
+/// Canvas-selection shape (spec 07 §10.1 `SelectionMenu`): the global
+/// shape tag `+0x15ac` decides how a Select Canvas drag draws and how
+/// every selection operation (crop / fill / spotlight) interprets the
+/// region. `Polygon` refuses the crop and spotlight operations in the
+/// original, matched here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelShape {
+    Rectangle,
+    Oval,
+    Freehand,
+    Polygon,
+    RoundRect,
+}
+
+impl Default for SelShape {
+    fn default() -> Self {
+        SelShape::Rectangle
+    }
+}
+
 /// The eight resize handles, in the order the original numbers them
 /// (spec 05 §3.2: `0x5AFA14` returns the handle id).
 pub const HANDLES: [(f32, f32); 8] = [

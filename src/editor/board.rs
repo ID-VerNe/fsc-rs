@@ -16,7 +16,7 @@
 //! vectors at the current zoom and stays crisp. Recorded as a known gap for
 //! the user rather than silently accepted — see spec 05 §6.
 
-use crate::editor::model::{BadgeSpec, Dash, DrawObject, Geom, Kind, Style, TextSpec, handle_at};
+use crate::editor::model::{BadgeSpec, Dash, DrawObject, Geom, Kind, SelShape, Style, TextSpec, handle_at};
 use crate::editor::raster::{self, Canvas};
 use ab_glyph::FontArc;
 use egui::{Color32, Pos2, Rect, Vec2};
@@ -143,6 +143,8 @@ pub enum State {
     Resizing,
     RubberBand,
     TextEditing,
+    /// Drawing a canvas selection (spec 07 §10, Select Canvas).
+    SelDraw,
 }
 
 /// A text object mid-edit.
@@ -244,6 +246,72 @@ pub const HANDLE_TOL: f32 = 5.0;
 /// Object hit tolerance, screen px.
 pub const OBJECT_TOL: f32 = 4.0;
 
+/// One disjoint region of the canvas selection (spec 07 §10). Shapes 0/1/4
+/// carry a `Rect`; shapes 2/3 carry their lasso `pts` (pixel coords). The
+/// mask is derived on demand from `SelShape`, so it is not stored here.
+#[derive(Clone, Debug)]
+pub struct SelRegion {
+    pub shape: SelShape,
+    pub rect: Rect,
+    pub pts: Vec<Pos2>,
+}
+
+impl SelRegion {
+    pub fn new_rect(rect: Rect) -> Self {
+        SelRegion {
+            shape: SelShape::Rectangle,
+            rect,
+            pts: Vec::new(),
+        }
+    }
+
+    pub fn new_lasso(shape: SelShape, pts: Vec<Pos2>, rect: Rect) -> Self {
+        SelRegion { shape, rect, pts }
+    }
+
+    /// Does `p` (image px) fall inside this region?
+    pub fn contains(&self, p: Pos2) -> bool {
+        match self.shape {
+            SelShape::Rectangle | SelShape::RoundRect => self.rect.contains(p),
+            SelShape::Oval => {
+                let cx = (self.rect.width() - 1.0) / 2.0;
+                let cy = (self.rect.height() - 1.0) / 2.0;
+                if cx <= 0.0 || cy <= 0.0 {
+                    return false;
+                }
+                let nx = (p.x - self.rect.min.x - cx) / (cx + 0.5);
+                let ny = (p.y - self.rect.min.y - cy) / (cy + 0.5);
+                nx * nx + ny * ny <= 1.0
+            }
+            SelShape::Freehand | SelShape::Polygon => {
+                point_in_poly(&self.pts, p)
+            }
+        }
+    }
+}
+
+/// Even-odd point-in-polygon test.
+fn point_in_poly(pts: &[Pos2], p: Pos2) -> bool {
+    let mut inside = false;
+    let n = pts.len();
+    if n < 3 {
+        return false;
+    }
+    let mut j = n - 1;
+    for i in 0..n {
+        let (xi, yi) = (pts[i].x, pts[i].y);
+        let (xj, yj) = (pts[j].x, pts[j].y);
+        if (yi > p.y) != (yj > p.y) {
+            let xint = (xj - xi) * (p.y - yi) / (yj - yi) + xi;
+            if p.x < xint {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    inside
+}
+
 pub struct Board {
     pub objects: Vec<DrawObject>,
     /// Indices into `objects`, ascending. Selection is independent of
@@ -281,11 +349,14 @@ pub struct Board {
     /// Flood-fill match tolerance 0..255 (spec 07 §7.2 `FillWithTolerance`,
     /// default 32).
     pub fill_tolerance: u8,
-    /// The canvas selection rectangle in image px (spec 07 §10, Select
-    /// Canvas). `None` = no selection. The original keeps a full selection
-    /// shape (rectangle / oval / freehand / polygon / rounded); this is the
-    /// rectangle-only first version, extended in step 6.13.
-    pub canvas_selection: Option<Rect>,
+    /// The canvas selection, in image px (spec 07 §10, Select Canvas).
+    /// `None` = no selection. The original keeps a full selection shape
+    /// (rectangle / oval / freehand / polygon / rounded) in a global
+    /// `+0x15ac`; the regions are the disjoint Shift-multi-selection set.
+    pub canvas_selection: Option<Vec<SelRegion>>,
+    /// Current selection shape (spec 07 §10.1 `SelectionMenu` tag). The
+    /// original stores it in a global; the board owns it here.
+    pub sel_shape: SelShape,
     /// Spotlight parameters (spec 07 §9 `TSpotlightOptions`): background
     /// darkness 0..100, background blur 0..100, edge feather 0..100,
     /// greyscale flag. The original's filter maths is ImageEn's; the
@@ -314,6 +385,11 @@ pub struct Board {
     rubber_from: Option<Pos2>,
     pub text_edit: Option<TextEdit>,
     creating_index: Option<usize>,
+    /// Canvas-selection drag scratch (spec 07 §10): the drag start in
+    /// image px, and the lasso points collected so far for freehand /
+    /// polygon shapes.
+    sel_draw_start: Pos2,
+    sel_draw_pts: Vec<Pos2>,
     /// Live dimensions while dragging, for the size readout (spec 05 §3.2
     /// "size buttons pop up near the cursor").
     pub size_readout: Option<(i32, i32)>,
@@ -329,6 +405,9 @@ pub enum UndoSnapshot {
     /// A pixel-tool stroke (spec 07 §6): the object list *and* the pixel
     /// layer both change, and one undo step must restore both.
     Composite { objects: Vec<DrawObject>, pixels: Vec<u8> },
+    /// A crop (spec 07 §10.2): pixels, canvas dimensions and the object
+    /// list all change; one undo step must restore all three.
+    Crop { pixels: Vec<u8>, w: usize, h: usize, objects: Vec<DrawObject> },
 }
 
 impl std::fmt::Debug for UndoSnapshot {
@@ -340,6 +419,7 @@ impl std::fmt::Debug for UndoSnapshot {
             UndoSnapshot::Composite { objects, .. } => {
                 write!(f, "Composite({})", objects.len())
             }
+            UndoSnapshot::Crop { .. } => f.write_str("Crop"),
         }
     }
 }
@@ -360,6 +440,7 @@ impl Board {
             fill_color: Color32::from_rgb(255, 0, 0),
             fill_tolerance: 32,
             canvas_selection: None,
+            sel_shape: SelShape::default(),
             // Spec 07 §9: the DFM's slider defaults are not published; the
             // behavioural contract is "background darkened, inside lit".
             // These are placeholder defaults, flagged [U] for verification.
@@ -382,6 +463,8 @@ impl Board {
             rubber_from: None,
             text_edit: None,
             creating_index: None,
+            sel_draw_start: Pos2::ZERO,
+            sel_draw_pts: Vec::new(),
             size_readout: None,
         }
     }
@@ -447,6 +530,21 @@ impl Board {
                     pixels: now_pixels.unwrap_or_default(),
                 });
             }
+            UndoSnapshot::Crop { pixels, w, h, objects } => {
+                let now_objects = self.objects.clone();
+                let now_pixels = self.pixels.take();
+                let (nw, nh) = (self.pixel_w, self.pixel_h);
+                self.objects = objects;
+                self.pixels = Some(pixels);
+                self.pixel_w = w;
+                self.pixel_h = h;
+                self.redo.push(UndoSnapshot::Crop {
+                    pixels: now_pixels.unwrap_or_default(),
+                    w: nw,
+                    h: nh,
+                    objects: now_objects,
+                });
+            }
         }
         self.clamp_selection();
         self.modified = !self.objects.is_empty();
@@ -482,6 +580,21 @@ impl Board {
                     pixels: now_pixels.unwrap_or_default(),
                 });
             }
+            UndoSnapshot::Crop { pixels, w, h, objects } => {
+                let now_objects = self.objects.clone();
+                let now_pixels = self.pixels.take();
+                let (nw, nh) = (self.pixel_w, self.pixel_h);
+                self.objects = objects;
+                self.pixels = Some(pixels);
+                self.pixel_w = w;
+                self.pixel_h = h;
+                self.undo.push(UndoSnapshot::Crop {
+                    pixels: now_pixels.unwrap_or_default(),
+                    w: nw,
+                    h: nh,
+                    objects: now_objects,
+                });
+            }
         }
         self.clamp_selection();
         self.modified = !self.objects.is_empty();
@@ -500,7 +613,7 @@ impl Board {
         self.rubber_from
     }
 
-    pub fn clear_selection(&mut self) {
+    pub fn clear_object_selection(&mut self) {
         self.selected.clear();
     }
 
@@ -518,7 +631,7 @@ impl Board {
         match hit {
             None => {
                 if !extend {
-                    self.clear_selection();
+                    self.clear_object_selection();
                 }
                 None
             }
@@ -846,6 +959,272 @@ impl Board {
         self.modified = true;
     }
 
+    // --- canvas selection (spec 07 §10) ------------------------------------
+
+    /// Build the region for the drag that just ended, from `sel_draw_start`
+    /// / `sel_draw_pts` / the release point, in the current `sel_shape`.
+    fn build_sel_region(&self, up: Pos2) -> SelRegion {
+        let start = self.sel_draw_start;
+        let end = self.to_image(up);
+        match self.sel_shape {
+            SelShape::Rectangle | SelShape::Oval | SelShape::RoundRect => {
+                let mut region = SelRegion::new_rect(Rect::from_two_pos(start, end));
+                region.shape = self.sel_shape;
+                region
+            }
+            SelShape::Freehand | SelShape::Polygon => {
+                let mut pts = self.sel_draw_pts.clone();
+                pts.push(end);
+                let mut rect = Rect::from_two_pos(pts[0], pts[0]);
+                for &p in &pts {
+                    let mn = egui::pos2(rect.min.x.min(p.x), rect.min.y.min(p.y));
+                    let mx = egui::pos2(rect.max.x.max(p.x), rect.max.y.max(p.y));
+                    rect = Rect::from_two_pos(mn, mx);
+                }
+                SelRegion::new_lasso(self.sel_shape, pts, rect)
+            }
+        }
+    }
+
+    /// Rasterise the whole canvas selection into one pixel-layer-wide mask
+    /// (`true` = inside the selection). Shape-specific math lives in
+    /// `raster::selection_mask`; the rectangle is the identity.
+    pub fn selection_mask(&self) -> Vec<bool> {
+        let w = self.pixel_w;
+        let h = self.pixel_h;
+        let mut mask = vec![false; w * h];
+        let Some(regions) = self.canvas_selection.as_ref() else {
+            return mask;
+        };
+        for region in regions {
+            let l = (region.rect.min.x.floor() as i64).max(0) as usize;
+            let t = (region.rect.min.y.floor() as i64).max(0) as usize;
+            let r = (region.rect.max.x.ceil() as i64).min(w as i64 - 1) as usize;
+            let b = (region.rect.max.y.ceil() as i64).min(h as i64 - 1) as usize;
+            if r < l || b < t {
+                continue;
+            }
+            let rw = r - l + 1;
+            let rh = b - t + 1;
+            let shape = match region.shape {
+                SelShape::Oval => 2,
+                SelShape::Freehand | SelShape::Polygon => 3,
+                SelShape::RoundRect => 1,
+                SelShape::Rectangle => 0,
+            };
+            let pts: Vec<(f32, f32)> = region
+                .pts
+                .iter()
+                .map(|p| (p.x - l as f32, p.y - t as f32))
+                .collect();
+            let sub = raster::selection_mask(shape, &pts, rw, rh);
+            for y in 0..rh {
+                for x in 0..rw {
+                    if sub[y * rw + x] {
+                        mask[(t + y) * w + (l + x)] = true;
+                    }
+                }
+            }
+        }
+        mask
+    }
+
+    /// Per-pixel distance from the nearest unmasked pixel, for the
+    /// spotlight edge feather. Only masked pixels are written.
+    fn feather_dist(&self, region: &SelRegion, mask: &[bool], dist: &mut [i64]) {
+        let w = self.pixel_w;
+        let l = (region.rect.min.x.floor() as i64).max(0) as usize;
+        let t = (region.rect.min.y.floor() as i64).max(0) as usize;
+        let r = (region.rect.max.x.ceil() as i64).min(self.pixel_w as i64 - 1) as usize;
+        let b = (region.rect.max.y.ceil() as i64).min(self.pixel_h as i64 - 1) as usize;
+        if r < l || b < t {
+            return;
+        }
+        // Two-pass chamfer distance inside the region bbox: forward pass
+        // seeds masked pixels adjacent to the unmasked background with 0,
+        // then the distance propagates inward. `saturating_add` keeps the
+        // sentinel far from overflowing.
+        const BIG: i64 = i64::MAX / 4;
+        for y in t..=b {
+            for x in l..=r {
+                let i = y * w + x;
+                if !mask[i] {
+                    continue;
+                }
+                let mut d = BIG;
+                // Adjacent to an unmasked pixel (or the canvas edge): edge.
+                let edge = (x == 0 || !mask[i - 1])
+                    || (y == 0 || !mask[i - w])
+                    || (x + 1 >= w || !mask[i + 1])
+                    || (y + 1 >= self.pixel_h || !mask[i + w]);
+                if edge {
+                    d = 0;
+                }
+                dist[i] = dist[i].min(d);
+            }
+        }
+        for y in (t..=b).rev() {
+            for x in (l..=r).rev() {
+                let i = y * w + x;
+                if !mask[i] {
+                    continue;
+                }
+                let mut d = dist[i];
+                if x > 0 {
+                    d = d.min(dist[i - 1].saturating_add(1));
+                }
+                if y > 0 {
+                    d = d.min(dist[i - w].saturating_add(1));
+                }
+                dist[i] = d;
+            }
+        }
+        for y in t..=b {
+            for x in (l..=r).rev() {
+                let i = y * w + x;
+                if !mask[i] {
+                    continue;
+                }
+                let mut d = dist[i];
+                if x + 1 < w {
+                    d = d.min(dist[i + 1].saturating_add(1));
+                }
+                if y + 1 < self.pixel_h {
+                    d = d.min(dist[i + w].saturating_add(1));
+                }
+                dist[i] = d;
+            }
+        }
+    }
+
+    /// Clear (erase to transparent) the canvas selection. One undo
+    /// checkpoint. No-op without a selection or pixel layer.
+    pub fn clear_selection(&mut self) -> bool {
+        let Some(regions) = self.canvas_selection.as_ref() else {
+            return false;
+        };
+        if regions.is_empty() {
+            return false;
+        }
+        if self.pixels.is_none() {
+            return false;
+        }
+        let mask = self.selection_mask();
+        let before = self.pixels.clone().unwrap_or_default();
+        self.push_undo(UndoSnapshot::Pixels(before));
+        let pixels = self.pixels.as_mut().unwrap();
+        let mut c = raster::Canvas::from_rgba(
+            self.pixel_w,
+            self.pixel_h,
+            std::mem::take(pixels),
+        );
+        c.clear_region(
+            0,
+            0,
+            self.pixel_w as i64 - 1,
+            self.pixel_h as i64 - 1,
+            Some(&mask),
+        );
+        *pixels = c.data;
+        self.modified = true;
+        true
+    }
+
+    /// Fill the canvas selection with `fill_color` (spec 07 §7.1
+    /// `FillSelColor`). One undo checkpoint. No-op without a selection or
+    /// pixel layer.
+    pub fn fill_selection(&mut self, color: Color32) -> bool {
+        let Some(regions) = self.canvas_selection.as_ref() else {
+            return false;
+        };
+        if regions.is_empty() {
+            return false;
+        }
+        if self.pixels.is_none() {
+            return false;
+        }
+        let mask = self.selection_mask();
+        let before = self.pixels.clone().unwrap_or_default();
+        self.push_undo(UndoSnapshot::Pixels(before));
+        let pixels = self.pixels.as_mut().unwrap();
+        let fill = [color.r(), color.g(), color.b(), color.a()];
+        for (i, &inside) in mask.iter().enumerate() {
+            if inside {
+                let di = i * 4;
+                pixels[di..di + 4].copy_from_slice(&fill);
+            }
+        }
+        self.modified = true;
+        true
+    }
+
+    /// Crop the canvas to the selection (spec 07 §10.2 `Crop1Click`, and
+    /// double-click = crop). The selected regions survive; everything else
+    /// is cut away. One undo checkpoint (objects + pixels). No-op without
+    /// a selection or pixel layer.
+    pub fn crop_selection(&mut self) -> bool {
+        let Some(regions) = self.canvas_selection.as_ref() else {
+            return false;
+        };
+        if regions.is_empty() {
+            return false;
+        }
+        // The original refuses the crop for the polygon shape.
+        if regions.iter().any(|r| r.shape == SelShape::Polygon) {
+            return false;
+        }
+        let (w, h) = (self.pixel_w, self.pixel_h);
+        if w == 0 || h == 0 {
+            return false;
+        }
+        // New canvas bounds = the union of the region rects, clipped to
+        // the pixel layer.
+        let mut cl = i64::MAX;
+        let mut ct = i64::MAX;
+        let mut cr = i64::MIN;
+        let mut cb = i64::MIN;
+        for r in regions {
+            cl = cl.min((r.rect.min.x.floor() as i64).max(0));
+            ct = ct.min((r.rect.min.y.floor() as i64).max(0));
+            cr = cr.max((r.rect.max.x.ceil() as i64).min(w as i64 - 1));
+            cb = cb.max((r.rect.max.y.ceil() as i64).min(h as i64 - 1));
+        }
+        if cr < cl || cb < ct {
+            return false;
+        }
+        let nw = (cr - cl + 1) as usize;
+        let nh = (cb - ct + 1) as usize;
+        // `regions` borrow ends here; the rest only touches self.pixels.
+        let before = self.pixels.clone().unwrap_or_default();
+        let before_objects = self.objects.clone();
+        self.push_undo(UndoSnapshot::Crop {
+            pixels: before,
+            w: self.pixel_w,
+            h: self.pixel_h,
+            objects: before_objects,
+        });
+        let pixels = self.pixels.as_mut().unwrap();
+        let mut out = vec![0u8; nw * nh * 4];
+        for y in 0..nh {
+            for x in 0..nw {
+                let si = ((ct + y as i64) as usize * w + (cl + x as i64) as usize) * 4;
+                let di = (y * nw + x) * 4;
+                out[di..di + 4].copy_from_slice(&pixels[si..si + 4]);
+            }
+        }
+        *pixels = out;
+        // Objects move with the canvas so annotations stay on their pixels.
+        let (dx, dy) = (cl as f32, ct as f32);
+        for o in self.objects.iter_mut() {
+            o.geom.translate(Vec2::new(-dx, -dy));
+        }
+        self.pixel_w = nw;
+        self.pixel_h = nh;
+        self.canvas_selection = None;
+        self.modified = true;
+        true
+    }
+
     /// Destructive spotlight of the canvas selection (spec 07 §9): the
     /// area inside the selection stays lit while the rest is darkened
     /// (and optionally blurred / greyscaled) per the parameters. One undo
@@ -855,21 +1234,33 @@ impl Board {
     /// ImageEn's closed-source kernel; the darkening / blur / greyscale
     /// maths here is a behavioural reimplementation, flagged [U].
     pub fn spotlight(&mut self) -> bool {
-        let Some(rect) = self.canvas_selection else {
+        let Some(regions) = self.canvas_selection.as_ref() else {
             return false;
         };
+        // The original refuses the spotlight for the polygon shape
+        // (spec 07 §10.2).
+        if regions.iter().any(|r| r.shape == SelShape::Polygon) {
+            return false;
+        }
         let (w, h) = (self.pixel_w, self.pixel_h);
         if w == 0 || h == 0 {
             return false;
         }
-        // Clip the selection to the pixel layer.
-        let l = (rect.min.x.floor() as i64).max(0);
-        let t = (rect.min.y.floor() as i64).max(0);
-        let r = (rect.max.x.ceil() as i64).min(w as i64 - 1);
-        let b = (rect.max.y.ceil() as i64).min(h as i64 - 1);
-        if r < l || b < t {
+        if self.pixels.is_none() {
             return false;
         }
+        let mask = self.selection_mask();
+        // Distance from each masked pixel to the nearest unmasked pixel,
+        // for the feather blend. Computed per-region on the region's bbox.
+        let mut dist = vec![i64::MAX; mask.len()];
+        for region in regions {
+            self.feather_dist(region, &mask, &mut dist);
+        }
+        // `regions` borrow ends here; the rest only touches self.pixels.
+        let l = 0i64;
+        let t = 0i64;
+        let r = w as i64 - 1;
+        let b = h as i64 - 1;
         let before = self.pixels.clone().unwrap_or_default();
         self.push_undo(UndoSnapshot::Pixels(before));
         let Some(pixels) = self.pixels.as_mut() else {
@@ -884,18 +1275,17 @@ impl Board {
         // Edge feather: pixels near the selection edge blend toward the
         // darkened background over this many px [U].
         let feather = (self.spotlight_edge.min(100) as i64 * 12 / 100).max(0);
-        for y in 0..h as i64 {
-            for x in 0..w as i64 {
+        for y in t..=b {
+            for x in l..=r {
                 let i = ((y as usize) * w + (x as usize)) * 4;
-                let inside = x >= l && x <= r && y >= t && y <= b;
+                let mi = (y as usize) * w + (x as usize);
+                let inside = mask[mi];
                 if inside {
                     // Inside the selection: unchanged (lit). With feather,
                     // blend toward dark near the edge.
                     if feather > 0 {
-                        let dx = (x - l).min(r - x);
-                        let dy = (y - t).min(b - y);
-                        let d = dx.min(dy);
-                        if d < feather {
+                        let d = dist[mi].min(feather);
+                        if d < i64::MAX {
                             let f = d as f32 / feather as f32;
                             for ch in 0..3 {
                                 let v = pixels[i + ch] as f32;
@@ -1116,11 +1506,12 @@ impl Board {
         }
 
         // 3b. Select Canvas (spec 07 §10): a drag draws the canvas
-        // selection rectangle. The rectangle-only first version; the
-        // five shapes and Shift multi-select come in step 6.13.
+        // selection in the current shape. Shift extends the selection to
+        // several disjoint regions instead of replacing it.
         if self.tool == Tool::SelectImage {
-            self.rubber_from = Some(p);
-            self.state = State::RubberBand;
+            self.sel_draw_start = self.to_image(p);
+            self.sel_draw_pts = vec![self.sel_draw_start];
+            self.state = State::SelDraw;
             return;
         }
 
@@ -1280,6 +1671,16 @@ impl Board {
                 true
             }
             State::RubberBand => true,
+            State::SelDraw => {
+                // Freehand / polygon lassos collect the drag path.
+                if matches!(self.sel_shape, SelShape::Freehand | SelShape::Polygon) {
+                    let ip = self.to_image(p);
+                    if self.sel_draw_pts.last().map(|q| (*q - ip).length() > 1.0) != Some(false) {
+                        self.sel_draw_pts.push(ip);
+                    }
+                }
+                true
+            }
             _ => false,
         }
     }
@@ -1342,21 +1743,36 @@ impl Board {
                 if let Some(from) = self.rubber_from {
                     if !was_click {
                         let band = Rect::from_two_pos(self.to_image(from), self.to_image(p));
-                        if self.tool == Tool::SelectImage {
-                            // Select Canvas: the band *is* the selection.
-                            self.canvas_selection = Some(band);
-                        } else {
-                            self.selected = self
-                                .objects
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, o)| rects_intersect(o.geom.bounding(), band))
-                                .map(|(i, _)| i)
-                                .collect();
-                        }
+                        self.selected = self
+                            .objects
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, o)| rects_intersect(o.geom.bounding(), band))
+                            .map(|(i, _)| i)
+                            .collect();
                     }
                 }
                 self.rubber_from = None;
+                self.state = State::Idle;
+            }
+            State::SelDraw => {
+                if !was_click {
+                    let region = self.build_sel_region(p);
+                    // Spec 07 §10: Shift keeps the previous regions and
+                    // adds this one (toggle when already covered).
+                    let covered = self
+                        .canvas_selection
+                        .as_ref()
+                        .map(|rs| rs.iter().any(|r| r.rect == region.rect && r.shape == region.shape))
+                        .unwrap_or(false);
+                    match self.canvas_selection.as_mut() {
+                        Some(rs) if covered => {
+                            rs.retain(|r| !(r.rect == region.rect && r.shape == region.shape));
+                        }
+                        Some(rs) => rs.push(region),
+                        None => self.canvas_selection = Some(vec![region]),
+                    }
+                }
                 self.state = State::Idle;
             }
             State::TextEditing => {
@@ -2520,10 +2936,10 @@ mod tests {
     #[test]
     fn spotlight_darkens_outside_the_selection() {
         let mut b = grey_board();
-        b.canvas_selection = Some(egui::Rect::from_two_pos(
+        b.canvas_selection = Some(vec![SelRegion::new_rect(egui::Rect::from_two_pos(
             egui::pos2(3.0, 3.0),
             egui::pos2(8.0, 8.0),
-        ));
+        ))]);
         b.spotlight_dark = 100; // fully black outside
         assert!(b.spotlight());
         let pixels = b.pixels.as_ref().unwrap();
@@ -2542,10 +2958,10 @@ mod tests {
         let i = (0 * 12 + 0) * 4;
         pixels[i] = 255; // pure red corner
         drop(pixels);
-        b.canvas_selection = Some(egui::Rect::from_two_pos(
+        b.canvas_selection = Some(vec![SelRegion::new_rect(egui::Rect::from_two_pos(
             egui::pos2(3.0, 3.0),
             egui::pos2(8.0, 8.0),
-        ));
+        ))]);
         b.spotlight_dark = 0; // no darkening, only greyscale
         b.spotlight_gray = true;
         assert!(b.spotlight());
@@ -2559,10 +2975,10 @@ mod tests {
     fn spotlight_undo_restores_pixels() {
         let mut b = grey_board();
         let before = b.pixels.clone().unwrap();
-        b.canvas_selection = Some(egui::Rect::from_two_pos(
+        b.canvas_selection = Some(vec![SelRegion::new_rect(egui::Rect::from_two_pos(
             egui::pos2(3.0, 3.0),
             egui::pos2(8.0, 8.0),
-        ));
+        ))]);
         b.spotlight();
         b.undo_step();
         assert_eq!(b.pixels.as_ref().unwrap(), &before);
@@ -2573,6 +2989,172 @@ mod tests {
         let mut b = grey_board();
         assert!(!b.spotlight(), "no selection must refuse");
         assert!(b.undo.is_empty(), "and must not create a checkpoint");
+    }
+
+    // --- canvas selection (spec 07 §10) ------------------------------------
+
+    /// Drag a rectangle selection on a grey board.
+    fn drag_rect_selection(b: &mut Board, from: Pos2, to: Pos2) {
+        b.tool = Tool::SelectImage;
+        b.on_pointer_down(from, false);
+        b.on_pointer_drag(to);
+        b.on_pointer_up(to);
+    }
+
+    #[test]
+    fn rectangle_selection_captures_the_band() {
+        let mut b = grey_board();
+        drag_rect_selection(&mut b, egui::pos2(2.0, 2.0), egui::pos2(8.0, 8.0));
+        let regions = b.canvas_selection.as_ref().unwrap();
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].shape, SelShape::Rectangle);
+        assert!(regions[0].rect.contains(egui::pos2(5.0, 5.0)));
+        assert!(!regions[0].rect.contains(egui::pos2(0.0, 0.0)));
+    }
+
+    #[test]
+    fn shift_extends_the_selection() {
+        let mut b = grey_board();
+        drag_rect_selection(&mut b, egui::pos2(2.0, 2.0), egui::pos2(5.0, 5.0));
+        // Shift-drag a second, disjoint region.
+        b.tool = Tool::SelectImage;
+        b.on_pointer_down(egui::pos2(7.0, 7.0), true);
+        b.on_pointer_drag(egui::pos2(10.0, 10.0));
+        b.on_pointer_up(egui::pos2(10.0, 10.0));
+        let regions = b.canvas_selection.as_ref().unwrap();
+        assert_eq!(regions.len(), 2, "shift must keep both regions");
+        assert!(regions.iter().any(|r| r.rect.contains(egui::pos2(3.0, 3.0))));
+        assert!(regions.iter().any(|r| r.rect.contains(egui::pos2(9.0, 9.0))));
+    }
+
+    #[test]
+    fn shift_on_an_existing_region_toggles_it_off() {
+        let mut b = grey_board();
+        drag_rect_selection(&mut b, egui::pos2(2.0, 2.0), egui::pos2(5.0, 5.0));
+        b.tool = Tool::SelectImage;
+        b.on_pointer_down(egui::pos2(2.0, 2.0), true);
+        b.on_pointer_drag(egui::pos2(5.0, 5.0));
+        b.on_pointer_up(egui::pos2(5.0, 5.0));
+        assert!(b.canvas_selection.as_ref().unwrap().is_empty());
+    }
+
+    #[test]
+    fn oval_selection_mask_excludes_the_corners() {
+        let mut b = grey_board();
+        b.sel_shape = SelShape::Oval;
+        drag_rect_selection(&mut b, egui::pos2(1.0, 1.0), egui::pos2(10.0, 10.0));
+        let mask = b.selection_mask();
+        // Centre inside, corner outside.
+        assert!(mask[5 * 12 + 5]);
+        assert!(!mask[1 * 12 + 1]);
+    }
+
+    #[test]
+    fn freehand_selection_captures_the_lasso() {
+        let mut b = grey_board();
+        b.sel_shape = SelShape::Freehand;
+        b.tool = Tool::SelectImage;
+        b.on_pointer_down(egui::pos2(2.0, 2.0), false);
+        b.on_pointer_drag(egui::pos2(6.0, 2.0));
+        b.on_pointer_drag(egui::pos2(6.0, 6.0));
+        b.on_pointer_drag(egui::pos2(2.0, 6.0));
+        b.on_pointer_up(egui::pos2(2.0, 6.0));
+        let regions = b.canvas_selection.as_ref().unwrap();
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].shape, SelShape::Freehand);
+        // The lasso covers the square-ish region.
+        let mask = b.selection_mask();
+        assert!(mask[4 * 12 + 4]);
+        assert!(!mask[0 * 12 + 0]);
+    }
+
+    #[test]
+    fn polygon_selection_is_refused_by_crop_and_spotlight() {
+        let mut b = grey_board();
+        b.sel_shape = SelShape::Polygon;
+        b.tool = Tool::SelectImage;
+        b.on_pointer_down(egui::pos2(2.0, 2.0), false);
+        b.on_pointer_drag(egui::pos2(6.0, 2.0));
+        b.on_pointer_drag(egui::pos2(6.0, 6.0));
+        b.on_pointer_up(egui::pos2(2.0, 2.0));
+        assert!(!b.crop_selection(), "polygon must refuse the crop");
+        assert!(!b.spotlight(), "polygon must refuse the spotlight");
+    }
+
+    #[test]
+    fn crop_keeps_the_selection_and_drops_the_rest() {
+        let mut b = grey_board();
+        drag_rect_selection(&mut b, egui::pos2(3.0, 3.0), egui::pos2(8.0, 8.0));
+        assert!(b.crop_selection());
+        assert_eq!((b.pixel_w, b.pixel_h), (6, 6), "crop to the 6x6 selection");
+        assert!(b.canvas_selection.is_none());
+        // The kept region is still grey.
+        let pixels = b.pixels.as_ref().unwrap();
+        assert_eq!(pixels[(2 * 6 + 2) * 4], 120);
+    }
+
+    #[test]
+    fn crop_moves_objects_with_the_canvas() {
+        let mut b = grey_board();
+        // Place an object inside the selection.
+        let mut o = DrawObject::new(0, Kind::Rect, Geom::Box {
+            l: 4.0, t: 4.0, r: 6.0, b: 6.0, round: 0.0, oval: false,
+        });
+        o.style = Style::default();
+        b.objects.push(o);
+        drag_rect_selection(&mut b, egui::pos2(3.0, 3.0), egui::pos2(8.0, 8.0));
+        assert!(b.crop_selection());
+        // The object moved by the crop origin (3, 3).
+        if let Geom::Box { l, t, .. } = b.objects[0].geom {
+            assert_eq!((l, t), (1.0, 1.0));
+        } else {
+            panic!("expected a box");
+        }
+    }
+
+    #[test]
+    fn clear_selection_erases_to_transparent() {
+        let mut b = grey_board();
+        drag_rect_selection(&mut b, egui::pos2(3.0, 3.0), egui::pos2(8.0, 8.0));
+        assert!(b.clear_selection());
+        let pixels = b.pixels.as_ref().unwrap();
+        // Inside is transparent, outside keeps its grey.
+        assert_eq!(pixels[(5 * 12 + 5) * 4 + 3], 0);
+        assert_eq!(pixels[(0 * 12 + 0) * 4 + 3], 255);
+    }
+
+    #[test]
+    fn fill_selection_paints_the_region() {
+        let mut b = grey_board();
+        drag_rect_selection(&mut b, egui::pos2(3.0, 3.0), egui::pos2(8.0, 8.0));
+        let red = Color32::from_rgb(255, 0, 0);
+        assert!(b.fill_selection(red));
+        let pixels = b.pixels.as_ref().unwrap();
+        let i = (5 * 12 + 5) * 4;
+        assert_eq!(&pixels[i..i + 3], &[255, 0, 0]);
+        // Outside untouched.
+        let j = (0 * 12 + 0) * 4;
+        assert_eq!(pixels[j], 120);
+    }
+
+    #[test]
+    fn selection_operations_need_a_selection() {
+        let mut b = grey_board();
+        assert!(!b.clear_selection());
+        assert!(!b.fill_selection(Color32::RED));
+        assert!(!b.crop_selection());
+        assert!(b.undo.is_empty());
+    }
+
+    #[test]
+    fn crop_undo_restores_pixels() {
+        let mut b = grey_board();
+        let before = b.pixels.clone().unwrap();
+        drag_rect_selection(&mut b, egui::pos2(3.0, 3.0), egui::pos2(8.0, 8.0));
+        b.crop_selection();
+        b.undo_step();
+        assert_eq!(b.pixels.as_ref().unwrap(), &before);
+        assert_eq!((b.pixel_w, b.pixel_h), (12, 12));
     }
 }
 

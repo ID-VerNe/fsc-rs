@@ -551,7 +551,8 @@ impl Canvas {
     /// each pixel, pixelated snaps to k-aligned blocks. `shape` cuts the
     /// rectangle (0), the rounded rectangle (1) or the oval (2); outside
     /// the shape the pixels are untouched. `mask` optionally restricts the
-    /// effect to a disc (the eraser); `None` blurs the whole region.
+    /// effect to a subset of the region (the eraser's disc, or a canvas
+    /// selection); `None` blurs the whole region.
     ///
     /// The original's kernel maths is ImageEn's closed-source code
     /// (spec 07 §8.5); this is a behavioural reimplementation, flagged
@@ -581,41 +582,13 @@ impl Canvas {
         }
         let px = |x: usize, y: usize| (y * w + x) * 4;
         let k = k as usize;
-        // Corner radius for the rounded-rectangle shape: a quarter of the
-        // short side, never more than half of either.
-        let rad = ((w.min(h) as f32) / 4.0).floor().max(1.0) as i64;
-        let cx = (w as f32 - 1.0) / 2.0;
-        let cy = (h as f32 - 1.0) / 2.0;
-        let rx = (cx + 0.5).max(0.5);
-        let ry = (cy + 0.5).max(0.5);
         for y in 0..h {
             for x in 0..w {
                 // Shape mask: 0 = rectangle (always), 1 = rounded, 2 = oval.
-                let inside = match shape {
-                    1 => {
-                        let dx = (x as f32 + 0.5 - cx).abs();
-                        let dy = (y as f32 + 0.5 - cy).abs();
-                        let qx = rx - rad as f32;
-                        let qy = ry - rad as f32;
-                        if dx <= qx.max(0.0) || dy <= qy.max(0.0) {
-                            true
-                        } else {
-                            let ux = (dx - qx) / rad as f32;
-                            let uy = (dy - qy) / rad as f32;
-                            ux * ux + uy * uy <= 1.0
-                        }
-                    }
-                    2 => {
-                        let nx = (x as f32 + 0.5 - cx) / rx;
-                        let ny = (y as f32 + 0.5 - cy) / ry;
-                        nx * nx + ny * ny <= 1.0
-                    }
-                    _ => true,
-                };
-                if !inside {
+                if !shape_inside(shape, x as f32, y as f32, w, h) {
                     continue;
                 }
-                // Optional disc mask (eraser).
+                // Optional subset mask (eraser disc / canvas selection).
                 if let Some(m) = mask {
                     if !m[y * w + x] {
                         continue;
@@ -649,6 +622,33 @@ impl Canvas {
                     self.data[di + 1] = (sg / n) as u8;
                     self.data[di + 2] = (sb / n) as u8;
                 }
+            }
+        }
+    }
+
+    /// Paint the pixels inside a region to transparent. `mask` restricts
+    /// the edit to a subset of the region (the canvas selection shapes).
+    pub fn clear_region(&mut self, l: i64, t: i64, r: i64, b: i64, mask: Option<&[bool]>) {
+        let l = l.max(0);
+        let t = t.max(0);
+        let r = r.min(self.width as i64 - 1);
+        let b = b.min(self.height as i64 - 1);
+        if r < l || b < t {
+            return;
+        }
+        for y in t..=b {
+            for x in l..=r {
+                if let Some(m) = mask {
+                    let mi = ((y - t) as usize) * ((r - l + 1) as usize) + (x - l) as usize;
+                    if !m[mi] {
+                        continue;
+                    }
+                }
+                let i = ((y as usize) * self.width + (x as usize)) * 4;
+                self.data[i] = 0;
+                self.data[i + 1] = 0;
+                self.data[i + 2] = 0;
+                self.data[i + 3] = 0;
             }
         }
     }
@@ -736,6 +736,93 @@ impl Canvas {
             }
         }
     }
+}
+
+/// Shape mask for one pixel of a `w`x`h` region: 0 = rectangle (always
+/// true), 1 = rounded rectangle (quarter-ellipse corner cuts, radius =
+/// a quarter of the short side), 2 = oval.
+pub fn shape_inside(shape: u8, x: f32, y: f32, w: usize, h: usize) -> bool {
+    match shape {
+        1 => {
+            let rad = ((w.min(h) as f32) / 4.0).floor().max(1.0);
+            let cx = (w as f32 - 1.0) / 2.0;
+            let cy = (h as f32 - 1.0) / 2.0;
+            let rx = (cx + 0.5).max(0.5);
+            let ry = (cy + 0.5).max(0.5);
+            let dx = (x + 0.5 - cx).abs();
+            let dy = (y + 0.5 - cy).abs();
+            let qx = rx - rad;
+            let qy = ry - rad;
+            if dx <= qx.max(0.0) || dy <= qy.max(0.0) {
+                true
+            } else {
+                let ux = (dx - qx) / rad;
+                let uy = (dy - qy) / rad;
+                ux * ux + uy * uy <= 1.0
+            }
+        }
+        2 => {
+            let cx = (w as f32 - 1.0) / 2.0;
+            let cy = (h as f32 - 1.0) / 2.0;
+            let rx = (cx + 0.5).max(0.5);
+            let ry = (cy + 0.5).max(0.5);
+            let nx = (x + 0.5 - cx) / rx;
+            let ny = (y + 0.5 - cy) / ry;
+            nx * nx + ny * ny <= 1.0
+        }
+        _ => true,
+    }
+}
+
+/// Rasterise one canvas-selection shape into a `w`x`h` boolean mask.
+/// `pts` are pixel coords inside the region; `Ellipse` / `RoundRect`
+/// ignore them and use the whole region.
+pub fn selection_mask(shape: u8, pts: &[(f32, f32)], w: usize, h: usize) -> Vec<bool> {
+    let mut mask = vec![true; w * h];
+    match shape {
+        2 => {
+            // Oval: normalised ellipse test.
+            let cx = (w as f32 - 1.0) / 2.0;
+            let cy = (h as f32 - 1.0) / 2.0;
+            let rx = (cx + 0.5).max(0.5);
+            let ry = (cy + 0.5).max(0.5);
+            for y in 0..h {
+                for x in 0..w {
+                    let nx = (x as f32 + 0.5 - cx) / rx;
+                    let ny = (y as f32 + 0.5 - cy) / ry;
+                    mask[y * w + x] = nx * nx + ny * ny <= 1.0;
+                }
+            }
+        }
+        3 => {
+            // Freehand / polygon: even-odd scanline fill over `pts`.
+            mask = vec![false; w * h];
+            for y in 0..h {
+                let fy = y as f32 + 0.5;
+                let mut xs: Vec<f32> = Vec::new();
+                for i in 0..pts.len() {
+                    let (x1, y1) = pts[i];
+                    let (x2, y2) = pts[(i + 1) % pts.len()];
+                    if (y1 <= fy && y2 > fy) || (y2 <= fy && y1 > fy) {
+                        let t = (fy - y1) / (y2 - y1);
+                        xs.push(x1 + t * (x2 - x1));
+                    }
+                }
+                xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                for pair in xs.chunks_exact(2) {
+                    let l = pair[0].ceil() as i64;
+                    let r = pair[1].floor() as i64;
+                    for x in l..=r {
+                        if x >= 0 && (x as usize) < w {
+                            mask[y * w + x as usize] = true;
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    mask
 }
 
 const ELLIPSE_SEGMENTS: i32 = 64;

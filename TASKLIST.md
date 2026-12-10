@@ -32,7 +32,7 @@
 
 ## 6D 选区与画布操作（spec 07 §10-§12）
 
-- [ ] 6.13 Select Canvas：五种形状（矩形/椭圆/自由/多边形/圆角矩形），Shift 多选，双击 = 裁剪
+- [x] 6.13 Select Canvas：五种形状（矩形/椭圆/自由/多边形/圆角矩形），Shift 多选（toggle），双击 = 裁剪。选区存 `Vec<SelRegion>`（形状+rect+lasso 点），掩码按需光栅化；多边形被 crop/spotlight 拒绝（spec 07 §10.2 字面行为）；自由/多边形掩码用 even-odd 扫描线 [U]；选区操作（Crop/Delete/Fill/Clear）已接面板，Cut/Copy/Paste 留 6.14
 - [ ] 6.14 选区操作：Crop / Cut / Copy / Paste / Delete / Fill / Flatten 1-2-3（Flatten1=全部对象，Flatten2=选中对象）
 - [ ] 6.15 插入图片：文件对话框，图片成对象（icon family），背景色/透明度/阴影；记住上次路径
 - [ ] 6.16 扩展画布：modeless 面板，扩展 W×H，九宫格锚点，背景色，可选边缘效果；实时应用

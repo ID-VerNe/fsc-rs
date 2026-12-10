@@ -32,7 +32,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
 
 use crate::editor::board::{Board, OptionChange, State, TextOption, Tool};
-use crate::editor::model::{Align, DASH_ORDER, Dash, Geom, Kind};
+use crate::editor::model::{Align, DASH_ORDER, Dash, Geom, Kind, SelShape};
 use crate::editor::raster;
 use crate::image::RgbaImage;
 use egui::{Color32, ColorImage, Rect, TextureOptions, Vec2};
@@ -393,17 +393,42 @@ impl Page {
             }
         }
 
-        // Canvas selection rectangle (spec 07 §10, Select Canvas).
-        if let Some(r) = self.board.canvas_selection {
+        // Canvas selection (spec 07 §10, Select Canvas): one outline per
+        // region, in the region's shape.
+        let blue = Color32::from_rgb(0, 120, 215);
+        if let Some(regions) = self.board.canvas_selection.as_ref() {
             let o = rect.min.to_vec2() + off;
-            let sr = Rect::from_two_pos(
-                (o + r.min.to_vec2()).to_pos2(),
-                (o + r.max.to_vec2()).to_pos2(),
-            );
-            let blue = Color32::from_rgb(0, 120, 215);
-            painter.rect_stroke(
-                sr, 0.0, egui::Stroke::new(1.0, blue), egui::StrokeKind::Inside,
-            );
+            let to_screen = |p: egui::Pos2| (o + p.to_vec2()).to_pos2();
+            for region in regions {
+                match region.shape {
+                    SelShape::Rectangle | SelShape::RoundRect => {
+                        let sr = Rect::from_two_pos(to_screen(region.rect.min), to_screen(region.rect.max));
+                        painter.rect_stroke(
+                            sr,
+                            if region.shape == SelShape::RoundRect { 6.0 } else { 0.0 },
+                            egui::Stroke::new(1.0, blue),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    SelShape::Oval => {
+                        let sr = Rect::from_two_pos(to_screen(region.rect.min), to_screen(region.rect.max));
+                        painter.circle_stroke(
+                            sr.center(),
+                            sr.width().min(sr.height()) / 2.0,
+                            egui::Stroke::new(1.0, blue),
+                        );
+                    }
+                    SelShape::Freehand | SelShape::Polygon => {
+                        let pts: Vec<egui::Pos2> = region.pts.iter().map(|p| to_screen(*p)).collect();
+                        if pts.len() >= 2 {
+                            painter.add(egui::Shape::line(
+                                pts,
+                                egui::Stroke::new(1.0, blue),
+                            ));
+                        }
+                    }
+                }
+            }
         }
 
         // Rubber band.
@@ -1080,10 +1105,31 @@ impl eframe::App for Page {
         }
 
         // --- select-canvas + spotlight (spec 07 §9-§10) --------------------
-        // The Select Canvas tool draws the selection rectangle; the
-        // spotlight command darkens everything outside it.
+        // The Select Canvas tool draws the selection in the chosen shape;
+        // the selection commands operate on it.
         if self.board.tool == Tool::SelectImage {
             ui.separator();
+            // Shape picker (spec 07 §10.1 SelectionMenu tags).
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Shape");
+                ui.separator();
+                let shapes = [
+                    (crate::editor::model::SelShape::Rectangle, "Rect"),
+                    (crate::editor::model::SelShape::Oval, "Oval"),
+                    (crate::editor::model::SelShape::Freehand, "Freehand"),
+                    (crate::editor::model::SelShape::Polygon, "Polygon"),
+                    (crate::editor::model::SelShape::RoundRect, "Round"),
+                ];
+                for (shape, label) in shapes {
+                    if ui
+                        .selectable_label(self.board.sel_shape == shape, label)
+                        .clicked()
+                    {
+                        self.board.sel_shape = shape;
+                    }
+                }
+            });
+            // Spotlight parameters (spec 07 §9).
             ui.horizontal_wrapped(|ui| {
                 ui.strong("Spotlight");
                 ui.separator();
@@ -1119,16 +1165,64 @@ impl eframe::App for Page {
                     self.board.spotlight_edge = 0;
                     self.board.spotlight_gray = false;
                 }
-                // The spotlight command needs a selection and a pixel layer.
-                let ready = self.board.canvas_selection.is_some()
-                    && self.base.is_some();
-                if ui.add_enabled(ready, egui::Button::new("Spot Light")).clicked() {
+            });
+            // Selection commands (spec 07 §10.2).
+            let has_sel = self
+                .board
+                .canvas_selection
+                .as_ref()
+                .map(|r| !r.is_empty())
+                .unwrap_or(false);
+            let polygon_sel = self
+                .board
+                .canvas_selection
+                .as_ref()
+                .map(|r| r.iter().any(|x| x.shape == crate::editor::model::SelShape::Polygon))
+                .unwrap_or(false);
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Selection");
+                ui.separator();
+                let mut needs_layer = false;
+                if ui.add_enabled(has_sel, egui::Button::new("Crop")).clicked() {
+                    if let Some(b) = self.base.as_ref() {
+                        self.board.init_pixel_layer(&b.data, b.width, b.height);
+                    }
+                    if self.board.crop_selection() {
+                        self.dirty = true;
+                    }
+                }
+                if ui.add_enabled(has_sel, egui::Button::new("Delete")).clicked() {
+                    if let Some(b) = self.base.as_ref() {
+                        self.board.init_pixel_layer(&b.data, b.width, b.height);
+                    }
+                    needs_layer = true;
+                    if self.board.clear_selection() {
+                        self.dirty = true;
+                    }
+                }
+                if ui.add_enabled(has_sel, egui::Button::new("Fill")).clicked() {
+                    if let Some(b) = self.base.as_ref() {
+                        self.board.init_pixel_layer(&b.data, b.width, b.height);
+                    }
+                    needs_layer = true;
+                    let c = self.board.fill_color;
+                    if self.board.fill_selection(c) {
+                        self.dirty = true;
+                    }
+                }
+                let _ = needs_layer;
+                // The spotlight / crop commands refuse the polygon shape.
+                let spot_ok = has_sel && !polygon_sel;
+                if ui.add_enabled(spot_ok, egui::Button::new("Spot Light")).clicked() {
                     if let Some(b) = self.base.as_ref() {
                         self.board.init_pixel_layer(&b.data, b.width, b.height);
                     }
                     if self.board.spotlight() {
                         self.dirty = true;
                     }
+                }
+                if ui.add_enabled(has_sel, egui::Button::new("Clear Sel")).clicked() {
+                    self.board.canvas_selection = None;
                 }
             });
         }
@@ -1173,6 +1267,20 @@ impl eframe::App for Page {
         if self.base.is_some() {
             let shift = ctx.input(|i| i.modifiers.shift);
             let ctrl = ctx.input(|i| i.modifiers.ctrl);
+
+            // Double-click = apply the current selection as a crop
+            // (spec 07 §10.2, `ImageEnVDblClick`).
+            if self.board.tool == Tool::SelectImage
+                && self.board.canvas_selection.is_some()
+                && response.double_clicked()
+            {
+                if let Some(b) = self.base.as_ref() {
+                    self.board.init_pixel_layer(&b.data, b.width, b.height);
+                }
+                if self.board.crop_selection() {
+                    self.dirty = true;
+                }
+            }
 
             if let Some(p) = response.interact_pointer_pos() {
                 let local = (p - rect.min).to_pos2();
