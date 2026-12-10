@@ -5,3 +5,6 @@ NUL
 # the e2e scripts on every run, and some of them contain whatever was on the
 # desktop at the time, so they should not be committed.
 tests/out/
+
+# Reverse-engineering specs: stay local, never pushed (private repo or not).
+spec/
