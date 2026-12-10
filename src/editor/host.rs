@@ -159,6 +159,14 @@ struct Page {
     dirty: bool,
     /// One-shot diagnostics log, see `ui`.
     log_once: bool,
+    /// Set on `Open` when `FSC_RS_TRACE` is set; makes the first visible
+    /// frame print the toolbar button and canvas rects so a test can click
+    /// the layout it actually got instead of hardcoding coordinates.
+    trace_ui: bool,
+    /// Like `trace_ui` but stays on for the whole session: logs pointer and
+    /// tool events so a failing e2e can be told "click missed" from "board
+    /// ignored the drag".
+    trace_io: bool,
     /// True once we have countermanded eframe's forced first-frame show.
     ///
     /// eframe calls `window.set_visible(true)` unconditionally after the
@@ -208,6 +216,8 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Result>) {
                 dirty: false,
                 countered_show: false,
                 log_once: false,
+                trace_ui: false,
+                trace_io: std::env::var_os("FSC_RS_TRACE").is_some(),
                 status: String::new(),
             };
             Ok(Box::new(page) as Box<dyn eframe::App>)
@@ -252,6 +262,7 @@ impl Page {
                     self.opened_at = Some(t);
                     self.visible = true;
                     self.log_once = std::env::var_os("FSC_RS_TRACE").is_some();
+                    self.trace_ui = std::env::var_os("FSC_RS_TRACE").is_some();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 }
                 Cmd::Close => {
@@ -480,6 +491,7 @@ impl eframe::App for Page {
         }
 
         // --- toolbar -----------------------------------------------------
+        let mut traced: Vec<(&'static str, egui::Rect)> = Vec::new();
         ui.horizontal_wrapped(|ui| {
             if ui
                 .selectable_label(self.board.tool == Tool::Select, "Select")
@@ -490,11 +502,16 @@ impl eframe::App for Page {
             }
             ui.separator();
             for t in Tool::ALL {
-                if ui
+                let resp = ui
                     .selectable_label(self.board.tool == t, t.label())
-                    .on_hover_text(format!("tool id {}", t.setting_id()))
-                    .clicked()
-                {
+                    .on_hover_text(format!("tool id {}", t.setting_id()));
+                if self.trace_ui {
+                    traced.push((t.label(), resp.rect));
+                }
+                if resp.clicked() {
+                    if self.trace_io {
+                        eprintln!("[draw] tool -> {}", t.label());
+                    }
                     self.board.tool = t;
                 }
             }
@@ -538,6 +555,24 @@ impl eframe::App for Page {
         let size = ui.available_size();
         let (rect, response) = ui.allocate_at_least(size, egui::Sense::drag());
 
+        if self.trace_ui {
+            self.trace_ui = false;
+            for (label, r) in &traced {
+                eprintln!(
+                    "[draw] btn {label} {:.2} {:.2} {:.2} {:.2}",
+                    r.min.x, r.min.y, r.max.x, r.max.y
+                );
+            }
+            eprintln!(
+                "[draw] canvas {:.2} {:.2} {:.2} {:.2} @ {:.2}",
+                rect.min.x,
+                rect.min.y,
+                rect.max.x,
+                rect.max.y,
+                ctx.pixels_per_point()
+            );
+        }
+
         if self.base.is_some() {
             let shift = ctx.input(|i| i.modifiers.shift);
             let ctrl = ctx.input(|i| i.modifiers.ctrl);
@@ -545,6 +580,15 @@ impl eframe::App for Page {
             if let Some(p) = response.interact_pointer_pos() {
                 let local = (p - rect.min).to_pos2();
                 if response.drag_started() {
+                    if self.trace_io {
+                        eprintln!(
+                            "[draw] down at ({:.0},{:.0}) tool={:?} objects={}",
+                            local.x,
+                            local.y,
+                            self.board.tool,
+                            self.board.objects.len()
+                        );
+                    }
                     self.board.on_pointer_down(local, shift || ctrl);
                     self.dirty = true;
                 } else if response.dragged() {
@@ -552,6 +596,14 @@ impl eframe::App for Page {
                         self.dirty = true;
                     }
                 } else if response.drag_stopped() {
+                    if self.trace_io {
+                        eprintln!(
+                            "[draw] up at ({:.0},{:.0}) objects={}",
+                            local.x,
+                            local.y,
+                            self.board.objects.len()
+                        );
+                    }
                     self.board.on_pointer_up(local);
                     self.dirty = true;
                 }
