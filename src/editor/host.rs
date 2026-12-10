@@ -454,14 +454,54 @@ impl Page {
         ui.set_clip_rect(rect);
         let painter = ui.painter();
 
+        // Mat behind the image (issue #2 4-level #2 + 2-level mat): the
+        // original paints the canvas area with `EditorBackgroundColor`
+        // (0xC8C8C8 in fsc.db, spec 04 §5.2); a black mat made the image
+        // boundary and empty space indistinguishable.
+        painter.rect_filled(rect, 0.0, Color32::from_rgb(0xC8, 0xC8, 0xC8));
+
         let z = self.board.zoom / 100.0;
-        let off = Vec2::new(-self.board.scroll.x * z, -self.board.scroll.y * z);
         let Some(base) = self.base.as_ref() else { return };
         let iw = base.width as f32 * z;
         let ih = base.height as f32 * z;
+        let view = rect.size();
+        // Scroll is free-form (arrow keys, wheel) and never clamped; a
+        // stale scroll can slide the image entirely off the viewport and
+        // show nothing but mat. Keep at least 1 px of the image visible,
+        // and when the image fits the viewport, centre it instead of
+        // leaving a mat strip on one side (clamping only when drawing,
+        // never mutating `scroll`).
+        let max_off_x = (iw - view.x).max(0.0);
+        let max_off_y = (ih - view.y).max(0.0);
+        let off = if iw <= view.x {
+            Vec2::new((view.x - iw) / 2.0, -self.board.scroll.y * z)
+        } else {
+            Vec2::new(
+                (-self.board.scroll.x * z).clamp(-max_off_x + 1.0, max_off_x - 1.0),
+                -self.board.scroll.y * z,
+            )
+        };
+        let off = Vec2::new(
+            off.x,
+            if ih <= view.y {
+                (view.y - ih) / 2.0
+            } else {
+                off.y.clamp(-max_off_y + 1.0, max_off_y - 1.0)
+            },
+        );
         let min = rect.min.to_vec2() + off;
         let img_rect = Rect::from_two_pos(min.to_pos2(), (min + Vec2::new(iw, ih)).to_pos2());
         let uv = Rect::from_two_pos(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+
+        // 1 px boundary around the image so "where the image is" is
+        // visible at a glance even when the mat colour is close to the
+        // grab's own edges (issue #2 4-level #2 fix direction 2).
+        painter.rect_stroke(
+            img_rect,
+            0.0,
+            egui::Stroke::new(1.0, Color32::from_rgb(0x60, 0x60, 0x60)),
+            egui::StrokeKind::Outside,
+        );
 
         if let Some(t) = &self.base_tex {
             painter.image(t.id(), img_rect, uv, Color32::WHITE);
@@ -548,6 +588,43 @@ impl Page {
     }
 }
 
+/// One tool button: strong selection highlight (issue #2 3-level: the
+/// current tool must be findable at a glance among the groups) plus a
+/// human tooltip. Traced under `FSC_RS_TRACE` with the same format as
+/// before so the e2e harness keeps working.
+fn tool_button(
+    ui: &mut egui::Ui,
+    traced: &mut Vec<(&'static str, egui::Rect)>,
+    board: &mut Board,
+    t: Tool,
+    trace: bool,
+) {
+    let active = board.tool == t;
+    let mut text = egui::RichText::new(t.label());
+    if active {
+        text = text.strong().color(Color32::WHITE);
+    }
+    let mut btn = egui::Button::new(text);
+    if active {
+        btn = btn.fill(Color32::from_rgb(0, 90, 160));
+    }
+    let resp = ui.add(btn);
+    let resp = resp.on_hover_text(t.tooltip());
+    if trace {
+        traced.push((t.label(), resp.rect));
+    }
+    if resp.clicked() {
+        if trace {
+            eprintln!("[draw] tool -> {}", t.label());
+        }
+        board.set_tool(t);
+    }
+}
+
+/// Height of the pinned status line at the viewport bottom. The canvas
+/// stops `STATUS_H` above the viewport bottom so the two never overlap.
+const STATUS_H: f32 = 24.0;
+
 /// One colour swatch: a small filled rect that toggles a palette popup.
 /// egui 0.38 has no built-in colour picker widget, so this is a swatch
 /// button plus a 16-colour palette popup — the simplest thing that meets
@@ -574,10 +651,19 @@ const PALETTE_NAMES: [&str; 16] = [
 /// their colour name, so a harness can click e.g. `pal red` after opening
 /// the `opt pen color` swatch.
 fn color_swatch(ui: &mut egui::Ui, color: &mut Color32, name: &str) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0, 18.0), egui::Sense::click());
+    // 32x24 (issue #2 2-level: 24x18 was too small to hit reliably) with
+    // the RGB value as a hover tooltip, so the swatch carries its own
+    // colour identity instead of relying on memory.
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(32.0, 24.0), egui::Sense::click());
     let painter = ui.painter();
     painter.rect_filled(rect, 2.0, *color);
     painter.rect_stroke(rect, 2.0, egui::Stroke::new(1.0, Color32::GRAY), egui::StrokeKind::Middle);
+    let resp = resp.on_hover_text(format!(
+        "RGB({}, {}, {})",
+        color.r(),
+        color.g(),
+        color.b()
+    ));
     // Palette popup anchored to the swatch; clicking a swatch in the
     // palette closes it (PopupCloseBehavior::Selection closes on any
     // interaction outside, and we also close explicitly on pick).
@@ -773,68 +859,187 @@ impl eframe::App for Page {
         }
 
         // --- toolbar -----------------------------------------------------
+        // Two zones (issue #2 4-level #1 + 3-level grouping): the action
+        // zone is pinned to the right end of its own row, so Cancel/OK can
+        // never be wrapped away next to the tools; the tool zone wraps on
+        // its own. Traced rects keep the same `[draw] btn <label> x y x y`
+        // format the e2e harness parses.
+        //
+        // Both zones are children pinned inside one band at the top of
+        // the flow. The band's height comes from the parent's own
+        // `available_height` (capped): a child Ui's max_rect does NOT
+        // bound the parent's cursor, so measuring the tool wrap and
+        // reserving it in the parent would grow the flow until the canvas
+        // child (pinned below the flow) was pushed off-screen.
+        //
+        // The cap is 120 px, not 80: the tool zone wraps into three
+        // 20-px rows here (Select | text family | line family | shapes |
+        // pixel family | Insert Image / Expand Canvas) and the action
+        // zone stacks two, so anything smaller clips the last row
+        // (issue #2 re-verification: p7-shot showed Insert Image /
+        // Expand Canvas cut off under the option panel).
+        let vp0 = ctx.viewport_rect();
         let mut traced: Vec<(&'static str, egui::Rect)> = Vec::new();
-        ui.horizontal_wrapped(|ui| {
+        let trace = std::env::var_os("FSC_RS_TRACE").is_some();
+
+        let toolbar_h = 120.0f32.min(ui.available_height() * 0.5);
+        let (full, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), toolbar_h),
+            egui::Sense::hover(),
+        );
+        let right_w = 240.0f32.min(full.width() * 0.4);
+        let right_rect =
+            egui::Rect::from_two_pos(egui::pos2(full.max.x - right_w, full.min.y), full.max);
+        let left_rect = egui::Rect::from_two_pos(
+            full.min,
+            egui::pos2(full.max.x - right_w, full.max.y),
+        );
+
+        // Tool zone: left-aligned, wraps into as many rows as fit; a
+        // couple of rows is the normal case at this window width.
+        let mut tool_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(left_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        tool_ui.horizontal_wrapped(|ui| {
+            tool_button(ui, &mut traced, &mut self.board, Tool::Select, trace);
+            ui.separator();
+            // Selection / text family.
+            for t in [
+                Tool::SelectImage,
+                Tool::Text,
+                Tool::TextOvalBox,
+                Tool::TextRectBox,
+                Tool::Number,
+            ] {
+                tool_button(ui, &mut traced, &mut self.board, t, trace);
+            }
+            ui.separator();
+            // Line family.
+            for t in [
+                Tool::Line,
+                Tool::Line2,
+                Tool::Polyline,
+                Tool::LLine,
+                Tool::PLine,
+                Tool::Bracket,
+            ] {
+                tool_button(ui, &mut traced, &mut self.board, t, trace);
+            }
+            ui.separator();
+            // Shape family.
+            for t in [
+                Tool::Rectangle1,
+                Tool::Rectangle2,
+                Tool::Ellipse1,
+                Tool::Ellipse2,
+                Tool::Polygon,
+            ] {
+                tool_button(ui, &mut traced, &mut self.board, t, trace);
+            }
+            ui.separator();
+            // Pixel / annotation family.
+            for t in [
+                Tool::LMarker,
+                Tool::Marker,
+                Tool::Eraser,
+                Tool::FloodFill,
+                Tool::Blur,
+                Tool::Magnifier,
+            ] {
+                tool_button(ui, &mut traced, &mut self.board, t, trace);
+            }
+            ui.separator();
+            // Insert Image (spec 07 §11.1 `BntWatermark`) and Expand
+            // Canvas (spec 07 §12) live with the tools: they place/modify
+            // content, they are not page actions.
             if ui
-                .selectable_label(self.board.tool == Tool::Select, "Select")
-                .on_hover_text("Pick and move objects")
+                .button("Insert Image")
+                .on_hover_text("Place an image file on the canvas")
                 .clicked()
             {
-                self.board.tool = Tool::Select;
-            }
-            ui.separator();
-            for t in Tool::ALL {
-                let resp = ui
-                    .selectable_label(self.board.tool == t, t.label())
-                    .on_hover_text(format!("tool id {}", t.setting_id()));
-                if self.trace_ui {
-                    traced.push((t.label(), resp.rect));
-                }
-                if resp.clicked() {
-                    if self.trace_io {
-                        eprintln!("[draw] tool -> {}", t.label());
-                    }
-                    self.board.set_tool(t);
-                }
-            }
-            ui.separator();
-            if ui.add_enabled(self.board.can_undo(), egui::Button::new("Undo")).clicked() {
-                self.board.undo_step();
-                self.dirty = true;
-            }
-            if ui.add_enabled(self.board.can_redo(), egui::Button::new("Redo")).clicked() {
-                self.board.redo_step();
-                self.dirty = true;
-            }
-            ui.separator();
-            ui.label(format!("{:.0}%", self.board.zoom));
-            if ui.button("Fit").clicked() {
-                if let Some(b) = self.base.as_ref() {
-                    self.board
-                        .fit(b.width as u32, b.height as u32, ui.available_size());
-                }
-            }
-            if ui.button("1:1").clicked() {
-                self.board.zoom_to(100.0);
-            }
-            ui.separator();
-            // Insert Image (spec 07 §11.1 `BntWatermark`): pick a file and
-            // place it as a picture object at the canvas centre.
-            if ui.button("Insert Image").clicked() {
                 self.insert_image();
             }
-            // Expand Canvas (spec 07 §12 `BntExpandCanvas`): toggle the
-            // modeless panel.
-            if ui.button("Expand Canvas").clicked() {
+            if ui
+                .button("Expand Canvas")
+                .on_hover_text("Add or remove canvas border")
+                .clicked()
+            {
                 self.show_expand = !self.show_expand;
             }
-            ui.separator();
-            if ui.button("Cancel").clicked() {
-                cancel = true;
-            }
-            if ui.button("OK").clicked() {
-                accepted = true;
-            }
+        });
+        // Action zone: right-aligned, pinned inside the same band. Two
+        // horizontal rows (the child layout is right_to_left, so a
+        // vertical container stacks top-down): primary actions on top,
+        // undo/redo + zoom below. The zoom row carries a flexible spacer
+        // so it right-aligns within the zone.
+        let mut action_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(right_rect)
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+        );
+        action_ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                if ui.button("OK").clicked() {
+                    accepted = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.add_space(ui.available_width());
+                if ui
+                    .add_enabled(self.board.can_undo(), egui::Button::new("Undo"))
+                    .clicked()
+                {
+                    self.board.undo_step();
+                    self.dirty = true;
+                }
+                if ui
+                    .add_enabled(self.board.can_redo(), egui::Button::new("Redo"))
+                    .clicked()
+                {
+                    self.board.redo_step();
+                    self.dirty = true;
+                }
+                ui.separator();
+                // Zoom controls (issue #2 3-level: a bare "73%" label is
+                // not an affordance). +/- step by 25 % like the wheel.
+                if ui
+                    .button("−")
+                    .on_hover_text("Zoom out 25%")
+                    .clicked()
+                {
+                    self.board.zoom_to((self.board.zoom - 25.0).max(10.0));
+                }
+                ui.label(format!("{:.0}%", self.board.zoom));
+                if ui.button("+").on_hover_text("Zoom in 25%").clicked() {
+                    self.board.zoom_to((self.board.zoom + 25.0).min(800.0));
+                }
+                if ui
+                    .button("Fit")
+                    .on_hover_text("Fit image to window")
+                    .clicked()
+                {
+                    if let Some(b) = self.base.as_ref() {
+                        // The canvas size, not the action zone's own
+                        // (tiny) `available_size` -- the old version
+                        // zoomed to near-nothing (issue #2
+                        // re-verification). The canvas takes the viewport
+                        // minus the toolbar band and the status line.
+                        self.board.fit(
+                            b.width as u32,
+                            b.height as u32,
+                            egui::vec2(vp0.width(), vp0.height() - full.height() - STATUS_H),
+                        );
+                    }
+                }
+                if ui.button("1:1").on_hover_text("Zoom to 100%").clicked() {
+                    self.board.zoom_to(100.0);
+                }
+            });
         });
         ui.separator();
 
@@ -852,6 +1057,31 @@ impl eframe::App for Page {
         // once the Select image tool is active, long after the one-shot
         // toolbar trace has fired.
         let mut btn_traced: Vec<(&'static str, egui::Rect)> = Vec::new();
+
+        // Which option rows the active tool actually uses (issue #2
+        // 3-level #1: a flat panel made every tool look the same and hid
+        // which controls matter). Rows are grouped into families in the
+        // order: shared | shapes | lines | pixel. Each row shows when it
+        // is in the family *and* carries a value: `outline_width > 0` is
+        // a deliberate outline even for a tool that does not consume the
+        // row, and `eraser_size`/`blur_*` differ from their defaults, so
+        // editing a selected object keeps working for every family.
+        let tool = self.board.tool;
+        let shape_tool = matches!(
+            tool,
+            Tool::Rectangle1
+                | Tool::Rectangle2
+                | Tool::Ellipse1
+                | Tool::Ellipse2
+                | Tool::Polygon
+        );
+        let line_tool = matches!(
+            tool,
+            Tool::Line | Tool::Line2 | Tool::Polyline | Tool::LLine | Tool::PLine | Tool::Bracket
+        );
+        let show_shape = shape_tool || style.fill.is_some() || style.outline_width > 0;
+        let show_line = line_tool || style.dash != Dash::Solid || style.end_style != 0;
+
         ui.horizontal_wrapped(|ui| {
             ui.strong("Style");
             ui.separator();
@@ -885,6 +1115,7 @@ impl eframe::App for Page {
             }
 
             // Fill colour (+0x3c). Unchecked = hollow (brush style 1).
+            if show_shape {
             ui.label("Fill");
             let mut solid = style.fill.is_some();
             let solid_resp = ui.checkbox(&mut solid, "solid");
@@ -902,7 +1133,9 @@ impl eframe::App for Page {
                     OptionChange::Fill(Some(f)).apply(&mut style);
                 }
             }
+            }
 
+            if show_line {
             // Dash: 5 items in the original's display order (spec 06 §3.2;
             // code->pattern is a [U] hypothesis, see model::DASH_ORDER).
             ui.label("Dash");
@@ -918,19 +1151,38 @@ impl eframe::App for Page {
                     }
                 });
 
-            // End style: 10 combo items (spec 06 §3.1 [C]).
+            // End style: 10 combo items (spec 06 §3.1 [C]). Each index is
+            // a (start, end) permutation of the three real cap shapes the
+            // renderer draws: 0 = flat, 1 = square block, 2 = dot
+            // (raster::stroke_cap). The glyphs' exact look is [U]; the
+            // label names the permutation, not a bare index (issue #2
+            // 4-level #4).
             ui.label("End");
+            const END_LABELS: [&str; 10] = [
+                "Flat / Flat",
+                "Flat / Block",
+                "Block / Block",
+                "Flat / Dot",
+                "Dot / Dot",
+                "Dot / Block",
+                "Block / Flat",
+                "Dot / Flat",
+                "Block / Special",
+                "Special / Special",
+            ];
             let end_idx = style.end_style.min(9);
             egui::ComboBox::from_id_salt("end_style")
-                .selected_text(format!("{}", end_idx))
+                .selected_text(END_LABELS[end_idx])
+                .width(140.0)
                 .show_ui(ui, |ui| {
-                    for i in 0..10 {
-                        if ui.selectable_label(i == end_idx, format!("{i}")).clicked() {
+                    for (i, lab) in END_LABELS.iter().enumerate() {
+                        if ui.selectable_label(i == end_idx, *lab).clicked() {
                             opt_changed = true;
                             OptionChange::EndStyle(i).apply(&mut style);
                         }
                     }
                 });
+            }
 
             // Transparency 0..100 % (spec 06 §10.2).
             ui.label("Opacity");
@@ -941,6 +1193,7 @@ impl eframe::App for Page {
             }
 
             // Outline width 0..10 (spec 06 §10.5).
+            if show_shape {
             ui.label("Outline");
             let mut ow = style.outline_width;
             if ui.add(egui::DragValue::new(&mut ow).range(0..=10)).changed() {
@@ -955,6 +1208,7 @@ impl eframe::App for Page {
                     opt_changed = true;
                     OptionChange::OutlineColor(oc).apply(&mut style);
                 }
+            }
             }
         });
 
@@ -1626,11 +1880,26 @@ impl eframe::App for Page {
             self.board.apply_option(&style);
             self.dirty = true;
         }
-        ui.separator();
 
         // --- canvas ------------------------------------------------------
-        let size = ui.available_size();
-        let (rect, response) = ui.allocate_at_least(size, egui::Sense::drag());
+        // The old layout gave the canvas the full remaining height via
+        // `allocate_at_least`, and egui laid every later panel out *below*
+        // that rect -- off-screen. The panels only appeared to "wrap"
+        // because they were drawn outside the viewport (issue #2
+        // re-verification). The canvas is now a viewport child pinned
+        // below the panels, so the panels keep the parent's flow and the
+        // canvas fills whatever is left.
+        //
+        // The child's geometry, computed once per frame here so the
+        // pointer handling below and the painter agree on one rect.
+        // `canvas_rect` was computed in the toolbar block (the action
+        // zone's "Fit" needs it too); recompute from the flow cursor,
+        // which now sits below every panel.
+        let vp = ctx.viewport_rect();
+        let canvas_rect = Rect::from_two_pos(
+            egui::pos2(vp.min.x, ui.min_rect().max.y),
+            egui::pos2(vp.max.x, vp.max.y - STATUS_H),
+        );
 
         if self.trace_ui {
             self.trace_ui = false;
@@ -1648,10 +1917,10 @@ impl eframe::App for Page {
         if self.trace_io && self.base.is_some() {
             eprintln!(
                 "[draw] canvas {:.2} {:.2} {:.2} {:.2} @ {:.2} zoom={:.2}",
-                rect.min.x,
-                rect.min.y,
-                rect.max.x,
-                rect.max.y,
+                canvas_rect.min.x,
+                canvas_rect.min.y,
+                canvas_rect.max.x,
+                canvas_rect.max.y,
                 ctx.pixels_per_point(),
                 self.board.zoom
             );
@@ -1661,59 +1930,71 @@ impl eframe::App for Page {
             let shift = ctx.input(|i| i.modifiers.shift);
             let ctrl = ctx.input(|i| i.modifiers.ctrl);
 
+            // The canvas is a viewport child, so its pointer events arrive
+            // through its own response, not the parent's.
+            let mut canvas_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(canvas_rect)
+                    .layout(egui::Layout::top_down(egui::Align::LEFT)),
+            );
+            let (c_rect, c_resp) =
+                canvas_ui.allocate_exact_size(canvas_rect.size(), egui::Sense::drag());
+
             // Double-click = apply the current selection as a crop
             // (spec 07 §10.2, `ImageEnVDblClick`).
-            if self.board.tool == Tool::SelectImage
-                && self.board.canvas_selection.is_some()
-                && response.double_clicked()
             {
-                if let Some(b) = self.base.as_ref() {
-                    self.board.init_pixel_layer(&b.data, b.width, b.height);
-                }
-                if self.board.crop_selection() {
-                    self.dirty = true;
-                }
-            }
-
-            if let Some(p) = response.interact_pointer_pos() {
-                let local = (p - rect.min).to_pos2();
-                if response.drag_started() {
-                    if self.trace_io {
-                        eprintln!(
-                            "[draw] down at ({:.0},{:.0}) tool={:?} objects={}",
-                            local.x,
-                            local.y,
-                            self.board.tool,
-                            self.board.objects.len()
-                        );
+                if self.board.tool == Tool::SelectImage
+                    && self.board.canvas_selection.is_some()
+                    && c_resp.double_clicked()
+                {
+                    if let Some(b) = self.base.as_ref() {
+                        self.board.init_pixel_layer(&b.data, b.width, b.height);
                     }
-                    // Pixel tools need the editable layer; create it from
-                    // the base grab on first use (spec 07 §6).
-                    if matches!(
-                        self.board.tool,
-                        Tool::Eraser | Tool::FloodFill | Tool::Blur
-                    ) {
-                        if let Some(b) = self.base.as_ref() {
-                            self.board.init_pixel_layer(&b.data, b.width, b.height);
-                        }
-                    }
-                    self.board.on_pointer_down(local, shift || ctrl);
-                    self.dirty = true;
-                } else if response.dragged() {
-                    if self.board.on_pointer_drag(local) {
+                    if self.board.crop_selection() {
                         self.dirty = true;
                     }
-                } else if response.drag_stopped() {
-                    if self.trace_io {
-                        eprintln!(
-                            "[draw] up at ({:.0},{:.0}) objects={}",
-                            local.x,
-                            local.y,
-                            self.board.objects.len()
-                        );
+                }
+
+                if let Some(p) = c_resp.interact_pointer_pos() {
+                    let local = (p - c_rect.min).to_pos2();
+                    if c_resp.drag_started() {
+                        if self.trace_io {
+                            eprintln!(
+                                "[draw] down at ({:.0},{:.0}) tool={:?} objects={}",
+                                local.x,
+                                local.y,
+                                self.board.tool,
+                                self.board.objects.len()
+                            );
+                        }
+                        // Pixel tools need the editable layer; create it from
+                        // the base grab on first use (spec 07 §6).
+                        if matches!(
+                            self.board.tool,
+                            Tool::Eraser | Tool::FloodFill | Tool::Blur
+                        ) {
+                            if let Some(b) = self.base.as_ref() {
+                                self.board.init_pixel_layer(&b.data, b.width, b.height);
+                            }
+                        }
+                        self.board.on_pointer_down(local, shift || ctrl);
+                        self.dirty = true;
+                    } else if c_resp.dragged() {
+                        if self.board.on_pointer_drag(local) {
+                            self.dirty = true;
+                        }
+                    } else if c_resp.drag_stopped() {
+                        if self.trace_io {
+                            eprintln!(
+                                "[draw] up at ({:.0},{:.0}) objects={}",
+                                local.x,
+                                local.y,
+                                self.board.objects.len()
+                            );
+                        }
+                        self.board.on_pointer_up(local);
+                        self.dirty = true;
                     }
-                    self.board.on_pointer_up(local);
-                    self.dirty = true;
                 }
             }
 
@@ -1732,7 +2013,7 @@ impl eframe::App for Page {
             if self.dirty {
                 self.retexture(&ctx);
             }
-            self.draw_canvas(ui, &ctx, rect);
+            self.draw_canvas(&mut canvas_ui, &ctx, canvas_rect);
         } else {
             ui.centered_and_justified(|ui| {
                 ui.label("No image loaded.");
@@ -1740,7 +2021,22 @@ impl eframe::App for Page {
         }
 
         // --- status line --------------------------------------------------
-        ui.horizontal(|ui| {
+        // Pinned to the very bottom of the viewport: the canvas above is
+        // `allocate_at_least`, so a plain `ui.horizontal` here would be
+        // laid out below the canvas rect -- off-screen once the canvas
+        // takes the remaining height (issue #2 re-verification). A child
+        // Ui with an explicit max_rect is placed independently of the
+        // parent's cursor.
+        let vp = ctx.viewport_rect();
+        let mut status_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(egui::Rect::from_two_pos(
+                    egui::pos2(vp.min.x, vp.max.y - STATUS_H),
+                    vp.max,
+                ))
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        status_ui.horizontal(|ui| {
             if let Some((w, h)) = self.board.size_readout {
                 ui.label(format!("{w} x {h}"));
                 ui.separator();
