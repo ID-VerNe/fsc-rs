@@ -447,6 +447,71 @@ impl Canvas {
         y - top_y - line_spacing.max(0.0)
     }
 
+    /// Draw a step badge: an optional shadow offset copy, the badge face
+    /// (circle or square, `round`), its border stroke, and the centred
+    /// glyph. Spec 07 §3.1's renderer contract is three colours
+    /// (border / background / glyph) plus the shadow record; the exact
+    /// glyph geometry is placeholder (spec 07 §3.7 [U]), flagged for
+    /// human verification.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_badge(
+        &mut self,
+        font: &FontArc,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        glyph: &str,
+        font_size: f32,
+        round: bool,
+        border: [u8; 4],
+        bg: [u8; 4],
+        font_color: [u8; 4],
+        border_width: f32,
+        shadow: Option<([u8; 4], f32, f32)>,
+        a: f32,
+    ) {
+        let (l, t) = (x0.min(x1), y0.min(y1));
+        let (r, b) = (x0.max(x1), y0.max(y1));
+        if r < l || b < t {
+            return;
+        }
+        // Shadow: an offset copy of the face, drawn first.
+        if let Some((sc, dx, dy)) = shadow {
+            self.fill_rect(
+                (l + dx) as i64,
+                (t + dy) as i64,
+                (r + dx) as i64,
+                (b + dy) as i64,
+                sc,
+                a * 0.5,
+                0.0,
+                round,
+            );
+        }
+        // Face.
+        self.fill_rect(l as i64, t as i64, r as i64, b as i64, bg, a, 0.0, round);
+        // Border.
+        if border_width > 0.0 {
+            self.stroke_rect(
+                l as i64, t as i64, r as i64, b as i64, border, a, border_width, &[], 0.0, round,
+            );
+        }
+        // Centred glyph.
+        if glyph.is_empty() || font_size <= 0.0 {
+            return;
+        }
+        let w = r - l;
+        let h = b - t;
+        let scale = PxScale::from(font_size);
+        let sf = font.as_scaled(scale);
+        let gw = measure(font, glyph, font_size, 0.0).x;
+        let gh = sf.height();
+        let gx = l + (w - gw) / 2.0;
+        let gy = t + (h - gh) / 2.0 + sf.ascent();
+        self.draw_text(font, gx, gy, glyph, font_size, font_color, a, 0.0, 0.0, [0, 0, 0, 0]);
+    }
+
     /// Rasterise one glyph's outline and blend it in.
     fn blit_glyph(
         &mut self,

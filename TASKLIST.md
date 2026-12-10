@@ -18,10 +18,10 @@
 
 ## 6B 步骤编号（spec 07 §3）
 
-- [ ] 6.5 Number 对象模型：数字 0..99 / 字母 A..Z 变体（record flags），大小 0..2，边框/背景/字形三色，阴影（Kind::Number 扩展字段）
-- [ ] 6.6 计数器种子：每次重新激活工具时 value = count + 1（spec 07 §3.3），放置后回落到 Select 模式
-- [ ] 6.7 NumberValueChange：输入值重编号**所有**编号对象（spec 07 §3.4 字面行为，不是仅选中）
-- [ ] 6.8 徽章渲染：圆形/方形徽章 + 边框 + 字形（FUN_007be3b0 的 app 侧契约：border/bk/glyph 三色 + 阴影），自动重适配对象框
+- [x] 6.5 Number 对象模型：数字 0..99 / 字母 A..Z 变体（record flags），大小 0..2，边框/背景/字形三色，阴影（BadgeSpec 扩展字段）
+- [x] 6.6 计数器种子：每次重新激活工具时 value = count + 1（spec 07 §3.3），放置后回落到 Select 模式
+- [x] 6.7 NumberValueChange：输入值重编号**所有**编号对象（spec 07 §3.4 字面行为，不是仅选中）
+- [x] 6.8 徽章渲染：圆形/方形徽章 + 边框 + 字形（FUN_007be3b0 的 app 侧契约：border/bk/glyph 三色 + 阴影）。自动重适配对象框未做：当前拖框定徽章大小、字形框内居中，行为等价；spec 的渲染器重拟合需要 font 进 board，收益低，列为 [U] 待验证
 
 ## 6C 像素编辑工具（spec 07 §6-§9，行为自实现）
 

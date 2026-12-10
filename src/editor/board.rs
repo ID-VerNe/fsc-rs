@@ -16,7 +16,7 @@
 //! vectors at the current zoom and stays crisp. Recorded as a known gap for
 //! the user rather than silently accepted — see spec 05 §6.
 
-use crate::editor::model::{Dash, DrawObject, Geom, Kind, Style, TextSpec, handle_at};
+use crate::editor::model::{BadgeSpec, Dash, DrawObject, Geom, Kind, Style, TextSpec, handle_at};
 use crate::editor::raster::{self, Canvas};
 use ab_glyph::FontArc;
 use egui::{Color32, Pos2, Rect, Vec2};
@@ -99,8 +99,10 @@ impl Tool {
     }
 
     /// Tools whose finished object opens a text editor (spec 05 §4.1).
+    /// Number is deliberately absent: the stamp face is a baked bitmap and
+    /// cannot be re-edited as text (spec 07 §3.1).
     pub fn edits_text(self) -> bool {
-        matches!(self, Tool::Text | Tool::TextRectBox | Tool::TextOvalBox | Tool::Number)
+        matches!(self, Tool::Text | Tool::TextRectBox | Tool::TextOvalBox)
     }
 
     pub fn label(self) -> &'static str {
@@ -259,6 +261,13 @@ pub struct Board {
     /// panel edits for text-family tools. Created text objects clone it,
     /// the same way shapes clone `templates` (spec 06 §1.2).
     pub text_templates: [TextSpec; Tool::COUNT],
+    /// Per-tool badge template (spec 07 §3.7): the Number tool's stamp
+    /// appearance the panel edits; new Number objects clone it.
+    pub badge_templates: [BadgeSpec; Tool::COUNT],
+    /// Step counter seed (spec 07 §3.3): re-seeded to `count + 1` every
+    /// time the Number tool is armed, so separately armed stamps advance
+    /// 1, 2, 3 … without any per-object increment.
+    pub number_seed: u32,
     pub state: State,
     /// Zoom percent; 100 = 100 % (spec 05 §6, `ImageEnV+0x3F8`).
     pub zoom: f32,
@@ -311,6 +320,8 @@ impl Board {
             tool: Tool::Select,
             templates: std::array::from_fn(|_| Style::default()),
             text_templates: std::array::from_fn(|_| TextSpec::default()),
+            badge_templates: std::array::from_fn(|_| BadgeSpec::default()),
+            number_seed: 1,
             state: State::Idle,
             zoom: 100.0,
             scroll: Vec2::ZERO,
@@ -604,6 +615,101 @@ impl Board {
         }) || &self.text_template(self.tool) != s
     }
 
+    // --- step / number tool (spec 07 §3) -----------------------------------
+
+    /// The badge template of tool `t`.
+    pub fn badge_template(&self, t: Tool) -> BadgeSpec {
+        self.badge_templates[t as usize].clone()
+    }
+
+    /// Write the badge template of tool `t`.
+    pub fn set_badge_template(&mut self, t: Tool, s: &BadgeSpec) {
+        self.badge_templates[t as usize] = s.clone();
+    }
+
+    /// Arm a tool. Arming the Number tool re-seeds the step counter to
+    /// `count + 1` (spec 07 §3.3 step 7): `count` is the total object
+    /// count, which is the reading the spec records as definite for the
+    /// clamp `0..99` but leaves the *semantic* (all objects vs stamp
+    /// objects only) open — flagged for human verification.
+    pub fn set_tool(&mut self, t: Tool) {
+        if t == Tool::Number {
+            self.number_seed = (self.objects.len() as u32 + 1).min(99);
+        }
+        self.tool = t;
+    }
+
+    /// Spec 07 §3.4 `NumberValueChange`, literal behaviour: typing a value
+    /// renumbers **every** stamp in the document to that same value (the
+    /// loop does not filter by selection), writes the template for the
+    /// next stamp, and re-renders. One undo checkpoint for the whole edit.
+    ///
+    /// Non-Number objects are untouched — the original's loop also resets
+    /// their flags (number=1, letter=0), which in this model are simply
+    /// absent, so the observable behaviour is identical.
+    pub fn renumber_all(&mut self, value: u32) {
+        let value = value.min(99);
+        self.push_undo(UndoSnapshot::Objects(self.objects.clone()));
+        for o in self.objects.iter_mut() {
+            if o.kind == Kind::Number {
+                o.badge.value = value;
+                o.number = value;
+            }
+        }
+        // Template for the next stamp (spec 07 §3.4 tail).
+        self.badge_templates[Tool::Number as usize].value = value;
+        self.modified = true;
+    }
+
+    /// The badge spec the option panel should show and edit: the single
+    /// selected Number object's badge when there is exactly one, otherwise
+    /// the Number tool's badge template.
+    pub fn option_badge(&self) -> BadgeSpec {
+        if self.selected.len() == 1 {
+            if let Some(o) = self.objects.get(self.selected[0]) {
+                if o.kind == Kind::Number {
+                    return o.badge.clone();
+                }
+            }
+        }
+        self.badge_template(Tool::Number)
+    }
+
+    /// Spec 07 §1.3 pattern for badge options: write the selected Number
+    /// objects (one undo checkpoint, only when something differs) **and**
+    /// the Number tool's badge template.
+    pub fn apply_badge_option(&mut self, s: &BadgeSpec) {
+        if !self.option_badge_dirty(s) {
+            return;
+        }
+        if !self.selected.is_empty() {
+            self.push_undo(UndoSnapshot::Objects(self.objects.clone()));
+            for i in &self.selected {
+                if let Some(o) = self.objects.get_mut(*i) {
+                    if o.kind == Kind::Number {
+                        o.badge = s.clone();
+                        o.number = s.value;
+                    }
+                }
+            }
+        }
+        self.set_badge_template(Tool::Number, s);
+        self.modified = true;
+    }
+
+    /// Does a badge-option change actually alter anything?
+    pub fn option_badge_dirty(&self, s: &BadgeSpec) -> bool {
+        if self.selected.is_empty() {
+            return &self.badge_template(Tool::Number) != s;
+        }
+        self.selected.iter().any(|i| {
+            self.objects
+                .get(*i)
+                .map(|o| o.kind == Kind::Number && &o.badge != s)
+                .unwrap_or(false)
+        }) || &self.badge_template(Tool::Number) != s
+    }
+
     // --- mutation ---------------------------------------------------------
 
     pub fn add_object(&mut self, mut o: DrawObject) -> usize {
@@ -688,6 +794,14 @@ impl Board {
             o.style = self.template(self.tool);
             if matches!(kind, Kind::Text | Kind::TextBox) {
                 o.text = self.text_template(self.tool);
+            }
+            if kind == Kind::Number {
+                // Spec 07 §3.2/§3.3: the stamp clones the badge template
+                // and carries the seeded counter value.
+                let mut b = self.badge_template(self.tool);
+                b.value = self.number_seed;
+                o.badge = b;
+                o.number = self.number_seed;
             }
             // Snapshot *before* the mutation: undo must restore the state
             // the user was looking at, not the state after the create.
@@ -783,6 +897,12 @@ impl Board {
                         if self.tool.edits_text() {
                             self.begin_text_edit(i);
                         }
+                        // Spec 07 §3.3: after a stamp is placed the tool
+                        // disarms back to Select, so the next armed stamp
+                        // re-seeds the counter from the object count.
+                        if self.tool == Tool::Number {
+                            self.tool = Tool::Select;
+                        }
                     }
                 }
                 self.creating_index = None;
@@ -818,7 +938,7 @@ impl Board {
 
     pub fn begin_text_edit(&mut self, index: usize) {
         let Some(o) = self.objects.get(index) else { return };
-        if !matches!(o.kind, Kind::Text | Kind::TextBox | Kind::Number) {
+        if !matches!(o.kind, Kind::Text | Kind::TextBox) {
             return;
         }
         self.text_edit = Some(TextEdit {
@@ -1043,6 +1163,43 @@ fn paint_object(canvas: &mut Canvas, font: &FontArc, o: &DrawObject) {
         Geom::Box { l, t, r, b, round, oval } => {
             let (li, ti) = (l.floor() as i64, t.floor() as i64);
             let (ri, bi) = (r.ceil() as i64, b.ceil() as i64);
+            // Step badges are a distinct face (spec 07 §3.1): background,
+            // border and centred glyph from the badge record, not the
+            // object's style box.
+            if o.kind == Kind::Number {
+                let scale = (canvas.width.max(1) as f32 / 800.0).max(0.5);
+                let shadow = if o.badge.shadow.on {
+                    Some((
+                        [
+                            o.badge.shadow.color.r(),
+                            o.badge.shadow.color.g(),
+                            o.badge.shadow.color.b(),
+                            o.badge.shadow.color.a(),
+                        ],
+                        o.badge.shadow.dx,
+                        o.badge.shadow.dy,
+                    ))
+                } else {
+                    None
+                };
+                canvas.draw_badge(
+                    font,
+                    *l,
+                    *t,
+                    *r,
+                    *b,
+                    &o.badge.glyph(),
+                    o.badge.font_size() * scale,
+                    o.badge.round,
+                    to_ab(o.badge.border),
+                    to_ab(o.badge.bg),
+                    to_ab(o.badge.font),
+                    2.0,
+                    shadow,
+                    alpha,
+                );
+                return;
+            }
             if let Some(fill) = o.style.fill {
                 canvas.fill_rect(li, ti, ri, bi, to_ab(fill), alpha, *round, *oval);
             }
@@ -1075,11 +1232,7 @@ fn paint_object(canvas: &mut Canvas, font: &FontArc, o: &DrawObject) {
                 );
             }
             if !o.text.text.is_empty() {
-                let text = if o.kind == Kind::Number {
-                    o.number.to_string()
-                } else {
-                    o.text.text.clone()
-                };
+                let text = o.text.text.clone();
                 let size = (o.text.size * (canvas.width.max(1) as f32 / 800.0).max(0.5))
                     .max(6.0);
                 let bw = (ri - li) as f32;
@@ -1175,6 +1328,7 @@ mod tests {
             style: Style::default(),
             text: TextSpec::default(),
             number: 1,
+            badge: crate::editor::model::BadgeSpec::default(),
         }
     }
 
@@ -1502,5 +1656,121 @@ mod tests {
         // The rectangle's style is untouched; only the template changed.
         assert_eq!(b.objects[0].style.pen_color, Style::default().pen_color);
         assert_eq!(b.text_template(Tool::Text).color, ts.color);
+    }
+
+    // --- step / number tool (spec 07 §3) -----------------------------------
+
+    fn number_obj(value: u32) -> DrawObject {
+        let mut o = DrawObject::new(0, Kind::Number, Geom::Box {
+            l: 0.0, t: 0.0, r: 20.0, b: 20.0, round: 0.0, oval: false,
+        });
+        o.number = value;
+        o.badge.value = value;
+        o
+    }
+
+    /// Place a Number stamp through the full create gesture.
+    fn place_number(b: &mut Board, at: egui::Pos2) {
+        b.set_tool(Tool::Number);
+        b.on_pointer_down(at, false);
+        b.on_pointer_drag(egui::pos2(at.x + 30.0, at.y + 30.0));
+        b.on_pointer_up(egui::pos2(at.x + 30.0, at.y + 30.0));
+    }
+
+    #[test]
+    fn arming_number_seeds_counter_from_object_count() {
+        let mut b = Board::new();
+        // Spec 07 §3.3 step 7: seed = count + 1, clamped to 0..99.
+        b.objects.push(rect_obj(0.0, 0.0, 5.0, 5.0));
+        b.objects.push(rect_obj(0.0, 0.0, 5.0, 5.0));
+        b.set_tool(Tool::Number);
+        assert_eq!(b.number_seed, 3);
+    }
+
+    #[test]
+    fn placed_number_carries_the_seed_and_disarms_to_select() {
+        let mut b = Board::new();
+        b.set_tool(Tool::Number);
+        assert_eq!(b.number_seed, 1);
+        place_number(&mut b, egui::pos2(10.0, 10.0));
+        assert_eq!(b.objects.len(), 1);
+        assert_eq!(b.objects[0].kind, Kind::Number);
+        assert_eq!(b.objects[0].badge.value, 1);
+        // Spec 07 §3.3: the tool disarms after placement.
+        assert_eq!(b.tool, Tool::Select);
+    }
+
+    #[test]
+    fn separately_armed_stamps_advance_the_counter() {
+        let mut b = Board::new();
+        place_number(&mut b, egui::pos2(10.0, 10.0));
+        place_number(&mut b, egui::pos2(50.0, 10.0));
+        place_number(&mut b, egui::pos2(90.0, 10.0));
+        let values: Vec<u32> = b.objects.iter().map(|o| o.badge.value).collect();
+        assert_eq!(values, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn renumber_all_rewrites_every_stamp_to_one_value() {
+        let mut b = Board::new();
+        place_number(&mut b, egui::pos2(10.0, 10.0));
+        place_number(&mut b, egui::pos2(50.0, 10.0));
+        b.renumber_all(7);
+        // Spec 07 §3.4 literal behaviour: every stamp gets the typed value.
+        assert!(b.objects.iter().all(|o| o.badge.value == 7));
+        assert_eq!(b.badge_template(Tool::Number).value, 7);
+        // One undo checkpoint for the whole edit.
+        assert_eq!(b.undo.len(), 3); // 2 placements + 1 renumber
+    }
+
+    #[test]
+    fn renumber_all_clamps_to_99() {
+        let mut b = Board::new();
+        place_number(&mut b, egui::pos2(10.0, 10.0));
+        b.renumber_all(200);
+        assert_eq!(b.objects[0].badge.value, 99);
+    }
+
+    #[test]
+    fn new_number_clones_the_badge_template() {
+        let mut b = Board::new();
+        let mut bs = BadgeSpec::default();
+        bs.round = false;
+        bs.size_level = 2;
+        bs.font = egui::Color32::from_rgb(255, 0, 0);
+        b.set_badge_template(Tool::Number, &bs);
+        place_number(&mut b, egui::pos2(10.0, 10.0));
+        assert!(!b.objects[0].badge.round);
+        assert_eq!(b.objects[0].badge.size_level, 2);
+        assert_eq!(b.objects[0].badge.font, egui::Color32::from_rgb(255, 0, 0));
+    }
+
+    #[test]
+    fn apply_badge_option_writes_selection_and_template() {
+        let mut b = Board::new();
+        b.objects.push(number_obj(1));
+        b.objects.push(number_obj(2));
+        b.selected = vec![0, 1];
+        let mut bs = b.option_badge();
+        bs.value = 5;
+        bs.round = false;
+        b.apply_badge_option(&bs);
+        assert_eq!(b.objects[0].badge.value, 5);
+        assert_eq!(b.objects[1].badge.value, 5);
+        assert_eq!(b.objects[0].number, 5);
+        assert!(!b.objects[0].badge.round);
+        assert_eq!(b.badge_template(Tool::Number).value, 5);
+        assert_eq!(b.undo.len(), 1);
+    }
+
+    #[test]
+    fn apply_badge_option_skips_checkpoint_when_nothing_differs() {
+        let mut b = Board::new();
+        b.objects.push(number_obj(3));
+        b.selected = vec![0];
+        let same = b.objects[0].badge.clone();
+        b.set_badge_template(Tool::Number, &same);
+        b.apply_badge_option(&same);
+        assert!(b.undo.is_empty(), "no-op badge change must not create a checkpoint");
     }
 }

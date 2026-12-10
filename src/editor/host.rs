@@ -32,7 +32,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
 
 use crate::editor::board::{Board, OptionChange, State, TextOption, Tool};
-use crate::editor::model::{Align, DASH_ORDER, Dash, Kind};
+use crate::editor::model::{Align, BadgeSpec, DASH_ORDER, Dash, Kind};
 use crate::editor::raster;
 use crate::image::RgbaImage;
 use egui::{Color32, ColorImage, Rect, TextureOptions, Vec2};
@@ -583,7 +583,7 @@ impl eframe::App for Page {
                     if self.trace_io {
                         eprintln!("[draw] tool -> {}", t.label());
                     }
-                    self.board.tool = t;
+                    self.board.set_tool(t);
                 }
             }
             ui.separator();
@@ -835,6 +835,93 @@ impl eframe::App for Page {
             });
             if ts != ts_prev {
                 self.board.apply_text_option(&ts);
+                self.dirty = true;
+            }
+        }
+
+        // --- step-badge options (spec 07 §3.7) -----------------------------
+        // Shown for the Number tool or a single selected Number object.
+        let number_tool = self.board.tool == Tool::Number;
+        let single_number = self.board.selected.len() == 1
+            && self.board.objects.get(self.board.selected[0])
+                .map(|o| o.kind == Kind::Number)
+                .unwrap_or(false);
+        if number_tool || single_number {
+            ui.separator();
+            let mut bs = self.board.option_badge();
+            let bs_prev = bs.clone();
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Step");
+                ui.separator();
+
+                // Variant: numeric vs alphabetic (spec 07 §3.2).
+                if ui.selectable_label(!bs.is_letter, "123").clicked() {
+                    bs.is_letter = false;
+                }
+                if ui.selectable_label(bs.is_letter, "ABC").clicked() {
+                    bs.is_letter = true;
+                }
+
+                // Value: number 0..99 or letter A..Z.
+                if bs.is_letter {
+                    ui.label("Letter");
+                    let mut idx = bs.letter as u32;
+                    if ui
+                        .add(egui::DragValue::new(&mut idx).range(0..=25u32).speed(1.0))
+                        .changed()
+                    {
+                        bs.letter = (b'A' as u32 + idx) as u8 as char;
+                    }
+                } else {
+                    ui.label("Value");
+                    let mut v = bs.value;
+                    if ui.add(egui::DragValue::new(&mut v).range(0..=99u32).speed(1.0)).changed()
+                    {
+                        bs.value = v;
+                    }
+                }
+
+                // Size level 0..2 (spec 07 §3.7 NumberSize).
+                ui.label("Size");
+                for (label, lvl) in [("S", 0u8), ("M", 1), ("L", 2)] {
+                    if ui.selectable_label(bs.size_level == lvl, label).clicked() {
+                        bs.size_level = lvl;
+                    }
+                }
+
+                // Shape: round or square (spec 07 §3.7 NumberStyle).
+                if ui.selectable_label(bs.round, "Round").clicked() {
+                    bs.round = true;
+                }
+                if ui.selectable_label(!bs.round, "Square").clicked() {
+                    bs.round = false;
+                }
+
+                // Three colours: border / background / glyph (spec 07 §3.7).
+                ui.label("Border");
+                let mut bc = bs.border;
+                color_swatch(ui, &mut bc);
+                if bc != bs.border {
+                    bs.border = bc;
+                }
+                ui.label("BG");
+                let mut bgc = bs.bg;
+                color_swatch(ui, &mut bgc);
+                if bgc != bs.bg {
+                    bs.bg = bgc;
+                }
+                ui.label("Glyph");
+                let mut fc = bs.font;
+                color_swatch(ui, &mut fc);
+                if fc != bs.font {
+                    bs.font = fc;
+                }
+
+                // Shadow toggle.
+                if ui.checkbox(&mut bs.shadow.on, "Shadow").changed() {}
+            });
+            if bs != bs_prev {
+                self.board.apply_badge_option(&bs);
                 self.dirty = true;
             }
         }

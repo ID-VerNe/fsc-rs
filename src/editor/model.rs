@@ -23,6 +23,8 @@ pub struct DrawObject {
     pub text: TextSpec,
     /// Step-marker number (kind == Number only).
     pub number: u32,
+    /// Step-badge appearance (kind == Number only, spec 07 §3).
+    pub badge: BadgeSpec,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -417,9 +419,77 @@ impl Default for TextSpec {
     }
 }
 
+/// Step-badge appearance (spec 07 §3.7). The stamp face is a glyph baked
+/// into a bitmap; the renderer (`FUN_007be3b0`) receives three colours —
+/// border, background, glyph — plus the shadow record.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BadgeSpec {
+    /// `true` = alphabetic variant (A..Z), `false` = numeric (0..99).
+    /// The two record flags are mutually exclusive (spec 07 §3.2).
+    pub is_letter: bool,
+    /// Numeric value 0..99 (spec 07 §3.2 `NumberValue.Max`).
+    pub value: u32,
+    /// Letter 'A'..='Z' for the alphabetic variant (spec 07 §3.5).
+    pub letter: char,
+    /// Size level 0..2 (Small/Medium/Large, spec 07 §3.7 `NumberSize`).
+    pub size_level: u8,
+    /// Badge shape: circle or square (spec 07 §3.7 `NumberStyle`).
+    pub round: bool,
+    pub border: Color32,
+    pub bg: Color32,
+    pub font: Color32,
+    pub shadow: Shadow,
+}
+
+impl Default for BadgeSpec {
+    fn default() -> Self {
+        BadgeSpec {
+            is_letter: false,
+            value: 1,
+            letter: 'A',
+            size_level: 1,
+            round: true,
+            border: Color32::WHITE,
+            bg: Color32::from_rgb(0, 0, 255),
+            font: Color32::WHITE,
+            shadow: Shadow::default(),
+        }
+    }
+}
+
+impl BadgeSpec {
+    /// The glyph the badge renders: the number or the letter.
+    pub fn glyph(&self) -> String {
+        if self.is_letter {
+            self.letter.to_string()
+        } else {
+            self.value.to_string()
+        }
+    }
+
+    /// Glyph font size for the given size level, in px at 100 % zoom.
+    /// The original's three scale sets are emoji/stamp sizes; these are
+    /// placeholder values pending human verification (spec 07 §3.7).
+    pub fn font_size(&self) -> f32 {
+        match self.size_level {
+            0 => 12.0,
+            2 => 28.0,
+            _ => 18.0,
+        }
+    }
+}
+
 impl DrawObject {
     pub fn new(id: u64, kind: Kind, geom: Geom) -> Self {
-        DrawObject { id, kind, geom, style: Style::default(), text: TextSpec::default(), number: 1 }
+        DrawObject {
+            id,
+            kind,
+            geom,
+            style: Style::default(),
+            text: TextSpec::default(),
+            number: 1,
+            badge: BadgeSpec::default(),
+        }
     }
 
     /// Does `p` land on this object? Used for hit-testing (spec 05 §3.3).
