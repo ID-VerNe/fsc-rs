@@ -76,6 +76,78 @@ fn main() {
         return;
     }
 
+    // Headless window capture: capture the window under a screen point
+    // (or a given hwnd) and run the accept path, no overlay UI. Used by
+    // the e2e harness on machines where cursor injection is unreliable.
+    if let Some(pos) = args.iter().position(|a| a == "--window-test") {
+        let x: i32 = args
+            .get(pos + 1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(-1);
+        let y: i32 = args
+            .get(pos + 2)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(-1);
+        let out = args
+            .get(pos + 3)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("fsc-rs-window-test.png"));
+        let hwnd: windows_sys::Win32::Foundation::HWND = args
+            .get(pos + 4)
+            .and_then(|s| usize::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+            .map(|v| v as *mut std::ffi::c_void)
+            .unwrap_or(std::ptr::null_mut());
+        if x < i32::MIN / 2 || y < i32::MIN / 2 {
+            eprintln!("usage: --window-test <x> <y> [out.png] [hwnd]");
+            std::process::exit(2);
+        }
+        match capture::run_window_headless(
+            &settings,
+            windows_sys::Win32::Foundation::POINT { x, y },
+            hwnd,
+        ) {
+            Some(r) => {
+                // Write the PNG (BGR -> RGB), mirroring save_debug_png.
+                let mut rgb = r.pixels.clone();
+                for px in rgb.chunks_exact_mut(3) {
+                    px.swap(0, 2);
+                }
+                let mut rgba = Vec::with_capacity((r.width * r.height * 4) as usize);
+                for p in rgb.chunks_exact(3) {
+                    rgba.extend_from_slice(&[p[0], p[1], p[2], 255]);
+                }
+                let img = crate::image::RgbaImage::from_raw(r.width as usize, r.height as usize, rgba);
+                match img {
+                    Some(img) => match img.save_png(&out) {
+                        Ok(_) => {
+                            println!(
+                                "window-test OK: {}x{} at ({},{}) -> {}",
+                                r.width,
+                                r.height,
+                                r.left,
+                                r.top,
+                                out.display()
+                            );
+                        }
+                        Err(e) => {
+                            eprintln!("window-test png save failed: {e}");
+                            std::process::exit(2);
+                        }
+                    },
+                    None => {
+                        eprintln!("window-test: image build failed");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            None => {
+                eprintln!("window-test: no window under ({x},{y})");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
+
     // Pixel-consistency test: two freezes must agree on static content.
     if args.iter().any(|a| a == "--pixel-consistency") {
         match capture::run_pixel_consistency_test() {

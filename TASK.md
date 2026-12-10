@@ -169,7 +169,7 @@ powershell -NoProfile -File tests/e2e-crop.ps1      # PASS: preview == (200,150)
 | 4 编辑页核心 | 完成 | 对象模型/光栅化/状态机/撤销/文本，e2e-annot 通过 |
 | 5 形状工具选项系统 | 完成 | 见 §5.7，e2e-option 通过 |
 | 6 标注工具（spec 07） | 完成 | 见 §5.8 / TASKLIST.md；124 单元测试 + 3 个 e2e（number/textopt/crop）通过 |
-| 7 窗口截图 + 滚动截图 | 未开始 | shell 里是 `not implemented yet` 占位 |
+| 7 窗口截图 + 滚动截图 | 进行中 | 7.1 窗口截图完成（见下）；7.2 滚动截图未开始 |
 | 放大镜（TScreenMagnifier，spec 01 §5） | 未开始 | 可选窗口模式，不在四功能内但属 01 范围 |
 
 ### 步骤 5 的范围（已完成，2026-12-10）
@@ -182,9 +182,22 @@ powershell -NoProfile -File tests/e2e-crop.ps1      # PASS: preview == (200,150)
 4. **虚线模式表**：spec 06 §3.2 的 code→pattern 映射是 [U] 假设（Solid/Dash/Dot/DashDot/DashDotDot 的 Delphi TPenStyle 顺序），实现时显式标注为假设，列入真人验证清单
 5. **不实现**：§14 的 11 个未解问题（端点字形、括号几何、标记字形、阴影渲染数学等）不得凭想象填；阴影按当前 model.rs 的偏移副本实现并标注待确认
 
+### 步骤 7.1 窗口截图（已完成，2026-12-10）
+
+按 spec 03 实现窗口/对象截图（热键槽 2 = Alt+Shift+A）：
+
+1. **拾取原语**（`capture/hit.rs`）：`WindowFromPoint` 唯一拾取（无 EnumChildWindows，spec 03 §3.5）；DWM `DWMWA_EXTENDED_FRAME_BOUNDS` 仅用于 `WS_DLGFRAME && !WS_EX_TOOLWINDOW`（§3.2）；最大化窗口 DWM 边界 clamp 到显示器矩形；`GetWindowRgn` 失败合成 RectRgn；Win7 Aero 圆角在本目标死代码（保留记录）
+2. **叠层**（`capture/window_overlay.rs`）：覆盖整个虚拟桌面、TOPMOST、无调暗无 alpha、1:1 重贴冻结快照；红 FrameRgn 4px（≥144dpi 为 5px）；Ctrl+click 多选标记 + photo-negative(0x330008)；Shift 白底真像素预览并抑制全部输入；Enter/Space 接受、Esc/右键取消；F1 切 tips 面板（252×103 钢蓝 0x9B6733，五行 DFM 原文）；多选 10fps 自 rearm 定时器；单选右/下 -1（inclusive）；多选合成一张图（union rect、backdrop 白或 RGB(0x11,0x4D,0xB1)、上限 50 窗口）
+3. **shell 接线**：MODE_WINDOW_OBJECT → `capture::run_window` → open_preview
+4. **验证**：126 单元测试通过；e2e-window.ps1（headless `--window-test` 模式：冻结 → pick/item_for → accept_single → PNG，尺寸对账 DWM bounds）PASS
+
+未决点（[U]，真人验证）：F1 不写回持久 settings；backdrop effect 开关用 use_drop_shadow 代理；info 面板内容占位。
+
+环境事实（本轮实测）：这台机器的输入栈阻止绝对光标注入（SetCursorPos / SendInput ABSOLUTE 返回成功但光标钉死），真实光标 e2e 不可用，故 e2e 走 headless 路径；overlay 交互路径（Alt+Shift+A → hover → click → accept）需真人验证。
+
 ### 之后
 
-- 步骤 7：spec 03 窗口截图 + spec 02 滚动截图（依赖步骤 2 的冻结/叠层基建）
+- 步骤 7.2：spec 02 滚动截图（自动模式按 DFM 承诺补启动路径；结束后自动关叠层直接进预览——用户已拍板 D1/D2）
 - 步骤 6 遗留：6.4 字体名下拉（spec 07 §13.5，Size/B/I/Align 已在文本面板）
 - 放大镜（spec 01 §5）随步骤 7 或单独做
 - audit 修复（issue #2，用户明确推后）
