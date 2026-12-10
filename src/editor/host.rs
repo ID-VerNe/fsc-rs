@@ -31,8 +31,8 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
 
-use crate::editor::board::{Board, OptionChange, State, Tool};
-use crate::editor::model::{DASH_ORDER, Dash};
+use crate::editor::board::{Board, OptionChange, State, TextOption, Tool};
+use crate::editor::model::{Align, DASH_ORDER, Dash, Kind};
 use crate::editor::raster;
 use crate::image::RgbaImage;
 use egui::{Color32, ColorImage, Rect, TextureOptions, Vec2};
@@ -423,7 +423,7 @@ fn color_swatch(ui: &mut egui::Ui, color: &mut Color32) -> egui::Response {
         ];
         ui.horizontal_wrapped(|ui| {
             for (i, c) in PALETTE.iter().enumerate() {
-                let (r, resp) =
+                let (r, _) =
                     ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
                 ui.painter().rect_filled(r, 2.0, *c);
                 ui.painter().rect_stroke(r, 2.0, egui::Stroke::new(1.0, Color32::GRAY), egui::StrokeKind::Middle);
@@ -737,6 +737,107 @@ impl eframe::App for Page {
                 }
             }
         });
+
+        // --- text options (spec 07 §2.3/§2.4/§13.5) -----------------------
+        // Shown for text-family tools or a single selected text object.
+        // Text options live on TextSpec, so they travel through
+        // apply_text_option, not apply_option.
+        let text_tool = matches!(
+            self.board.tool,
+            Tool::Text | Tool::TextRectBox | Tool::TextOvalBox
+        );
+        let single_text = self.board.selected.len() == 1
+            && self.board.objects.get(self.board.selected[0]).map(
+                |o| matches!(o.kind, Kind::Text | Kind::TextBox),
+            ).unwrap_or(false);
+        if text_tool || single_text {
+            ui.separator();
+            let mut ts = self.board.option_text();
+            let ts_prev = ts.clone();
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Text");
+                ui.separator();
+
+                // Text colour.
+                ui.label("Color");
+                let c_prev = ts.color;
+                let mut c = c_prev;
+                color_swatch(ui, &mut c);
+                if c != c_prev {
+                    TextOption::Color(c).apply(&mut ts);
+                }
+
+                // Background on/off + colour (page 1).
+                ui.checkbox(&mut ts.bg, "bg");
+                if ts.bg {
+                    let bc_prev = ts.bg_color;
+                    let mut bc = bc_prev;
+                    color_swatch(ui, &mut bc);
+                    if bc != bc_prev {
+                        ts.bg_color = bc;
+                    }
+                }
+
+                // Border / outline width 0..10 (page 20 PTextBorder).
+                ui.label("Outline");
+                let ow_prev = ts.outline_width;
+                let mut ow = ow_prev;
+                if ui.add(egui::DragValue::new(&mut ow).range(0.0..=10.0)).changed() {
+                    ts.outline_width = ow;
+                }
+                if ts.outline_width > 0.0 {
+                    let oc_prev = ts.outline_color;
+                    let mut oc = oc_prev;
+                    color_swatch(ui, &mut oc);
+                    if oc != oc_prev {
+                        ts.outline_color = oc;
+                    }
+                }
+
+                // Font size (page 20 PTextFontSize, default 10).
+                ui.label("Size");
+                let mut sz = ts.size;
+                if ui.add(egui::DragValue::new(&mut sz).range(6.0..=72.0).speed(1.0)).changed() {
+                    ts.size = sz;
+                }
+
+                // Bold / italic.
+                if ui.checkbox(&mut ts.bold, "B").changed() {}
+                if ui.checkbox(&mut ts.italic, "I").changed() {}
+
+                // Alignment (font strip L/C/R).
+                ui.label("Align");
+                for (label, a) in [
+                    ("L", Align::Left),
+                    ("C", Align::Center),
+                    ("R", Align::Right),
+                ] {
+                    if ui.selectable_label(ts.align == a, label).clicked() {
+                        ts.align = a;
+                    }
+                }
+
+                // Corner radius (page 1 TextRoundCorner, rectangular boxes).
+                if matches!(self.board.tool, Tool::TextRectBox) || !single_text {
+                    ui.label("Round");
+                    let mut r = ts.round;
+                    if ui.add(egui::DragValue::new(&mut r).range(0.0..=40.0).speed(0.5)).changed() {
+                        ts.round = r;
+                    }
+                }
+
+                // Line spacing (page 1 TextSpace, 0..60).
+                ui.label("Spacing");
+                let mut ls = ts.line_spacing;
+                if ui.add(egui::DragValue::new(&mut ls).range(0.0..=60.0).speed(0.5)).changed() {
+                    ts.line_spacing = ls;
+                }
+            });
+            if ts != ts_prev {
+                self.board.apply_text_option(&ts);
+                self.dirty = true;
+            }
+        }
 
         if self.trace_ui {
             for (label, r) in &opt_traced {

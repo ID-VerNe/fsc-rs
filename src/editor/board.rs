@@ -16,7 +16,7 @@
 //! vectors at the current zoom and stays crisp. Recorded as a known gap for
 //! the user rather than silently accepted — see spec 05 §6.
 
-use crate::editor::model::{Dash, DrawObject, Geom, Kind, Style, handle_at};
+use crate::editor::model::{Dash, DrawObject, Geom, Kind, Style, TextSpec, handle_at};
 use crate::editor::raster::{self, Canvas};
 use ab_glyph::FontArc;
 use egui::{Color32, Pos2, Rect, Vec2};
@@ -185,6 +185,56 @@ impl OptionChange {
     }
 }
 
+/// Text-option change (spec 07 §2.3/§2.4/§13.5). Text options live on the
+/// object's `TextSpec`, not on `Style`, so they travel through their own
+/// change type and `Board::apply_text_option`.
+#[derive(Clone, Debug)]
+pub enum TextOption {
+    /// Text fill colour (page 20 `PTextColor`, pages 1/21 border colour).
+    Color(Color32),
+    /// Background on/off (page 1 `ChkTextBackground`).
+    Background(bool),
+    /// Background colour (page 1 `TextBackgroundColor`, default white).
+    BackgroundColor(Color32),
+    /// Corner radius; 0 = square (page 1 `TextRoundCorner`).
+    Round(f32),
+    /// Line spacing in px (page 1 `TextSpace`, 0..60).
+    LineSpacing(f32),
+    /// Border weight (page 1 `TextWeight`, 0..60). Maps to the object's
+    /// `Style::pen_width` for boxes — kept here so the panel has one
+    /// change type; `apply` writes both.
+    BorderWidth(f32),
+    /// Font size in pt (page 20 `PTextFontSize`, font strip `FontSize`).
+    Size(f32),
+    Bold(bool),
+    Italic(bool),
+    Align(crate::editor::model::Align),
+    /// Outline width 0..10 (page 20 `PTextBorder`, font strip `TextBorther1`).
+    OutlineWidth(f32),
+    OutlineColor(Color32),
+}
+
+impl TextOption {
+    /// Apply to a text-spec copy. `BorderWidth` also needs the object's
+    /// `Style::pen_width`; the caller applies that through `OptionChange`.
+    pub fn apply(&self, s: &mut TextSpec) {
+        match self {
+            TextOption::Color(c) => s.color = *c,
+            TextOption::Background(b) => s.bg = *b,
+            TextOption::BackgroundColor(c) => s.bg_color = *c,
+            TextOption::Round(r) => s.round = *r,
+            TextOption::LineSpacing(l) => s.line_spacing = *l,
+            TextOption::BorderWidth(_) => {}
+            TextOption::Size(sz) => s.size = *sz,
+            TextOption::Bold(b) => s.bold = *b,
+            TextOption::Italic(b) => s.italic = *b,
+            TextOption::Align(a) => s.align = *a,
+            TextOption::OutlineWidth(w) => s.outline_width = *w,
+            TextOption::OutlineColor(c) => s.outline_color = *c,
+        }
+    }
+}
+
 /// Drag threshold in screen px (spec 05 §3.2: "< 3 px movement is a click").
 pub const DRAG_THRESHOLD: f32 = 3.0;
 /// Handle hit tolerance, screen px.
@@ -205,6 +255,10 @@ pub struct Board {
     /// tool's own, which is what the original's per-tool template blocks
     /// in `FUN_007a08d8` do.
     pub templates: [Style; Tool::COUNT],
+    /// Per-tool text template (spec 07 §2.3/§13.5): the text options the
+    /// panel edits for text-family tools. Created text objects clone it,
+    /// the same way shapes clone `templates` (spec 06 §1.2).
+    pub text_templates: [TextSpec; Tool::COUNT],
     pub state: State,
     /// Zoom percent; 100 = 100 % (spec 05 §6, `ImageEnV+0x3F8`).
     pub zoom: f32,
@@ -256,6 +310,7 @@ impl Board {
             selected: Vec::new(),
             tool: Tool::Select,
             templates: std::array::from_fn(|_| Style::default()),
+            text_templates: std::array::from_fn(|_| TextSpec::default()),
             state: State::Idle,
             zoom: 100.0,
             scroll: Vec2::ZERO,
@@ -487,6 +542,68 @@ impl Board {
         }) || &self.template(self.tool) != s
     }
 
+    // --- text options (spec 07 §2.3/§2.4/§13.5) ---------------------------
+
+    /// The text template of tool `t`.
+    pub fn text_template(&self, t: Tool) -> TextSpec {
+        self.text_templates[t as usize].clone()
+    }
+
+    /// Write `t` as the text template of tool `t`.
+    pub fn set_text_template(&mut self, t: Tool, s: &TextSpec) {
+        self.text_templates[t as usize] = s.clone();
+    }
+
+    /// The text spec the option panel should show and edit: the single
+    /// selected text object's spec when there is exactly one, otherwise the
+    /// current tool's text template.
+    pub fn option_text(&self) -> TextSpec {
+        if self.selected.len() == 1 {
+            if let Some(o) = self.objects.get(self.selected[0]) {
+                if matches!(o.kind, Kind::Text | Kind::TextBox) {
+                    return o.text.clone();
+                }
+            }
+        }
+        self.text_template(self.tool)
+    }
+
+    /// Spec 07 §1.3 pattern for text options: write the selected text
+    /// objects (one undo checkpoint, only when something differs) **and**
+    /// the current tool's text template. Only text-family objects are
+    /// touched; a selection mixing text and non-text still gets the
+    /// template write (the original applies to the page's objects).
+    pub fn apply_text_option(&mut self, s: &TextSpec) {
+        if !self.option_text_dirty(s) {
+            return;
+        }
+        if !self.selected.is_empty() {
+            self.push_undo(UndoSnapshot::Objects(self.objects.clone()));
+            for i in &self.selected {
+                if let Some(o) = self.objects.get_mut(*i) {
+                    if matches!(o.kind, Kind::Text | Kind::TextBox) {
+                        o.text = s.clone();
+                    }
+                }
+            }
+        }
+        self.set_text_template(self.tool, s);
+        self.modified = true;
+    }
+
+    /// Does a text-option change actually alter anything?
+    pub fn option_text_dirty(&self, s: &TextSpec) -> bool {
+        if self.selected.is_empty() {
+            return &self.text_template(self.tool) != s;
+        }
+        self.selected.iter().any(|i| {
+            self.objects
+                .get(*i)
+                .map(|o| matches!(o.kind, Kind::Text | Kind::TextBox) && &o.text != s)
+                .unwrap_or(false)
+        }) || &self.text_template(self.tool) != s
+    }
+
     // --- mutation ---------------------------------------------------------
 
     pub fn add_object(&mut self, mut o: DrawObject) -> usize {
@@ -566,8 +683,12 @@ impl Board {
                 closed: false,
             });
             // Spec 06 §1.2: a new shape clones the template (object -1),
-            // so option-panel settings are inherited.
+            // so option-panel settings are inherited. Text-family tools
+            // additionally clone the per-tool text template (spec 07 §2.3).
             o.style = self.template(self.tool);
+            if matches!(kind, Kind::Text | Kind::TextBox) {
+                o.text = self.text_template(self.tool);
+            }
             // Snapshot *before* the mutation: undo must restore the state
             // the user was looking at, not the state after the create.
             self.push_undo(UndoSnapshot::Objects(self.objects.clone()));
@@ -961,24 +1082,28 @@ fn paint_object(canvas: &mut Canvas, font: &FontArc, o: &DrawObject) {
                 };
                 let size = (o.text.size * (canvas.width.max(1) as f32 / 800.0).max(0.5))
                     .max(6.0);
-                let metrics = raster::measure(font, &text, size, o.text.letter_spacing);
-                // Centre inside the box unless the spec says otherwise.
                 let bw = (ri - li) as f32;
-                let bh = (bi - ti) as f32;
-                let tx = match o.text.align {
-                    crate::editor::model::Align::Left => li as f32 + 2.0,
-                    crate::editor::model::Align::Center => li as f32 + (bw - metrics.x) / 2.0,
-                    crate::editor::model::Align::Right => ri as f32 - metrics.x - 2.0,
-                };
-                let ty = ti as f32 + (bh + metrics.y) / 2.0;
+                // Background first, then the text block on top.
                 if o.text.bg {
                     canvas.fill_rect(
                         li, ti, ri, bi, to_ab(o.text.bg_color), alpha, *round, *oval,
                     );
                 }
-                canvas.draw_text(
-                    font, tx, ty, &text, size, to_ab(o.text.color), alpha,
-                    o.text.letter_spacing, o.text.outline_width, to_ab(o.text.outline_color),
+                let pad = 2.0;
+                canvas.draw_text_block(
+                    font,
+                    li as f32 + pad,
+                    ti as f32 + pad,
+                    &text,
+                    size,
+                    to_ab(o.text.color),
+                    alpha,
+                    o.text.letter_spacing,
+                    o.text.line_spacing,
+                    o.text.outline_width,
+                    to_ab(o.text.outline_color),
+                    o.text.align,
+                    bw - 2.0 * pad,
                 );
             }
         }
@@ -1299,5 +1424,83 @@ mod tests {
         let r = b.selection_rect().unwrap();
         assert_eq!(r.min, egui::pos2(0.0, 0.0));
         assert_eq!(r.max, egui::pos2(50.0, 15.0));
+    }
+
+    // --- text options (spec 07 §2) ----------------------------------------
+
+    fn text_obj(kind: Kind) -> DrawObject {
+        let mut o = DrawObject::new(0, kind, Geom::Box {
+            l: 0.0, t: 0.0, r: 40.0, b: 20.0, round: 0.0, oval: false,
+        });
+        o.text.text = "hi".into();
+        o
+    }
+
+    #[test]
+    fn new_text_object_clones_the_text_template() {
+        let mut b = Board::new();
+        let mut ts = TextSpec::default();
+        ts.color = egui::Color32::from_rgb(0, 0, 255);
+        ts.size = 24.0;
+        ts.bg = true;
+        b.set_text_template(Tool::TextRectBox, &ts);
+        b.tool = Tool::TextRectBox;
+        b.on_pointer_down(egui::pos2(0.0, 0.0), false);
+        b.on_pointer_drag(egui::pos2(50.0, 30.0));
+        b.on_pointer_up(egui::pos2(50.0, 30.0));
+        assert_eq!(b.objects.len(), 1);
+        assert_eq!(b.objects[0].text.color, ts.color);
+        assert_eq!(b.objects[0].text.size, 24.0);
+        assert!(b.objects[0].text.bg);
+        // The template survives the clone.
+        assert_eq!(b.text_template(Tool::TextRectBox).size, 24.0);
+    }
+
+    #[test]
+    fn apply_text_option_writes_selection_and_template() {
+        let mut b = Board::new();
+        b.objects.push(text_obj(Kind::TextBox));
+        b.objects.push(text_obj(Kind::Text));
+        b.selected = vec![0, 1];
+        b.tool = Tool::Text;
+        let mut ts = TextSpec::default();
+        ts.color = egui::Color32::from_rgb(0, 255, 0);
+        ts.line_spacing = 4.0;
+        b.apply_text_option(&ts);
+        assert_eq!(b.objects[0].text.color, ts.color);
+        assert_eq!(b.objects[1].text.color, ts.color);
+        assert_eq!(b.objects[0].text.line_spacing, 4.0);
+        assert_eq!(b.text_template(Tool::Text).color, ts.color);
+        // One undo checkpoint for the whole change.
+        assert_eq!(b.undo.len(), 1);
+    }
+
+    #[test]
+    fn apply_text_option_skips_checkpoint_when_nothing_differs() {
+        let mut b = Board::new();
+        b.tool = Tool::Text;
+        b.objects.push(text_obj(Kind::Text));
+        b.selected = vec![0];
+        // Make the template match the object too, so the change is a true
+        // no-op on both write targets (object + template).
+        let obj_text = b.objects[0].text.clone();
+        b.set_text_template(Tool::Text, &obj_text);
+        let same = b.objects[0].text.clone();
+        b.apply_text_option(&same);
+        assert!(b.undo.is_empty(), "no-op text change must not create a checkpoint");
+    }
+
+    #[test]
+    fn apply_text_option_ignores_non_text_objects() {
+        let mut b = Board::new();
+        b.objects.push(rect_obj(0.0, 0.0, 10.0, 10.0)); // not text
+        b.selected = vec![0];
+        b.tool = Tool::Text;
+        let mut ts = TextSpec::default();
+        ts.color = egui::Color32::from_rgb(9, 9, 9);
+        b.apply_text_option(&ts);
+        // The rectangle's style is untouched; only the template changed.
+        assert_eq!(b.objects[0].style.pen_color, Style::default().pen_color);
+        assert_eq!(b.text_template(Tool::Text).color, ts.color);
     }
 }

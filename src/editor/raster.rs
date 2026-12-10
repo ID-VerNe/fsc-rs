@@ -392,6 +392,61 @@ impl Canvas {
         pen - x - letter_spacing.max(0.0)
     }
 
+    /// Draw a multi-line text block. Lines are split on `\n`; each line is
+    /// drawn with `draw_text`. `line_spacing` is the extra px between
+    /// baselines on top of the font's own line height (spec 07 §2.4
+    /// `TextSpace`). `align` positions each line inside `box_w`.
+    ///
+    /// Returns the total block height in px.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_block(
+        &mut self,
+        font: &FontArc,
+        x: f32,
+        top_y: f32,
+        text: &str,
+        size: f32,
+        c: [u8; 4],
+        a: f32,
+        letter_spacing: f32,
+        line_spacing: f32,
+        outline_width: f32,
+        outline_color: [u8; 4],
+        align: crate::editor::model::Align,
+        box_w: f32,
+    ) -> f32 {
+        if text.is_empty() || size <= 0.0 {
+            return 0.0;
+        }
+        let scale = PxScale::from(size);
+        let sf = font.as_scaled(scale);
+        let line_h = sf.height() + line_spacing.max(0.0);
+        let lines: Vec<&str> = text.split('\n').collect();
+        let mut y = top_y + sf.ascent();
+        for line in &lines {
+            // Measure this line for alignment.
+            let mut w = 0.0f32;
+            let mut prev = ab_glyph::GlyphId(0);
+            for ch in line.chars() {
+                let id = font.glyph_id(ch);
+                if prev.0 != 0 {
+                    w += sf.kern(prev, id);
+                }
+                w += sf.h_advance(id) + letter_spacing;
+                prev = id;
+            }
+            let w = (w - letter_spacing).max(0.0);
+            let lx = match align {
+                crate::editor::model::Align::Left => x,
+                crate::editor::model::Align::Center => x + (box_w - w) / 2.0,
+                crate::editor::model::Align::Right => x + box_w - w,
+            };
+            self.draw_text(font, lx, y, line, size, c, a, letter_spacing, outline_width, outline_color);
+            y += line_h;
+        }
+        y - top_y - line_spacing.max(0.0)
+    }
+
     /// Rasterise one glyph's outline and blend it in.
     fn blit_glyph(
         &mut self,

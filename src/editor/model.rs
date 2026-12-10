@@ -373,7 +373,7 @@ pub enum Align {
     Right,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TextSpec {
     pub text: String,
     pub font: String,
@@ -388,6 +388,9 @@ pub struct TextSpec {
     pub bg_color: Color32,
     pub align: Align,
     pub letter_spacing: f32,
+    /// Line spacing in px between baselines (spec 07 §2.4 `TextSpace`,
+    /// 0..60). 0 = font-driven line height.
+    pub line_spacing: f32,
     /// Rectangular text box corner radius (spec 05 §2.1 `TextRoundCorner`).
     pub round: f32,
 }
@@ -408,6 +411,7 @@ impl Default for TextSpec {
             bg_color: Color32::WHITE,
             align: Align::Left,
             letter_spacing: 0.0,
+            line_spacing: 0.0,
             round: 0.0,
         }
     }
