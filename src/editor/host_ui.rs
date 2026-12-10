@@ -28,6 +28,10 @@ use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeK
 pub(super) const RAIL_W: f32 = 60.0;
 pub(super) const ACTION_W: f32 = 205.0;
 pub(super) const PAGES_H: f32 = 80.0;
+/// `ImageEnV` ends at y=479 and `PagesPanel` starts at y=482.
+const PAGE_GAP: f32 = 3.0;
+/// `PagesPanel` ends at y=562, leaving 10 px to the 572-px client edge.
+const PAGES_BOTTOM_MARGIN: f32 = 10.0;
 
 const BORDER: Color32 = Color32::from_rgb(0xC0, 0xC0, 0xC0);
 const PANEL_BG: Color32 = Color32::from_rgb(0xF0, 0xF0, 0xF0);
@@ -36,6 +40,32 @@ const PAGE_BG: Color32 = Color32::from_rgb(0xFA, 0xFA, 0xFA);
 const ACCENT: Color32 = Color32::from_rgb(0x00, 0x78, 0xD7);
 const HOVER: Color32 = Color32::from_rgb(0xE5, 0xF1, 0xFB);
 const PRESSED: Color32 = Color32::from_rgb(0xCC, 0xE4, 0xF7);
+
+/// Absolute `TTextBoard` split. At 1182×572 this is exactly
+/// `ImageEnV` 61,0 916×479 and `PagesPanel` 61,482 1119×80; the 3-px gap and
+/// the 10-px bottom margin are DFM geometry, not slack. Below the declared
+/// minimum viewport the ratios clamp, but the bottom strip keeps its order.
+fn panel_layout(vp: Rect) -> (Rect, Rect, Rect, Rect) {
+    let rail_w = RAIL_W.min((vp.width() * 0.16).max(44.0));
+    let action_w = ACTION_W.min((vp.width() * 0.28).max(150.0));
+    let pages_h = PAGES_H.min((vp.height() * 0.24).max(60.0));
+    let canvas_bottom = (vp.max.y - pages_h - PAGES_BOTTOM_MARGIN - PAGE_GAP).max(120.0);
+    let page_top = canvas_bottom + PAGE_GAP;
+    let rail = Rect::from_min_max(vp.min, egui::pos2(vp.min.x + rail_w, vp.max.y));
+    let action = Rect::from_min_max(
+        egui::pos2(vp.max.x - action_w, vp.min.y),
+        egui::pos2(vp.max.x, canvas_bottom),
+    );
+    let page = Rect::from_min_max(
+        egui::pos2(vp.min.x + rail_w + 1.0, page_top),
+        egui::pos2(vp.max.x - 2.0, page_top + pages_h),
+    );
+    let canvas = Rect::from_min_max(
+        egui::pos2(vp.min.x + rail_w + 1.0, vp.min.y),
+        egui::pos2(vp.max.x - action_w, canvas_bottom),
+    );
+    (rail, action, page, canvas)
+}
 const INK: Color32 = Color32::from_rgb(0x20, 0x20, 0x20);
 const MUTED: Color32 = Color32::from_rgb(0x66, 0x66, 0x66);
 const DISABLED: Color32 = Color32::from_rgb(0xB0, 0xB0, 0xB0);
@@ -300,22 +330,7 @@ impl Page {
         }
 
         let vp = ctx.viewport_rect();
-        // Clamp below the DFM ratio only if the OS hands us a smaller
-        // viewport than the declared minimum; at 1182x572 these are exact.
-        let rail_w = RAIL_W.min((vp.width() * 0.16).max(44.0));
-        let action_w = ACTION_W.min((vp.width() * 0.28).max(150.0));
-        let pages_h = PAGES_H.min((vp.height() * 0.24).max(60.0));
-
-        let rail_rect = Rect::from_min_max(vp.min, egui::pos2(vp.min.x + rail_w, vp.max.y));
-        let action_rect = Rect::from_min_max(egui::pos2(vp.max.x - action_w, vp.min.y), vp.max);
-        let page_rect = Rect::from_min_max(
-            egui::pos2(vp.min.x + rail_w, vp.max.y - pages_h),
-            egui::pos2(vp.max.x - action_w, vp.max.y),
-        );
-        let canvas_rect = Rect::from_min_max(
-            egui::pos2(vp.min.x + rail_w, vp.min.y),
-            egui::pos2(vp.max.x - action_w, vp.max.y - pages_h),
-        );
+        let (rail_rect, action_rect, page_rect, canvas_rect) = panel_layout(vp);
 
         // Panels first: an option change must be visible in this frame's
         // canvas texture, not one frame later.
@@ -853,51 +868,10 @@ impl Page {
             self.cursor_picker = !self.cursor_picker;
         }
 
-        // Bottom block: zoom readout + size/status. Pinned so it cannot
-        // push the OK/Cancel pair around at any window height.
-        let mut bottom = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(Rect::from_min_max(
-                    egui::pos2(rect.min.x + 8.0, rect.max.y - 116.0),
-                    egui::pos2(rect.max.x - 8.0, rect.max.y - 6.0),
-                ))
-                .layout(egui::Layout::top_down(egui::Align::LEFT)),
-        );
-        bottom.separator();
-        bottom.add_space(4.0);
-        bottom.label(RichText::new("Zoom").size(10.0).color(MUTED));
-        bottom.horizontal(|ui| {
-            if ui
-                .small_button("−")
-                .on_hover_text("Zoom out  [-]")
-                .clicked()
-            {
-                self.board.zoom_to((self.board.zoom - 25.0).max(10.0));
-            }
-            ui.label(
-                RichText::new(format!("{:.0} %", self.board.zoom))
-                    .strong()
-                    .size(11.0),
-            );
-            if ui.small_button("+").on_hover_text("Zoom in  [+]").clicked() {
-                self.board.zoom_to((self.board.zoom + 25.0).min(1600.0));
-            }
-            if ui
-                .small_button("1:1")
-                .on_hover_text("Actual size  [1]")
-                .clicked()
-            {
-                self.board.zoom_to(100.0);
-            }
-        });
-        bottom.add_space(4.0);
-        if let Some((w, h)) = self.board.size_readout {
-            bottom.label(RichText::new(format!("{w} x {h}")).size(10.0).color(MUTED));
-        }
-        if !self.status.is_empty() {
-            bottom.add_space(2.0);
-            bottom.label(RichText::new(&self.status).size(9.5).color(MUTED));
-        }
+        // DFM keeps zoom controls in the left rail (`BntZoomIn` at 3,457,
+        // `BntFit` at 3,487); the action column only carries OK/Cancel and
+        // the read-only summary, so it ends above the full-width PagesPanel.
+
         request
     }
 
@@ -2143,12 +2117,14 @@ impl Page {
     }
 }
 
-/// Emoji palette. Kept small and deterministic; the DFM's 61 bitmaps are
-/// not in this repository (TASKLIST "资源问题").
+/// Emoji palette. The DFM Emoji page is generated at runtime and stores no
+/// bitmap assets; the original renders Unicode emoji with the system colour
+/// face, so this list is the same mechanism with the DFM's 61 entries.
 const EMOJI: &[char] = &[
-    '😀', '😄', '😅', '😂', '🙂', '😉', '😊', '😍', '😘', '😎', '😢', '😭', '😡', '👍', '👎', '👏',
-    '🙏', '💪', '👌', '✌', '❤', '💔', '⭐', '🔥', '💡', '✅', '❌', '⚠', '❓', '❗', '➡', '⬅', '⬆',
-    '⬇', '🎯', '📌', '🔍', '⏰', '🎉', '💯',
+    '😀', '😄', '😅', '😂', '🙂', '😉', '😊', '😍', '😘', '😎', '😢', '😭', '😡', '😱', '😴', '😇',
+    '🤔', '😐', '😬', '🙄', '😋', '😜', '🤗', '🤩', '🥳', '😏', '😒', '😞', '😤', '😩', '😰', '😳',
+    '🥺', '😷', '🤒', '👍', '👎', '👏', '🙏', '💪', '👌', '✌', '❤', '💔', '💯', '⭐', '🔥', '💡',
+    '✅', '❌', '⚠', '❓', '❗', '➡', '⬅', '⬆', '⬇', '🎯', '📌', '🔍', '🎉',
 ];
 
 /// DFM `CursorPopupMenu` order (tags 1..19).
@@ -2681,6 +2657,28 @@ mod tests {
                 oval: false,
             },
         )
+    }
+
+    #[test]
+    fn panel_layout_matches_the_dfm_rectangles() {
+        let vp = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1182.0, 572.0));
+        let (rail, action, page, canvas) = panel_layout(vp);
+        assert_eq!(rail.width(), 60.0);
+        assert_eq!(canvas.left(), 61.0);
+        assert_eq!(canvas.right(), 977.0, "ImageEnV right edge");
+        assert_eq!(canvas.top(), 0.0);
+        assert_eq!(canvas.bottom(), 479.0, "ImageEnV bottom edge");
+        assert_eq!(page.left(), 61.0);
+        assert_eq!(page.right(), 1180.0, "PagesPanel right edge");
+        assert_eq!(page.top(), 482.0, "3 px gap below the canvas");
+        assert_eq!(page.bottom(), 562.0, "10 px bottom margin");
+        assert_eq!(action.bottom(), canvas.bottom(), "action column ends at 479");
+    }
+
+    #[test]
+    fn emoji_palette_matches_the_dfm_count() {
+        assert_eq!(EMOJI.len(), 61);
+        assert_eq!(CURSOR_NAMES.len(), 19);
     }
 
     #[test]

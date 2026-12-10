@@ -43,14 +43,16 @@
 - [x] 6.18 e2e：文本框选项往返（改边框色 → 像素变化）、步骤编号（画 3 个 → 自动 1,2,3）、选区裁剪。三个脚本 tests/e2e-number.ps1 / e2e-textopt.ps1 / e2e-crop.ps1，全部 PASS。过程中修出三个真 bug：(1) on_pointer_up 的 Creating 分支无条件 `state = Idle`，把 begin_text_edit 刚设的 TextEditing 冲掉，Enter 直接关页（host 的 Enter 改为以 text_edit.is_some() 判断）；(2) 文本编辑没有键盘输入接线，"AB" 打不进去——补 egui Key→char 映射（board.rs `egui_key_to_char`，host 每帧把可打印键追加进 draft，draft 实时渲染在对象上，Enter 提交 / Esc 取消）；(3) flatten_current 用 base 尺寸而非 pixel 层尺寸，crop/expand 后预览尺寸错误
 - [x] 6.19 更新 TASK.md 进度表 + 提交
 
-## 6F 补齐项（本轮完成，资源不可得处按 SPEC [U] 行为近似）
+## 6F 补齐项（本轮完成）
 
 - [x] 6.20 放大镜对象：`Kind::Magnifier`，框选后按 2.0–4.0x 采样画布并绘制镜头边框；选项页 Zoom / Rect-Oval / Border（DFM `BntMagnifier`）
-- [x] 6.21 表情符号：`Kind::Emoji` + 40 个系统 Unicode emoji 选择器（DFM 61 张位图资源不在仓库，用同语义系统字形替代）；可放置、换色、调大小/透明度/阴影
-- [x] 6.22 插入鼠标指针：`Kind::Cursor` + 19 种光标选择器（DFM `CursorPopupMenu` 标签 1..19），矢量剪影绘制；可换色、调大小/透明度
+- [x] 6.21 表情符号：`Kind::Emoji` + 61 个系统 Unicode emoji 选择器（与 DFM Emoji 页数量一致；DFM 运行期生成、无位图资源），可放置、换色、调大小/透明度/阴影
+- [x] 6.22 插入鼠标指针：`Kind::Cursor` + 19 种光标选择器，直接采样 DFM `RCMOUSECURSORS` 20 格精灵表（`assets/cursor-sprites.png`），保留点击/禁用叠加；矢量剪影保留为资源解码失败时的回退
 - [x] 6.23 颜色面板 fly-out：19 色 swatch + RGB 内联编辑 + Hex 输入 + 系统取色器，替代 16 色固定 popup
 - [x] 6.24 阴影设置对话框：`TShadowSettings` 的偏移 X/Y、模糊、不透明度、颜色与 Reset；通用图形对象开始绘制阴影（此前只有图片/编号有）
 - [x] 6.25 字体面板：字体名下拉、大小、粗体/斜体、L/C/R 对齐（6.4 已完成，补记）
 - [x] 6.26 预览窗口 chrome：`TIMGFRAME.MainDock` 的三行命令带（Save/Draw/Close、−/+/Fit/1:1/Width、图像信息）+ 底部 `Screenshot` 标签条 + 状态条（缩放 + 快捷键），Save 走 `GetSaveFileNameW`，右键菜单 Save…/Draw…/Close；点击命中与快捷键共用同一动作
 - [x] 6.27 截图选择层复核：`TCAPTURERECTANGLE` 的 XOR 十字线、橡皮筋、`W x H` 尺寸标签、双角提示面板均已在 `capture/overlay.rs` 实现；补文档证据
-- [x] 6.28 Bracket / 花线 / 马克笔字形：Bracket 八种臂布局可实现；花线与马克笔的 DFM 字形位图缺失，按 [U] 以线段/半透明块行为实现并标注
+- [x] 6.28 Bracket / 花线 / 马克笔字形：Bracket 八种臂布局可实现；花线与马克笔的 DFM 字形位图缺失，按 [U] 以线段/半透明块行为实现并标注- [x] 6.29 主面板：`src/main_panel.rs` 309×192 置顶无边框面板，Window/Object、Active、Rectangle、Scrolling、Magnifier、Exit 六个命令；托盘左键恢复、右键菜单同集；命令与热键共用 `dispatch_mode`
+- [x] 6.30 精确几何：画布 479 + 3 px 间隔 + 页面板 80 + 底部 10 = 572；页面板横跨 x=61..1180，动作列在 y=479 结束
+- [x] 6.31 Active Window：`GetForegroundWindow` + `run_window_headless`，不弹窗口选择层；捕获前隐藏面板并等焦点回落

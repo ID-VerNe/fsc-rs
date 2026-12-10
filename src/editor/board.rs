@@ -3014,6 +3014,33 @@ fn paint_bracket(canvas: &mut Canvas, o: &DrawObject, l: i64, t: i64, r: i64, b:
     }
 }
 
+/// DFM `CursorPopupMenu` tag -> cell in the 20-cell `RCMOUSECURSORS` row.
+/// Cell 1 is a second arrow variant the menu never selects.
+fn cursor_cell(id: u8) -> usize {
+    match id {
+        1 => 0,
+        2 => 2,
+        3 => 3,
+        4 => 4,
+        5 => 5,
+        6 => 6,
+        7 => 7,
+        8 => 9,
+        9 => 8,
+        10 => 10,
+        11 => 11,
+        12 => 12,
+        13 => 13,
+        14 => 14,
+        15 => 15,
+        16 => 16,
+        17 => 17,
+        18 => 18,
+        19 => 19,
+        _ => 0,
+    }
+}
+
 /// The 19 cursor glyphs of the DFM `CursorPopupMenu`, drawn as compact
 /// vector silhouettes. `id` is 1..19 in menu order.
 fn paint_cursor(
@@ -3026,6 +3053,27 @@ fn paint_cursor(
     c: [u8; 4],
     alpha: f32,
 ) {
+    // Prefer the original resource: `RCMOUSECURSORS` is the same sheet the
+    // DFM picker renders, and it keeps the click/slash overlays intact.
+    if let Some(sheet) = crate::editor::raster::cursor_sheet() {
+        let cell_w = sheet.width() as f32 / 20.0;
+        let sx0 = cursor_cell(id) as f32 * cell_w;
+        canvas.blit_region(
+            l,
+            t,
+            r,
+            b,
+            sheet.as_raw(),
+            sheet.width() as usize,
+            sheet.height() as usize,
+            sx0,
+            0.0,
+            sx0 + cell_w,
+            sheet.height() as f32,
+            alpha,
+        );
+        return;
+    }
     let x = l as f32;
     let y = t as f32;
     let w = (r - l) as f32;
@@ -3824,6 +3872,13 @@ mod tests {
             assert_eq!(b.objects.len(), 1, "{tool:?} did not create");
             assert!(tool.implemented());
         }
+    }
+
+    #[test]
+    fn cursor_sheet_is_the_dfm_resource() {
+        let sheet = crate::editor::raster::cursor_sheet().expect("RCMOUSECURSORS decodes");
+        assert_eq!(sheet.width(), 981);
+        assert_eq!(sheet.height(), 116);
     }
 
     #[test]

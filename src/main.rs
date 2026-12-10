@@ -3,6 +3,7 @@ mod capture;
 mod dpi;
 mod editor;
 mod image;
+mod main_panel;
 mod preview;
 mod shell;
 

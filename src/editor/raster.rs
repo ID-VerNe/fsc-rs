@@ -1013,6 +1013,20 @@ pub fn font_families() -> Vec<String> {
     out
 }
 
+/// The DFM `RCMOUSECURSORS` sprite sheet: 20 cells in one row at 100 %
+/// (the same resource packs 150 % and 200 % rows below it; the Draw canvas
+/// rasterises at image resolution, so the largest row is the right source).
+pub fn cursor_sheet() -> Option<&'static image::RgbaImage> {
+    static SHEET: std::sync::OnceLock<Option<image::RgbaImage>> = std::sync::OnceLock::new();
+    SHEET
+        .get_or_init(|| {
+            image::load_from_memory(include_bytes!("../../assets/cursor-sprites.png"))
+                .ok()
+                .map(|i| i.to_rgba8())
+        })
+        .as_ref()
+}
+
 /// Load the system colour-emoji face. Windows ships it as
 /// `seguiemj.ttf`; the generic family resolver does not map the GDI name
 /// "Segoe UI Emoji" to that file, so try the known names explicitly.

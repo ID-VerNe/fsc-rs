@@ -9,12 +9,12 @@
 | --- | --- | --- |
 | 窗口 | `TTextBoard` 1182×572，Caption `Draw`，Font Tahoma | inner 1182×572，min 900×560，标题 `Draw` |
 | 左工具轨 | `ToolbarPanel` 60×569，2 列 × 17 行 | 60 px 固定轨，2 列 × 17 行，分组分隔线 |
-| 画布 | `ImageEnV` (61,0) 916×479 | 动态矩形：左 60、右 205、上 0、下 80；1182×572 时为 916×492 |
-| 底部页 | `PagesPanel` (61,482) 1119×80，单页签 | 底部 80 px，单页签 + 24 px 内容条 |
+| 画布 | `ImageEnV` (61,0) 916×479 | 动态矩形：左 61、右 205、上 0、下 3 px gap；1182×572 时为 916×479 |
+| 底部页 | `PagesPanel` (61,482) 1119×80，单页签 | 底部 80 px，横跨到 x=1180，下留 10 px；单页签 + 24 px 内容条 |
 | OK / Cancel | (997,38) 73×30 / (997,73) 73×25 | 右列 88×28 / 88×24，行距与 DFM 同序 |
-| 右列 | 动作列 + 状态摘要 | OK/Cancel、Image/Objects/Selection、Zoom 读数与 −/+/1:1 |
+| 右列 | 动作列 + 状态摘要 | OK/Cancel、Image/Objects/Selection、Insert；动作列在 y=479 结束，让出底部页 |
 
-画布与页面板之间按整高切分（492 + 80 = 572），未保留 DFM 的 3 px 间隔与底部 10 px 余量；在 1182×572 下画布比 DFM 高 13 px，这是有意的可读性取舍，其余锚点一致。
+画布与页面板严格按 DFM 切分：479 + 3 + 80 + 10 = 572；页面板 `x=61..1180`、画布 `x=61..977`，均与 `TTextBoard` 的 `ImageEnV`/`PagesPanel` 矩形一致。
 
 ## 2. 交互与视觉修正
 
@@ -26,7 +26,7 @@
 6. **画布底色**：`EditorBackgroundColor` 按 COLORREF `0x00BBGGRR` 解出，`EditorChessBoard` 打开时画 8 px 棋盘格；未设置时用 spec 04 §5.2 的 `C8C8C8`。
 7. **状态与提示**：页签标题、页内提示（Select 页的说明文字）、右列对象/选区计数、缩放读数都在固定位置，不随窗口高度漂移。
 8. **高 DPI**：所有尺寸用 egui point，1.25/1.5 缩放下按 `pixels_per_point` 统一换算；截屏与命中测试均以客户区 point 为准。
-9. **插入表情 / 鼠标指针**：右列 `Insert` 区两个按钮打开选择器；Emoji 40 个系统字形、Cursor 19 种 DFM 菜单光标，插入到图像中心并进入对象页。
+9. **插入表情 / 鼠标指针**：右列 `Insert` 区两个按钮打开选择器；Emoji 61 个（DFM 页数量，系统彩色 emoji 字形）、Cursor 19 种直接采样 DFM `RCMOUSECURSORS` 精灵表，插入到图像中心并进入对象页。
 10. **颜色面板**：19 色 swatch + RGB 内联编辑 + Hex + 系统取色器；任一颜色字段共用同一个 fly-out。
 11. **阴影设置**：`…` 按钮打开 `Shadow Options`（偏移 X/Y、Blur、Opacity、Color、Reset），通用图形对象也开始绘制阴影。
 12. **预览窗口 chrome**：`TIMGFRAME.MainDock` 三行命令带（File / View / 图像信息）+ `PageControl1` 的 `Screenshot` 标签条 + 底部状态条；8 个按钮与快捷键走同一动作函数，不是画上去的死控件。
@@ -40,6 +40,17 @@
 | 预览动作 | Open/Save/Draw/Zoom/Fit/Close | Save 打开 Win32 另存为对话框（`FSC_RS_OUT` 保留为测试钩子）；右键菜单 Save…/Draw…/Close（`TIMGFRAME.PopupMenu`）；Draw、−、+、Fit、1:1、Width、Close 与 Ctrl+S、D、F、W、Esc 共用动作 |
 | 选区层 | `TCAPTURERECTANGLE`：XOR 黄十字、橡皮筋、`W x H` 标签、双角 tips | `capture/overlay.rs` 的 `draw_crosshair`、`draw_band_rect`、`draw_size_label`、`draw_tips`；十字线宽 1/3、颜色 `0x00FFFF` 与 DFM 一致 |
 | 尺寸标签 | 选区外 `W x H`、淡黄底 | `draw_size_label` 在选区右下/左上避让，字号随 DPI |
+
+### 2.2 主面板 / 托盘 / 其它捕获入口
+
+`TMainPanel` 是 309×192 的无边框浮动工具条；旧实现只有托盘图标和全局热键，窗口截图、滚动截图、屏幕放大镜没有任何可见入口。新增 `src/main_panel.rs`：
+
+- 309×192 置顶无边框面板，标题带可拖动，6 个大按钮：Window / Object、Active、Rectangle、Scrolling、Magnifier、Exit。
+- 按钮通过 `WM_USER_FSC_PANEL` 回到 shell 的 `dispatch_mode`，与热键走同一路径；捕获期间面板隐藏，预览关闭后恢复。
+- 托盘左键/双击恢复面板；右键菜单提供 Active Window、Window / Object、Rectangle、Scrolling、Magnifier、Exit（`TMainPanel.TrayMenu` 的可实现子集）。
+- `Active` 走 `GetForegroundWindow` + `run_window_headless`，不弹出窗口选择层；所有入口最终都进同一个预览窗口。
+
+![main-panel](img/main-panel.png)
 
 ## 3. 前后对比
 
@@ -61,21 +72,21 @@
 
 ## 4. 测试证据
 
-- `cargo test`：**165 passed, 0 failed**（新增 6 个用例：Marker 半透明块、LMarker 线、Bracket/Magnifier 创建、Emoji/Cursor 插入中心、预览工具带命中、阴影模糊边缘）。
+- `cargo test`：**170 passed, 0 failed**（本轮新增 5 个用例：主面板六键不漏命中/不重叠、DFM 精确矩形、Emoji 61 项、Cursor 精灵表 981×116）。
 - `tests/e2e-*.ps1` 串行实机（Windows 真机、FSC_RS_TRACE）：
   - `e2e-draw`：D → 首帧 28.0 ms（阈值 100 ms），PASS
   - `e2e-annot`：矩形回写，DIFF 684，PASS
   - `e2e-option`：笔色改蓝后回写，边框 blue=222 / red=0，PASS
-  - `e2e-textopt`：文本 + 蓝色字，DIFF 850 / BLUE 283，PASS
+  - `e2e-textopt`：文本 + 蓝色字，DIFF 850 / BLUE 287，PASS
   - `e2e-number`：3 个序号图章，DIFF 4017，PASS
-  - `e2e-crop`：选区裁剪 401×302 @ (247,149) 与源图窗口逐像素一致，PASS
-  - `e2e-roundtrip`：D → OK / Cancel 往返，D#1=100 ms / D#2=61 ms，PASS
+  - `e2e-crop`：选区裁剪 401×302 @ (273,149) 与源图窗口逐像素一致，PASS
+  - `e2e-roundtrip`：D → OK / Cancel 往返，D#1=131 ms / D#2=123 ms，PASS
 - `pipeline-check.ps1 -Repo . -Level L1`：不符合 0。
 
 ## 5. SPEC [U] 项的实现口径
 
 - 左轨图标按 DFM PNG 形状矢量绘制，Bracket、Magnifier 在小尺寸下加 tooltip 与 page 标题，点击行为与 DFM 菜单一致。
-- Emoji / Cursor 走 RGBA 位图管线：Emoji 从系统彩色字形生成 40 个可放置位图，Cursor 从 DFM 的 19 个菜单标签生成 19 个剪影位图；DFM 资源包里的 61/19 张原始位图不在本仓库，条目语义与菜单顺序保持一致。
+- Emoji 走 RGBA 位图管线：61 个系统彩色字形，对应 DFM Emoji 页的 61 项；Cursor 直接使用 DFM `RCMOUSECURSORS` 精灵表（20 格，`assets/cursor-sprites.png`），保留点击/禁用叠加，矢量剪影只在资源解码失败时回退。
 - 阴影支持 `Blur 0–40`：按半径分层衰减绘制，`Opacity` 乘进每层 alpha；`Shadow Options` 的偏移、颜色、Reset 全部写回 style 并可撤销。
 - 调色板是 19 色 swatch + RGB/Hex 内联编辑 + 系统取色器；popup 的 egui sizing pass 只影响首帧，测试与截图读稳定帧。
 - 预览窗口按 `TIMGFRAME` 的 `MainDock`（三行）/`PageControl1`（`Screenshot` 标签）/`StatusBar` 结构绘制；按钮命中与快捷键共用动作函数；Save 走 `GetSaveFileNameW`，`FSC_RS_OUT` 只作为 e2e 的无对话框钩子。

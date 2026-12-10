@@ -17,8 +17,10 @@ use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconA, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NOTIFYICONDATAA,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExA, DefWindowProcA, DestroyWindow, DispatchMessageA, GetMessageA, PostQuitMessage,
-    RegisterClassExA, TranslateMessage, CS_HREDRAW, CS_VREDRAW, WM_DESTROY, WM_HOTKEY, WNDCLASSEXA,
+    AppendMenuA, CreatePopupMenu, CreateWindowExA, DefWindowProcA, DestroyMenu, DestroyWindow,
+    DispatchMessageA, GetCursorPos, GetMessageA, PostQuitMessage, RegisterClassExA, SetForegroundWindow,
+    ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW, MF_SEPARATOR, MF_STRING,
+    SW_HIDE, SW_SHOW, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DESTROY, WM_HOTKEY, WNDCLASSEXA,
     WS_EX_NOACTIVATE, WS_POPUP,
 };
 
@@ -34,6 +36,9 @@ pub const MODE_SCROLLING: i32 = 6;
 /// claimed here as its toggle. [S] slot assignment unverified against
 /// fsc.db -- see TASK.md.
 pub const MODE_MAGNIFIER: i32 = 1;
+/// Capture the foreground window without the picker overlay; the panel's
+/// "Active" button needs a one-click path distinct from Window / Object.
+pub const MODE_ACTIVE_WINDOW: i32 = 20;
 
 /// One hotkey slot. RegisterHotKey id = slot index (the original uses
 /// GlobalAddAtom ids, an implementation detail unobservable to us).
@@ -153,6 +158,8 @@ fn add_tray(hwnd: HWND) {
 /// Tray callback message (arbitrary; the original uses TTntTrayIcon which
 /// posts WM_TRAYNOTIFY-equivalents to the panel).
 const WM_USER_FSC_TRAY: u32 = 0x8001;
+/// Panel button / tray command: wParam = mode, lParam = panel HWND.
+pub const WM_USER_FSC_PANEL: u32 = 0x8002;
 
 pub fn run(settings: ProgramSettings) -> Result<(), String> {
     // Spawn the Draw page *before* anything else. Its first egui frame costs
@@ -258,6 +265,10 @@ pub fn run(settings: ProgramSettings) -> Result<(), String> {
     }
 
     add_tray(hwnd);
+    let panel = crate::main_panel::create(hwnd);
+    if panel.is_null() {
+        eprintln!("[panel] creation failed; tray and hotkeys remain usable");
+    }
 
     println!("skeleton running, {} hotkey slot(s):", slots.len());
     for s in &slots {
@@ -291,11 +302,35 @@ pub fn run(settings: ProgramSettings) -> Result<(), String> {
                 }
             }
             WM_USER_FSC_TRAY => {
-                // Tray menu arrives with step 2; for now left-click exits.
                 let event = (msg.lParam & 0xFFFF) as u32;
                 if event == 0x0202 || event == 0x0203 {
-                    // WM_LBUTTONDOWN / WM_LBUTTONDBLCLK
+                    // Left click / double click on the tray icon restores the
+                    // capture panel; it must not terminate the process (the
+                    // old placeholder did).
+                    if !panel.is_null() {
+                        unsafe { ShowWindow(panel, SW_SHOW) };
+                    }
+                } else if event == 0x0205 {
+                    // Right click: the TMainPanel.TrayMenu subset.
+                    if let Some(cmd) = tray_menu(hwnd, panel) {
+                        if cmd == crate::main_panel::CMD_EXIT {
+                            break;
+                        }
+                        run_panel_command(cmd, &settings_ref, &editor);
+                    }
+                }
+            }
+            WM_USER_FSC_PANEL => {
+                let cmd = msg.wParam as i32;
+                if cmd == crate::main_panel::CMD_EXIT {
                     break;
+                }
+                if !panel.is_null() {
+                    unsafe { ShowWindow(panel, SW_HIDE) };
+                }
+                run_panel_command(cmd, &settings_ref, &editor);
+                if !panel.is_null() {
+                    unsafe { ShowWindow(panel, SW_SHOW) };
                 }
             }
             _ => {}
@@ -311,8 +346,102 @@ pub fn run(settings: ProgramSettings) -> Result<(), String> {
     Ok(())
 }
 
-unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    match msg {
+/// Tray menu, the subset of `TMainPanel.TrayMenu` this build implements.
+/// Returns the capture command, or handles panel/exit locally.
+fn tray_menu(owner: HWND, panel: HWND) -> Option<i32> {
+    use crate::main_panel::{
+        CMD_ACTIVE_WINDOW, CMD_EXIT, CMD_MAGNIFIER, CMD_RECTANGLE, CMD_SCROLLING,
+        CMD_WINDOW_OBJECT,
+    };
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return None;
+        }
+        AppendMenuA(menu, MF_STRING, 1001, b"Show Capture Panel\0".as_ptr());
+        AppendMenuA(menu, MF_SEPARATOR, 0, std::ptr::null());
+        AppendMenuA(menu, MF_STRING, 1002, b"Capture Active Window\0".as_ptr());
+        AppendMenuA(menu, MF_STRING, 1003, b"Capture Window / Object\0".as_ptr());
+        AppendMenuA(menu, MF_STRING, 1004, b"Capture Rectangular Region\0".as_ptr());
+        AppendMenuA(menu, MF_STRING, 1005, b"Capture Scrolling Window\0".as_ptr());
+        AppendMenuA(menu, MF_STRING, 1006, b"Screen Magnifier\0".as_ptr());
+        AppendMenuA(menu, MF_SEPARATOR, 0, std::ptr::null());
+        AppendMenuA(menu, MF_STRING, 1007, b"Exit\0".as_ptr());
+        let mut pt = mem::zeroed();
+        GetCursorPos(&mut pt);
+        SetForegroundWindow(owner);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            pt.x,
+            pt.y,
+            0,
+            owner,
+            std::ptr::null(),
+        );
+        DestroyMenu(menu);
+        match cmd {
+            1001 => {
+                if !panel.is_null() {
+                    ShowWindow(panel, SW_SHOW);
+                }
+                None
+            }
+            1002 => Some(CMD_ACTIVE_WINDOW),
+            1003 => Some(CMD_WINDOW_OBJECT),
+            1004 => Some(CMD_RECTANGLE),
+            1005 => Some(CMD_SCROLLING),
+            1006 => Some(CMD_MAGNIFIER),
+            1007 => Some(CMD_EXIT),
+            _ => None,
+        }
+    }
+}
+
+fn run_panel_command(cmd: i32, settings: &ProgramSettings, editor: &Option<EditorHandle>) {
+    use crate::main_panel::{
+        CMD_ACTIVE_WINDOW, CMD_MAGNIFIER, CMD_RECTANGLE, CMD_SCROLLING, CMD_WINDOW_OBJECT,
+    };
+    match cmd {
+        CMD_WINDOW_OBJECT => dispatch_mode(MODE_WINDOW_OBJECT, settings, editor),
+        CMD_RECTANGLE => dispatch_mode(MODE_RECTANGLE, settings, editor),
+        CMD_SCROLLING => dispatch_mode(MODE_SCROLLING, settings, editor),
+        CMD_MAGNIFIER => dispatch_mode(MODE_MAGNIFIER, settings, editor),
+        CMD_ACTIVE_WINDOW => capture_active_window(settings, editor),
+        _ => {}
+    }
+}
+
+fn capture_active_window(settings: &ProgramSettings, editor: &Option<EditorHandle>) {
+    // The panel hid itself in the caller; let focus return to the window the
+    // user was working in before asking the OS who is foreground.
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    unsafe {
+        let hwnd = windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
+        if hwnd.is_null() {
+            eprintln!("[active] no foreground window");
+            return;
+        }
+        let mut rc = windows_sys::Win32::Foundation::RECT::default();
+        windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut rc);
+        let pt = windows_sys::Win32::Foundation::POINT {
+            x: (rc.left + rc.right) / 2,
+            y: (rc.top + rc.bottom) / 2,
+        };
+        match crate::capture::run_window_headless(settings, pt, hwnd) {
+            Some(r) => {
+                println!(
+                    "[capture] active window {}x{} at ({},{})",
+                    r.width, r.height, r.left, r.top
+                );
+                open_preview(settings, &r, editor);
+            }
+            None => eprintln!("[active] capture failed"),
+        }
+    }
+}
+
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {    match msg {
         WM_DESTROY => {
             unsafe { PostQuitMessage(0) };
             0
@@ -368,6 +497,10 @@ fn dispatch_mode(mode: i32, settings: &ProgramSettings, editor: &Option<EditorHa
         MODE_MAGNIFIER => {
             println!("[hotkey] screen magnifier (mode 1)");
             crate::capture::magnifier::run(settings);
+        }
+        MODE_ACTIVE_WINDOW => {
+            println!("[hotkey] active window (mode 20)");
+            capture_active_window(settings, editor);
         }
         0 => println!("[hotkey] slot registered but no handler wired yet"),
         m => println!("[hotkey] mode {m} -- not implemented"),
