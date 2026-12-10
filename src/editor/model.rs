@@ -45,6 +45,10 @@ pub enum Kind {
     Number,
     /// FSC extension of kind 1: line with an arrow head.
     Arrow,
+    /// FSC eraser stroke (spec 07 §6): a pixel-edit stroke recorded as an
+    /// object for undo / re-styling; the effect itself is applied to the
+    /// pixel layer, not rendered as a shape.
+    Eraser,
 }
 
 impl Kind {
@@ -58,6 +62,9 @@ impl Kind {
             Kind::TextBox => 0x0A,
             Kind::Text => 100,
             Kind::Number => 200,
+            // The eraser stroke is an app-side record, not an ImageEn
+            // shape; 0 marks "no vector face".
+            Kind::Eraser => 0,
         }
     }
 }
@@ -318,6 +325,12 @@ pub struct Style {
     /// Outline colour (object record `+0x1a4`). The original's template
     /// reset writes `0x00ffffff` = white, so that is the default here.
     pub outline_color: Color32,
+    /// Eraser brush diameter 1..60 (spec 07 §6.3 `EraserSize`). Only the
+    /// eraser tool reads it.
+    pub eraser_size: f32,
+    /// Eraser effect: `true` = blur, `false` = pixelate. The two are a
+    /// mutually exclusive radio group (spec 07 §6.1).
+    pub eraser_blur: bool,
 }
 
 impl Default for Style {
@@ -333,6 +346,8 @@ impl Default for Style {
             end_style: 0,
             outline_width: 0,
             outline_color: Color32::WHITE,
+            eraser_size: 8.0,
+            eraser_blur: true,
         }
     }
 }

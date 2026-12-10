@@ -268,6 +268,14 @@ pub struct Board {
     /// time the Number tool is armed, so separately armed stamps advance
     /// 1, 2, 3 … without any per-object increment.
     pub number_seed: u32,
+    /// The editable pixel layer (spec 07 §6-§9): a copy of the base grab
+    /// that pixel tools (eraser, fill, blur, spotlight) edit in place.
+    /// `None` until the first pixel edit; the base grab stays untouched so
+    /// the layer can be re-created from it.
+    pub pixels: Option<Vec<u8>>,
+    /// Pixel-layer dimensions, set by `init_pixel_layer`.
+    pub pixel_w: usize,
+    pub pixel_h: usize,
     pub state: State,
     /// Zoom percent; 100 = 100 % (spec 05 §6, `ImageEnV+0x3F8`).
     pub zoom: f32,
@@ -300,6 +308,9 @@ pub enum UndoSnapshot {
     Objects(Vec<DrawObject>),
     Pixels(Vec<u8>),
     Text { before: Box<DrawObject>, after: Box<DrawObject> },
+    /// A pixel-tool stroke (spec 07 §6): the object list *and* the pixel
+    /// layer both change, and one undo step must restore both.
+    Composite { objects: Vec<DrawObject>, pixels: Vec<u8> },
 }
 
 impl std::fmt::Debug for UndoSnapshot {
@@ -308,6 +319,9 @@ impl std::fmt::Debug for UndoSnapshot {
             UndoSnapshot::Objects(v) => write!(f, "Objects({})", v.len()),
             UndoSnapshot::Pixels(_) => f.write_str("Pixels"),
             UndoSnapshot::Text { .. } => f.write_str("Text"),
+            UndoSnapshot::Composite { objects, .. } => {
+                write!(f, "Composite({})", objects.len())
+            }
         }
     }
 }
@@ -322,6 +336,9 @@ impl Board {
             text_templates: std::array::from_fn(|_| TextSpec::default()),
             badge_templates: std::array::from_fn(|_| BadgeSpec::default()),
             number_seed: 1,
+            pixels: None,
+            pixel_w: 0,
+            pixel_h: 0,
             state: State::Idle,
             zoom: 100.0,
             scroll: Vec2::ZERO,
@@ -372,7 +389,7 @@ impl Board {
         !self.redo.is_empty()
     }
 
-    pub fn undo_step(&mut self, pixels: &mut Vec<u8>) {
+    pub fn undo_step(&mut self) {
         let Some(entry) = self.undo.pop() else { return };
         match entry {
             UndoSnapshot::Objects(next) => {
@@ -381,9 +398,9 @@ impl Board {
                 self.redo.push(UndoSnapshot::Objects(now));
             }
             UndoSnapshot::Pixels(next) => {
-                let now = std::mem::take(pixels);
-                *pixels = next;
-                self.redo.push(UndoSnapshot::Pixels(now));
+                let now = self.pixels.take();
+                self.pixels = Some(next);
+                self.redo.push(UndoSnapshot::Pixels(now.unwrap_or_default()));
             }
             UndoSnapshot::Text { before, after } => {
                 let id = before.id;
@@ -392,12 +409,22 @@ impl Board {
                 }
                 self.redo.push(UndoSnapshot::Text { before, after });
             }
+            UndoSnapshot::Composite { objects, pixels } => {
+                let now_objects = self.objects.clone();
+                let now_pixels = self.pixels.take();
+                self.objects = objects;
+                self.pixels = Some(pixels);
+                self.redo.push(UndoSnapshot::Composite {
+                    objects: now_objects,
+                    pixels: now_pixels.unwrap_or_default(),
+                });
+            }
         }
         self.clamp_selection();
         self.modified = !self.objects.is_empty();
     }
 
-    pub fn redo_step(&mut self, pixels: &mut Vec<u8>) {
+    pub fn redo_step(&mut self) {
         let Some(entry) = self.redo.pop() else { return };
         match entry {
             UndoSnapshot::Objects(next) => {
@@ -406,9 +433,9 @@ impl Board {
                 self.undo.push(UndoSnapshot::Objects(now));
             }
             UndoSnapshot::Pixels(next) => {
-                let now = std::mem::take(pixels);
-                *pixels = next;
-                self.undo.push(UndoSnapshot::Pixels(now));
+                let now = self.pixels.take();
+                self.pixels = Some(next);
+                self.undo.push(UndoSnapshot::Pixels(now.unwrap_or_default()));
             }
             UndoSnapshot::Text { before, after } => {
                 let id = after.id;
@@ -416,6 +443,16 @@ impl Board {
                     *o = (*after).clone();
                 }
                 self.undo.push(UndoSnapshot::Text { before, after });
+            }
+            UndoSnapshot::Composite { objects, pixels } => {
+                let now_objects = self.objects.clone();
+                let now_pixels = self.pixels.take();
+                self.objects = objects;
+                self.pixels = Some(pixels);
+                self.undo.push(UndoSnapshot::Composite {
+                    objects: now_objects,
+                    pixels: now_pixels.unwrap_or_default(),
+                });
             }
         }
         self.clamp_selection();
@@ -627,6 +664,17 @@ impl Board {
         self.badge_templates[t as usize] = s.clone();
     }
 
+    /// Create the pixel layer from the base grab (spec 07 §6). Idempotent:
+    /// once a layer exists, pixel tools edit it in place and the base grab
+    /// is never touched.
+    pub fn init_pixel_layer(&mut self, base_rgba: &[u8], w: usize, h: usize) {
+        if self.pixels.is_none() {
+            self.pixels = Some(base_rgba.to_vec());
+            self.pixel_w = w;
+            self.pixel_h = h;
+        }
+    }
+
     /// Arm a tool. Arming the Number tool re-seeds the step counter to
     /// `count + 1` (spec 07 §3.3 step 7): `count` is the total object
     /// count, which is the reading the spec records as definite for the
@@ -782,7 +830,26 @@ impl Board {
             }
         }
 
-        // 2. An armed tool creates.
+        // 2. The eraser paints on the pixel layer (spec 07 §6): the stroke
+        // is recorded as an object for undo / re-styling, the effect is
+        // applied to the pixels as the drag proceeds.
+        if self.tool == Tool::Eraser {
+            let mut o = DrawObject::new(0, Kind::Eraser, Geom::Points {
+                pts: vec![self.drag_origin_image],
+                closed: false,
+            });
+            o.style = self.template(self.tool);
+            self.push_undo(UndoSnapshot::Composite {
+                objects: self.objects.clone(),
+                pixels: self.pixels.clone().unwrap_or_default(),
+            });
+            let idx = self.add_object(o);
+            self.creating_index = Some(idx);
+            self.state = State::Creating;
+            return;
+        }
+
+        // 3. An armed tool creates.
         if let Some(kind) = self.tool.creates() {
             let mut o = DrawObject::new(0, kind, Geom::Points {
                 pts: vec![self.drag_origin_image, self.drag_origin_image],
@@ -841,7 +908,41 @@ impl Board {
             State::Creating => {
                 let ip = self.to_image(p);
                 if let Some(i) = self.creating_index {
-                    if let Some(o) = self.objects.get_mut(i) {
+                    if self.objects.get(i).map(|o| o.kind == Kind::Eraser) == Some(true) {
+                        // Eraser stroke: append the point, then erase a
+                        // disc along the segment from the last point so
+                        // fast drags do not leave gaps.
+                        let (radius, blur) = self.objects.get(i).map(|o| {
+                            (
+                                (o.style.eraser_size / 2.0).round().max(1.0) as i64,
+                                o.style.eraser_blur,
+                            )
+                        }).unwrap_or((1, true));
+                        let last = self.objects.get(i).and_then(|o| match &o.geom {
+                            Geom::Points { pts, .. } => pts.last().copied(),
+                            _ => None,
+                        });
+                        if let Some(o) = self.objects.get_mut(i) {
+                            if let Geom::Points { pts, .. } = &mut o.geom {
+                                pts.push(ip);
+                            }
+                        }
+                        if let (Some(a), Some(pixels)) = (last, self.pixels.as_mut()) {
+                            let steps = ((ip - a).length() as i64).max(1);
+                            let mut c = raster::Canvas::from_rgba(
+                                self.pixel_w,
+                                self.pixel_h,
+                                std::mem::take(pixels),
+                            );
+                            for s in 0..=steps {
+                                let t = s as f32 / steps as f32;
+                                let px = (a.x + (ip.x - a.x) * t) as i64;
+                                let py = (a.y + (ip.y - a.y) * t) as i64;
+                                c.erase_disc(px, py, radius, blur);
+                            }
+                            *pixels = c.data;
+                        }
+                    } else if let Some(o) = self.objects.get_mut(i) {
                         apply_create(o, self.drag_origin_image, ip, self.tool);
                         let r = o.geom.bounding();
                         self.size_readout =
@@ -1150,6 +1251,9 @@ fn apply_create(o: &mut DrawObject, from: Pos2, to: Pos2, tool: Tool) {
                 closed: false,
             };
         }
+        // The eraser accumulates its stroke points in the drag handler,
+        // not here.
+        Kind::Eraser => {}
     }
 }
 
@@ -1449,16 +1553,15 @@ mod tests {
     #[test]
     fn undo_redo_round_trips_objects() {
         let mut b = Board::new();
-        let mut pixels = vec![0u8; 4];
         b.tool = Tool::Rectangle1;
         b.on_pointer_down(egui::pos2(0.0, 0.0), false);
         b.on_pointer_drag(egui::pos2(20.0, 20.0));
         b.on_pointer_up(egui::pos2(20.0, 20.0));
         assert_eq!(b.objects.len(), 1);
-        b.undo_step(&mut pixels);
+        b.undo_step();
         assert!(b.objects.is_empty());
         assert!(b.can_redo());
-        b.redo_step(&mut pixels);
+        b.redo_step();
         assert_eq!(b.objects.len(), 1);
     }
 
@@ -1772,5 +1875,109 @@ mod tests {
         b.set_badge_template(Tool::Number, &same);
         b.apply_badge_option(&same);
         assert!(b.undo.is_empty(), "no-op badge change must not create a checkpoint");
+    }
+
+    // --- eraser (spec 07 §6) ------------------------------------------------
+
+    /// A 10x10 pixel layer filled with a known colour.
+    fn pixel_board() -> Board {
+        let mut b = Board::new();
+        let base = vec![120u8; 10 * 10 * 4]; // grey, alpha 0
+        // Give it an opaque alpha so erase_disc has something to average.
+        let mut base = base;
+        for p in base.chunks_mut(4) {
+            p[3] = 255;
+        }
+        b.init_pixel_layer(&base, 10, 10);
+        b
+    }
+
+    #[test]
+    fn eraser_stroke_records_an_object_and_edits_pixels() {
+        let mut b = pixel_board();
+        b.set_tool(Tool::Eraser);
+        b.on_pointer_down(egui::pos2(2.0, 2.0), false);
+        b.on_pointer_drag(egui::pos2(6.0, 2.0));
+        b.on_pointer_up(egui::pos2(6.0, 2.0));
+        // The stroke is recorded as an eraser object.
+        assert_eq!(b.objects.len(), 1);
+        assert_eq!(b.objects[0].kind, Kind::Eraser);
+        // The pixel layer changed along the stroke.
+        let pixels = b.pixels.as_ref().unwrap();
+        let before = vec![120u8; 10 * 10 * 4];
+        assert_ne!(pixels, &before, "eraser must alter the pixel layer");
+    }
+
+    #[test]
+    fn eraser_click_without_drag_creates_nothing() {
+        let mut b = pixel_board();
+        b.set_tool(Tool::Eraser);
+        b.on_pointer_down(egui::pos2(5.0, 5.0), false);
+        b.on_pointer_up(egui::pos2(5.0, 5.0));
+        // A < 3 px drag is a click: no object, no undo entry.
+        assert!(b.objects.is_empty());
+        assert!(b.undo.is_empty());
+    }
+
+    #[test]
+    fn eraser_undo_restores_objects_and_pixels() {
+        let mut b = pixel_board();
+        let pixels_before = b.pixels.clone().unwrap();
+        b.set_tool(Tool::Eraser);
+        b.on_pointer_down(egui::pos2(2.0, 2.0), false);
+        b.on_pointer_drag(egui::pos2(6.0, 2.0));
+        b.on_pointer_up(egui::pos2(6.0, 2.0));
+        assert!(!b.objects.is_empty());
+        b.undo_step();
+        assert!(b.objects.is_empty(), "undo must remove the stroke object");
+        assert_eq!(b.pixels.as_ref().unwrap(), &pixels_before);
+    }
+
+    #[test]
+    fn erase_disc_blur_smooths_a_uniform_region() {
+        let mut c = Canvas::from_rgba(10, 10, vec![0u8; 10 * 10 * 4]);
+        // Paint a hard edge: left half black, right half white.
+        for y in 0..10 {
+            for x in 0..10 {
+                let v = if x < 5 { 0 } else { 255 };
+                let i = (y * 10 + x) * 4;
+                c.data[i] = v;
+                c.data[i + 1] = v;
+                c.data[i + 2] = v;
+                c.data[i + 3] = 255;
+            }
+        }
+        c.erase_disc(5, 5, 4, true);
+        // After a box blur the edge pixel is no longer pure black/white.
+        let i = (5 * 10 + 5) * 4;
+        let v = c.data[i];
+        assert!(v > 0 && v < 255, "blur must soften the edge, got {v}");
+    }
+
+    #[test]
+    fn erase_disc_pixelate_produces_block_averages() {
+        let mut c = Canvas::from_rgba(12, 12, vec![0u8; 12 * 12 * 4]);
+        for y in 0..12 {
+            for x in 0..12 {
+                let v = if x < 6 { 0 } else { 255 };
+                let i = (y * 12 + x) * 4;
+                c.data[i] = v;
+                c.data[i + 1] = v;
+                c.data[i + 2] = v;
+                c.data[i + 3] = 255;
+            }
+        }
+        // Centre the disc off the edge so a block straddles it: with
+        // radius 4 the region origin is x=4 and blocks land on 4, 8, 12,
+        // so the block [4, 8) mixes black (4, 5) with white (6, 7).
+        c.erase_disc(8, 6, 4, false);
+        let mixed = c.data[(6 * 12 + 5) * 4];
+        assert!(
+            mixed > 0 && mixed < 255,
+            "pixelate must average a straddling block, got {mixed}"
+        );
+        // Pixels outside the disc are untouched.
+        let outside = c.data[(6 * 12 + 0) * 4];
+        assert_eq!(outside, 0);
     }
 }

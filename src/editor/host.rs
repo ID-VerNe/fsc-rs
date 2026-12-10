@@ -32,7 +32,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
 
 use crate::editor::board::{Board, OptionChange, State, TextOption, Tool};
-use crate::editor::model::{Align, BadgeSpec, DASH_ORDER, Dash, Kind};
+use crate::editor::model::{Align, DASH_ORDER, Dash, Kind};
 use crate::editor::raster;
 use crate::image::RgbaImage;
 use egui::{Color32, ColorImage, Rect, TextureOptions, Vec2};
@@ -296,18 +296,35 @@ impl Page {
     fn flatten_current(&self) -> Option<(Vec<u8>, u32, u32)> {
         let base = self.base.as_ref()?;
         let font = self.font.clone()?;
+        // Pixel tools edit the layer in place; flatten from it when present
+        // so the edited pixels are what gets handed to the caller.
+        let base_data: &[u8] = self
+            .board
+            .pixels
+            .as_deref()
+            .unwrap_or(&base.data);
         let pixels = self
             .board
-            .flatten(&base.data, base.width, base.height, &font);
+            .flatten(base_data, base.width, base.height, &font);
         Some((pixels, base.width as u32, base.height as u32))
     }
 
     // --- textures --------------------------------------------------------
 
-    /// Re-rasterise the annotation layer and upload it.
+    /// Re-rasterise the annotation layer and upload it. When a pixel layer
+    /// exists (a pixel tool has run), the base texture is re-uploaded from
+    /// it so the edited pixels are what the canvas shows.
     fn retexture(&mut self, ctx: &egui::Context) {
         let Some(base) = self.base.as_ref() else { return };
         let Some(font) = self.font.clone() else { return };
+        // Pixel layer: re-upload the base texture from it when present.
+        if let Some(pixels) = self.board.pixels.as_ref() {
+            let img = ColorImage::from_rgba_unmultiplied(
+                [self.board.pixel_w, self.board.pixel_h],
+                pixels,
+            );
+            self.base_tex = Some(ctx.load_texture("base", img, TextureOptions::LINEAR));
+        }
         // An empty vector layer must not cost a full-size texture. The
         // annotation layer is transparent until something is drawn, and
         // uploading a zeroed image the size of the grab dominated the first
@@ -508,18 +525,12 @@ impl eframe::App for Page {
                 let ctrl = modifiers.command || modifiers.ctrl;
                 match key {
                     egui::Key::Z if ctrl => {
-                        if let Some(base) = self.base.as_ref() {
-                            let mut px = base.data.clone();
-                            self.board.undo_step(&mut px);
-                            self.dirty = true;
-                        }
+                        self.board.undo_step();
+                        self.dirty = true;
                     }
                     egui::Key::Y if ctrl => {
-                        if let Some(base) = self.base.as_ref() {
-                            let mut px = base.data.clone();
-                            self.board.redo_step(&mut px);
-                            self.dirty = true;
-                        }
+                        self.board.redo_step();
+                        self.dirty = true;
                     }
                     egui::Key::Escape => {
                         // Esc first backs out of whatever is in flight; only
@@ -588,18 +599,12 @@ impl eframe::App for Page {
             }
             ui.separator();
             if ui.add_enabled(self.board.can_undo(), egui::Button::new("Undo")).clicked() {
-                if let Some(base) = self.base.as_ref() {
-                    let mut px = base.data.clone();
-                    self.board.undo_step(&mut px);
-                    self.dirty = true;
-                }
+                self.board.undo_step();
+                self.dirty = true;
             }
             if ui.add_enabled(self.board.can_redo(), egui::Button::new("Redo")).clicked() {
-                if let Some(base) = self.base.as_ref() {
-                    let mut px = base.data.clone();
-                    self.board.redo_step(&mut px);
-                    self.dirty = true;
-                }
+                self.board.redo_step();
+                self.dirty = true;
             }
             ui.separator();
             ui.label(format!("{:.0}%", self.board.zoom));
@@ -926,6 +931,37 @@ impl eframe::App for Page {
             }
         }
 
+        // --- eraser options (spec 07 §6) -----------------------------------
+        // Shown for the eraser tool. Size 1..60, blur/pixelate radio.
+        if self.board.tool == Tool::Eraser {
+            ui.separator();
+            let mut es = self.board.template(self.board.tool);
+            let es_prev = es.clone();
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Eraser");
+                ui.separator();
+                ui.label("Size");
+                let mut sz = es.eraser_size;
+                if ui
+                    .add(egui::DragValue::new(&mut sz).range(1.0..=60.0).speed(1.0))
+                    .changed()
+                {
+                    es.eraser_size = sz;
+                }
+                // Blur / pixelate radio (spec 07 §6.1).
+                if ui.selectable_label(es.eraser_blur, "Blur").clicked() {
+                    es.eraser_blur = true;
+                }
+                if ui.selectable_label(!es.eraser_blur, "Pixelate").clicked() {
+                    es.eraser_blur = false;
+                }
+            });
+            if es != es_prev {
+                self.board.apply_option(&es);
+                self.dirty = true;
+            }
+        }
+
         if self.trace_ui {
             for (label, r) in &opt_traced {
                 eprintln!(
@@ -978,6 +1014,16 @@ impl eframe::App for Page {
                             self.board.tool,
                             self.board.objects.len()
                         );
+                    }
+                    // Pixel tools need the editable layer; create it from
+                    // the base grab on first use (spec 07 §6).
+                    if matches!(
+                        self.board.tool,
+                        Tool::Eraser | Tool::FloodFill | Tool::Blur
+                    ) {
+                        if let Some(b) = self.base.as_ref() {
+                            self.board.init_pixel_layer(&b.data, b.width, b.height);
+                        }
                     }
                     self.board.on_pointer_down(local, shift || ctrl);
                     self.dirty = true;

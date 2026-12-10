@@ -512,6 +512,75 @@ impl Canvas {
         self.draw_text(font, gx, gy, glyph, font_size, font_color, a, 0.0, 0.0, [0, 0, 0, 0]);
     }
 
+    /// Eraser effect over a disc of `radius` centred on `(cx, cy)`.
+    ///
+    /// `blur` = box blur of the disc region (radius = brush size / 2);
+    /// `pixelate` = block average with block size = brush size. The
+    /// original's kernel maths lives in the closed-source ImageEn DLL, so
+    /// these are behavioural reimplementations (spec 07 §6.1), flagged for
+    /// human verification.
+    pub fn erase_disc(&mut self, cx: i64, cy: i64, radius: i64, blur: bool) {
+        if radius <= 0 {
+            return;
+        }
+        let l = (cx - radius).max(0);
+        let t = (cy - radius).max(0);
+        let r = (cx + radius).min(self.width as i64 - 1);
+        let b = (cy + radius).min(self.height as i64 - 1);
+        if r < l || b < t {
+            return;
+        }
+        let w = (r - l + 1) as usize;
+        let h = (b - t + 1) as usize;
+        // Copy the region out so the source never aliases the write.
+        let mut src = vec![0u8; w * h * 4];
+        for y in 0..h {
+            let sy = ((t + y as i64) as usize) * self.width + l as usize;
+            src[y * w * 4..(y + 1) * w * 4]
+                .copy_from_slice(&self.data[sy * 4..sy * 4 + w * 4]);
+        }
+        let px = |x: usize, y: usize| (y * w + x) * 4;
+        // Box-blur radius = brush size / 2 (at least 1); pixelate block
+        // size = brush size.
+        let k = if blur { (radius / 2).max(1) } else { radius.max(1) };
+        for y in 0..h {
+            for x in 0..w {
+                let dx = x as i64 - radius;
+                let dy = y as i64 - radius;
+                if dx * dx + dy * dy > radius * radius {
+                    continue;
+                }
+                // Block origin: blur averages a k-wide window around the
+                // pixel; pixelate snaps to a k-aligned block.
+                let (bx, by) = if blur {
+                    (x.saturating_sub(k as usize / 2), y.saturating_sub(k as usize / 2))
+                } else {
+                    ((x / k as usize) * k as usize, (y / k as usize) * k as usize)
+                };
+                let mut sr = 0u32;
+                let mut sg = 0u32;
+                let mut sb = 0u32;
+                let mut n = 0u32;
+                for yy in by..(by + k as usize).min(h) {
+                    for xx in bx..(bx + k as usize).min(w) {
+                        let i = px(xx, yy);
+                        sr += src[i] as u32;
+                        sg += src[i + 1] as u32;
+                        sb += src[i + 2] as u32;
+                        n += 1;
+                    }
+                }
+                if n > 0 {
+                    let di =
+                        (((t + y as i64) as usize) * self.width + ((l + x as i64) as usize)) * 4;
+                    self.data[di] = (sr / n) as u8;
+                    self.data[di + 1] = (sg / n) as u8;
+                    self.data[di + 2] = (sb / n) as u8;
+                }
+            }
+        }
+    }
+
     /// Rasterise one glyph's outline and blend it in.
     fn blit_glyph(
         &mut self,
