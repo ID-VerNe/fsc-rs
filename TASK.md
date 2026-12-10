@@ -17,8 +17,8 @@
 
 - `C:\Users\VerNe\Desktop\FSCapture`（原程序和它的 `fsc.db`）**只读**，只允许读取，不要写入。
 - **不要启动 `FSCapture.exe`**。行为对照只依据逆向规格；需要真人验证的地方，列清单让用户去验。
-- 这是个人学习项目，**不要外传**：不要把源码、逆向规格、`fsc.db` 推到任何 GitHub 仓库或第三方服务。
-- `fsc-rs` 本地 git 仓库（master 分支，无远端）。每完成一个小步骤 commit 一次，做好 commit 节点方便回滚。
+- 这是个人学习项目。**逆向规格（`fsc-reverse/`）和 `fsc.db` 不要外传**；`fsc-rs` 源码可以推到 **private** GitHub repo（2026-12-10 用户确认：private 即可，不公开）。
+- `fsc-rs` git 仓库：本地 master + 远端 `origin`（https://github.com/ID-VerNe/fsc-rs，private）。每完成一个小步骤 commit 一次，做好 commit 节点方便回滚。
 
 ## 3. 已锁定的技术决策（用户确认过，不要重新讨论）
 
