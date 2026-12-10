@@ -35,8 +35,8 @@
 
 | 表面 | DFM / SPEC | 当前实现 |
 | --- | --- | --- |
-| 预览外壳 | `TIMGFRAME` 994×450，`MainDock` 三条 dock、`StatusBar`、`MPanel` | `preview.rs` 顶部 34 px 动作带 + 底部 20 px 状态条；图像区按剩余高度 Fit/居中 |
-| 预览动作 | Open/Save/Draw/Zoom/Fit/Close | Save、Draw、−、+、Fit、1:1、Close 七个按钮全部命中；与 Ctrl+S、D、F、W、Esc 共用 `save_png`/`open_draw`/`zoom_to` |
+| 预览外壳 | `TIMGFRAME` 994×450，`MainDock` 三条 dock、`StatusBar`、`MPanel` | `preview.rs` 顶部 98 px 三行命令带（File / View / image info）+ 22 px 标签条 + 20 px 状态条；图像区按剩余高度 Fit/居中 |
+| 预览动作 | Open/Save/Draw/Zoom/Fit/Close | Save、Draw、−、+、Fit、1:1、Width、Close 八个按钮全部命中；与 Ctrl+S、D、F、W、Esc 共用 `save_png`/`open_draw`/`zoom_to` |
 | 选区层 | `TCAPTURERECTANGLE`：XOR 黄十字、橡皮筋、`W x H` 标签、双角 tips | `capture/overlay.rs` 的 `draw_crosshair`、`draw_band_rect`、`draw_size_label`、`draw_tips`；十字线宽 1/3、颜色 `0x00FFFF` 与 DFM 一致 |
 | 尺寸标签 | 选区外 `W x H`、淡黄底 | `draw_size_label` 在选区右下/左上避让，字号随 DPI |
 

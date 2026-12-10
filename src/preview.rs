@@ -46,7 +46,8 @@ const POLL_TIMER: usize = 1;
 const MAT_COLOR: COLORREF = 0x00C8C8C8;
 /// Top action band ("ImgFrame.MainDock" in `TIMGFRAME.json`, simplified
 /// to the operations this shell implements) and bottom status strip.
-const TOOLBAR_H: i32 = 34;
+const TOOLBAR_H: i32 = 98;
+const TAB_H: i32 = 22;
 const STATUS_H: i32 = 20;
 const TOOLBAR_BG: COLORREF = 0x00F0F0F0;
 const TOOLBAR_EDGE: COLORREF = 0x00A0A0A0;
@@ -294,7 +295,7 @@ impl Preview {
         let ch = (rc.bottom - rc.top).max(1) as f32;
         let iw = image.width.max(1) as f32;
         let ih = image.height.max(1) as f32;
-        let band = (TOOLBAR_H + STATUS_H) as f32;
+        let band = (TOOLBAR_H + TAB_H + STATUS_H) as f32;
         let vy = TOOLBAR_H as f32;
         let vh = (ch - band).max(1.0);
         let z = if self.fit {
@@ -383,13 +384,18 @@ impl Preview {
         let old = SelectObject(hdc, GetStockObject(DEFAULT_GUI_FONT));
         SetBkMode(hdc, TRANSPARENT as i32);
         SetTextColor(hdc, 0x0000_0000);
-        let mut x = 8;
-        for (label, w) in Self::toolbar_buttons() {
+        let mut left = 8;
+        let mut row = 5;
+        for (label, w, top) in Self::toolbar_buttons() {
+            if top != row {
+                row = top;
+                left = 8;
+            }
             let r = RECT {
-                left: x,
-                top: 5,
-                right: x + w,
-                bottom: TOOLBAR_H - 5,
+                left,
+                top,
+                right: left + w,
+                bottom: top + 28,
             };
             let brush = CreateSolidBrush(0x00FF_FFFF);
             FillRect(hdc, &r, brush);
@@ -398,9 +404,45 @@ impl Preview {
             windows_sys::Win32::Graphics::Gdi::FrameRect(hdc, &r, brush);
             DeleteObject(brush as *mut _);
             let text = label.as_bytes();
-            TextOutA(hdc, x + 7, 10, text.as_ptr(), text.len() as i32);
-            x += w + 6;
+            TextOutA(hdc, left + 7, top + 7, text.as_ptr(), text.len() as i32);
+            left += w + 6;
         }
+        // Row 3 carries the image dimensions, like the third dock's
+        // read-only info panel.
+        let info = format!(
+            "  {} x {} px     {} objects",
+            self.image_width(),
+            self.image_height(),
+            1
+        );
+        let bytes = info.as_bytes();
+        TextOutA(hdc, 8, 72 + 7, bytes.as_ptr(), bytes.len() as i32);
+
+        // Tab strip (TIMGFRAME.PageControl1): one tab in this shell.
+        let tab_top = rc.bottom - STATUS_H - TAB_H;
+        let tabs = RECT {
+            left: 0,
+            top: tab_top,
+            right: rc.right,
+            bottom: tab_top + TAB_H,
+        };
+        let brush = CreateSolidBrush(TOOLBAR_BG);
+        FillRect(hdc, &tabs, brush);
+        DeleteObject(brush as *mut _);
+        let tab = RECT {
+            left: 6,
+            top: tab_top + 2,
+            right: 96,
+            bottom: tab_top + TAB_H,
+        };
+        let brush = CreateSolidBrush(0x00FF_FFFF);
+        FillRect(hdc, &tab, brush);
+        DeleteObject(brush as *mut _);
+        let brush = CreateSolidBrush(TOOLBAR_EDGE);
+        windows_sys::Win32::Graphics::Gdi::FrameRect(hdc, &tab, brush);
+        DeleteObject(brush as *mut _);
+        let label = b"Screenshot";
+        TextOutA(hdc, 12, tab_top + 5, label.as_ptr(), label.len() as i32);
 
         let sb = RECT {
             left: 0,
@@ -429,29 +471,33 @@ impl Preview {
         SelectObject(hdc, old);
     }
 
-    fn toolbar_buttons() -> [(&'static str, i32); 7] {
+    fn toolbar_buttons() -> [(&'static str, i32, i32); 8] {
         [
-            ("Save", 46),
-            ("Draw", 46),
-            ("-", 26),
-            ("+", 26),
-            ("Fit", 38),
-            ("1:1", 38),
-            ("Close", 46),
+            ("Save", 46, 5),
+            ("Draw", 46, 5),
+            ("Close", 46, 5),
+            ("-", 26, 39),
+            ("+", 26, 39),
+            ("Fit", 38, 39),
+            ("1:1", 38, 39),
+            ("Width", 50, 39),
         ]
     }
 
-    /// Hit-test a click in the action band; returns the button index.
+    /// Hit-test a click in the command bands; returns the button index.
     fn toolbar_hit(x: i32, y: i32) -> Option<usize> {
-        if !(5..TOOLBAR_H - 5).contains(&y) {
-            return None;
-        }
-        let mut left = 8;
-        for (i, (_, w)) in Self::toolbar_buttons().iter().enumerate() {
-            if (left..left + w).contains(&x) {
-                return Some(i);
+        for (i, (_, w, top)) in Self::toolbar_buttons().iter().enumerate() {
+            if y >= *top && y < *top + 28 {
+                let mut left = 8;
+                for (j, (_, ww, tt)) in Self::toolbar_buttons().iter().enumerate() {
+                    if j < i && tt == top {
+                        left += ww + 6;
+                    }
+                }
+                if (left..left + w).contains(&x) {
+                    return Some(i);
+                }
             }
-            left += w + 6;
         }
         None
     }
@@ -460,14 +506,15 @@ impl Preview {
         match Self::toolbar_hit(x, y) {
             Some(0) => self.save_png(),
             Some(1) => self.open_draw(),
-            Some(2) => self.zoom_to(self.zoom / 1.25),
-            Some(3) => self.zoom_to(self.zoom * 1.25),
-            Some(4) => self.fit_to_window(),
-            Some(5) => self.actual_size(),
-            Some(6) => {
+            Some(2) => {
                 self.closed = true;
                 unsafe { DestroyWindow(self.hwnd) };
             }
+            Some(3) => self.zoom_to(self.zoom / 1.25),
+            Some(4) => self.zoom_to(self.zoom * 1.25),
+            Some(5) => self.fit_to_window(),
+            Some(6) => self.actual_size(),
+            Some(7) => self.fit_to_width(),
             _ => {}
         }
     }
@@ -941,10 +988,18 @@ mod tests {
 
     #[test]
     fn toolbar_hit_reaches_every_button_and_ignores_the_image() {
-        let mut left = 8;
-        for (i, (_, w)) in Preview::toolbar_buttons().iter().enumerate() {
-            assert_eq!(Preview::toolbar_hit(left + 2, 16), Some(i));
-            left += w + 6;
+        for (i, (_, _, top)) in Preview::toolbar_buttons().iter().enumerate() {
+            let mut left = 8;
+            for (j, (_, ww, tt)) in Preview::toolbar_buttons().iter().enumerate() {
+                if j < i && tt == top {
+                    left += ww + 6;
+                }
+            }
+            assert_eq!(
+                Preview::toolbar_hit(left + 2, top + 6),
+                Some(i),
+                "button {i} at {left}"
+            );
         }
         assert_eq!(
             Preview::toolbar_hit(4, 16),
