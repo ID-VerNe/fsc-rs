@@ -1224,6 +1224,54 @@ impl eframe::App for Page {
                 if ui.add_enabled(has_sel, egui::Button::new("Clear Sel")).clicked() {
                     self.board.canvas_selection = None;
                 }
+                if ui.add_enabled(has_sel, egui::Button::new("Copy")).clicked() {
+                    if self.board.copy_selection() {
+                        self.status = "Selection copied".into();
+                    }
+                }
+                if ui.add_enabled(has_sel, egui::Button::new("Cut")).clicked() {
+                    if let Some(b) = self.base.as_ref() {
+                        self.board.init_pixel_layer(&b.data, b.width, b.height);
+                    }
+                    if self.board.cut_selection() {
+                        self.dirty = true;
+                        self.status = "Selection cut".into();
+                    }
+                }
+            });
+            // Paste / Flatten do not need a selection.
+            let has_clip = crate::editor::clipboard::get_image().is_some();
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(has_clip, egui::Button::new("Paste"))
+                    .clicked()
+                {
+                    if let Some(img) = crate::editor::clipboard::get_image() {
+                        if let Some(b) = self.base.as_ref() {
+                            self.board.init_pixel_layer(&b.data, b.width, b.height);
+                        }
+                        // "Current position": centre of the canvas.
+                        let x = (self.board.pixel_w as i64 - img.width as i64) / 2;
+                        let y = (self.board.pixel_h as i64 - img.height as i64) / 2;
+                        if self.board.paste_at(&img, x.max(0), y.max(0)) {
+                            self.dirty = true;
+                            self.status = "Pasted".into();
+                        }
+                    }
+                }
+                let has_obj = !self.board.objects.is_empty();
+                if ui
+                    .add_enabled(has_obj, egui::Button::new("Flatten All"))
+                    .clicked()
+                {
+                    if let (Some(b), Some(font)) = (self.base.as_ref(), self.font.as_ref()) {
+                        self.board.init_pixel_layer(&b.data, b.width, b.height);
+                        if self.board.flatten_objects(font, None) {
+                            self.dirty = true;
+                            self.status = "Objects flattened".into();
+                        }
+                    }
+                }
             });
         }
 

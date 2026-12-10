@@ -1225,6 +1225,155 @@ impl Board {
         true
     }
 
+    /// Copy the canvas selection to the clipboard (spec 07 §10.2
+    /// `Copy1Click`). The selection's bounding box is copied with its
+    /// transparency preserved; pixels outside the selection inside the box
+    /// are copied as-is (the original copies the selection bitmap, which
+    /// for non-rectangular shapes keeps the box).
+    pub fn copy_selection(&self) -> bool {
+        let Some(regions) = self.canvas_selection.as_ref() else {
+            return false;
+        };
+        if regions.is_empty() {
+            return false;
+        }
+        if self.pixels.is_none() {
+            return false;
+        }
+        let Some(((l, t, r, b), rgba)) = self.selection_bbox_rgba() else {
+            return false;
+        };
+        crate::editor::clipboard::set_image(&rgba, (r - l + 1) as usize, (b - t + 1) as usize)
+    }
+
+    /// Cut the canvas selection: copy it to the clipboard and clear it
+    /// (spec 07 §10.2 `Cut1Click`). One undo checkpoint for the clear.
+    pub fn cut_selection(&mut self) -> bool {
+        if !self.copy_selection() {
+            return false;
+        }
+        self.clear_selection()
+    }
+
+    /// Overlay a clipboard bitmap onto the pixel layer at `(x, y)`
+    /// (spec 07 §10.2 `Paste1Click`). Source-over blend. One undo
+    /// checkpoint. The canvas grows only if the paste would extend past
+    /// the current edge — in that case it is clipped, matching the
+    /// original's "overlay at the current position" contract.
+    pub fn paste_at(&mut self, img: &crate::editor::clipboard::ClipImage, x: i64, y: i64) -> bool {
+        if self.pixels.is_none() || img.width == 0 || img.height == 0 {
+            return false;
+        }
+        let before = self.pixels.clone().unwrap_or_default();
+        self.push_undo(UndoSnapshot::Pixels(before));
+        let pixels = self.pixels.as_mut().unwrap();
+        let (w, h) = (self.pixel_w as i64, self.pixel_h as i64);
+        for py in 0..img.height as i64 {
+            for px in 0..img.width as i64 {
+                let dx = x + px;
+                let dy = y + py;
+                if dx < 0 || dy < 0 || dx >= w || dy >= h {
+                    continue;
+                }
+                let si = ((py as usize) * img.width + (px as usize)) * 4;
+                let di = ((dy as usize) * self.pixel_w + (dx as usize)) * 4;
+                let a = img.rgba[si + 3] as f32 / 255.0;
+                if a >= 0.999 {
+                    pixels[di..di + 4].copy_from_slice(&img.rgba[si..si + 4]);
+                } else if a > 0.0 {
+                    let inv = 1.0 - a;
+                    for ch in 0..3 {
+                        pixels[di + ch] = (img.rgba[si + ch] as f32 * a
+                            + pixels[di + ch] as f32 * inv)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                    }
+                    pixels[di + 3] = (img.rgba[si + 3] as f32 * a
+                        + pixels[di + 3] as f32)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        self.modified = true;
+        true
+    }
+
+    /// Rasterise the vector objects into the pixel layer (spec 07 §10.2
+    /// Flatten). `index` selects which object to flatten: `None` = all
+    /// objects (Flatten1), `Some(i)` = object `i` (Flatten2). The objects
+    /// are removed afterwards; the pixel layer keeps their rasterised
+    /// result. One undo checkpoint (Composite).
+    pub fn flatten_objects(&mut self, font: &FontArc, index: Option<usize>) -> bool {
+        if self.pixels.is_none() {
+            return false;
+        }
+        let targets: Vec<usize> = match index {
+            None => (0..self.objects.len()).collect(),
+            Some(i) if i < self.objects.len() => vec![i],
+            _ => return false,
+        };
+        if targets.is_empty() {
+            return false;
+        }
+        let before = self.pixels.clone().unwrap_or_default();
+        let before_objects = self.objects.clone();
+        self.push_undo(UndoSnapshot::Composite {
+            objects: before_objects.clone(),
+            pixels: before,
+        });
+        // Rasterise the target objects onto the pixel layer.
+        let pixels = self.pixels.as_mut().unwrap();
+        let mut canvas = Canvas::from_rgba(self.pixel_w, self.pixel_h, std::mem::take(pixels));
+        for &i in &targets {
+            paint_object(&mut canvas, font, &before_objects[i]);
+        }
+        *pixels = canvas.data;
+        // Remove the flattened objects, highest index first.
+        let mut sorted = targets.clone();
+        sorted.sort_unstable_by(|a, b| b.cmp(a));
+        for i in sorted {
+            self.objects.remove(i);
+        }
+        self.selected.clear();
+        self.modified = true;
+        true
+    }
+
+    /// The selection's bounding box and its pixels, top-down RGBA, or
+    /// `None` when there is no selection / pixel layer.
+    fn selection_bbox_rgba(&self) -> Option<((i64, i64, i64, i64), Vec<u8>)> {
+        let regions = self.canvas_selection.as_ref()?;
+        let pixels = self.pixels.as_ref()?;
+        let (w, h) = (self.pixel_w as i64, self.pixel_h as i64);
+        let mut l = i64::MAX;
+        let mut t = i64::MAX;
+        let mut r = i64::MIN;
+        let mut b = i64::MIN;
+        for reg in regions {
+            l = l.min((reg.rect.min.x.floor() as i64).max(0));
+            t = t.min((reg.rect.min.y.floor() as i64).max(0));
+            r = r.max((reg.rect.max.x.ceil() as i64).min(w - 1));
+            b = b.max((reg.rect.max.y.ceil() as i64).min(h - 1));
+        }
+        if r < l || b < t {
+            return None;
+        }
+        let nw = (r - l + 1) as usize;
+        let nh = (b - t + 1) as usize;
+        let mut out = vec![0u8; nw * nh * 4];
+        for y in 0..nh {
+            for x in 0..nw {
+                let si = (((t + y as i64) as usize) * self.pixel_w
+                    + ((l + x as i64) as usize))
+                    * 4;
+                let di = (y * nw + x) * 4;
+                out[di..di + 4].copy_from_slice(&pixels[si..si + 4]);
+            }
+        }
+        Some(((l, t, r, b), out))
+    }
+
     /// Destructive spotlight of the canvas selection (spec 07 §9): the
     /// area inside the selection stays lit while the rest is darkened
     /// (and optionally blurred / greyscaled) per the parameters. One undo
@@ -3155,6 +3304,116 @@ mod tests {
         b.undo_step();
         assert_eq!(b.pixels.as_ref().unwrap(), &before);
         assert_eq!((b.pixel_w, b.pixel_h), (12, 12));
+    }
+
+    // --- selection clipboard + flatten (spec 07 §10.2) ---------------------
+
+    #[test]
+    fn copy_selection_extracts_the_bbox() {
+        let mut b = grey_board();
+        drag_rect_selection(&mut b, egui::pos2(3.0, 3.0), egui::pos2(8.0, 8.0));
+        let ((l, t, r, bb), rgba) = b.selection_bbox_rgba().unwrap();
+        assert_eq!((l, t, r, bb), (3, 3, 8, 8));
+        assert_eq!(rgba.len(), 6 * 6 * 4);
+        // Grey 120 preserved.
+        assert_eq!(rgba[(2 * 6 + 2) * 4], 120);
+    }
+
+    #[test]
+    fn paste_overlays_at_the_position() {
+        let mut b = grey_board();
+        let mut rgba = Vec::new();
+        for _ in 0..16 {
+            rgba.extend_from_slice(&[255, 0, 0, 255]);
+        }
+        let img = crate::editor::clipboard::ClipImage {
+            width: 4,
+            height: 4,
+            rgba,
+        };
+        assert!(b.paste_at(&img, 2, 2));
+        let pixels = b.pixels.as_ref().unwrap();
+        // Pasted red at (2, 2)..(5, 5).
+        let i = (3 * 12 + 3) * 4;
+        assert_eq!(&pixels[i..i + 3], &[255, 0, 0]);
+        // Outside untouched.
+        let j = (0 * 12 + 0) * 4;
+        assert_eq!(pixels[j], 120);
+    }
+
+    #[test]
+    fn paste_blends_transparency() {
+        let mut b = grey_board();
+        let img = crate::editor::clipboard::ClipImage {
+            width: 2,
+            height: 2,
+            // 50 % red over the grey.
+            rgba: vec![255, 0, 0, 128, 255, 0, 0, 128, 255, 0, 0, 128, 255, 0, 0, 128],
+        };
+        assert!(b.paste_at(&img, 0, 0));
+        let pixels = b.pixels.as_ref().unwrap();
+        let i = 0;
+        // Red channel rises toward 255, green falls toward 0.
+        assert!(pixels[i] > 120, "red must rise, got {}", pixels[i]);
+        assert!(pixels[i + 1] < 120, "green must fall, got {}", pixels[i + 1]);
+    }
+
+    #[test]
+    fn paste_undo_restores_pixels() {
+        let mut b = grey_board();
+        let before = b.pixels.clone().unwrap();
+        let img = crate::editor::clipboard::ClipImage {
+            width: 2,
+            height: 2,
+            rgba: vec![255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255],
+        };
+        b.paste_at(&img, 0, 0);
+        b.undo_step();
+        assert_eq!(b.pixels.as_ref().unwrap(), &before);
+    }
+
+    #[test]
+    fn flatten_all_rasterises_and_removes_objects() {
+        let mut b = grey_board();
+        // A red rectangle object over the grey.
+        let mut o = DrawObject::new(0, Kind::Rect, Geom::Box {
+            l: 2.0, t: 2.0, r: 6.0, b: 6.0, round: 0.0, oval: false,
+        });
+        o.style = Style::default();
+        o.style.pen_color = Color32::from_rgb(255, 0, 0);
+        o.style.pen_width = 2.0;
+        b.objects.push(o);
+        let font = raster::default_font().unwrap();
+        assert!(b.flatten_objects(&font, None));
+        assert!(b.objects.is_empty(), "flattened objects are removed");
+        let pixels = b.pixels.as_ref().unwrap();
+        // The rectangle's top edge is now pixels around (2, 2).
+        let i = (2 * 12 + 2) * 4;
+        assert!(pixels[i] > 200, "red edge must land, got {}", pixels[i]);
+    }
+
+    #[test]
+    fn flatten_undo_restores_objects_and_pixels() {
+        let mut b = grey_board();
+        let mut o = DrawObject::new(0, Kind::Rect, Geom::Box {
+            l: 2.0, t: 2.0, r: 6.0, b: 6.0, round: 0.0, oval: false,
+        });
+        o.style = Style::default();
+        b.objects.push(o);
+        let before_pixels = b.pixels.clone().unwrap();
+        let font = raster::default_font().unwrap();
+        b.flatten_objects(&font, None);
+        b.undo_step();
+        assert_eq!(b.objects.len(), 1, "undo restores the object");
+        assert_eq!(b.pixels.as_ref().unwrap(), &before_pixels);
+    }
+
+    #[test]
+    fn flatten_without_objects_is_a_no_op() {
+        let mut b = grey_board();
+        let font = raster::default_font().unwrap();
+        assert!(!b.flatten_objects(&font, None));
+        assert!(b.undo.is_empty());
     }
 }
 
