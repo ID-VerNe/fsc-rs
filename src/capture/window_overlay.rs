@@ -51,6 +51,11 @@ const PANEL_H: i32 = 103;
 /// Panel backdrop colour, DFM `Color 10184499` = $009B6733 -> RGB(51,103,155).
 const PANEL_COLOR: u32 = 0x9B6733;
 
+/// Window-grid tile size in px (spec 03 §3.4 grid index; the original's
+/// tile is DPI-scaled, we use a fixed 32 — fine enough for hover, coarse
+/// enough to build fast).
+const GRID_TILE: i32 = 32;
+
 const TIPS_LINES: [&str; 5] = [
     "- F1 key to hide / show this window",
     "- Click with left mouse button to select",
@@ -92,6 +97,14 @@ struct Overlay {
     activated: bool,
     /// Hovered item (freed on change).
     hovered: Option<WindowItem>,
+    /// Precomputed window grid (spec 03 §3.4). Built while the overlay
+    /// is still hidden, because once it is shown `WindowFromPoint`
+    /// returns the overlay itself at every point and hover would never
+    /// highlight anything. Cell index = `(y - top) / GRID_TILE * cols +
+    /// (x - left) / GRID_TILE`. Stores HWNDs only; the item record is
+    /// rebuilt on lookup (cheap, and hover only repaints on change).
+    grid: Vec<Option<windows_sys::Win32::Foundation::HWND>>,
+    grid_cols: i32,
     /// Marked set for multi-select (spec 03 §5).
     marked: Vec<WindowItem>,
     multi: bool,
@@ -195,6 +208,8 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
             frame_extra,
             activated: false,
             hovered: None,
+            grid: Vec::new(),
+            grid_cols: 0,
             marked: Vec::new(),
             multi: false,
             shift_preview: false,
@@ -250,11 +265,8 @@ unsafe fn destroy_resources(ov: &mut Overlay) {
     if !ov.work_hbmp.is_null() {
         DeleteObject(ov.work_hbmp as _);
     }
-    for item in ov.marked.iter_mut() {
-        if !item.region.is_null() {
-            DeleteObject(item.region as _);
-        }
-    }
+    // WindowItem's Drop frees each region; clearing the Vec drops the
+    // items, so deleting the handles here would double-free them.
     ov.marked.clear();
 }
 
@@ -300,6 +312,11 @@ fn create_and_run() -> bool {
             return false;
         }
         with(|o| o.hwnd = hwnd).expect("overlay missing");
+
+        // Build the window grid while the overlay is still hidden
+        // (spec 03 §3.4): once shown, WindowFromPoint returns us at
+        // every point and hover would never highlight anything.
+        with(|o| build_grid(o)).expect("overlay missing");
 
         // Hand cursor over the overlay (spec 03 §12: crHandPoint).
         let hand = LoadCursorA(std::ptr::null_mut(), windows_sys::Win32::UI::WindowsAndMessaging::OCR_HAND as *const u8);
@@ -388,23 +405,53 @@ unsafe fn force_foreground(hwnd: HWND, d: DesktopRect) {
 
 // --- hover / pick ---------------------------------------------------------
 
-/// Resolve the object under a screen point, excluding our own overlay
-/// and the shell's panel window. Returns None when the pick is not a
-/// real window (the desktop wallpaper counts: WindowFromPoint gives the
-/// desktop window, whose rect is the whole virtual screen — the original
-/// captures it too, so we keep it).
+/// Build the window grid over the whole virtual desktop. Must run while
+/// the overlay is still hidden: once shown, `WindowFromPoint` returns
+/// the overlay at every point. Cells with no window get None.
+unsafe fn build_grid(ov: &mut Overlay) {
+    let d = ov.desktop;
+    let cols = (d.width + GRID_TILE - 1) / GRID_TILE;
+    let rows = (d.height + GRID_TILE - 1) / GRID_TILE;
+    ov.grid_cols = cols;
+    ov.grid = vec![None; (cols * rows) as usize];
+    for ry in 0..rows {
+        for rx in 0..cols {
+            // Cell centre in screen coords.
+            let cx = d.left + rx * GRID_TILE + GRID_TILE / 2;
+            let cy = d.top + ry * GRID_TILE + GRID_TILE / 2;
+            let pt = POINT { x: cx, y: cy };
+            let hwnd = WindowFromPoint(pt);
+            if hwnd.is_null() || hwnd == ov.hwnd || hwnd == ov.prev_foreground {
+                continue;
+            }
+            // Only keep windows with usable bounds (the pick gate).
+            let (rect, _) = hit::visible_bounds(hwnd);
+            if rect.right > rect.left && rect.bottom > rect.top {
+                ov.grid[(ry * cols + rx) as usize] = Some(hwnd);
+            }
+        }
+    }
+}
+
+/// Resolve the object under a screen point via the precomputed grid
+/// (spec 03 §3.4: the original maps a point to an item via the grid +
+/// neighbour propagation; we take the cell's hwnd directly — the tile is
+/// small enough that a point near a cell edge still resolves to the
+/// window it is visually over in almost all cases). Returns None when
+/// the cell holds no window (the desktop wallpaper counts: the grid
+/// keeps the desktop window, whose rect is the whole virtual screen —
+/// the original captures it too, so we keep it).
 unsafe fn pick_object(sx: i32, sy: i32) -> Option<WindowItem> {
-    let pt = POINT { x: sx, y: sy };
-    let hwnd = WindowFromPoint(pt);
-    if hwnd.is_null() {
-        return None;
-    }
-    // Exclude our own overlay and the skeleton panel (both are ours).
-    let ours = with(|o| (o.hwnd, o.prev_foreground)).unwrap_or((std::ptr::null_mut(), std::ptr::null_mut()));
-    if hwnd == ours.0 {
-        return None;
-    }
-    hit::pick(pt)
+    let hwnd = with(|ov| {
+        let rx = (sx - ov.desktop.left) / GRID_TILE;
+        let ry = (sy - ov.desktop.top) / GRID_TILE;
+        if rx < 0 || ry < 0 || rx >= ov.grid_cols {
+            return None;
+        }
+        let idx = (ry * ov.grid_cols + rx) as usize;
+        ov.grid.get(idx).copied().flatten()
+    })??;
+    hit::item_for(hwnd)
 }
 
 /// Update the hovered item at a screen position (spec 03 §4
@@ -835,6 +882,8 @@ pub fn capture_at(pt: POINT, hwnd: HWND, settings: &ProgramSettings) -> Option<C
                 frame_extra: 0,
                 activated: true,
                 hovered: Some(item),
+                grid: Vec::new(),
+                grid_cols: 0,
                 marked: Vec::new(),
                 multi: false,
                 shift_preview: false,

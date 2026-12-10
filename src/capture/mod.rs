@@ -40,9 +40,7 @@ pub fn run_window_headless(
 /// Entry point called by the shell when hotkey slot 6 fires (spec 02).
 /// Returns Some(stitched tall image, 24-bit BGR) on accept, None on cancel.
 pub fn run_scrolling(settings: &ProgramSettings) -> Option<overlay::CaptureResult> {
-    // Step 7.2: real scrolling capture. Until then the slot cancels.
-    let _ = settings;
-    None
+    scroll::run(settings)
 }
 
 /// Print the process's view of DPI awareness and the virtual screen.

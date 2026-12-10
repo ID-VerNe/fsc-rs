@@ -336,7 +336,19 @@ fn dispatch_mode(mode: i32, settings: &ProgramSettings, editor: &Option<EditorHa
                 None => println!("[capture] cancelled"),
             }
         }
-        MODE_SCROLLING => println!("[hotkey] scrolling capture (mode 6) -- not implemented yet"),
+        MODE_SCROLLING => {
+            println!("[hotkey] scrolling capture (mode 6)");
+            match crate::capture::run_scrolling(settings) {
+                Some(r) => {
+                    println!(
+                        "[capture] accepted {}x{} at ({},{})",
+                        r.width, r.height, r.left, r.top
+                    );
+                    open_preview(settings, &r, editor);
+                }
+                None => println!("[capture] cancelled"),
+            }
+        }
         0 => println!("[hotkey] slot registered but no handler wired yet"),
         m => println!("[hotkey] mode {m} -- not implemented"),
     }

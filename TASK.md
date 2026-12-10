@@ -169,7 +169,7 @@ powershell -NoProfile -File tests/e2e-crop.ps1      # PASS: preview == (200,150)
 | 4 编辑页核心 | 完成 | 对象模型/光栅化/状态机/撤销/文本，e2e-annot 通过 |
 | 5 形状工具选项系统 | 完成 | 见 §5.7，e2e-option 通过 |
 | 6 标注工具（spec 07） | 完成 | 见 §5.8 / TASKLIST.md；124 单元测试 + 3 个 e2e（number/textopt/crop）通过 |
-| 7 窗口截图 + 滚动截图 | 进行中 | 7.1 窗口截图完成（见下）；7.2 滚动截图未开始 |
+| 7 窗口截图 + 滚动截图 | 进行中 | 7.1 窗口截图完成（见下）；7.2 滚动截图完成（见下，待真人验证） |
 | 放大镜（TScreenMagnifier，spec 01 §5） | 未开始 | 可选窗口模式，不在四功能内但属 01 范围 |
 
 ### 步骤 5 的范围（已完成，2026-12-10）
@@ -195,9 +195,38 @@ powershell -NoProfile -File tests/e2e-crop.ps1      # PASS: preview == (200,150)
 
 环境事实（本轮实测）：这台机器的输入栈阻止绝对光标注入（SetCursorPos / SendInput ABSOLUTE 返回成功但光标钉死），真实光标 e2e 不可用，故 e2e 走 headless 路径；overlay 交互路径（Alt+Shift+A → hover → click → accept）需真人验证。
 
+### 步骤 7.2 滚动截图（已完成，2026-12-10，待真人验证）
+
+按 spec 02 实现滚动截图（热键槽 6 = Ctrl+Alt+Shift+A），分两层：
+
+1. **引擎层**（`capture/scroll_engine.rs`，纯几何/数学，17 个单测）：
+   - `delay_ms`：DelayBeforeScroll Int8 0..12 → 25/50/.../5000ms，默认 50（§7.1/§16）
+   - `click_batch`：前两次成功步单点击 mode 0；第 3 次成功步从当时 maxD 锁存 k（maxD*60<H → 15 递减表 → 2，否则 1；H<=50 或 maxD<=0 保持 1）（§6.1）
+   - `margin_and_bonus` / `margin2`：sticky-header margin 表（§9.1）与 ESC 尾部补丁表（§10.2，<150 折入 <300）
+   - `clip_rect` / `clamp_arrow`：3x3 指针钉扎矩形、箭头点 clamp 到 [l+1,r-1]x[t+1,b-1]（§5.3）
+   - `micro_stall`：第二条 stall 规则 `stepCnt>3 && delta<=dpi(1) && maxD>dpi(2)`（§9.2）
+   - `stitch_block` / `tail_block` / `copy_block`：文档坐标拼接，dest y = d8+margin 使每块写到真实文档行，顶部 margin 行永不重写；copy_block 双端裁剪
+   - delta 检测 [S] 简化：原版 12+10 扫描线 + 5+5 profile 四族探针多数投票；这里 4 band 结构门控（>=0.125）+ 失配预算 20% + 投票（>=2 票多数；无多数取最接近上次 delta，平票取大）。形状相同（1px 分辨率、噪声容忍、最接近上次回退），探针数不同
+2. **叠层 + 循环**（`capture/scroll.rs`）：
+   - 冻结桌面 → 叠层 1:1 贴图；自动模式 hover 红框（FrameRgn 4px）；CTRL 进自定义模式（rubber-band，20px slop 区分 click-click 与 drag，anchor 跨 within-slop 点击保留——§5.2）；第二次点击 >=300ms debounce 后启动，点击点 clamp 后即回放箭头点（§5.3）
+   - **窗口网格**（§3.4/§4.1）：叠层显示前用 WindowFromPoint 在 32px 网格上预计算窗口分布（叠层一旦显示，WindowFromPoint 处处返回它自己，hover 将永远无法高亮——7.1 window_overlay 有同样的潜在 bug，本轮一并修复：window_overlay 也改用网格拾取，并排除 prev_foreground  shell 面板）
+   - D1 拍板：自动模式点击高亮窗口 → 用该窗口矩形启动；回放箭头点取窗口右下角内缩 10px（原版无自动启动路径，无 spec 点；无滚动条时循环自然 stall 返回单帧）
+   - D2 拍板：循环结束（自然停止或 ESC/SPACE）→ 叠层销毁 → 结果直接进预览
+   - 启动序列（§5.3）：Hide 叠层 → Sleep(300) → ClipCursor 3x3 → RegisterHotKey(hwnd, GlobalAddAtomA id, 0, VK_ESCAPE/VK_SPACE) 无修饰键（失败回滚，销毁反注册）→ tip window → ShowCursor(FALSE) 隐藏系统光标 → 循环 → ClipCursor(nil) + ShowCursor 恢复 + 反注册 + 销毁 tip
+   - 点击批量（§6）：SetCursorPos(arrow) + ClipCursor(3x3) + mouse_event（无 ABSOLUTE flag）；delay = mode>=2?10:(count<6?50:25)；settle mode 0 → 100/200ms、mode 1 → 50ms
+   - 主循环（§7.2）：帧在点击前抓取；首迭代 ClickBatch+Sleep(delay+150)；每迭代 Sleep(50) → grab → ClickBatch → Sleep(delay) → DetectDelta → stitch → 50ms 帧间隔门 → stall/stop 检查；PeekMessage 泵送保持全局热键响应
+   - stall：delta<1 或 micro_stall 计 stall，>=5 停止 [S] 简化：空白页放宽到 20 的规则未实现（简化检测器无「全部 profile 失败」信号）
+   - ESC/SPACE 尾部补丁（§10.2）：tail_block 把最后一帧 margin2 以下整段贴到文档尾
+   - settings：`delay_before_scroll`（settings.rs 已有字段）接 `eng::delay_ms`
+3. **接线**：`capture/mod.rs` run_scrolling → scroll::run；`shell.rs` MODE_SCROLLING → run_scrolling + open_preview
+4. **验证**：143 单元测试通过（含 scroll_engine 17 个）；滚动全流程需真实点击注入（本机被阻止），**整体留真人验证**
+
+顺带修复（window_overlay.rs）：(1) destroy_resources 对 marked 项的 region 先 DeleteObject 再 clear，与 WindowItem::Drop 双重释放——改为只 clear 让 Drop 释放；(2) hover 拾取改用窗口网格（同 scroll 的 build_grid），修复叠层显示后 WindowFromPoint 处处返回叠层自身导致 hover 永不高亮的潜在 bug。
+
+未决点（[U]/真人验证）：滚动全流程（自动模式、自定义模式、ESC/SPACE 停止、拼接质量、sticky header 只出现一次、尾部补丁）；空白页 stall limit 5 vs 20；delta 检测简化版对噪声页面（视频、动画）的稳定性。
+
 ### 之后
 
-- 步骤 7.2：spec 02 滚动截图（自动模式按 DFM 承诺补启动路径；结束后自动关叠层直接进预览——用户已拍板 D1/D2）
 - 步骤 6 遗留：6.4 字体名下拉（spec 07 §13.5，Size/B/I/Align 已在文本面板）
 - 放大镜（spec 01 §5）随步骤 7 或单独做
 - audit 修复（issue #2，用户明确推后）
