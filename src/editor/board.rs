@@ -172,6 +172,13 @@ impl Tool {
         matches!(self, Tool::Text | Tool::TextRectBox | Tool::TextOvalBox)
     }
 
+    /// Toolbar label. Every label in `Tool::ALL` is unique (issue #2
+    /// 4-level #3): the original's paired tools differ in fill mode or
+    /// gesture, and the label says which (spec 06 §2.3/§2.4/§2.7-§2.9/
+    /// §2.11/§2.12). A label must never promise behaviour the code does
+    /// not implement (review B2): LMarker/Marker are toolbar placeholders
+    /// (`creates()` is None, no pointer branch consumes them), so their
+    /// labels say so instead of describing a highlighter gesture.
     pub fn label(self) -> &'static str {
         match self {
             Tool::Select => "Select",
@@ -180,23 +187,55 @@ impl Tool {
             Tool::TextOvalBox => "Oval text box",
             Tool::TextRectBox => "Rect text box",
             Tool::Number => "Number",
-            Tool::Line => "Line (arrow)",
-            Tool::Line2 => "Line",
-            Tool::Polyline => "Polyline",
+            Tool::Line => "Arrow line",
+            Tool::Line2 => "Fancy line",
+            Tool::Polyline => "Polyline (2-point)",
             Tool::Eraser => "Eraser",
-            Tool::LLine => "Line",
-            Tool::PLine => "Polyline",
-            Tool::Rectangle1 => "Rectangle",
-            Tool::Rectangle2 => "Rectangle",
-            Tool::Ellipse1 => "Ellipse",
-            Tool::Ellipse2 => "Ellipse",
-            Tool::LMarker => "Marker",
-            Tool::Marker => "Marker",
+            Tool::LLine => "Line (2-point)",
+            Tool::PLine => "Polyline (click-click)",
+            Tool::Rectangle1 => "Rectangle (outline)",
+            Tool::Rectangle2 => "Rectangle (filled)",
+            Tool::Ellipse1 => "Ellipse (outline)",
+            Tool::Ellipse2 => "Ellipse (filled)",
+            Tool::LMarker => "Highlighter (not implemented)",
+            Tool::Marker => "Highlighter block (not implemented)",
             Tool::FloodFill => "Flood fill",
             Tool::Blur => "Blur",
             Tool::Bracket => "Bracket",
             Tool::Magnifier => "Magnifier",
             Tool::Polygon => "Polygon",
+        }
+    }
+
+    /// One-line human description for the tooltip (issue #2 3-level:
+    /// `tool id 12` leaked an internal language into the UI). Gesture
+    /// plus product, no internal ids; never promises unimplemented
+    /// behaviour (review B2).
+    pub fn tooltip(self) -> &'static str {
+        match self {
+            Tool::Select => "Pick and move objects",
+            Tool::SelectImage => "Draw a canvas selection, then crop or copy it",
+            Tool::Text => "Click to place free text",
+            Tool::TextOvalBox => "Drag an oval box, type text inside it",
+            Tool::TextRectBox => "Drag a rectangle box, type text inside it",
+            Tool::Number => "Click to stamp a step number",
+            Tool::Line => "Drag a two-point arrow line",
+            Tool::Line2 => "Drag a line with the chosen style variant",
+            Tool::Polyline => "Drag a two-point line",
+            Tool::Eraser => "Drag to erase pixels",
+            Tool::LLine => "Drag a two-point straight line",
+            Tool::PLine => "Click point by point to draw a polyline",
+            Tool::Rectangle1 => "Drag an outline rectangle",
+            Tool::Rectangle2 => "Drag a filled rectangle",
+            Tool::Ellipse1 => "Drag an outline ellipse",
+            Tool::Ellipse2 => "Drag a filled ellipse",
+            Tool::LMarker => "Highlighter tool placeholder; not implemented yet",
+            Tool::Marker => "Block highlighter tool placeholder; not implemented yet",
+            Tool::FloodFill => "Click to fill a connected region",
+            Tool::Blur => "Drag a box to blur the pixels under it",
+            Tool::Bracket => "Drag bracket arms around an area",
+            Tool::Magnifier => "Magnify part of the image",
+            Tool::Polygon => "Click point by point for a closed polygon",
         }
     }
 }
@@ -2770,6 +2809,34 @@ mod tests {
     }
 
     #[test]
+    fn tool_labels_and_tooltips_are_unique_and_nonempty() {
+        // Issue #2 (4-level #3): the two same-named Rectangle/Ellipse
+        // tools used to share one label. The e2e harness and users rely on
+        // labels being distinguishable, and every tool must have a
+        // hover tooltip.
+        let mut labels: Vec<&'static str> = Tool::ALL.iter().map(|t| t.label()).collect();
+        let before = labels.len();
+        labels.sort_unstable();
+        labels.dedup();
+        assert_eq!(
+            labels.len(),
+            before,
+            "every Tool::ALL label must be unique"
+        );
+        for t in Tool::ALL {
+            assert!(
+                !t.tooltip().is_empty(),
+                "tool {} needs a tooltip",
+                t.label()
+            );
+        }
+        // The e2e scripts match the `[draw] btn Rectangle ` prefix; the
+        // disambiguated label must keep it.
+        assert!(Tool::Rectangle1.label().starts_with("Rectangle "));
+        assert!(Tool::Rectangle2.label().starts_with("Rectangle "));
+    }
+
+    #[test]
     fn tool_ids_round_trip_through_settings() {
         for t in Tool::ALL {
             assert_eq!(Tool::from_setting_id(t.setting_id()), t);
@@ -2817,6 +2884,33 @@ mod tests {
         assert_eq!(b.template(Tool::Rectangle2).pen_width, 9.0);
         // A different tool keeps the default.
         assert_eq!(b.template(Tool::Ellipse1).pen_width, 2.0);
+    }
+
+    /// Review B3 premise: with exactly one object selected, the option
+    /// panel edits that object's style regardless of the armed tool's
+    /// family. The host gates the Fill/Outline/Dash/End rows on
+    /// `!selected.is_empty()` for exactly this reason -- without the
+    /// selection term, a hollow rectangle selected while a non-shape
+    /// tool was armed would lose its Fill/Outline rows.
+    #[test]
+    fn option_style_returns_selected_object_style_for_any_tool() {
+        let mut b = Board::new();
+        b.objects.push(rect_obj(0.0, 0.0, 10.0, 10.0));
+        b.selected = vec![0];
+        // A non-shape, non-line tool: Pencil (Polyline).
+        b.tool = Tool::Polyline;
+        let mut s = Style::default();
+        s.fill = Some(egui::Color32::from_rgb(0, 128, 255));
+        s.outline_width = 3;
+        b.apply_option(&s);
+        // The write landed on the selected object even though the armed
+        // tool is not a shape tool.
+        assert_eq!(b.objects[0].style.fill, s.fill);
+        assert_eq!(b.objects[0].style.outline_width, 3);
+        // And the panel reads it back for editing.
+        let shown = b.option_style();
+        assert_eq!(shown.fill, s.fill);
+        assert_eq!(shown.outline_width, 3);
     }
 
     #[test]
