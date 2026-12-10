@@ -55,6 +55,10 @@
 
 ![insert](img/draw-insert.png)
 
+矩形工具页：Width / Color / Opacity / Fill / Outline / Shadow 全部在 80 px 页面板内一行可达，不再被右侧动作列裁掉。
+
+![rectangle](img/draw-rectangle.png)
+
 ## 4. 测试证据
 
 - `cargo test`：**165 passed, 0 failed**（新增 6 个用例：Marker 半透明块、LMarker 线、Bracket/Magnifier 创建、Emoji/Cursor 插入中心、预览工具带命中、阴影模糊边缘）。
@@ -62,10 +66,10 @@
   - `e2e-draw`：D → 首帧 28.0 ms（阈值 100 ms），PASS
   - `e2e-annot`：矩形回写，DIFF 684，PASS
   - `e2e-option`：笔色改蓝后回写，边框 blue=222 / red=0，PASS
-  - `e2e-textopt`：文本 + 蓝色字，DIFF 850 / BLUE 287，PASS
+  - `e2e-textopt`：文本 + 蓝色字，DIFF 850 / BLUE 283，PASS
   - `e2e-number`：3 个序号图章，DIFF 4017，PASS
-  - `e2e-crop`：选区裁剪 401×302 与源图窗口逐像素一致，PASS
-  - `e2e-roundtrip`：D → OK / Cancel 往返，D#1=136 ms / D#2=60 ms，PASS
+  - `e2e-crop`：选区裁剪 401×302 @ (247,149) 与源图窗口逐像素一致，PASS
+  - `e2e-roundtrip`：D → OK / Cancel 往返，D#1=326 ms / D#2=650 ms，PASS
 - `pipeline-check.ps1 -Repo . -Level L1`：不符合 0。
 
 ## 5. SPEC [U] 项的实现口径

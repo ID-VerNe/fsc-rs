@@ -51,6 +51,6 @@
 - [x] 6.23 颜色面板 fly-out：19 色 swatch + RGB 内联编辑 + Hex 输入 + 系统取色器，替代 16 色固定 popup
 - [x] 6.24 阴影设置对话框：`TShadowSettings` 的偏移 X/Y、模糊、不透明度、颜色与 Reset；通用图形对象开始绘制阴影（此前只有图片/编号有）
 - [x] 6.25 字体面板：字体名下拉、大小、粗体/斜体、L/C/R 对齐（6.4 已完成，补记）
-- [x] 6.26 预览窗口 chrome：`TIMGFRAME.MainDock` 的三行命令带（Save/Draw/Close、−/+/Fit/1:1/Width、图像信息）+ 底部 `Screenshot` 标签条 + 状态条（缩放 + 快捷键），点击命中与快捷键共用同一动作
+- [x] 6.26 预览窗口 chrome：`TIMGFRAME.MainDock` 的三行命令带（Save/Draw/Close、−/+/Fit/1:1/Width、图像信息）+ 底部 `Screenshot` 标签条 + 状态条（缩放 + 快捷键），Save 走 `GetSaveFileNameW`；点击命中与快捷键共用同一动作
 - [x] 6.27 截图选择层复核：`TCAPTURERECTANGLE` 的 XOR 十字线、橡皮筋、`W x H` 尺寸标签、双角提示面板均已在 `capture/overlay.rs` 实现；补文档证据
 - [x] 6.28 Bracket / 花线 / 马克笔字形：Bracket 八种臂布局可实现；花线与马克笔的 DFM 字形位图缺失，按 [U] 以线段/半透明块行为实现并标注
