@@ -99,7 +99,8 @@
   - `e2e-number`：3 个序号图章，DIFF 4017，PASS
   - `e2e-crop`：选区裁剪 401×302 @ (273,149) 与源图窗口逐像素一致，PASS
   - `e2e-roundtrip`：D → OK / Cancel 往返，D#1=131 ms / D#2=123 ms，PASS
-  - `e2e-window`：Notepad 窗口截图 1586×921 @ (940,273)，SIZE CHECK PASS / 像素非黑 PASS
+  - `e2e-preview`：Alt+A 矩形捕获 → 预览窗口出现（`FscRsPreview`），窗口截图非空，PASS
+  - `e2e-window`：Notepad 窗口截图 1586×921 @ (127,120)，SIZE CHECK PASS / 像素非黑 PASS
 - `pipeline-check.ps1 -Repo . -Level L1`：不符合 0。
 
 ## 5. SPEC [U] 项的实现口径
