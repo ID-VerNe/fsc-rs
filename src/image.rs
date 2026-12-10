@@ -46,6 +46,23 @@ impl RgbaImage {
         [self.data[i], self.data[i + 1], self.data[i + 2]]
     }
 
+    /// Copy one RGBA pixel. Callers clamp coordinates to the image.
+    pub fn get(&self, x: u32, y: u32) -> [u8; 4] {
+        let i = self.idx(x as usize, y as usize);
+        [
+            self.data[i],
+            self.data[i + 1],
+            self.data[i + 2],
+            self.data[i + 3],
+        ]
+    }
+
+    /// Write one RGBA pixel. Callers clamp coordinates to the image.
+    pub fn put(&mut self, x: u32, y: u32, px: [u8; 4]) {
+        let i = self.idx(x as usize, y as usize);
+        self.data[i..i + 4].copy_from_slice(&px);
+    }
+
     /// Fill the whole buffer with one colour.
     pub fn fill(&mut self, c: [u8; 4]) {
         for px in self.data.chunks_exact_mut(4) {
@@ -72,9 +89,20 @@ impl RgbaImage {
         out
     }
 
+    /// Decode any image format the Open dialog offers. The editor still
+    /// saves PNG only, but `GetOpenFileNameW` lists bmp/gif/jpeg/tiff too,
+    /// so those must load rather than fail after selection.
+    pub fn load_image(path: &std::path::Path) -> std::io::Result<RgbaImage> {
+        let img = image::open(path)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?
+            .to_rgba8();
+        let (w, h) = img.dimensions();
+        RgbaImage::from_raw(w as usize, h as usize, img.into_raw())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad RGBA size"))
+    }
+
     /// PNG bytes. Only PNG output is required (locked stack decision).
-    pub fn save_png(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
+    pub fn save_png(&self, path: &std::path::Path) -> std::io::Result<()> {        let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
             ImageBuffer::from_raw(self.width as u32, self.height as u32, self.data.clone())
                 .ok_or_else(|| {
                     std::io::Error::new(

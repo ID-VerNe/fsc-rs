@@ -1,0 +1,591 @@
+//! The floating capture panel (`TMainPanel` in the DFM).
+//!
+//! The original is a 309-px-wide borderless toolbar with a title row and a
+//! single row of 16-px icons (the screenshots of 9.x/10.x show 309×75). The
+//! prototype had only the tray icon and hotkeys, so a user whose hotkeys
+//! conflict had no visible way to start a window, scrolling or magnifier
+//! capture. This module draws that toolbar: Open, the six capture modes,
+//! fixed region, magnifier, picker, Output and a More menu that exposes all
+//! 23 `TBXToolbar2` commands.
+//!
+//! Commands are posted to the shell, which owns capture dispatch and the
+//! preview loop; the panel never calls capture code on its own thread.
+
+use std::mem;
+
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, CreatePen, CreateSolidBrush, DeleteObject, Ellipse as GdiEllipse, EndPaint,
+    FillRect, GetDC, LineTo, MoveToEx, Polygon, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
+    TextOutA, PS_DOT, PS_SOLID, TRANSPARENT,
+};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AppendMenuA, CreatePopupMenu, CreateWindowExA, DefWindowProcA, DestroyMenu, GetClientRect,
+    GetCursorPos, GetWindowLongPtrA, LoadCursorA, PostMessageA, RegisterClassExA,
+    SetForegroundWindow, SetWindowLongPtrA, ShowWindow, TrackPopupMenu, CS_HREDRAW, CS_VREDRAW,
+    GWLP_USERDATA, HTCLIENT, IDC_ARROW, MF_GRAYED, MF_SEPARATOR, MF_STRING, SW_SHOW, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, WM_LBUTTONUP, WM_NCHITTEST, WM_PAINT, WNDCLASSEXA, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
+};
+
+use crate::shell::WM_USER_FSC_PANEL;
+
+pub const PANEL_W: i32 = 309;
+/// Title row + one icon row. The DFM's design-time height is 192 because it
+/// also lays out the drop-down submenus; the visible capture panel in the
+/// shipped screenshots is a single 309×75 row, which is what this draws.
+pub const PANEL_H: i32 = 60;
+const HEADER_H: i32 = 24;
+const TOOLBAR_TOP: i32 = 26;
+const BTN: i32 = 23;
+const BTN_GAP: i32 = 2;
+const BTN_LEFT: i32 = 5;
+const ICON: i32 = 16;
+
+pub const CMD_WINDOW_OBJECT: i32 = 2;
+pub const CMD_RECTANGLE: i32 = 3;
+pub const CMD_SCROLLING: i32 = 6;
+pub const CMD_MAGNIFIER: i32 = 1;
+pub const CMD_ACTIVE_WINDOW: i32 = 20;
+pub const CMD_OPEN_FILE: i32 = 10;
+pub const CMD_FREEHAND: i32 = 4;
+pub const CMD_FULL_SCREEN: i32 = 5;
+pub const CMD_FIXED_REGION: i32 = 7;
+pub const CMD_INTERVAL: i32 = 8;
+pub const CMD_RECORDER: i32 = 9;
+pub const CMD_FOCUS: i32 = 11;
+pub const CMD_PICKER: i32 = 12;
+pub const CMD_CROSSHAIR: i32 = 13;
+pub const CMD_RULER: i32 = 14;
+pub const CMD_REPEAT: i32 = 15;
+pub const CMD_SCAN: i32 = 16;
+pub const CMD_PDF: i32 = 17;
+pub const CMD_JOIN: i32 = 18;
+pub const CMD_DELAY: i32 = 21;
+pub const CMD_OUTPUT: i32 = 22;
+pub const CMD_SETTINGS: i32 = 23;
+pub const CMD_EXIT: i32 = 99;
+/// Panel-local command: open the 23-command overflow menu.
+pub const CMD_MORE: i32 = 98;
+
+pub struct Item {
+    pub label: &'static str,
+    pub cmd: i32,
+    pub enabled: bool,
+}
+
+/// The 23 top-level commands of `TMainPanel.TBXToolbar2`, in DFM order.
+/// The toolbar shows the common twelve; the rest live in the More menu so
+/// the panel never invents a shorter command set than the original.
+pub const ITEMS: &[Item] = &[
+    Item { label: "Open File in Editor", cmd: CMD_OPEN_FILE, enabled: true },
+    Item { label: "Capture Active Window", cmd: CMD_ACTIVE_WINDOW, enabled: true },
+    Item { label: "Capture Window / Object", cmd: CMD_WINDOW_OBJECT, enabled: true },
+    Item { label: "Capture Rectangular Region", cmd: CMD_RECTANGLE, enabled: true },
+    Item { label: "Capture Freehand Region", cmd: CMD_FREEHAND, enabled: false },
+    Item { label: "Capture Full Screen", cmd: CMD_FULL_SCREEN, enabled: true },
+    Item { label: "Capture Scrolling Window", cmd: CMD_SCROLLING, enabled: true },
+    Item { label: "Capture Fixed-Size Region", cmd: CMD_FIXED_REGION, enabled: false },
+    Item { label: "Auto Screen Capture", cmd: CMD_INTERVAL, enabled: false },
+    Item { label: "Screen Recorder", cmd: CMD_RECORDER, enabled: false },
+    Item { label: "Screen Focus", cmd: CMD_FOCUS, enabled: false },
+    Item { label: "Screen Magnifier", cmd: CMD_MAGNIFIER, enabled: true },
+    Item { label: "Screen Color Picker", cmd: CMD_PICKER, enabled: false },
+    Item { label: "Screen Crosshair", cmd: CMD_CROSSHAIR, enabled: false },
+    Item { label: "Screen Ruler", cmd: CMD_RULER, enabled: false },
+    Item { label: "Repeat Last Capture", cmd: CMD_REPEAT, enabled: true },
+    Item { label: "Acquire Images from Scanner", cmd: CMD_SCAN, enabled: false },
+    Item { label: "Convert Images into a Single PDF File", cmd: CMD_PDF, enabled: false },
+    Item { label: "Combine Images into a Single Image File", cmd: CMD_JOIN, enabled: false },
+    Item { label: "Delay before Capture", cmd: CMD_DELAY, enabled: false },
+    Item { label: "Output", cmd: CMD_OUTPUT, enabled: false },
+    Item { label: "Settings", cmd: CMD_SETTINGS, enabled: false },
+    Item { label: "Exit", cmd: CMD_EXIT, enabled: true },
+];
+
+/// One visible icon button. `cmd == 0` is a separator, `CMD_MORE` opens
+/// the overflow menu, everything else is an `ITEMS` command.
+const TOOLBAR: [i32; 12] = [
+    CMD_OPEN_FILE,
+    CMD_ACTIVE_WINDOW,
+    CMD_WINDOW_OBJECT,
+    CMD_RECTANGLE,
+    CMD_FREEHAND,
+    CMD_FULL_SCREEN,
+    CMD_SCROLLING,
+    CMD_FIXED_REGION,
+    CMD_MAGNIFIER,
+    CMD_PICKER,
+    CMD_OUTPUT,
+    CMD_MORE,
+];
+
+fn rgb(r: u8, g: u8, b: u8) -> u32 {
+    r as u32 | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+fn toolbar_rects() -> Vec<(RECT, i32)> {
+    TOOLBAR
+        .iter()
+        .enumerate()
+        .map(|(i, cmd)| {
+            let left = BTN_LEFT + i as i32 * (BTN + BTN_GAP);
+            (
+                RECT {
+                    left,
+                    top: TOOLBAR_TOP,
+                    right: left + BTN,
+                    bottom: TOOLBAR_TOP + BTN,
+                },
+                *cmd,
+            )
+        })
+        .collect()
+}
+
+fn enabled(cmd: i32) -> bool {
+    match cmd {
+        CMD_MORE => true,
+        c => ITEMS.iter().any(|i| i.cmd == c && i.enabled),
+    }
+}
+
+fn hit(x: i32, y: i32) -> Option<i32> {
+    if y < HEADER_H {
+        return None;
+    }
+    toolbar_rects()
+        .into_iter()
+        .find(|(r, cmd)| enabled(*cmd) && (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y))
+        .map(|(_, cmd)| cmd)
+}
+
+fn title_hit(x: i32, y: i32) -> Option<i32> {
+    if y >= HEADER_H {
+        return None;
+    }
+    if x >= PANEL_W - 22 {
+        Some(CMD_EXIT)
+    } else if x >= PANEL_W - 44 {
+        // Minimise is panel-local, not a capture command.
+        Some(CMD_MORE + 1)
+    } else {
+        None
+    }
+}
+
+unsafe fn line(hdc: *mut core::ffi::c_void, x0: i32, y0: i32, x1: i32, y1: i32) {
+    MoveToEx(hdc, x0, y0, std::ptr::null_mut());
+    LineTo(hdc, x1, y1);
+}
+
+/// Vector approximations of the DFM `ImageList1` glyphs, drawn at 16×16.
+/// This keeps the panel crisp at 100/125/150 % without shipping a bitmap
+/// that would have to be resampled.
+unsafe fn icon(hdc: *mut core::ffi::c_void, cmd: i32, x: i32, y: i32, ink: u32) {
+    let pen = CreatePen(PS_SOLID, 1, ink);
+    let old = SelectObject(hdc, pen as *mut _);
+    let hollow = windows_sys::Win32::Graphics::Gdi::GetStockObject(
+        windows_sys::Win32::Graphics::Gdi::NULL_BRUSH,
+    );
+    let old_brush = SelectObject(hdc, hollow as *mut _);
+
+    match cmd {
+        CMD_OPEN_FILE => {
+            // Folder with a rising arrow.
+            let mut p = [
+                POINT { x: x + 1, y: y + 5 },
+                POINT { x: x + 6, y: y + 5 },
+                POINT { x: x + 7, y: y + 3 },
+                POINT { x: x + 14, y: y + 3 },
+                POINT { x: x + 14, y: y + 13 },
+                POINT { x: x + 1, y: y + 13 },
+            ];
+            Polygon(hdc, p.as_mut_ptr(), p.len() as i32);
+            line(hdc, x + 8, y + 12, x + 8, y + 6);
+            line(hdc, x + 8, y + 6, x + 5, y + 9);
+            line(hdc, x + 8, y + 6, x + 11, y + 9);
+        }
+        CMD_ACTIVE_WINDOW | CMD_WINDOW_OBJECT => {
+            windows_sys::Win32::Graphics::Gdi::Rectangle(hdc, x + 1, y + 3, x + 14, y + 13);
+            line(hdc, x + 1, y + 6, x + 14, y + 6);
+            if cmd == CMD_ACTIVE_WINDOW {
+                let blue = CreateSolidBrush(rgb(0, 80, 200));
+                let b = SelectObject(hdc, blue as *mut _);
+                windows_sys::Win32::Graphics::Gdi::Rectangle(hdc, x + 2, y + 4, x + 13, y + 6);
+                SelectObject(hdc, b);
+                DeleteObject(blue as *mut _);
+            } else {
+                line(hdc, x + 2, y + 8, x + 5, y + 8);
+                line(hdc, x + 2, y + 10, x + 5, y + 10);
+            }
+        }
+        CMD_RECTANGLE => {
+            let dot = CreatePen(PS_DOT, 1, ink);
+            let oldp = SelectObject(hdc, dot as *mut _);
+            windows_sys::Win32::Graphics::Gdi::Rectangle(hdc, x + 1, y + 4, x + 14, y + 12);
+            SelectObject(hdc, oldp);
+            DeleteObject(dot as *mut _);
+        }
+        CMD_FREEHAND => {
+            let mut p = [
+                POINT { x: x + 1, y: y + 11 },
+                POINT { x: x + 4, y: y + 6 },
+                POINT { x: x + 7, y: y + 9 },
+                POINT { x: x + 11, y: y + 3 },
+                POINT { x: x + 14, y: y + 7 },
+                POINT { x: x + 12, y: y + 12 },
+                POINT { x: x + 7, y: y + 14 },
+                POINT { x: x + 3, y: y + 12 },
+                POINT { x: x + 1, y: y + 11 },
+            ];
+            windows_sys::Win32::Graphics::Gdi::Polyline(hdc, p.as_mut_ptr(), p.len() as i32);
+        }
+        CMD_FULL_SCREEN => {
+            windows_sys::Win32::Graphics::Gdi::Rectangle(hdc, x + 1, y + 3, x + 14, y + 13);
+            line(hdc, x + 4, y + 6, x + 7, y + 6);
+            line(hdc, x + 4, y + 6, x + 4, y + 9);
+            line(hdc, x + 11, y + 10, x + 8, y + 10);
+            line(hdc, x + 11, y + 10, x + 11, y + 7);
+        }
+        CMD_SCROLLING => {
+            windows_sys::Win32::Graphics::Gdi::Rectangle(hdc, x + 2, y + 1, x + 13, y + 14);
+            for i in 0..3 {
+                line(hdc, x + 4, y + 4 + i * 2, x + 11, y + 4 + i * 2);
+            }
+            line(hdc, x + 7, y + 10, x + 7, y + 12);
+            line(hdc, x + 7, y + 12, x + 5, y + 10);
+            line(hdc, x + 7, y + 12, x + 9, y + 10);
+        }
+        CMD_FIXED_REGION => {
+            windows_sys::Win32::Graphics::Gdi::Rectangle(hdc, x + 2, y + 3, x + 13, y + 13);
+            line(hdc, x + 4, y + 5, x + 7, y + 5);
+            line(hdc, x + 4, y + 5, x + 4, y + 8);
+            line(hdc, x + 11, y + 11, x + 8, y + 11);
+            line(hdc, x + 11, y + 11, x + 11, y + 8);
+        }
+        CMD_MAGNIFIER => {
+            GdiEllipse(hdc, x + 2, y + 2, x + 11, y + 11);
+            line(hdc, x + 10, y + 10, x + 14, y + 14);
+        }
+        CMD_PICKER => {
+            line(hdc, x + 3, y + 13, x + 11, y + 5);
+            line(hdc, x + 6, y + 8, x + 10, y + 12);
+            line(hdc, x + 11, y + 5, x + 13, y + 3);
+            line(hdc, x + 12, y + 2, x + 14, y + 4);
+        }
+        CMD_OUTPUT => {
+            GdiEllipse(hdc, x + 1, y + 2, x + 14, y + 13);
+            let w = CreateSolidBrush(rgb(255, 255, 255));
+            let b = SelectObject(hdc, w as *mut _);
+            GdiEllipse(hdc, x + 5, y + 7, x + 10, y + 11);
+            SelectObject(hdc, b);
+            DeleteObject(w as *mut _);
+            for (dx, dy, c) in [
+                (4, 5, rgb(220, 0, 0)),
+                (8, 4, rgb(0, 140, 0)),
+                (11, 7, rgb(0, 80, 200)),
+                (9, 9, rgb(230, 180, 0)),
+            ] {
+                let br = CreateSolidBrush(c);
+                let b = SelectObject(hdc, br as *mut _);
+                GdiEllipse(hdc, x + dx - 1, y + dy - 1, x + dx + 1, y + dy + 1);
+                SelectObject(hdc, b);
+                DeleteObject(br as *mut _);
+            }
+        }
+        CMD_MORE => {
+            for i in 0..3 {
+                let br = CreateSolidBrush(ink);
+                let b = SelectObject(hdc, br as *mut _);
+                GdiEllipse(hdc, x + 3 + i * 4, y + 7, x + 5 + i * 4, y + 9);
+                SelectObject(hdc, b);
+                DeleteObject(br as *mut _);
+            }
+        }
+        _ => {
+            windows_sys::Win32::Graphics::Gdi::Rectangle(hdc, x + 3, y + 3, x + 13, y + 13);
+        }
+    }
+
+    SelectObject(hdc, old_brush);
+    SelectObject(hdc, old);
+    DeleteObject(pen as *mut _);
+}
+
+fn paint(hwnd: HWND) {
+    unsafe {
+        let mut rc = RECT::default();
+        GetClientRect(hwnd, &mut rc);
+        let hdc = GetDC(hwnd);
+        if hdc.is_null() {
+            return;
+        }
+        let bg = CreateSolidBrush(rgb(0xE8, 0xE8, 0xE8));
+        FillRect(hdc, &rc, bg);
+        DeleteObject(bg as *mut _);
+
+        // Title row: silver gradient approximated with three bands.
+        for (i, c) in [0x00F4F4F4u32, 0x00E9E9E9, 0x00DCDCDC].iter().enumerate() {
+            let band = RECT {
+                left: 0,
+                top: i as i32 * 8,
+                right: rc.right,
+                bottom: (i as i32 + 1) * 8,
+            };
+            let br = CreateSolidBrush(*c);
+            FillRect(hdc, &band, br);
+            DeleteObject(br as *mut _);
+        }
+        let edge = CreateSolidBrush(rgb(0xA0, 0xA0, 0xA0));
+        let line_rc = RECT { left: 0, top: HEADER_H - 1, right: rc.right, bottom: HEADER_H };
+        FillRect(hdc, &line_rc, edge);
+        DeleteObject(edge as *mut _);
+
+        // App mark: red/green triangle from the DFM icon.
+        let red = CreateSolidBrush(rgb(0xD8, 0x10, 0x10));
+        let old = SelectObject(hdc, red as *mut _);
+        let mut tri = [
+            POINT { x: 7, y: 18 },
+            POINT { x: 7, y: 6 },
+            POINT { x: 17, y: 10 },
+        ];
+        Polygon(hdc, tri.as_mut_ptr(), 3);
+        SelectObject(hdc, old);
+        DeleteObject(red as *mut _);
+        let green = CreateSolidBrush(rgb(0x20, 0x90, 0x30));
+        let old = SelectObject(hdc, green as *mut _);
+        let mut tri = [
+            POINT { x: 7, y: 18 },
+            POINT { x: 17, y: 10 },
+            POINT { x: 14, y: 19 },
+        ];
+        Polygon(hdc, tri.as_mut_ptr(), 3);
+        SelectObject(hdc, old);
+        DeleteObject(green as *mut _);
+
+        SetBkMode(hdc, TRANSPARENT as i32);
+        SetTextColor(hdc, rgb(0x20, 0x20, 0x20));
+        let title = b"FastStone Capture";
+        TextOutA(hdc, 22, 5, title.as_ptr(), title.len() as i32);
+
+        // Minimise and close glyphs.
+        let ink = CreatePen(PS_SOLID, 1, rgb(0x30, 0x30, 0x30));
+        let oldp = SelectObject(hdc, ink as *mut _);
+        line(hdc, PANEL_W - 36, 12, PANEL_W - 28, 12);
+        line(hdc, PANEL_W - 17, 9, PANEL_W - 10, 16);
+        line(hdc, PANEL_W - 10, 9, PANEL_W - 17, 16);
+        SelectObject(hdc, oldp);
+        DeleteObject(ink as *mut _);
+
+        for (i, (r, cmd)) in toolbar_rects().into_iter().enumerate() {
+            let on = enabled(cmd);
+            if on {
+                let white = CreateSolidBrush(rgb(0xFF, 0xFF, 0xFF));
+                FillRect(hdc, &r, white);
+                DeleteObject(white as *mut _);
+                let b = CreateSolidBrush(rgb(0xE0, 0xE0, 0xE0));
+                let edge = RECT { left: r.left, top: r.bottom - 1, right: r.right, bottom: r.bottom };
+                FillRect(hdc, &edge, b);
+                DeleteObject(b as *mut _);
+            }
+            let color = if on { rgb(0x20, 0x20, 0x20) } else { rgb(0xB0, 0xB0, 0xB0) };
+            icon(hdc, cmd, r.left + (BTN - ICON) / 2, r.top + (BTN - ICON) / 2, color);
+
+            // Group separators after Open, Fixed and Picker.
+            if matches!(i, 0 | 7 | 9) {
+                let sep = CreateSolidBrush(rgb(0xC0, 0xC0, 0xC0));
+                let x = r.right + (BTN_GAP / 2);
+                let sr = RECT { left: x, top: TOOLBAR_TOP + 2, right: x + 1, bottom: TOOLBAR_TOP + BTN - 2 };
+                FillRect(hdc, &sr, sep);
+                DeleteObject(sep as *mut _);
+            }
+        }
+        ReleaseDC(hwnd, hdc);
+    }
+}
+
+fn show_more_menu(hwnd: HWND) {
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+        for item in ITEMS {
+            let flags = if item.enabled { MF_STRING } else { MF_STRING | MF_GRAYED };
+            let label = format!("{}\0", item.label);
+            AppendMenuA(menu, flags, item.cmd as usize, label.as_ptr());
+            if item.cmd == CMD_FIXED_REGION || item.cmd == CMD_JOIN {
+                AppendMenuA(menu, MF_SEPARATOR, 0, std::ptr::null());
+            }
+        }
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            std::ptr::null(),
+        );
+        DestroyMenu(menu);
+        if cmd != 0 {
+            let parent = GetWindowLongPtrA(hwnd, GWLP_USERDATA) as HWND;
+            if !parent.is_null() {
+                PostMessageA(parent, WM_USER_FSC_PANEL, cmd as usize, hwnd as isize);
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_PAINT => {
+            let mut ps = mem::zeroed();
+            BeginPaint(hwnd, &mut ps);
+            paint(hwnd);
+            EndPaint(hwnd, &ps);
+            0
+        }
+        WM_LBUTTONUP => {
+            let x = (lp & 0xFFFF) as i16 as i32;
+            let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
+            if let Some(cmd) = title_hit(x, y) {
+                if cmd == CMD_EXIT {
+                    let parent = GetWindowLongPtrA(hwnd, GWLP_USERDATA) as HWND;
+                    if !parent.is_null() {
+                        PostMessageA(parent, WM_USER_FSC_PANEL, CMD_EXIT as usize, hwnd as isize);
+                    }
+                } else {
+                    ShowWindow(hwnd, windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE);
+                }
+                return 0;
+            }
+            if let Some(cmd) = hit(x, y) {
+                if cmd == CMD_MORE {
+                    show_more_menu(hwnd);
+                } else {
+                    let parent = GetWindowLongPtrA(hwnd, GWLP_USERDATA) as HWND;
+                    if !parent.is_null() {
+                        PostMessageA(parent, WM_USER_FSC_PANEL, cmd as usize, hwnd as isize);
+                    }
+                }
+            }
+            0
+        }
+        WM_NCHITTEST => {
+            let x = ((lp & 0xFFFF) as i16) as i32;
+            let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
+            let mut wr = RECT::default();
+            windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut wr);
+            let cx = x - wr.left;
+            let cy = y - wr.top;
+            if cy < HEADER_H && cx < PANEL_W - 44 {
+                windows_sys::Win32::UI::WindowsAndMessaging::HTCAPTION as LRESULT
+            } else {
+                HTCLIENT as LRESULT
+            }
+        }
+        _ => DefWindowProcA(hwnd, msg, wp, lp),
+    }
+}
+
+/// Create the panel and show it at the upper-right of the primary work area.
+pub fn create(parent: HWND) -> HWND {
+    let class = b"FSCaptureMainPanel\0";
+    let hinst = unsafe { GetModuleHandleA(std::ptr::null()) };
+    let wc = WNDCLASSEXA {
+        cbSize: mem::size_of::<WNDCLASSEXA>() as u32,
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(wnd_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinst,
+        hIcon: std::ptr::null_mut(),
+        hCursor: unsafe { LoadCursorA(std::ptr::null_mut(), IDC_ARROW as *const u8) },
+        hbrBackground: std::ptr::null_mut(),
+        lpszMenuName: std::ptr::null(),
+        lpszClassName: class.as_ptr() as *const u8,
+        hIconSm: std::ptr::null_mut(),
+    };
+    unsafe {
+        RegisterClassExA(&wc);
+    }
+    let sw = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics(0) };
+    let x = (sw - PANEL_W - 24).max(0);
+    let hwnd = unsafe {
+        CreateWindowExA(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            class.as_ptr() as *const u8,
+            b"FastStone Capture\0".as_ptr() as *const u8,
+            WS_POPUP,
+            x,
+            24,
+            PANEL_W,
+            PANEL_H,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            hinst,
+            std::ptr::null(),
+        )
+    };
+    if hwnd.is_null() {
+        return hwnd;
+    }
+    unsafe {
+        SetWindowLongPtrA(hwnd, GWLP_USERDATA, parent as isize);
+        ShowWindow(hwnd, SW_SHOW);
+    }
+    hwnd
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toolbar_is_one_row_and_every_slot_is_distinct() {
+        assert_eq!(TOOLBAR.len(), 12);
+        let rs = toolbar_rects();
+        for (i, (a, _)) in rs.iter().enumerate() {
+            assert!(a.right > a.left && a.bottom > a.top);
+            assert!(a.bottom <= PANEL_H, "button {i} falls outside the panel");
+            for (j, (b, _)) in rs.iter().enumerate().skip(i + 1) {
+                let overlap = a.left < b.right
+                    && b.left < a.right
+                    && a.top < b.bottom
+                    && b.top < a.bottom;
+                assert!(!overlap, "buttons {i} and {j} overlap");
+            }
+        }
+    }
+
+    #[test]
+    fn toolbar_covers_the_dfm_capture_modes_and_opens_overflow() {
+        for (r, cmd) in toolbar_rects() {
+            let x = (r.left + r.right) / 2;
+            let y = (r.top + r.bottom) / 2;
+            assert_eq!(hit(x, y), enabled(cmd).then_some(cmd));
+        }
+        assert!(TOOLBAR.contains(&CMD_ACTIVE_WINDOW));
+        assert!(TOOLBAR.contains(&CMD_WINDOW_OBJECT));
+        assert!(TOOLBAR.contains(&CMD_RECTANGLE));
+        assert!(TOOLBAR.contains(&CMD_SCROLLING));
+        assert!(TOOLBAR.contains(&CMD_FULL_SCREEN));
+        assert!(TOOLBAR.contains(&CMD_MAGNIFIER));
+        assert!(TOOLBAR.contains(&CMD_MORE));
+        assert_eq!(ITEMS.len(), 23, "TBXToolbar2 top-level commands");
+    }
+
+    #[test]
+    fn title_buttons_are_not_draggable() {
+        assert_eq!(title_hit(PANEL_W - 10, 10), Some(CMD_EXIT));
+        assert_eq!(title_hit(PANEL_W - 30, 10), Some(CMD_MORE + 1));
+        assert_eq!(title_hit(20, 10), None);
+        assert_eq!(hit(20, 10), None, "title row is not a toolbar slot");
+    }
+}

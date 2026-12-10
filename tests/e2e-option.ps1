@@ -66,9 +66,12 @@ public class B {
     public static void CDown() { mouse_event(2, 0, 0, 0, IntPtr.Zero); }
     public static void CUp() { mouse_event(4, 0, 0, 0, IntPtr.Zero); }
     public static void CtrlS(IntPtr h) {
+        Fore(h);
         keybd_event(0x11, 0x1D, 0, IntPtr.Zero);
-        PostMessageA(h, 0x0100, (IntPtr)0x53, (IntPtr)0x1F);
-        PostMessageA(h, 0x0101, (IntPtr)0x53, (IntPtr)0x1F);
+        System.Threading.Thread.Sleep(80);
+        keybd_event(0x53, 0x1F, 0, IntPtr.Zero);
+        keybd_event(0x53, 0x1F, 2, IntPtr.Zero);
+        System.Threading.Thread.Sleep(80);
         keybd_event(0x11, 0x1D, 2, IntPtr.Zero);
     }
     public static bool WaitVisible(IntPtr h, int ms) {
@@ -106,6 +109,7 @@ Start-Sleep -Milliseconds 500
 $env:FSC_RS_OUT   = Join-Path $out 'option.png'
 $env:FSC_RS_TRACE = '1'
 $errLog = Join-Path $out 'option-stderr.txt'
+Remove-Item $errLog -ErrorAction SilentlyContinue
 $proc = Start-Process -FilePath (Join-Path $root 'target\debug\fsc-rs.exe') `
     -WorkingDirectory $root -PassThru `
     -RedirectStandardError $errLog `
@@ -140,7 +144,7 @@ Start-Sleep -Milliseconds 250
 Start-Sleep -Milliseconds 1500
 
 $prev = [B]::Find($proc.Id, 'FastStone Editor')
-$draw = [B]::Find($proc.Id, 'FastStone Draw')
+$draw = [B]::Find($proc.Id, 'Draw')
 if ($prev -eq [IntPtr]::Zero) { Fail 'preview never appeared' }
 if ($draw -eq [IntPtr]::Zero) { Fail 'draw window never created' }
 
@@ -160,17 +164,21 @@ Start-Sleep -Milliseconds 200
 
 $log = Get-Content $errLog -ErrorAction SilentlyContinue
 function Trace($prefix) {
-    $line = $log | Where-Object { $_ -match ("^\[draw\] " + $prefix + " ") } | Select-Object -First 1
+    $line = $log | Where-Object { $_ -match ("^\[draw\] " + $prefix + " ") } | Select-Object -Last 1
     if (-not $line) { Fail "no traced '$prefix' control" }
     return ($line -split ' ')[-4..-1] | ForEach-Object { [double]$_ }
 }
 $btn = Trace 'btn Rectangle'
-$sw  = Trace 'opt opt color'
 $can = $log | Where-Object { $_ -match '^\[draw\] canvas ' } | Select-Object -First 1
 if (-not $can) { Fail 'no traced canvas rect' }
-$ct = ($can -split ' ')[-6..-3] | ForEach-Object { [double]$_ }
-$ppp = [double](($can -split ' ')[-1])
-Write-Host ("ppp={0} swatch=({1},{2})-({3},{4})" -f $ppp, $sw[0], $sw[1], $sw[2], $sw[3])
+$ct = $null; $ppp = 1.0
+if ($can -match '^\[draw\] canvas ([\d.]+) ([\d.]+) ([\d.]+) ([\d.]+) @ ([\d.]+) zoom=') {
+    $ct = @([double]$matches[1], [double]$matches[2], [double]$matches[3], [double]$matches[4])
+    $ppp = [double]$matches[5]
+} else {
+    Fail "unrecognised canvas trace: $can"
+}
+Write-Host ("ppp={0}" -f $ppp)
 
 $org = New-Object B+POINT
 [void][B]::ClientToScreen($draw, [ref]$org)
@@ -188,6 +196,12 @@ function Click($r) {
 
 # pick the Rectangle tool
 Click $btn
+# The Rect page (and its colour swatch) only exists while a shape tool is
+# active, so the trace has to be read after the click.
+Start-Sleep -Milliseconds 300
+$log = Get-Content $errLog -ErrorAction SilentlyContinue
+$sw = Trace 'opt opt color'
+Write-Host ("swatch=({0},{1})-({2},{3})" -f $sw[0], $sw[1], $sw[2], $sw[3])
 
 # drag a rect on the canvas (keep it inside the traced canvas rect)
 $dx0 = $org.x + [int](($ct[0] + 80) * $ppp)
@@ -208,10 +222,12 @@ Start-Sleep -Milliseconds 300
 # --- change the pen colour to BLUE via the palette popup ---------------------
 Click $sw
 Start-Sleep -Milliseconds 400
+# Evidence shot for docs: the 19-swatch palette with its inline editor.
+& (Join-Path $root 'target\debug\examples\shot.exe') (Join-Path $out 'color-full.png') | Out-Null
 # The popup's swatch rects are traced under FSC_RS_TRACE; click the blue
 # one at the coordinates the page actually reported.
 $log2 = Get-Content $errLog -ErrorAction SilentlyContinue
-$blueLine = $log2 | Where-Object { $_ -match '^\[draw\] pal blue ' } | Select-Object -First 1
+$blueLine = $log2 | Where-Object { $_ -match '^\[draw\] pal blue ' } | Select-Object -Last 1
 if (-not $blueLine) { Fail 'palette popup never showed the blue swatch' }
 $br = ($blueLine -split ' ')[-4..-1] | ForEach-Object { [double]$_ }
 Write-Host ("pal blue=({0},{1})-({2},{3})" -f $br[0], $br[1], $br[2], $br[3])
@@ -227,7 +243,7 @@ Start-Sleep -Milliseconds 300
 # --- OK and compare ---------------------------------------------------------
 [B]::Key($draw, 0x0D, 0x28)
 if (-not [B]::WaitHidden($draw, 3000)) { Fail 'Enter did not close the draw page' }
-Start-Sleep -Milliseconds 300
+Start-Sleep -Milliseconds 900
 [B]::CtrlS($prev)
 Start-Sleep -Milliseconds 500
 

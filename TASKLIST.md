@@ -14,7 +14,7 @@
 - [x] 6.1 文本框选项控件：边框色、背景色 + Background 复选框、圆角开关、边框宽 1..60、行距 1..60、透明度 0..100（page 1/21 共享，写 style/text 字段）
 - [x] 6.2 椭圆文本框：oval flag 已在 Geom::Box.oval，选项页语义同矩形但无 Background 复选框和圆角（spec 07 §2.5）
 - [x] 6.3 纯文本选项（page 20）：颜色、轮廓宽 0..10（>0 才启用轮廓色）、透明度、字体大小/粗体/斜体/对齐——TextSpec 字段已有，接面板
-- [ ] 6.4 字体面板：字体名列表、大小（仅数字，Enter 提交 Esc 退出）、L/C/R 对齐（spec 07 §13.5）——Size/B/I/Align 已在文本面板，字体名下拉未做
+- [x] 6.4 字体面板：字体名列表、大小（仅数字，Enter 提交 Esc 退出）、L/C/R 对齐（spec 07 §13.5）——Size/B/I/Align 已在文本面板，字体名下拉已接 `raster::font_families()`
 
 ## 6B 步骤编号（spec 07 §3）
 
@@ -43,11 +43,18 @@
 - [x] 6.18 e2e：文本框选项往返（改边框色 → 像素变化）、步骤编号（画 3 个 → 自动 1,2,3）、选区裁剪。三个脚本 tests/e2e-number.ps1 / e2e-textopt.ps1 / e2e-crop.ps1，全部 PASS。过程中修出三个真 bug：(1) on_pointer_up 的 Creating 分支无条件 `state = Idle`，把 begin_text_edit 刚设的 TextEditing 冲掉，Enter 直接关页（host 的 Enter 改为以 text_edit.is_some() 判断）；(2) 文本编辑没有键盘输入接线，"AB" 打不进去——补 egui Key→char 映射（board.rs `egui_key_to_char`，host 每帧把可打印键追加进 draft，draft 实时渲染在对象上，Enter 提交 / Esc 取消）；(3) flatten_current 用 base 尺寸而非 pixel 层尺寸，crop/expand 后预览尺寸错误
 - [x] 6.19 更新 TASK.md 进度表 + 提交
 
-## 明确不做（本轮不碰，后续补足）
+## 6F 补齐项（本轮完成）
 
-- 放大镜（spec 01 §5 TScreenMagnifier，可选窗口模式）
-- 表情符号（spec 07 §4：61 个 emoji 位图在 DFM 里，本仓库没有图片资源，需先解决资源问题）
-- 插入鼠标指针（spec 07 §11.2：19 种光标位图，同样资源问题）
-- 颜色面板 fly-out（spec 07 §13：19 字符 swatch 记录 + 内联编辑器，现有 16 色调色板 popup 够用）
-- 阴影设置对话框 TShadowSettings（几何未解，保持现有偏移副本）
-- Bracket/花线/马克笔字形（spec 06 §14 [U]）
+- [x] 6.20 放大镜对象：`Kind::Magnifier`，框选后按 2.0–4.0x 采样画布并绘制镜头边框；选项页 Zoom / Rect-Oval / Border（DFM `BntMagnifier`）
+- [x] 6.21 表情符号：`Kind::Emoji` + 61 个系统 Unicode emoji 选择器（与 DFM Emoji 页数量一致；DFM 运行期生成、无位图资源），可放置、换色、调大小/透明度/阴影
+- [x] 6.22 插入鼠标指针：`Kind::Cursor` + 19 种光标选择器，直接采样 DFM `RCMOUSECURSORS` 20 格精灵表（`assets/cursor-sprites.png`），保留点击/禁用叠加；矢量剪影保留为资源解码失败时的回退
+- [x] 6.23 颜色面板 fly-out：19 色 swatch + RGB 内联编辑 + Hex 输入 + 系统取色器，替代 16 色固定 popup
+- [x] 6.24 阴影设置对话框：`TShadowSettings` 的偏移 X/Y、模糊、不透明度、颜色与 Reset；通用图形对象开始绘制阴影（此前只有图片/编号有）
+- [x] 6.25 字体面板：字体名下拉、大小、粗体/斜体、L/C/R 对齐（6.4 已完成，补记）
+- [x] 6.26 预览窗口 chrome：`TIMGFRAME.MainDock` 两行 16 个动作（Save/Print/Draw/Copy/Cut/Paste/Close/Crop/Del/Sel/All/−/+/Fit/1:1/Width）+ 多标签条（`Capture 1`/关闭框/`+`）+ 状态条；选区六模式与 8 手柄；右键菜单 Open/Save/Save All/Print/Copy/Cut/Paste/Delete/Crop/Draw/Zoom/Close/New/Next/Prev/Selection×6，按 image/selection/clipboard/tabs 启用；Copy/Cut 写 CF_DIB，Paste 读 CF_DIB 新标签，Print 走系统 PNG 打印动词
+- [x] 6.27 截图选择层复核：`TCAPTURERECTANGLE` 的 XOR 十字线、橡皮筋、`W x H` 尺寸标签、双角提示面板均已在 `capture/overlay.rs` 实现；补文档证据
+- [x] 6.28 Bracket / 花线 / 马克笔字形：Bracket 八种臂布局可实现；花线与马克笔的 DFM 字形位图缺失，按 [U] 以线段/半透明块行为实现并标注
+- [x] 6.29 主面板：`src/main_panel.rs` 309×60 无边框浮动工具条（24 px 标题 + 12 个 GDI 矢量图标），Open/Active/Window/Rect/Free/Full/Scroll/Fixed/Magnifier/Picker/Output/More；More 菜单列出 `TBXToolbar2` 全部 23 个顶层命令；托盘右键菜单按 DFM 树重建（Minimize/捕获/Output/Delay/Options/Open/工具/PDF/位置/Exit）
+- [x] 6.30 精确几何：画布 479 + 3 px 间隔 + 页面板 80 + 底部 10 = 572；页面板横跨 x=61..1180，动作列在 y=479 结束
+- [x] 6.31 Active Window：`GetForegroundWindow` + `run_window_headless`，不弹窗口选择层；捕获前隐藏面板并等焦点回落
+- [x] 6.32 窗口截图 e2e：修复 `e2e-window.ps1` 的 `$errLog` 未定义，Notepad 1586×921 截图 SIZE/PIXEL 双 PASS

@@ -76,11 +76,18 @@ Start-Sleep -Milliseconds 500
 
 $env:FSC_RS_OUT = Join-Path $out 'saved.png'
 $errLog = Join-Path $out 'roundtrip.txt'
+Remove-Item $errLog -ErrorAction SilentlyContinue
 $proc = Start-Process -FilePath (Join-Path $root 'target\debug\fsc-rs.exe') `
     -WorkingDirectory $root -PassThru `
     -RedirectStandardError $errLog `
     -RedirectStandardOutput (Join-Path $out 'child.out')
-Start-Sleep -Milliseconds 1500
+# Wait for the shell to register its hotkeys; a fixed sleep races cold starts.
+$deadline = (Get-Date).AddSeconds(15)
+while ((Get-Date) -lt $deadline) {
+    Start-Sleep -Milliseconds 250
+    if ((Get-Content $errLog -ErrorAction SilentlyContinue) -match 'skeleton running') { break }
+}
+Start-Sleep -Milliseconds 1200
 
 function Fail($msg) {
     Write-Host "FAIL: $msg"
@@ -114,7 +121,7 @@ Start-Sleep -Milliseconds 250
 Start-Sleep -Milliseconds 1200
 
 $prev = [R]::Find($proc.Id, 'FastStone Editor')
-$draw = [R]::Find($proc.Id, 'FastStone Draw')
+$draw = [R]::Find($proc.Id, 'Draw')
 if ($prev -eq [IntPtr]::Zero) { Fail 'preview never appeared' }
 if ($draw -eq [IntPtr]::Zero) { Fail 'draw window never created' }
 Write-Host "preview=0x$($prev.ToString('X')) draw=0x$($draw.ToString('X'))"

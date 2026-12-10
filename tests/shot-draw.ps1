@@ -1,5 +1,6 @@
+param([string]$Tool = '')
 $ErrorActionPreference = 'Stop'
-$root = 'C:\Users\VerNe\Desktop\fsc-rs'
+$root = Split-Path -Parent $PSScriptRoot
 $out = Join-Path $root 'tests\out'
 
 Add-Type -TypeDefinition @'
@@ -37,6 +38,8 @@ public static void Key(IntPtr h,uint vk,uint scan){
 [DllImport("kernel32.dll")]public static extern uint GetCurrentThreadId();
 [DllImport("user32.dll")]public static extern bool SetForegroundWindow(IntPtr h);
 [DllImport("user32.dll")]public static extern bool BringWindowToTop(IntPtr h);
+[DllImport("user32.dll")]public static extern bool SetWindowPos(IntPtr h,IntPtr after,int x,int y,int cx,int cy,uint flags);
+[DllImport("user32.dll")]public static extern bool ShowWindow(IntPtr h,int cmd);
 /// Raise `h` above whatever covers it. A bare SetForegroundWindow is refused
 /// when the caller is not in the foreground; attaching to the current
 /// foreground thread's input queue lifts that restriction (same trick the
@@ -75,14 +78,28 @@ Start-Sleep -Milliseconds 1000
 [E]::mouse_event(4,0,0,0,[IntPtr]::Zero);Start-Sleep -Milliseconds 1200
 
 $prev = [E]::Find($p.Id,'FastStone Editor')
-$draw = [E]::Find($p.Id,'FastStone Draw')
+$draw = [E]::Find($p.Id,'Draw')
 [E]::Key($prev, 0x44, 0x20)
 Start-Sleep -Milliseconds 1500
+
+# Optional tool switch for option-page screenshots: pass e.g. -Tool F9.
+$vk = switch ($Tool) {
+    'F9' { 0x78 } 'F10' { 0x79 } 'F11' { 0x7A } 'F12' { 0x7B } 'F4' { 0x73 } default { 0 }
+}
+if ($vk -ne 0) {
+    [E]::Key($draw, $vk, 0)
+    Start-Sleep -Milliseconds 700
+}
 
 # Raise the draw window above the terminal before shooting: a screenshot of a
 # covered region is a screenshot of the console, not of the app (that is what
 # made earlier reviews see "black boxes" that were never there).
 [E]::Fore($draw)
+# The preview window overlaps the Draw frame at 1440p; hide it for a clean shot.
+[E]::ShowWindow($prev, 0) | Out-Null
+# The preview is also top-level; HWND_TOPMOST guarantees the Draw window is
+# not covered when the desktop shot is taken (SWP_NOSIZE|SWP_NOMOVE|SWP_NOACTIVATE).
+[E]::SetWindowPos($draw, [IntPtr](-1), 0, 0, 0, 0, 0x0013) | Out-Null
 Start-Sleep -Milliseconds 400
 
 $r = New-Object E+RECT

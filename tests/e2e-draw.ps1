@@ -114,10 +114,17 @@ trap {
 
 $env:FSC_RS_OUT = Join-Path $out 'saved.png'
 $errLog = Join-Path $out 'draw-stderr.txt'
+Remove-Item $errLog -ErrorAction SilentlyContinue
 $proc = Start-Process -FilePath (Join-Path $root 'target\debug\fsc-rs.exe') `
     -WorkingDirectory $root -PassThru `
     -RedirectStandardError $errLog -RedirectStandardOutput (Join-Path $out 'child.out')
-Start-Sleep -Milliseconds 1500
+# Wait for the shell to register its hotkeys; a fixed sleep races cold starts.
+$deadline = (Get-Date).AddSeconds(15)
+while ((Get-Date) -lt $deadline) {
+    Start-Sleep -Milliseconds 250
+    if ((Get-Content $errLog -ErrorAction SilentlyContinue) -match 'skeleton running') { break }
+}
+Start-Sleep -Milliseconds 1200
 
 function Step($name) { Write-Host ("--- " + $name) }
 
@@ -157,7 +164,7 @@ Start-Sleep -Milliseconds 600
 Step 'draw'
 # The Draw window already exists (built hidden at process start), so "a new
 # window appeared" is the wrong test. Watch its visibility flip instead.
-$drawHwnd = [Win]::FindByTitle($proc.Id, 'FastStone Draw')
+$drawHwnd = [Win]::FindByTitle($proc.Id, 'Draw')
 if (-not $drawHwnd) {
     Write-Host 'FAIL: the Draw window was never created'
     Get-Content $errLog -ErrorAction SilentlyContinue | Select-Object -Last 20

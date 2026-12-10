@@ -63,6 +63,24 @@ pub enum Kind {
     /// effect is rasterised, but unlike them the object keeps its bitmap
     /// (`picture`) so it can be moved / resized / re-styled until flatten.
     Picture,
+    /// FSC Highlighter (DFM page 8, `BntMarker`): a translucent block
+    /// with optional border, indent and pixelation. Drawn as a box.
+    Highlighter,
+    /// FSC Line Highlighter (DFM page 10, `BntLMarker`): a translucent
+    /// two-point stroke with flat/round caps.
+    LineMarker,
+    /// FSC Bracket (DFM `BntBracket`): an L-shaped pair of arms around a
+    /// box; `Style::style_index` selects one of the eight arm layouts.
+    Bracket,
+    /// FSC Magnifier (DFM `BntMagnifier`): a screen-lens object that
+    /// renders the pixels under its box at 2x..4x.
+    Magnifier,
+    /// FSC Emoji object (DFM `BntEmoji`): one Unicode emoji scaled to
+    /// the object box.
+    Emoji,
+    /// FSC Cursor object (DFM `CursorPopupMenu`): one of the 19 cursor
+    /// glyphs drawn at the object box.
+    Cursor,
 }
 
 impl Kind {
@@ -80,6 +98,14 @@ impl Kind {
             // are app-side records, not ImageEn shapes; 0 marks "no
             // vector face".
             Kind::Eraser | Kind::Blur | Kind::Picture => 0,
+            // Highlighter / bracket / magnifier / emoji / cursor are
+            // app-side annotation faces with no ImageEn vector kind.
+            Kind::Highlighter
+            | Kind::LineMarker
+            | Kind::Bracket
+            | Kind::Magnifier
+            | Kind::Emoji
+            | Kind::Cursor => 0,
         }
     }
 }
@@ -146,14 +172,34 @@ impl Geom {
         match self {
             Geom::Box { l, t, r, b, .. } => {
                 match h {
-                    0 => { *l += d.x; *t += d.y; }
-                    1 => { *t += d.y; }
-                    2 => { *r += d.x; *t += d.y; }
-                    3 => { *r += d.x; }
-                    4 => { *r += d.x; *b += d.y; }
-                    5 => { *b += d.y; }
-                    6 => { *l += d.x; *b += d.y; }
-                    7 => { *l += d.x; }
+                    0 => {
+                        *l += d.x;
+                        *t += d.y;
+                    }
+                    1 => {
+                        *t += d.y;
+                    }
+                    2 => {
+                        *r += d.x;
+                        *t += d.y;
+                    }
+                    3 => {
+                        *r += d.x;
+                    }
+                    4 => {
+                        *r += d.x;
+                        *b += d.y;
+                    }
+                    5 => {
+                        *b += d.y;
+                    }
+                    6 => {
+                        *l += d.x;
+                        *b += d.y;
+                    }
+                    7 => {
+                        *l += d.x;
+                    }
                     _ => {}
                 }
                 // Keep the box sane: never let min cross max.
@@ -294,16 +340,56 @@ pub struct EndStyle {
 
 /// Spec 06 §3.1's verified mapping, in combo order.
 pub const END_STYLES: [EndStyle; 10] = [
-    EndStyle { a: 0, b: 0, special: false }, // 0
-    EndStyle { a: 0, b: 2, special: false }, // 1
-    EndStyle { a: 2, b: 2, special: false }, // 2
-    EndStyle { a: 0, b: 1, special: false }, // 3
-    EndStyle { a: 2, b: 1, special: false }, // 4
-    EndStyle { a: 1, b: 2, special: false }, // 5
-    EndStyle { a: 2, b: 0, special: false }, // 6
-    EndStyle { a: 1, b: 1, special: false }, // 7
-    EndStyle { a: 1, b: 0, special: false }, // 8
-    EndStyle { a: 1, b: 0, special: true },  // 9
+    EndStyle {
+        a: 0,
+        b: 0,
+        special: false,
+    }, // 0
+    EndStyle {
+        a: 0,
+        b: 2,
+        special: false,
+    }, // 1
+    EndStyle {
+        a: 2,
+        b: 2,
+        special: false,
+    }, // 2
+    EndStyle {
+        a: 0,
+        b: 1,
+        special: false,
+    }, // 3
+    EndStyle {
+        a: 2,
+        b: 1,
+        special: false,
+    }, // 4
+    EndStyle {
+        a: 1,
+        b: 2,
+        special: false,
+    }, // 5
+    EndStyle {
+        a: 2,
+        b: 0,
+        special: false,
+    }, // 6
+    EndStyle {
+        a: 1,
+        b: 1,
+        special: false,
+    }, // 7
+    EndStyle {
+        a: 1,
+        b: 0,
+        special: false,
+    }, // 8
+    EndStyle {
+        a: 1,
+        b: 0,
+        special: true,
+    }, // 9
 ];
 
 /// Only three cap glyph shapes exist (A/B values 0/1/2). The geometry of
@@ -321,11 +407,23 @@ pub struct Shadow {
     pub dx: f32,
     pub dy: f32,
     pub color: Color32,
+    /// Softening radius in px (0 = hard copy). `TShadowSettings` exposes
+    /// a blur control; the reverse spec keeps the exact kernel [U].
+    pub blur: f32,
+    /// Shadow opacity 0..100 (100 = the colour's own alpha).
+    pub opacity: u8,
 }
 
 impl Default for Shadow {
     fn default() -> Self {
-        Shadow { on: false, dx: 2.0, dy: 2.0, color: Color32::from_gray(96) }
+        Shadow {
+            on: false,
+            dx: 2.0,
+            dy: 2.0,
+            color: Color32::from_gray(96),
+            blur: 0.0,
+            opacity: 100,
+        }
     }
 }
 
@@ -560,7 +658,11 @@ pub struct Picture {
 
 impl Picture {
     pub fn new(width: usize, height: usize, rgba: Vec<u8>) -> Self {
-        Picture { width, height, rgba }
+        Picture {
+            width,
+            height,
+            rgba,
+        }
     }
 }
 
@@ -634,7 +736,10 @@ pub enum UndoEntry {
     Objects(Vec<DrawObject>),
     Pixels(Vec<u8>),
     /// Text editing is one entry per *session*, not per keystroke.
-    TextSession { before: Box<DrawObject>, after: Box<DrawObject> },
+    TextSession {
+        before: Box<DrawObject>,
+        after: Box<DrawObject>,
+    },
 }
 
 impl std::fmt::Debug for UndoEntry {
@@ -653,7 +758,14 @@ mod tests {
 
     #[test]
     fn box_bounding_normalises_reversed_corners() {
-        let g = Geom::Box { l: 10.0, t: 20.0, r: 4.0, b: 8.0, round: 0.0, oval: false };
+        let g = Geom::Box {
+            l: 10.0,
+            t: 20.0,
+            r: 4.0,
+            b: 8.0,
+            round: 0.0,
+            oval: false,
+        };
         let r = g.bounding();
         assert_eq!(r.min, Pos2::new(4.0, 8.0));
         assert_eq!(r.max, Pos2::new(10.0, 20.0));
@@ -661,7 +773,14 @@ mod tests {
 
     #[test]
     fn resize_swaps_inverted_box() {
-        let mut g = Geom::Box { l: 0.0, t: 0.0, r: 10.0, b: 10.0, round: 0.0, oval: false };
+        let mut g = Geom::Box {
+            l: 0.0,
+            t: 0.0,
+            r: 10.0,
+            b: 10.0,
+            round: 0.0,
+            oval: false,
+        };
         // Drag the right edge far past the left edge.
         g.resize(3, Vec2::new(-30.0, 0.0));
         let r = g.bounding();
@@ -692,9 +811,18 @@ mod tests {
 
     #[test]
     fn object_hit_test_respects_tolerance() {
-        let mut o = DrawObject::new(1, Kind::Rect, Geom::Box {
-            l: 0.0, t: 0.0, r: 10.0, b: 10.0, round: 0.0, oval: false,
-        });
+        let mut o = DrawObject::new(
+            1,
+            Kind::Rect,
+            Geom::Box {
+                l: 0.0,
+                t: 0.0,
+                r: 10.0,
+                b: 10.0,
+                round: 0.0,
+                oval: false,
+            },
+        );
         assert!(o.hit_test(Pos2::new(5.0, 5.0), 0.0));
         assert!(!o.hit_test(Pos2::new(15.0, 5.0), 0.0));
         assert!(o.hit_test(Pos2::new(15.0, 5.0), 6.0));
@@ -716,8 +844,16 @@ mod tests {
     #[test]
     fn end_style_table_matches_spec_06_3_1() {
         let expect: [(u8, u8); 10] = [
-            (0, 0), (0, 2), (2, 2), (0, 1), (2, 1),
-            (1, 2), (2, 0), (1, 1), (1, 0), (1, 0),
+            (0, 0),
+            (0, 2),
+            (2, 2),
+            (0, 1),
+            (2, 1),
+            (1, 2),
+            (2, 0),
+            (1, 1),
+            (1, 0),
+            (1, 0),
         ];
         for (i, e) in END_STYLES.iter().enumerate() {
             assert_eq!((e.a, e.b), expect[i], "combo index {i}");

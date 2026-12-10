@@ -1,0 +1,2786 @@
+//! The Draw page's UI shell, aligned with `dfm/TTEXTBOARD.json`:
+//!
+//! ```text
+//! +--------------------------------------------------------------+
+//! | rail |                    canvas                    | action |
+//! |  60  |                                            |  205   |
+//! |      +--------------------------------------------+         |
+//! |      |            option page (80 high)           |         |
+//! +--------------------------------------------------------------+
+//! ```
+//!
+//! `TTextBoard` is 1182x572 at 96 dpi; `ToolbarPanel` is the 60-px left
+//! rail, `ImageEnV` the 916x479 canvas, `PagesPanel` the 1119x80 bottom
+//! page control, and the OK/Cancel column sits at x=997 (spec 04 §5.2,
+//! 05 §1.3). The earlier implementation stacked a horizontal toolbar over
+//! an inline option row; at 4 wrapped rows the options painted on top of
+//! the last row (issue #7). Absolute rects make overlap impossible.
+//!
+//! Every option page is chosen from the active tool or the single
+//! selected object (spec 06 §1.4/§1.5's automatic `Pages` switching),
+//! instead of showing one flat panel for every tool.
+
+use super::*;
+use crate::editor::board::Tool;
+use crate::editor::model::{Align, Kind, SelShape, DASH_ORDER};
+use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
+
+pub(super) const RAIL_W: f32 = 60.0;
+pub(super) const ACTION_W: f32 = 205.0;
+pub(super) const PAGES_H: f32 = 80.0;
+/// `ImageEnV` ends at y=479 and `PagesPanel` starts at y=482.
+const PAGE_GAP: f32 = 3.0;
+/// `PagesPanel` ends at y=562, leaving 10 px to the 572-px client edge.
+const PAGES_BOTTOM_MARGIN: f32 = 10.0;
+
+const BORDER: Color32 = Color32::from_rgb(0xC0, 0xC0, 0xC0);
+const PANEL_BG: Color32 = Color32::from_rgb(0xF0, 0xF0, 0xF0);
+const RAIL_BG: Color32 = Color32::from_rgb(0xE8, 0xE8, 0xE8);
+const PAGE_BG: Color32 = Color32::from_rgb(0xFA, 0xFA, 0xFA);
+const ACCENT: Color32 = Color32::from_rgb(0x00, 0x78, 0xD7);
+const HOVER: Color32 = Color32::from_rgb(0xE5, 0xF1, 0xFB);
+const PRESSED: Color32 = Color32::from_rgb(0xCC, 0xE4, 0xF7);
+
+/// Absolute `TTextBoard` split. At 1182×572 this is exactly
+/// `ImageEnV` 61,0 916×479 and `PagesPanel` 61,482 1119×80; the 3-px gap and
+/// the 10-px bottom margin are DFM geometry, not slack. Below the declared
+/// minimum viewport the ratios clamp, but the bottom strip keeps its order.
+fn panel_layout(vp: Rect) -> (Rect, Rect, Rect, Rect) {
+    let rail_w = RAIL_W.min((vp.width() * 0.16).max(44.0));
+    let action_w = ACTION_W.min((vp.width() * 0.28).max(150.0));
+    let pages_h = PAGES_H.min((vp.height() * 0.24).max(60.0));
+    let canvas_bottom = (vp.max.y - pages_h - PAGES_BOTTOM_MARGIN - PAGE_GAP).max(120.0);
+    let page_top = canvas_bottom + PAGE_GAP;
+    let rail = Rect::from_min_max(vp.min, egui::pos2(vp.min.x + rail_w, vp.max.y));
+    let action = Rect::from_min_max(
+        egui::pos2(vp.max.x - action_w, vp.min.y),
+        egui::pos2(vp.max.x, canvas_bottom),
+    );
+    let page = Rect::from_min_max(
+        egui::pos2(vp.min.x + rail_w + 1.0, page_top),
+        egui::pos2(vp.max.x - 2.0, page_top + pages_h),
+    );
+    let canvas = Rect::from_min_max(
+        egui::pos2(vp.min.x + rail_w + 1.0, vp.min.y),
+        egui::pos2(vp.max.x - action_w, canvas_bottom),
+    );
+    (rail, action, page, canvas)
+}
+const INK: Color32 = Color32::from_rgb(0x20, 0x20, 0x20);
+const MUTED: Color32 = Color32::from_rgb(0x66, 0x66, 0x66);
+const DISABLED: Color32 = Color32::from_rgb(0xB0, 0xB0, 0xB0);
+
+/// Draw-page colours from the preview settings (spec 04 §5.2).
+#[derive(Clone, Copy, Debug)]
+pub struct Theme {
+    /// `EditorBackgroundColor`, default 0xC8C8C8.
+    pub mat: Color32,
+    /// `EditorChessBoard`, default false.
+    pub chess: bool,
+}
+
+impl Default for Theme {
+    fn default() -> Self {
+        Theme {
+            mat: Color32::from_rgb(0xC8, 0xC8, 0xC8),
+            chess: false,
+        }
+    }
+}
+
+impl Theme {
+    pub fn from_settings(s: &crate::config::ProgramSettings) -> Theme {
+        let mut t = Theme::default();
+        if let Some(v) = s.editor_background_color {
+            // COLORREF: 0x00BBGGRR.
+            let v = v as u32;
+            t.mat = Color32::from_rgb(
+                (v & 0xFF) as u8,
+                ((v >> 8) & 0xFF) as u8,
+                ((v >> 16) & 0xFF) as u8,
+            );
+        }
+        if let Some(v) = s.editor_chess_board {
+            t.chess = v;
+        }
+        t
+    }
+}
+
+/// One visible `Pages` tab (spec 06 §1.4 page table). The enum is the
+/// mapping target; `PAGES` in the original has 27 tabs, this model has a
+/// tab for every implemented tool plus the selected-object pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageId {
+    Ready,
+    TextBox,
+    TextOval,
+    TextPlain,
+    Step,
+    StepABC,
+    Line,
+    Pencil,
+    LLine,
+    PLine,
+    FancyLine,
+    Rect,
+    RectFill,
+    Oval,
+    OvalFill,
+    Polygon,
+    Image,
+    SelectCanvas,
+    Fill,
+    Eraser,
+    Blur,
+    Highlighter,
+    LineHighlighter,
+    Bracket,
+    Magnifier,
+    Emoji,
+    Cursor,
+}
+
+impl PageId {
+    /// The 27 `TTntPageControl.Pages` tabs of TTEXTBOARD, in DFM order.
+    const ALL: [PageId; 27] = [
+        PageId::Ready,
+        PageId::TextBox,
+        PageId::Step,
+        PageId::StepABC,
+        PageId::TextOval,
+        PageId::TextPlain,
+        PageId::Line,
+        PageId::Pencil,
+        PageId::LLine,
+        PageId::PLine,
+        PageId::FancyLine,
+        PageId::Rect,
+        PageId::RectFill,
+        PageId::Oval,
+        PageId::OvalFill,
+        PageId::Polygon,
+        PageId::Image,
+        PageId::SelectCanvas,
+        PageId::Fill,
+        PageId::Eraser,
+        PageId::Blur,
+        PageId::Highlighter,
+        PageId::LineHighlighter,
+        PageId::Bracket,
+        PageId::Magnifier,
+        PageId::Emoji,
+        PageId::Cursor,
+    ];
+
+    fn title(self) -> &'static str {
+        match self {
+            PageId::Ready => "Ready",
+            PageId::TextBox => "Rectangular Text Box",
+            PageId::TextOval => "Oval Text Box",
+            PageId::TextPlain => "Text",
+            PageId::Step => "Step 1 2 3 ...",
+            PageId::StepABC => "Step A B C ...",
+            PageId::Line => "Line",
+            PageId::Pencil => "Pencil",
+            PageId::LLine => "L - Line",
+            PageId::PLine => "P - Polyline",
+            PageId::FancyLine => "Fancy Line",
+            PageId::Rect => "Rectangle",
+            PageId::RectFill => "Filled Rectangle",
+            PageId::Oval => "Oval",
+            PageId::OvalFill => "Filled Oval",
+            PageId::Polygon => "Filled Polygon",
+            PageId::Image => "Image",
+            PageId::SelectCanvas => "Select Canvas",
+            PageId::Fill => "Fill with Color",
+            PageId::Eraser => "Eraser",
+            PageId::Blur => "Blur",
+            PageId::Highlighter => "Highlighter",
+            PageId::LineHighlighter => "Line Highlighter",
+            PageId::Bracket => "Bracket",
+            PageId::Magnifier => "Magnifier",
+            PageId::Emoji => "Emoji",
+            PageId::Cursor => "Cursor",
+        }
+    }
+
+    /// The page a tool arms (spec 06 §1.4's `SetPage` table, restricted
+    /// to the tools this model implements).
+    fn from_tool(t: Tool) -> PageId {
+        match t {
+            Tool::Select => PageId::Ready,
+            Tool::SelectImage => PageId::SelectCanvas,
+            Tool::Text => PageId::TextPlain,
+            Tool::TextRectBox => PageId::TextBox,
+            Tool::TextOvalBox => PageId::TextOval,
+            Tool::Number => PageId::Step,
+            Tool::Line => PageId::Line,
+            Tool::Line2 => PageId::FancyLine,
+            Tool::Polyline => PageId::Pencil,
+            Tool::LLine => PageId::LLine,
+            Tool::PLine => PageId::PLine,
+            Tool::Rectangle1 => PageId::Rect,
+            Tool::Rectangle2 => PageId::RectFill,
+            Tool::Ellipse1 => PageId::Oval,
+            Tool::Ellipse2 => PageId::OvalFill,
+            Tool::Polygon => PageId::Polygon,
+            Tool::FloodFill => PageId::Fill,
+            Tool::Eraser => PageId::Eraser,
+            Tool::Blur => PageId::Blur,
+            Tool::Marker => PageId::Highlighter,
+            Tool::LMarker => PageId::LineHighlighter,
+            Tool::Bracket => PageId::Bracket,
+            Tool::Magnifier => PageId::Magnifier,
+        }
+    }
+
+    /// The page of a selected object (spec 06 §1.5: switching the
+    /// selection switches the page, same as `SetPage`).
+    fn from_object(o: &model::DrawObject) -> PageId {
+        match o.kind {
+            Kind::Text => PageId::TextPlain,
+            Kind::TextBox => {
+                let oval = matches!(&o.geom, Geom::Box { oval: true, .. });
+                if oval {
+                    PageId::TextOval
+                } else {
+                    PageId::TextBox
+                }
+            }
+            Kind::Number => {
+                if o.badge.is_letter {
+                    PageId::StepABC
+                } else {
+                    PageId::Step
+                }
+            }
+            Kind::Picture => PageId::Image,
+            Kind::Blur => PageId::Blur,
+            Kind::Eraser => PageId::Eraser,
+            Kind::Rect => {
+                if o.style.fill.is_some() {
+                    PageId::RectFill
+                } else {
+                    PageId::Rect
+                }
+            }
+            Kind::Ellipse => {
+                if o.style.fill.is_some() {
+                    PageId::OvalFill
+                } else {
+                    PageId::Oval
+                }
+            }
+            Kind::Polygon => PageId::Polygon,
+            Kind::Line | Kind::Arrow => PageId::Line,
+            Kind::LineMarker => PageId::LineHighlighter,
+            Kind::Highlighter => PageId::Highlighter,
+            Kind::Bracket => PageId::Bracket,
+            Kind::Magnifier => PageId::Magnifier,
+            Kind::Emoji => PageId::Emoji,
+            Kind::Cursor => PageId::Cursor,
+        }
+    }
+}
+
+/// The rail's items in `TTextBoard` order: tools first, then the page
+/// actions (`BntDelete`, `BntUndo`, `BntRedo`), then zoom/print. The four
+/// placeholders remain visible but disabled (issue #6 N4 / #7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RailItem {
+    Tool(Tool),
+    InsertImage,
+    ExpandCanvas,
+    Delete,
+    Undo,
+    Redo,
+    ZoomIn,
+    ActualSize,
+    Fit,
+}
+
+use RailItem::*;
+use Tool as T;
+
+/// 2-column rail, grouped by family with a 6-px gap and a separator line
+/// (17 rows = 476 px, fits the 572-px DFM window and the 560-px min).
+const RAIL: &[&[RailItem]] = &[
+    &[Tool(T::Select), Tool(T::SelectImage)],
+    &[
+        Tool(T::TextRectBox),
+        Tool(T::Text),
+        Tool(T::TextOvalBox),
+        Tool(T::Number),
+    ],
+    &[
+        Tool(T::Line),
+        Tool(T::Line2),
+        Tool(T::Polyline),
+        Tool(T::LLine),
+        Tool(T::PLine),
+        Tool(T::Bracket),
+    ],
+    &[
+        Tool(T::Rectangle1),
+        Tool(T::Rectangle2),
+        Tool(T::Ellipse1),
+        Tool(T::Ellipse2),
+        Tool(T::Polygon),
+    ],
+    &[
+        Tool(T::LMarker),
+        Tool(T::Marker),
+        Tool(T::FloodFill),
+        Tool(T::Eraser),
+        Tool(T::Blur),
+        Tool(T::Magnifier),
+    ],
+    &[InsertImage, ExpandCanvas],
+    &[Delete, Undo, Redo],
+    &[ZoomIn, ActualSize, Fit],
+];
+
+impl Page {
+    // ------------------------------------------------------------------
+    // entry point
+    // ------------------------------------------------------------------
+
+    pub(super) fn page_ui(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        self.drain(&ctx);
+        self.install_theme(&ctx);
+
+        // eframe force-shows the window on its first frame; undo that
+        // until a capture asks for the page (spec 04 §6.5).
+        if !self.visible && !self.countered_show {
+            self.countered_show = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+
+        let mut cancel = false;
+        let mut accepted = false;
+        self.handle_keys(ui, &ctx, &mut accepted, &mut cancel);
+
+        // Harness contract (tests poll the last line): the object count is
+        // traced every frame so a click-to-object-count wait is reliable.
+        if self.trace_io {
+            eprintln!("[draw] objects {}", self.board.objects.len());
+        }
+
+        let vp = ctx.viewport_rect();
+        let (rail_rect, action_rect, page_rect, canvas_rect) = panel_layout(vp);
+
+        // Panels first: an option change must be visible in this frame's
+        // canvas texture, not one frame later.
+        self.option_panel(ui, page_rect, canvas_rect.size());
+        self.canvas_panel(ui, &ctx, canvas_rect);
+        self.tool_rail(ui, rail_rect);
+        if let Some(accept) = self.action_column(ui, action_rect) {
+            if accept {
+                accepted = true;
+            } else {
+                cancel = true;
+            }
+        }
+
+        if self.show_expand {
+            self.expand_window(ui, canvas_rect);
+        }
+        if self.emoji_picker {
+            self.emoji_window(&ctx);
+        }
+        if self.cursor_picker {
+            self.cursor_window(&ctx);
+        }
+        if self.show_shadow {
+            self.shadow_window(&ctx);
+        }
+
+        // --- D-to-first-paint measurement -----------------------------
+        if let Some(t) = self.opened_at {
+            if !self.reported_first_paint && self.base_tex.is_some() {
+                self.reported_first_paint = true;
+                eprintln!(
+                    "[draw] Open -> first canvas paint: {:.1} ms",
+                    t.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+        }
+
+        // --- report back ----------------------------------------------
+        if accepted {
+            if let Some((pixels, w, h)) = self.flatten_current() {
+                let _ = self.tx.send(Result::Accepted {
+                    pixels: pixels.clone(),
+                    width: w,
+                    height: h,
+                });
+                // Bake the result in as the new base and drop the vector
+                // layer (spec 04 §6.4's in-place contract).
+                if let Some(img) = crate::image::RgbaImage::from_raw(w as usize, h as usize, pixels)
+                {
+                    self.base_tex = Some(upload(&ctx, "base", &img));
+                    self.base = Some(img);
+                    self.board = Board::new();
+                }
+                self.dirty = false;
+            }
+            self.visible = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+        if cancel {
+            let _ = self.tx.send(Result::Cancelled);
+            self.visible = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+
+        let tick = if self.visible { 16 } else { 80 };
+        ctx.request_repaint_after(std::time::Duration::from_millis(tick));
+    }
+
+    /// Light Windows look + Tahoma, matching `Color = clBtnFace` and the
+    /// DFM's `Font.Name = 'Tahoma'`. Installed once per page thread.
+    fn install_theme(&mut self, ctx: &egui::Context) {
+        if self.themed {
+            return;
+        }
+        self.themed = true;
+
+        let mut v = egui::Visuals::light();
+        v.panel_fill = PANEL_BG;
+        v.window_fill = PANEL_BG;
+        v.faint_bg_color = Color32::from_rgb(0xF7, 0xF7, 0xF7);
+        v.extreme_bg_color = Color32::WHITE;
+        v.override_text_color = Some(INK);
+        v.selection.bg_fill = ACCENT;
+        v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+        v.widgets.noninteractive.bg_fill = PANEL_BG;
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
+        v.widgets.inactive.bg_fill = Color32::from_rgb(0xE1, 0xE1, 0xE1);
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
+        v.widgets.hovered.bg_fill = HOVER;
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT);
+        v.widgets.active.bg_fill = PRESSED;
+        v.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
+        ctx.set_visuals(v);
+
+        ctx.all_styles_mut(|style| {
+            style.spacing.item_spacing = egui::vec2(5.0, 4.0);
+            style.spacing.button_padding = egui::vec2(6.0, 2.0);
+            style.spacing.interact_size.y = 20.0;
+            style.spacing.slider_width = 70.0;
+            style.text_styles = [
+                (egui::TextStyle::Small, FontId::proportional(9.5)),
+                (egui::TextStyle::Body, FontId::proportional(11.0)),
+                (egui::TextStyle::Button, FontId::proportional(11.0)),
+                (egui::TextStyle::Heading, FontId::proportional(12.5)),
+                (egui::TextStyle::Monospace, FontId::monospace(10.0)),
+            ]
+            .into();
+        });
+
+        // Tahoma is present on every supported Windows; failure just
+        // keeps egui's built-in face.
+        let mut fonts = egui::FontDefinitions::default();
+        if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\tahoma.ttf") {
+            fonts.font_data.insert(
+                "tahoma".to_owned(),
+                egui::FontData::from_owned(bytes).into(),
+            );
+            if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+                list.insert(0, "tahoma".to_owned());
+            }
+        }
+        ctx.set_fonts(fonts);
+    }
+
+    // ------------------------------------------------------------------
+    // keyboard (spec 05 §3.1 DFM Hint table / §4.1 text edit)
+    // ------------------------------------------------------------------
+
+    fn handle_keys(
+        &mut self,
+        ui: &Ui,
+        ctx: &egui::Context,
+        accepted: &mut bool,
+        cancel: &mut bool,
+    ) {
+        let events: Vec<egui::Event> = ctx.input(|i| i.events.clone());
+        let editing = self.board.text_edit.is_some();
+
+        // Character input into the in-progress text edit (spec 05 §4.1):
+        // egui has no built-in editor, so the board owns the draft and the
+        // host appends printable keys to it.
+        if editing {
+            let mut typed = false;
+            for ev in &events {
+                if let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = ev
+                {
+                    let ctrl = modifiers.command || modifiers.ctrl;
+                    match key {
+                        egui::Key::Backspace => {
+                            if let Some(edit) = self.board.text_edit.as_mut() {
+                                edit.draft.pop();
+                                typed = true;
+                            }
+                        }
+                        egui::Key::Enter | egui::Key::Escape | egui::Key::Tab => {}
+                        _ if ctrl => {}
+                        egui::Key::ArrowLeft
+                        | egui::Key::ArrowRight
+                        | egui::Key::ArrowUp
+                        | egui::Key::ArrowDown => {}
+                        k => {
+                            let Some(c) = board::egui_key_to_char(*k) else {
+                                continue;
+                            };
+                            if let Some(edit) = self.board.text_edit.as_mut() {
+                                edit.draft.push(c);
+                                typed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if typed {
+                self.dirty = true;
+            }
+        }
+
+        let canvas_view = {
+            let vp = ctx.viewport_rect();
+            Vec2::new(
+                (vp.width() - RAIL_W - ACTION_W).max(60.0),
+                (vp.height() - PAGES_H).max(60.0),
+            )
+        };
+
+        for ev in &events {
+            if let egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } = ev
+            {
+                let ctrl = modifiers.command || modifiers.ctrl;
+                let shift = modifiers.shift;
+                match key {
+                    egui::Key::Z if ctrl => {
+                        self.board.undo_step();
+                        self.dirty = true;
+                    }
+                    egui::Key::Y if ctrl => {
+                        self.board.redo_step();
+                        self.dirty = true;
+                    }
+                    egui::Key::S if ctrl => {
+                        if !editing {
+                            *accepted = true;
+                        }
+                    }
+                    egui::Key::Escape => {
+                        if editing {
+                            self.board.cancel_text_edit();
+                            self.dirty = true;
+                        } else if !self.board.on_escape() {
+                            *cancel = true;
+                        }
+                    }
+                    egui::Key::Enter => {
+                        if editing {
+                            self.board.commit_text_edit();
+                            self.dirty = true;
+                        } else {
+                            *accepted = true;
+                        }
+                    }
+                    egui::Key::Delete | egui::Key::Backspace => {
+                        if !editing && !self.board.selected.is_empty() {
+                            self.board.delete_selected();
+                            self.dirty = true;
+                        }
+                    }
+                    egui::Key::Num1 if !ctrl => {
+                        self.board.zoom_to(100.0);
+                    }
+                    egui::Key::Plus | egui::Key::Equals if !ctrl => {
+                        self.board.zoom_to((self.board.zoom + 25.0).min(1600.0));
+                    }
+                    egui::Key::Minus if !ctrl => {
+                        self.board.zoom_to((self.board.zoom - 25.0).max(10.0));
+                    }
+                    k @ (egui::Key::ArrowLeft
+                    | egui::Key::ArrowRight
+                    | egui::Key::ArrowUp
+                    | egui::Key::ArrowDown
+                    | egui::Key::PageUp
+                    | egui::Key::PageDown
+                    | egui::Key::Home
+                    | egui::Key::End) => {
+                        if !editing && self.board.selected.is_empty() {
+                            self.board.on_nav_key(*k, shift, canvas_view);
+                        }
+                    }
+                    k => {
+                        if !editing {
+                            if let Some(t) = shortcut_tool(*k, ctrl) {
+                                if t.implemented() {
+                                    if self.trace_io {
+                                        eprintln!("[draw] tool -> {}", t.label());
+                                    }
+                                    self.board.set_tool(t);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let _ = ui;
+    }
+
+    // ------------------------------------------------------------------
+    // left rail
+    // ------------------------------------------------------------------
+
+    fn tool_rail(&mut self, ui: &mut Ui, rect: Rect) {
+        let p = ui.painter();
+        p.rect_filled(rect, 0.0, RAIL_BG);
+        p.line_segment(
+            [
+                egui::pos2(rect.max.x - 1.0, rect.min.y),
+                egui::pos2(rect.max.x - 1.0, rect.max.y),
+            ],
+            Stroke::new(1.0, BORDER),
+        );
+
+        let btn = 26.0;
+        let gap = 2.0;
+        let col_x = [rect.min.x + 3.0, rect.min.x + 3.0 + btn + gap];
+        let mut y = rect.min.y + 5.0;
+        let mut idx = 0usize;
+        for group in RAIL {
+            let rows = (group.len() + 1) / 2;
+            for (i, item) in group.iter().enumerate() {
+                let r = Rect::from_min_size(
+                    egui::pos2(col_x[i % 2], y + (i / 2) as f32 * (btn + gap)),
+                    egui::vec2(btn, btn),
+                );
+                if r.max.y > rect.max.y - 4.0 {
+                    break;
+                }
+                self.rail_button(ui, r, *item, idx);
+                idx += 1;
+            }
+            y += rows as f32 * (btn + gap);
+            let sep_y = y + 1.0;
+            if sep_y < rect.max.y - 4.0 {
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(rect.min.x + 4.0, sep_y),
+                        egui::pos2(rect.max.x - 5.0, sep_y),
+                    ],
+                    Stroke::new(1.0, Color32::from_rgb(0xD0, 0xD0, 0xD0)),
+                );
+            }
+            y += 5.0;
+        }
+    }
+
+    fn rail_button(&mut self, ui: &mut Ui, rect: Rect, item: RailItem, idx: usize) {
+        let tool = match item {
+            Tool(t) => Some(t),
+            _ => None,
+        };
+        let enabled = match item {
+            Tool(t) => t.implemented(),
+            Delete => !self.board.selected.is_empty(),
+            Undo => self.board.can_undo(),
+            Redo => self.board.can_redo(),
+            _ => true,
+        };
+        let active = tool.map(|t| self.board.tool == t).unwrap_or(false);
+
+        let resp = ui.interact(rect, ui.scope_id().with(("rail", idx)), Sense::click());
+        let hovered = resp.hovered() && enabled;
+        let pressed = resp.is_pointer_button_down_on() && enabled;
+
+        let p = ui.painter();
+        if active {
+            p.rect_filled(rect, 2.0, ACCENT);
+        } else if pressed {
+            p.rect_filled(rect, 2.0, PRESSED);
+        } else if hovered {
+            p.rect_filled(rect, 2.0, HOVER);
+        }
+
+        let color = if !enabled {
+            DISABLED
+        } else if active {
+            Color32::WHITE
+        } else {
+            Color32::from_rgb(0x30, 0x30, 0x30)
+        };
+        paint_icon(ui.painter(), rect, item, color);
+
+        // Hover tooltip: DFM Hint vocabulary + shortcut + the honest
+        // gesture description.
+        let tip = match item {
+            Tool(t) => {
+                let sc = t.shortcut();
+                let sc = if sc.is_empty() {
+                    String::new()
+                } else {
+                    format!("  [{sc}]")
+                };
+                if t.implemented() {
+                    format!("{} — {}{}", t.short_name(), t.tooltip(), sc)
+                } else {
+                    format!("{} — requires a selection", t.short_name())
+                }
+            }
+            InsertImage => "Insert Image — place an image file on the canvas".into(),
+            ExpandCanvas => "Expand Canvas — add or remove canvas border".into(),
+            Delete => "Delete Object  [Del]".into(),
+            Undo => "Undo  [Ctrl+Z]".into(),
+            Redo => "Redo  [Ctrl+Y]".into(),
+            ZoomIn => "Zoom In  [+]".into(),
+            ActualSize => "Actual Size  [1]".into(),
+            Fit => "Fit image to window".into(),
+        };
+        let resp = resp.on_hover_text(tip);
+        if hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+
+        // Trace contract: tools keep their old `label()` ids so the e2e
+        // harness can keep addressing them by name.
+        if self.trace_io {
+            if let Some(t) = tool {
+                eprintln!(
+                    "[draw] btn {} {:.2} {:.2} {:.2} {:.2}",
+                    t.label(),
+                    rect.min.x,
+                    rect.min.y,
+                    rect.max.x,
+                    rect.max.y
+                );
+            } else {
+                let name = match item {
+                    InsertImage => "Insert Image",
+                    ExpandCanvas => "Expand Canvas",
+                    Delete => "Delete",
+                    Undo => "Undo",
+                    Redo => "Redo",
+                    ZoomIn => "Zoom In",
+                    ActualSize => "Actual Size",
+                    Fit => "Fit",
+                    Tool(_) => unreachable!(),
+                };
+                eprintln!(
+                    "[draw] btn {name} {:.2} {:.2} {:.2} {:.2}",
+                    rect.min.x, rect.min.y, rect.max.x, rect.max.y
+                );
+            }
+        }
+
+        if resp.clicked() && enabled {
+            match item {
+                Tool(t) => {
+                    if self.trace_io {
+                        eprintln!("[draw] tool -> {}", t.label());
+                    }
+                    self.board.set_tool(t);
+                }
+                InsertImage => self.insert_image(),
+                ExpandCanvas => self.show_expand = !self.show_expand,
+                Delete => {
+                    self.board.delete_selected();
+                    self.dirty = true;
+                }
+                Undo => {
+                    self.board.undo_step();
+                    self.dirty = true;
+                }
+                Redo => {
+                    self.board.redo_step();
+                    self.dirty = true;
+                }
+                ZoomIn => {
+                    self.board.zoom_to((self.board.zoom * 1.25).min(1600.0));
+                }
+                ActualSize => self.board.zoom_to(100.0),
+                Fit => {
+                    if let Some(b) = self.base.as_ref() {
+                        self.board
+                            .fit(b.width as u32, b.height as u32, self.canvas_size);
+                    }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // right action column
+    // ------------------------------------------------------------------
+
+    fn action_column(&mut self, ui: &mut Ui, rect: Rect) -> Option<bool> {
+        let p = ui.painter();
+        p.rect_filled(rect, 0.0, PANEL_BG);
+        p.line_segment(
+            [
+                egui::pos2(rect.min.x, rect.min.y),
+                egui::pos2(rect.min.x, rect.max.y),
+            ],
+            Stroke::new(1.0, BORDER),
+        );
+
+        let mut request = None;
+        let mut col = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect.shrink2(egui::vec2(8.0, 6.0)))
+                .layout(egui::Layout::top_down(egui::Align::LEFT)),
+        );
+        col.add_space(18.0);
+        let ok = egui::Button::new(RichText::new("OK").strong().color(Color32::WHITE))
+            .fill(ACCENT)
+            .corner_radius(2.0);
+        let ok_resp = col
+            .add_sized([88.0, 28.0], ok)
+            .on_hover_text("Apply and close  [Ctrl+S]");
+        if ok_resp.clicked() {
+            request = Some(true);
+        }
+        col.add_space(4.0);
+        let cancel_resp = col
+            .add_sized([88.0, 24.0], egui::Button::new("Cancel"))
+            .on_hover_text("Close without applying  [Esc]");
+        if cancel_resp.clicked() {
+            request = Some(false);
+        }
+
+        col.add_space(14.0);
+        col.separator();
+        col.add_space(6.0);
+        col.label(RichText::new("Image").size(10.0).color(MUTED));
+        let (iw, ih) = self
+            .base
+            .as_ref()
+            .map(|b| (b.width, b.height))
+            .unwrap_or((0, 0));
+        col.label(RichText::new(format!("{iw} x {ih} px")).size(11.0));
+        col.add_space(6.0);
+        col.label(RichText::new("Objects").size(10.0).color(MUTED));
+        col.label(RichText::new(format!("{}", self.board.objects.len())).size(11.0));
+        col.label(RichText::new("Selection").size(10.0).color(MUTED));
+        col.label(
+            RichText::new(if self.board.selected.is_empty() {
+                "—".to_string()
+            } else {
+                format!("{} object(s)", self.board.selected.len())
+            })
+            .size(11.0),
+        );
+        col.add_space(8.0);
+        col.separator();
+        col.add_space(4.0);
+        col.label(RichText::new("Insert").size(10.0).color(MUTED));
+        if col
+            .add_sized([120.0, 22.0], egui::Button::new("Emoji…"))
+            .on_hover_text("Place an emoji on the canvas")
+            .clicked()
+        {
+            self.emoji_picker = !self.emoji_picker;
+        }
+        if col
+            .add_sized([120.0, 22.0], egui::Button::new("Cursor…"))
+            .on_hover_text("Place a mouse pointer on the canvas")
+            .clicked()
+        {
+            self.cursor_picker = !self.cursor_picker;
+        }
+
+        // DFM keeps zoom controls in the left rail (`BntZoomIn` at 3,457,
+        // `BntFit` at 3,487); the action column only carries OK/Cancel and
+        // the read-only summary, so it ends above the full-width PagesPanel.
+
+        request
+    }
+
+    // ------------------------------------------------------------------
+    // canvas
+    // ------------------------------------------------------------------
+
+    fn canvas_panel(&mut self, ui: &mut Ui, ctx: &egui::Context, rect: Rect) {
+        self.canvas_size = rect.size();
+        if self.base.is_none() {
+            let p = ui.painter();
+            p.rect_filled(rect, 0.0, self.theme.mat);
+            p.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "No image loaded.",
+                FontId::proportional(12.0),
+                Color32::from_gray(90),
+            );
+            return;
+        }
+
+        if self.trace_io {
+            eprintln!(
+                "[draw] canvas {:.2} {:.2} {:.2} {:.2} @ {:.2} zoom={:.2}",
+                rect.min.x,
+                rect.min.y,
+                rect.max.x,
+                rect.max.y,
+                ctx.pixels_per_point(),
+                self.board.zoom
+            );
+        }
+
+        let shift = ctx.input(|i| i.modifiers.shift);
+        let ctrl = ctx.input(|i| i.modifiers.ctrl);
+
+        let mut canvas_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect)
+                .layout(egui::Layout::top_down(egui::Align::LEFT)),
+        );
+        let (_c_rect, c_resp) = canvas_ui.allocate_exact_size(rect.size(), Sense::drag());
+
+        if self.board.tool == Tool::SelectImage
+            && self.board.canvas_selection.is_some()
+            && c_resp.double_clicked()
+        {
+            if let Some(b) = self.base.as_ref() {
+                self.board.init_pixel_layer(&b.data, b.width, b.height);
+            }
+            if self.board.crop_selection() {
+                self.dirty = true;
+            }
+        }
+
+        if let Some(p) = c_resp.interact_pointer_pos() {
+            let local = (p - rect.min).to_pos2();
+            if c_resp.drag_started() {
+                if self.trace_io {
+                    eprintln!(
+                        "[draw] down at ({:.0},{:.0}) tool={:?} objects={}",
+                        local.x,
+                        local.y,
+                        self.board.tool,
+                        self.board.objects.len()
+                    );
+                }
+                // Pixel tools need the editable layer (spec 07 §6).
+                if matches!(self.board.tool, Tool::Eraser | Tool::FloodFill | Tool::Blur) {
+                    if let Some(b) = self.base.as_ref() {
+                        self.board.init_pixel_layer(&b.data, b.width, b.height);
+                    }
+                }
+                self.board.on_pointer_down(local, shift || ctrl);
+                self.dirty = true;
+            } else if c_resp.dragged() {
+                if self.board.on_pointer_drag(local) {
+                    self.dirty = true;
+                }
+            } else if c_resp.drag_stopped() {
+                if self.trace_io {
+                    eprintln!(
+                        "[draw] up at ({:.0},{:.0}) objects={}",
+                        local.x,
+                        local.y,
+                        self.board.objects.len()
+                    );
+                }
+                self.board.on_pointer_up(local);
+                self.dirty = true;
+            }
+        }
+
+        // Wheel: plain = scroll, Ctrl = Fit <-> 100 % toggle (spec 05 §6).
+        let wheel = ctx.input(|i| i.smooth_scroll_delta.y);
+        if wheel != 0.0 {
+            if ctrl {
+                if let Some(b) = self.base.as_ref() {
+                    self.board
+                        .toggle_fit_100(b.width as u32, b.height as u32, rect.size());
+                }
+            } else {
+                self.board.wheel_scroll(-wheel / 40.0);
+            }
+        }
+
+        if self.dirty {
+            self.retexture(ctx);
+        }
+        self.draw_canvas(&mut canvas_ui, ctx, rect);
+    }
+
+    // ------------------------------------------------------------------
+    // option pages (spec 06 §1.4/§1.5)
+    // ------------------------------------------------------------------
+
+    fn current_page(&self) -> PageId {
+        if self.board.selected.len() == 1 {
+            if let Some(o) = self.board.objects.get(self.board.selected[0]) {
+                return PageId::from_object(o);
+            }
+        }
+        let page = PageId::from_tool(self.board.tool);
+        if page == PageId::Step && self.board.option_badge().is_letter {
+            return PageId::StepABC;
+        }
+        page
+    }
+
+    fn option_panel(&mut self, ui: &mut Ui, rect: Rect, canvas_size: Vec2) {
+        let page = self.current_page();
+        let p = ui.painter();
+        p.rect_filled(rect, 0.0, PAGE_BG);
+        p.line_segment(
+            [
+                egui::pos2(rect.min.x, rect.min.y),
+                egui::pos2(rect.max.x, rect.min.y),
+            ],
+            Stroke::new(1.0, BORDER),
+        );
+
+        // One visible tab, like `TTntPageControl` with TabVisible=false:
+        // the active page's caption, then a 24-px content strip.
+        let tab_w = (page.title().len() as f32 * 6.2 + 26.0).max(90.0);
+        let tab = Rect::from_min_max(rect.min, egui::pos2(rect.min.x + tab_w, rect.min.y + 22.0));
+        p.rect_filled(tab, 0.0, Color32::WHITE);
+        p.line_segment(
+            [
+                egui::pos2(tab.min.x, tab.max.y - 1.0),
+                egui::pos2(tab.max.x, tab.max.y - 1.0),
+            ],
+            Stroke::new(1.0, ACCENT),
+        );
+        p.text(
+            egui::pos2(tab.min.x + 10.0, tab.center().y),
+            Align2::LEFT_CENTER,
+            page.title(),
+            FontId::proportional(10.5),
+            INK,
+        );
+        p.line_segment(
+            [
+                egui::pos2(rect.min.x, rect.min.y + 22.0),
+                egui::pos2(rect.max.x, rect.min.y + 22.0),
+            ],
+            Stroke::new(1.0, BORDER),
+        );
+
+        let body = Rect::from_min_max(
+            egui::pos2(rect.min.x + 8.0, rect.min.y + 25.0),
+            egui::pos2(rect.max.x - 8.0, rect.max.y - 3.0),
+        );
+        let mut body_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(body)
+                .layout(egui::Layout::left_to_right(egui::Align::TOP).with_main_wrap(true)),
+        );
+        body_ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
+        self.page_body(&mut body_ui, page, canvas_size);
+    }
+
+    fn page_body(&mut self, ui: &mut Ui, page: PageId, canvas_size: Vec2) {
+        match page {
+            PageId::Ready => {
+                let txt = "This tool allows you to add annotation objects such as Text, Lines, \
+                     Rectangles, Ovals and Highlights to the image.";
+                ui.label(RichText::new(txt).size(10.5).color(MUTED));
+            }
+            PageId::TextBox | PageId::TextOval | PageId::TextPlain => self.text_page(ui, page),
+            PageId::Step | PageId::StepABC => self.step_page(ui),
+            PageId::Line | PageId::Pencil | PageId::LLine | PageId::PLine | PageId::FancyLine => {
+                self.line_page(ui)
+            }
+            PageId::Rect | PageId::RectFill => self.shape_page(ui, true),
+            PageId::Oval | PageId::OvalFill => self.shape_page(ui, false),
+            PageId::Polygon => self.shape_page(ui, true),
+            PageId::Image => self.image_page(ui),
+            PageId::SelectCanvas => self.select_canvas_page(ui),
+            PageId::Fill => self.fill_page(ui),
+            PageId::Eraser => self.eraser_page(ui),
+            PageId::Blur => self.blur_page(ui),
+            PageId::Highlighter => self.highlighter_page(ui),
+            PageId::LineHighlighter => self.line_highlighter_page(ui),
+            PageId::Bracket => self.bracket_page(ui),
+            PageId::Magnifier => self.magnifier_page(ui),
+            PageId::Emoji => self.emoji_page(ui),
+            PageId::Cursor => self.cursor_page(ui),
+        }
+        let _ = canvas_size;
+    }
+
+    /// DFM page 8: Color / Opacity / Shadow / Blur / Shape / Border /
+    /// Indent / Pixelated.
+    fn highlighter_page(&mut self, ui: &mut Ui) {
+        let mut st = self.board.option_style();
+        let before = st.clone();
+        field(ui, "Color");
+        color_swatch(
+            ui,
+            &mut st.fill.get_or_insert(Color32::YELLOW),
+            "opt highlighter color",
+        );
+        field(ui, "Opacity");
+        let mut op = 100u8.saturating_sub(st.transparency);
+        if ui
+            .add(egui::Slider::new(&mut op, 0..=100).suffix("%"))
+            .changed()
+        {
+            st.transparency = 100u8.saturating_sub(op);
+        }
+        field(ui, "Shape");
+        let shape = st.style_index & 0x03;
+        for (label, v) in [("Rect", 0u32), ("Round", 1), ("Oval", 2)] {
+            if ui.selectable_label(shape == v, label).clicked() {
+                st.style_index = (st.style_index & !0x03) | v;
+            }
+        }
+        field(ui, "Border");
+        let mut border = st.style_index & 0x10 != 0;
+        if ui.checkbox(&mut border, "on").changed() {
+            st.style_index ^= 0x10;
+        }
+        let mut indent = st.style_index & 0x20 != 0;
+        if ui.checkbox(&mut indent, "Indent").changed() {
+            st.style_index ^= 0x20;
+        }
+        let mut pixel = st.style_index & 0x40 != 0;
+        if ui.checkbox(&mut pixel, "Pixel").changed() {
+            st.style_index ^= 0x40;
+        }
+        ui.checkbox(&mut st.shadow.on, "Shadow");
+        if st != before {
+            self.board.apply_option(&st);
+            self.dirty = true;
+        }
+    }
+
+    /// DFM page 10: Color / Width / Opacity / Flat-Round / Pixelated.
+    fn line_highlighter_page(&mut self, ui: &mut Ui) {
+        let mut st = self.board.option_style();
+        let before = st.clone();
+        field(ui, "Color");
+        color_swatch(ui, &mut st.pen_color, "opt line highlighter color");
+        field(ui, "Width");
+        ui.add(
+            egui::DragValue::new(&mut st.pen_width)
+                .range(1.0..=60.0)
+                .speed(0.5),
+        );
+        field(ui, "Opacity");
+        let mut op = 100u8.saturating_sub(st.transparency);
+        if ui
+            .add(egui::Slider::new(&mut op, 0..=100).suffix("%"))
+            .changed()
+        {
+            st.transparency = 100u8.saturating_sub(op);
+        }
+        field(ui, "Shape");
+        for (label, bit) in [("Flat", 0u32), ("Round", 1)] {
+            if ui
+                .selectable_label(st.style_index & 1 == bit, label)
+                .clicked()
+            {
+                st.style_index = (st.style_index & !1) | bit;
+            }
+        }
+        let mut pixel = st.style_index & 0x40 != 0;
+        if ui.checkbox(&mut pixel, "Pixel").changed() {
+            st.style_index ^= 0x40;
+        }
+        ui.checkbox(&mut st.shadow.on, "Shadow");
+        if st != before {
+            self.board.apply_option(&st);
+            self.dirty = true;
+        }
+    }
+
+    /// `BntBracket`: eight arm layouts, width and colour.
+    fn bracket_page(&mut self, ui: &mut Ui) {
+        let mut st = self.board.option_style();
+        let before = st.clone();
+        field(ui, "Color");
+        color_swatch(ui, &mut st.pen_color, "opt bracket color");
+        field(ui, "Width");
+        ui.add(
+            egui::DragValue::new(&mut st.pen_width)
+                .range(0.0..=20.0)
+                .speed(0.5),
+        );
+        field(ui, "Shape");
+        let labels = [
+            "Both", "Left", "Right", "Top", "Bottom", "Corners", "Top+Bot", "Frame",
+        ];
+        egui::ComboBox::from_id_salt("bracket shape")
+            .width(96.0)
+            .selected_text(labels[(st.style_index & 7) as usize])
+            .show_ui(ui, |ui| {
+                for (i, label) in labels.iter().enumerate() {
+                    if ui
+                        .selectable_label(st.style_index & 7 == i as u32, *label)
+                        .clicked()
+                    {
+                        st.style_index = (st.style_index & !7) | i as u32;
+                    }
+                }
+            });
+        if st != before {
+            self.board.apply_option(&st);
+            self.dirty = true;
+        }
+    }
+
+    /// `BntMagnifier`: zoom step and lens shape.
+    fn magnifier_page(&mut self, ui: &mut Ui) {
+        let mut st = self.board.option_style();
+        let before = st.clone();
+        field(ui, "Zoom");
+        let zoom = 2.0 + (st.style_index & 0x0F) as f32 * 0.5;
+        egui::ComboBox::from_id_salt("magnifier zoom")
+            .width(70.0)
+            .selected_text(format!("{zoom:.1}x"))
+            .show_ui(ui, |ui| {
+                for (i, z) in [2.0_f32, 2.5, 3.0, 3.5, 4.0].iter().enumerate() {
+                    if ui
+                        .selectable_label(st.style_index & 0x0F == i as u32, format!("{z:.1}x"))
+                        .clicked()
+                    {
+                        st.style_index = (st.style_index & !0x0F) | i as u32;
+                    }
+                }
+            });
+        field(ui, "Lens");
+        for (label, oval) in [("Rect", false), ("Oval", true)] {
+            let on = (st.style_index & 0x10 != 0) == oval;
+            if ui.selectable_label(on, label).clicked() {
+                st.style_index = if oval {
+                    st.style_index | 0x10
+                } else {
+                    st.style_index & !0x10
+                };
+            }
+        }
+        field(ui, "Border");
+        color_swatch(ui, &mut st.pen_color, "opt magnifier border");
+        if st != before {
+            self.board.apply_option(&st);
+            self.dirty = true;
+        }
+    }
+
+    fn emoji_page(&mut self, ui: &mut Ui) {
+        let mut st = self.board.option_style();
+        let before = st.clone();
+        field(ui, "Color");
+        color_swatch(ui, &mut st.pen_color, "opt emoji color");
+        field(ui, "Size");
+        ui.add(
+            egui::DragValue::new(&mut st.pen_width)
+                .range(8.0..=256.0)
+                .speed(1.0),
+        );
+        field(ui, "Opacity");
+        let mut op = 100u8.saturating_sub(st.transparency);
+        if ui
+            .add(egui::Slider::new(&mut op, 0..=100).suffix("%"))
+            .changed()
+        {
+            st.transparency = 100u8.saturating_sub(op);
+        }
+        ui.checkbox(&mut st.shadow.on, "Shadow");
+        if ui.button("Pick emoji…").clicked() {
+            self.emoji_picker = !self.emoji_picker;
+        }
+        if st != before {
+            self.board.apply_option(&st);
+            self.dirty = true;
+        }
+    }
+
+    fn cursor_page(&mut self, ui: &mut Ui) {
+        let mut st = self.board.option_style();
+        let before = st.clone();
+        field(ui, "Color");
+        color_swatch(ui, &mut st.pen_color, "opt cursor color");
+        field(ui, "Size");
+        ui.add(
+            egui::DragValue::new(&mut st.pen_width)
+                .range(8.0..=256.0)
+                .speed(1.0),
+        );
+        field(ui, "Opacity");
+        let mut op = 100u8.saturating_sub(st.transparency);
+        if ui
+            .add(egui::Slider::new(&mut op, 0..=100).suffix("%"))
+            .changed()
+        {
+            st.transparency = 100u8.saturating_sub(op);
+        }
+        if ui.button("Pick cursor…").clicked() {
+            self.cursor_picker = !self.cursor_picker;
+        }
+        if st != before {
+            self.board.apply_option(&st);
+            self.dirty = true;
+        }
+    }
+
+    /// Shared Style block: Width / Color / Opacity / Dash / End / Fill /
+    /// Outline / Shadow. `shape` and `line` decide which family rows are
+    /// relevant; every row stays reachable for a selected object.
+    fn style_block(
+        &mut self,
+        ui: &mut Ui,
+        st: &mut model::Style,
+        shape: bool,
+        line: bool,
+        with_fill: bool,
+    ) {
+        let mut changed = false;
+
+        field(ui, "Width");
+        let width_resp = ui.add(
+            egui::DragValue::new(&mut st.pen_width)
+                .range(0.0..=60.0)
+                .speed(0.5),
+        );
+        if self.trace_io {
+            eprintln!(
+                "[draw] opt opt width {:.2} {:.2} {:.2} {:.2}",
+                width_resp.rect.min.x,
+                width_resp.rect.min.y,
+                width_resp.rect.max.x,
+                width_resp.rect.max.y
+            );
+        }
+        if width_resp.changed() {
+            changed = true;
+        }
+
+        field(ui, "Color");
+        let pc_prev = st.pen_color;
+        let mut pc = pc_prev;
+        let sw = color_swatch(ui, &mut pc, "opt pen color");
+        if self.trace_io {
+            eprintln!(
+                "[draw] opt opt color {:.2} {:.2} {:.2} {:.2}",
+                sw.rect.min.x, sw.rect.min.y, sw.rect.max.x, sw.rect.max.y
+            );
+        }
+        if pc != pc_prev {
+            st.pen_color = pc;
+            changed = true;
+        }
+
+        field(ui, "Opacity");
+        let mut tr = 100u8.saturating_sub(st.transparency);
+        if ui
+            .add(egui::Slider::new(&mut tr, 0..=100).suffix("%"))
+            .changed()
+        {
+            st.transparency = 100u8.saturating_sub(tr);
+            changed = true;
+        }
+
+        if line {
+            field(ui, "Dash");
+            egui::ComboBox::from_id_salt("dash")
+                .width(78.0)
+                .selected_text(dash_label(st.dash))
+                .show_ui(ui, |ui| {
+                    for d in DASH_ORDER {
+                        if ui.selectable_label(st.dash == d, dash_label(d)).clicked() {
+                            st.dash = d;
+                            changed = true;
+                        }
+                    }
+                });
+            field(ui, "End");
+            egui::ComboBox::from_id_salt("end_style")
+                .width(104.0)
+                .selected_text(end_label(st.end_style))
+                .show_ui(ui, |ui| {
+                    for i in 0..10 {
+                        if ui
+                            .selectable_label(st.end_style == i, end_label(i))
+                            .clicked()
+                        {
+                            st.end_style = i;
+                            changed = true;
+                        }
+                    }
+                });
+        }
+
+        if with_fill {
+            field(ui, "Fill");
+            let mut solid = st.fill.is_some();
+            if ui.checkbox(&mut solid, "solid").changed() {
+                st.fill = if solid {
+                    Some(st.fill.unwrap_or(Color32::WHITE))
+                } else {
+                    None
+                };
+                changed = true;
+            }
+            if let Some(fill) = st.fill {
+                let mut f = fill;
+                color_swatch(ui, &mut f, "opt fill color");
+                if f != fill {
+                    st.fill = Some(f);
+                    changed = true;
+                }
+            }
+        }
+
+        if shape {
+            field(ui, "Outline");
+            if ui
+                .add(egui::DragValue::new(&mut st.outline_width).range(0..=10))
+                .changed()
+            {
+                changed = true;
+            }
+            if st.outline_width > 0 {
+                let mut oc = st.outline_color;
+                color_swatch(ui, &mut oc, "opt outline color");
+                if oc != st.outline_color {
+                    st.outline_color = oc;
+                    changed = true;
+                }
+            }
+            if ui.checkbox(&mut st.shadow.on, "Shadow").changed() {
+                changed = true;
+            }
+            if ui
+                .small_button("…")
+                .on_hover_text("Shadow Options")
+                .clicked()
+            {
+                self.show_shadow = true;
+            }
+        }
+
+        if changed {
+            self.board.apply_option(st);
+            self.dirty = true;
+        }
+    }
+
+    fn line_page(&mut self, ui: &mut Ui) {
+        let mut st = self.board.option_style();
+        self.style_block(ui, &mut st, false, true, false);
+    }
+
+    fn shape_page(&mut self, ui: &mut Ui, _rect_shape: bool) {
+        let mut st = self.board.option_style();
+        self.style_block(ui, &mut st, true, false, true);
+    }
+
+    fn text_page(&mut self, ui: &mut Ui, page: PageId) {
+        let oval = page == PageId::TextOval;
+        let boxed = page != PageId::TextPlain;
+        let mut ts = self.board.option_text();
+        let before = ts.clone();
+        let mut st = self.board.option_style();
+        let style_before = st.clone();
+
+        field(ui, "Color");
+        color_swatch(ui, &mut ts.color, "opt text color");
+
+        field(ui, "Opacity");
+        let mut op = 100u8.saturating_sub(st.transparency);
+        if ui
+            .add(egui::Slider::new(&mut op, 0..=100).suffix("%"))
+            .changed()
+        {
+            st.transparency = 100u8.saturating_sub(op);
+        }
+
+        if boxed && !oval {
+            field(ui, "BG");
+            ui.checkbox(&mut ts.bg, "bg");
+            if ts.bg {
+                color_swatch(ui, &mut ts.bg_color, "opt text bg color");
+            }
+        } else {
+            // The oval box and plain text have no background option
+            // (spec 07 §2.5 / §2.6).
+            ts.bg = false;
+        }
+
+        field(ui, "Outline");
+        ui.add(
+            egui::DragValue::new(&mut ts.outline_width)
+                .range(0.0..=10.0)
+                .speed(0.5),
+        );
+        if ts.outline_width > 0.0 {
+            color_swatch(ui, &mut ts.outline_color, "opt text outline color");
+        }
+
+        field(ui, "Font");
+        let families: Vec<String> = ui.ctx().memory_mut(|m| {
+            let slot = m
+                .data
+                .get_temp_mut_or_default::<Vec<String>>(egui::Id::unique("fsc-rs-font-families"));
+            if slot.is_empty() {
+                *slot = raster::font_families();
+            }
+            slot.clone()
+        });
+        let preview = if ts.font.is_empty() {
+            "(default)".to_string()
+        } else {
+            ts.font.clone()
+        };
+        egui::ComboBox::from_id_salt("text font family")
+            .selected_text(preview)
+            .width(110.0)
+            .show_ui(ui, |ui| {
+                for f in &families {
+                    if ui.selectable_label(ts.font == *f, f).clicked() {
+                        ts.font = f.clone();
+                    }
+                }
+            });
+
+        field(ui, "Size");
+        ui.add(
+            egui::DragValue::new(&mut ts.size)
+                .range(6.0..=96.0)
+                .speed(1.0),
+        );
+        ui.checkbox(&mut ts.bold, RichText::new("B").strong());
+        ui.checkbox(&mut ts.italic, RichText::new("I").italics());
+        ui.checkbox(&mut ts.underline, RichText::new("U").underline());
+
+        field(ui, "Align");
+        for (label, a) in [
+            ("L", Align::Left),
+            ("C", Align::Center),
+            ("R", Align::Right),
+        ] {
+            if ui.selectable_label(ts.align == a, label).clicked() {
+                ts.align = a;
+            }
+        }
+
+        if boxed && !oval {
+            field(ui, "Round");
+            ui.add(
+                egui::DragValue::new(&mut ts.round)
+                    .range(0.0..=40.0)
+                    .speed(0.5),
+            );
+        }
+
+        field(ui, "Spacing");
+        ui.add(
+            egui::DragValue::new(&mut ts.line_spacing)
+                .range(0.0..=60.0)
+                .speed(0.5),
+        );
+        field(ui, "Letter");
+        ui.add(
+            egui::DragValue::new(&mut ts.letter_spacing)
+                .range(-5.0..=20.0)
+                .speed(0.5),
+        );
+
+        if ts != before {
+            self.board.apply_text_option(&ts);
+            self.dirty = true;
+        }
+        if st != style_before {
+            self.board.apply_option(&st);
+            self.dirty = true;
+        }
+    }
+
+    fn step_page(&mut self, ui: &mut Ui) {
+        let mut bs = self.board.option_badge();
+        let before = bs.clone();
+
+        if ui.selectable_label(!bs.is_letter, "123").clicked() {
+            bs.is_letter = false;
+        }
+        if ui.selectable_label(bs.is_letter, "ABC").clicked() {
+            bs.is_letter = true;
+        }
+        if bs.is_letter {
+            field(ui, "Letter");
+            let mut v = bs.letter as u32;
+            if ui.add(egui::DragValue::new(&mut v).range(0..=25)).changed() {
+                bs.letter = (b'A' + v as u8) as char;
+            }
+        } else {
+            field(ui, "Value");
+            ui.add(egui::DragValue::new(&mut bs.value).range(0..=99));
+        }
+
+        field(ui, "Size");
+        for (label, lvl) in [("S", 0u8), ("M", 1), ("L", 2)] {
+            if ui.selectable_label(bs.size_level == lvl, label).clicked() {
+                bs.size_level = lvl;
+            }
+        }
+        if ui.selectable_label(bs.round, "Round").clicked() {
+            bs.round = true;
+        }
+        if ui.selectable_label(!bs.round, "Square").clicked() {
+            bs.round = false;
+        }
+        field(ui, "Border");
+        color_swatch(ui, &mut bs.border, "opt badge border");
+        field(ui, "BG");
+        color_swatch(ui, &mut bs.bg, "opt badge bg");
+        field(ui, "Glyph");
+        color_swatch(ui, &mut bs.font, "opt badge glyph");
+        ui.checkbox(&mut bs.shadow.on, "Shadow");
+
+        if bs != before {
+            self.board.apply_badge_option(&bs);
+            self.dirty = true;
+        }
+    }
+
+    fn image_page(&mut self, ui: &mut Ui) {
+        let mut st = self.board.option_style();
+        let before = st.clone();
+        field(ui, "BG");
+        let mut bg = st.fill.unwrap_or(Color32::WHITE);
+        color_swatch(ui, &mut bg, "opt picture bg");
+        st.fill = Some(bg);
+        field(ui, "Trans");
+        ui.add(egui::DragValue::new(&mut st.transparency).range(0..=100));
+        ui.checkbox(&mut st.shadow.on, "Shadow");
+        if st != before {
+            self.board.apply_option(&st);
+            self.dirty = true;
+        }
+    }
+
+    fn fill_page(&mut self, ui: &mut Ui) {
+        field(ui, "Color");
+        color_swatch(ui, &mut self.board.fill_color, "opt shadow color");
+        field(ui, "Tolerance");
+        let mut tol = self.board.fill_tolerance;
+        if ui
+            .add(egui::DragValue::new(&mut tol).range(0..=255))
+            .changed()
+        {
+            self.board.fill_tolerance = tol;
+        }
+        if ui
+            .add_enabled(self.board.fill_tolerance != 32, egui::Button::new("Reset"))
+            .clicked()
+        {
+            self.board.fill_tolerance = 32;
+        }
+    }
+
+    fn eraser_page(&mut self, ui: &mut Ui) {
+        let mut es = self.board.template(Tool::Eraser);
+        let before = es.clone();
+        field(ui, "Size");
+        ui.add(
+            egui::DragValue::new(&mut es.eraser_size)
+                .range(1.0..=60.0)
+                .speed(1.0),
+        );
+        field(ui, "Style");
+        if ui.selectable_label(es.eraser_blur, "Blur").clicked() {
+            es.eraser_blur = true;
+        }
+        if ui.selectable_label(!es.eraser_blur, "Pixelate").clicked() {
+            es.eraser_blur = false;
+        }
+        if es != before {
+            self.board.apply_option(&es);
+            self.dirty = true;
+        }
+    }
+
+    fn blur_page(&mut self, ui: &mut Ui) {
+        let mut bs = self.board.option_blur();
+        let before = bs.clone();
+        if ui.selectable_label(bs.blur_style, "Smooth").clicked() {
+            bs.blur_style = true;
+        }
+        if ui.selectable_label(!bs.blur_style, "Pixelated").clicked() {
+            bs.blur_style = false;
+        }
+        field(ui, "Strength");
+        let names = ["25%", "50%", "75%", "100%"];
+        egui::ComboBox::from_id_salt("blur_strength")
+            .width(64.0)
+            .selected_text(names[bs.blur_strength.min(3) as usize])
+            .show_ui(ui, |ui| {
+                for (i, n) in names.iter().enumerate() {
+                    if ui
+                        .selectable_label(bs.blur_strength as usize == i, *n)
+                        .clicked()
+                    {
+                        bs.blur_strength = i as u8;
+                    }
+                }
+            });
+        field(ui, "Shape");
+        for (i, label) in [(0u8, "Rect"), (1, "Round"), (2, "Oval")] {
+            if ui.selectable_label(bs.blur_shape == i, label).clicked() {
+                bs.blur_shape = i;
+            }
+        }
+
+        if bs != before {
+            if bs.blur_style != before.blur_style {
+                self.board.apply_blur_style(bs.blur_style);
+                let mut t = self.board.template(Tool::Blur);
+                t.blur_style = bs.blur_style;
+                self.board.set_template(Tool::Blur, &t);
+            } else {
+                self.board.apply_option(&bs);
+                if self.board.selected.len() == 1
+                    && self.board.objects[self.board.selected[0]].kind == Kind::Blur
+                {
+                    if let Some(o) = self.board.objects.get(self.board.selected[0]) {
+                        let (style, geom) = (o.style.clone(), o.geom.clone());
+                        if let Geom::Box { l, t, r, b, .. } = geom {
+                            self.board.blur_rect(
+                                (l.floor() as i64).max(0),
+                                (t.floor() as i64).max(0),
+                                (r.ceil() as i64).min(self.board.pixel_w as i64 - 1),
+                                (b.ceil() as i64).min(self.board.pixel_h as i64 - 1),
+                                &style,
+                            );
+                        }
+                    }
+                }
+            }
+            self.dirty = true;
+        }
+    }
+
+    fn select_canvas_page(&mut self, ui: &mut Ui) {
+        // Row 1: shape + spotlight parameters (spec 07 §9-§10).
+        field(ui, "Shape");
+        for (shape, label) in [
+            (SelShape::Rectangle, "Rect"),
+            (SelShape::Oval, "Oval"),
+            (SelShape::Freehand, "Free"),
+            (SelShape::Polygon, "Poly"),
+            (SelShape::RoundRect, "Round"),
+        ] {
+            if ui
+                .selectable_label(self.board.sel_shape == shape, label)
+                .clicked()
+            {
+                self.board.sel_shape = shape;
+            }
+        }
+        ui.separator();
+        field(ui, "Spot");
+        ui.add(
+            egui::DragValue::new(&mut self.board.spotlight_dark)
+                .range(0..=100)
+                .prefix("d "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut self.board.spotlight_blur)
+                .range(0..=100)
+                .prefix("b "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut self.board.spotlight_edge)
+                .range(0..=100)
+                .prefix("e "),
+        );
+        ui.checkbox(&mut self.board.spotlight_gray, "Gray");
+
+        // Row 2: selection commands.
+        let has_sel = self
+            .board
+            .canvas_selection
+            .as_ref()
+            .map(|r| !r.is_empty())
+            .unwrap_or(false);
+        let polygon_sel = self
+            .board
+            .canvas_selection
+            .as_ref()
+            .map(|r| r.iter().any(|x| x.shape == SelShape::Polygon))
+            .unwrap_or(false);
+
+        let crop = ui.add_enabled(has_sel, egui::Button::new("Crop"));
+        if self.trace_io {
+            eprintln!(
+                "[draw] btn Crop {:.2} {:.2} {:.2} {:.2}",
+                crop.rect.min.x, crop.rect.min.y, crop.rect.max.x, crop.rect.max.y
+            );
+        }
+        if crop.clicked() {
+            if let Some(b) = self.base.as_ref() {
+                self.board.init_pixel_layer(&b.data, b.width, b.height);
+            }
+            // `crop_selection` clears the selection, so capture the origin
+            // first; the trace is what the harness compares against.
+            let origin = self.board.canvas_selection.as_ref().map(|rs| {
+                let ox = rs
+                    .iter()
+                    .map(|r| (r.rect.min.x.floor() as i64).max(0))
+                    .min()
+                    .unwrap_or(0);
+                let oy = rs
+                    .iter()
+                    .map(|r| (r.rect.min.y.floor() as i64).max(0))
+                    .min()
+                    .unwrap_or(0);
+                (ox, oy)
+            });
+            if self.board.crop_selection() {
+                self.dirty = true;
+                if self.trace_io {
+                    let (ox, oy) = origin.unwrap_or((0, 0));
+                    eprintln!(
+                        "[draw] crop -> {}x{} @ {},{}",
+                        self.board.pixel_w, self.board.pixel_h, ox, oy
+                    );
+                }
+            }
+        }
+        if ui.add_enabled(has_sel, egui::Button::new("Copy")).clicked()
+            && self.board.copy_selection()
+        {
+            self.status = "Selection copied".into();
+        }
+        if ui.add_enabled(has_sel, egui::Button::new("Cut")).clicked() {
+            if let Some(b) = self.base.as_ref() {
+                self.board.init_pixel_layer(&b.data, b.width, b.height);
+            }
+            if self.board.cut_selection() {
+                self.dirty = true;
+                self.status = "Selection cut".into();
+            }
+        }
+        if ui
+            .add_enabled(has_sel, egui::Button::new("Delete"))
+            .clicked()
+        {
+            if let Some(b) = self.base.as_ref() {
+                self.board.init_pixel_layer(&b.data, b.width, b.height);
+            }
+            if self.board.clear_selection() {
+                self.dirty = true;
+            }
+        }
+        let fill_color = self.board.fill_color;
+        if ui.add_enabled(has_sel, egui::Button::new("Fill")).clicked() {
+            if let Some(b) = self.base.as_ref() {
+                self.board.init_pixel_layer(&b.data, b.width, b.height);
+            }
+            if self.board.fill_selection(fill_color) {
+                self.dirty = true;
+            }
+        }
+        if ui
+            .add_enabled(has_sel && !polygon_sel, egui::Button::new("Spot Light"))
+            .clicked()
+        {
+            if let Some(b) = self.base.as_ref() {
+                self.board.init_pixel_layer(&b.data, b.width, b.height);
+            }
+            if self.board.spotlight() {
+                self.dirty = true;
+            }
+        }
+        if ui
+            .add_enabled(has_sel, egui::Button::new("Clear"))
+            .clicked()
+        {
+            self.board.canvas_selection = None;
+        }
+        let has_clip = crate::editor::clipboard::get_image().is_some();
+        if ui
+            .add_enabled(has_clip, egui::Button::new("Paste"))
+            .clicked()
+        {
+            if let Some(img) = crate::editor::clipboard::get_image() {
+                if let Some(b) = self.base.as_ref() {
+                    self.board.init_pixel_layer(&b.data, b.width, b.height);
+                }
+                let x = (self.board.pixel_w as i64 - img.width as i64) / 2;
+                let y = (self.board.pixel_h as i64 - img.height as i64) / 2;
+                if self.board.paste_at(&img, x.max(0), y.max(0)) {
+                    self.dirty = true;
+                    self.status = "Pasted".into();
+                }
+            }
+        }
+        if ui
+            .add_enabled(!self.board.objects.is_empty(), egui::Button::new("Flatten"))
+            .clicked()
+        {
+            if let (Some(b), Some(font)) = (self.base.as_ref(), self.font.as_ref()) {
+                self.board.init_pixel_layer(&b.data, b.width, b.height);
+                if self.board.flatten_objects(font, None) {
+                    self.dirty = true;
+                    self.status = "Objects flattened".into();
+                }
+            }
+        }
+        field(ui, "Fill");
+        color_swatch(ui, &mut self.board.fill_color, "opt sel fill color");
+    }
+
+    /// The Expand Canvas panel (spec 07 §12 `TExpandCanvas`, modeless).
+    fn expand_window(&mut self, ui: &mut Ui, canvas: Rect) {
+        let mut open = true;
+        let pos = canvas.center() - egui::vec2(130.0, 120.0);
+        egui::Window::new("Expand Canvas")
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .default_pos(pos)
+            .show(ui.ctx(), |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Width");
+                    if ui
+                        .add(egui::DragValue::new(&mut self.expand.width).range(-4000..=4000))
+                        .changed()
+                    {
+                        self.apply_expand();
+                    }
+                    ui.label("Height");
+                    if ui
+                        .add(egui::DragValue::new(&mut self.expand.height).range(-4000..=4000))
+                        .changed()
+                    {
+                        self.apply_expand();
+                    }
+                });
+                let nw = (self.board.pixel_w as i64 + self.expand.width).max(0);
+                let nh = (self.board.pixel_h as i64 + self.expand.height).max(0);
+                ui.label(format!("New Canvas Size: {nw} x {nh}"));
+                ui.label("Anchor");
+                egui::Grid::new("expand_anchor")
+                    .spacing([2.0, 2.0])
+                    .show(ui, |ui| {
+                        for row in 0..3 {
+                            for col in 0..3 {
+                                let idx = row * 3 + col;
+                                let sel = self.expand.anchor == idx;
+                                if ui
+                                    .add_sized(
+                                        [22.0, 18.0],
+                                        egui::Button::new(if sel { "*" } else { "." })
+                                            .selected(sel),
+                                    )
+                                    .on_hover_text(format!("anchor {idx}"))
+                                    .clicked()
+                                {
+                                    self.expand.anchor = idx;
+                                    self.apply_expand();
+                                }
+                            }
+                            ui.end_row();
+                        }
+                    });
+                ui.horizontal(|ui| {
+                    ui.label("BG");
+                    let before = self.expand.color;
+                    color_swatch(ui, &mut self.expand.color, "opt expand bg");
+                    if self.expand.color != before {
+                        self.apply_expand();
+                    }
+                });
+            });
+        self.show_expand = open;
+    }
+
+    /// `TShadowSettings` (DFM `BntShadowSettingsClick`): offset, blur,
+    /// opacity and colour for the selected object / active template.
+    fn shadow_window(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        let mut st = self.board.option_style();
+        let before = st.clone();
+        egui::Window::new("Shadow Options")
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.checkbox(&mut st.shadow.on, "Enable shadow");
+                ui.horizontal(|ui| {
+                    ui.label("Offset X");
+                    ui.add(egui::DragValue::new(&mut st.shadow.dx).range(-100.0..=100.0));
+                    ui.label("Y");
+                    ui.add(egui::DragValue::new(&mut st.shadow.dy).range(-100.0..=100.0));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Blur");
+                    ui.add(egui::DragValue::new(&mut st.shadow.blur).range(0.0..=40.0));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Opacity");
+                    ui.add(egui::Slider::new(&mut st.shadow.opacity, 0..=100).suffix("%"));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Color");
+                    let mut c = st.shadow.color;
+                    color_swatch(ui, &mut c, "opt shadow settings color");
+                    if c != st.shadow.color {
+                        st.shadow.color = c;
+                    }
+                });
+                if ui.button("Reset").clicked() {
+                    st.shadow = model::Shadow::default();
+                    st.shadow.on = true;
+                }
+            });
+        if st != before {
+            self.board.apply_option(&st);
+            self.dirty = true;
+        }
+        self.show_shadow = open;
+    }
+
+    /// Where an inserted object lands: the centre of the loaded image in
+    /// image px. Falls back to the current view when nothing is loaded.
+    fn insert_center(&self) -> (f32, f32) {
+        if let Some(b) = self.base.as_ref() {
+            (b.width as f32 / 2.0, b.height as f32 / 2.0)
+        } else {
+            (
+                self.board.scroll.x + self.canvas_size.x / 2.0,
+                self.board.scroll.y + self.canvas_size.y / 2.0,
+            )
+        }
+    }
+
+    /// `BntEmoji` picker. Unicode glyphs stand in for the 61 DFM bitmaps:
+    /// the resource pack is not in this repository, and a system emoji is
+    /// the same user-visible object.
+    fn emoji_window(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        let mut picked: Option<char> = None;
+        egui::Window::new("Emoji")
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new("Click an emoji to place it at the image centre.")
+                        .size(10.0)
+                        .color(MUTED),
+                );
+                egui::Grid::new("emoji_grid")
+                    .spacing([4.0, 4.0])
+                    .show(ui, |ui| {
+                        for (i, ch) in EMOJI.iter().enumerate() {
+                            if ui
+                                .add_sized(
+                                    [30.0, 28.0],
+                                    egui::Button::new(RichText::new(ch.to_string()).size(18.0)),
+                                )
+                                .clicked()
+                            {
+                                picked = Some(*ch);
+                            }
+                            if i % 8 == 7 {
+                                ui.end_row();
+                            }
+                        }
+                    });
+            });
+        if let Some(ch) = picked {
+            let (x, y) = self.insert_center();
+            self.board.insert_emoji(ch, x, y);
+            self.dirty = true;
+            self.emoji_picker = false;
+        } else {
+            self.emoji_picker = open;
+        }
+    }
+
+    /// `CursorPopupMenu` picker: the DFM's 19 cursor tags.
+    fn cursor_window(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        let mut picked: Option<u8> = None;
+        egui::Window::new("Cursor")
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new("Click a pointer to place it at the image centre.")
+                        .size(10.0)
+                        .color(MUTED),
+                );
+                egui::Grid::new("cursor_grid")
+                    .spacing([4.0, 4.0])
+                    .show(ui, |ui| {
+                        for (i, name) in CURSOR_NAMES.iter().enumerate() {
+                            if ui
+                                .add_sized(
+                                    [92.0, 22.0],
+                                    egui::Button::new(format!("{}  {name}", i + 1)),
+                                )
+                                .clicked()
+                            {
+                                picked = Some(i as u8 + 1);
+                            }
+                            if i % 3 == 2 {
+                                ui.end_row();
+                            }
+                        }
+                    });
+            });
+        if let Some(id) = picked {
+            let (x, y) = self.insert_center();
+            self.board.insert_cursor(id, x, y);
+            self.dirty = true;
+            self.cursor_picker = false;
+        } else {
+            self.cursor_picker = open;
+        }
+    }
+}
+
+/// Emoji palette. The DFM Emoji page is generated at runtime and stores no
+/// bitmap assets; the original renders Unicode emoji with the system colour
+/// face, so this list is the same mechanism with the DFM's 61 entries.
+const EMOJI: &[char] = &[
+    '😀', '😄', '😅', '😂', '🙂', '😉', '😊', '😍', '😘', '😎', '😢', '😭', '😡', '😱', '😴', '😇',
+    '🤔', '😐', '😬', '🙄', '😋', '😜', '🤗', '🤩', '🥳', '😏', '😒', '😞', '😤', '😩', '😰', '😳',
+    '🥺', '😷', '🤒', '👍', '👎', '👏', '🙏', '💪', '👌', '✌', '❤', '💔', '💯', '⭐', '🔥', '💡',
+    '✅', '❌', '⚠', '❓', '❗', '➡', '⬅', '⬆', '⬇', '🎯', '📌', '🔍', '🎉',
+];
+
+/// DFM `CursorPopupMenu` order (tags 1..19).
+const CURSOR_NAMES: &[&str] = &[
+    "Arrow",
+    "Hand",
+    "Text",
+    "Cross",
+    "Busy",
+    "WE",
+    "NS",
+    "SW",
+    "SE",
+    "All",
+    "Error",
+    "Question",
+    "Information",
+    "OK",
+    "Cancel",
+    "Tip",
+    "Smile",
+    "Left Click",
+    "Right Click",
+];
+
+/// Small grey field caption, the DFM's 8-pt labels.
+fn field(ui: &mut Ui, text: &str) {
+    ui.label(RichText::new(text).size(10.0).color(MUTED));
+}
+
+/// Map an F-key + Ctrl to a tool (DFM Hint suffixes).
+fn shortcut_tool(key: egui::Key, ctrl: bool) -> Option<Tool> {
+    let t = match (key, ctrl) {
+        (egui::Key::F1, false) => Tool::Select,
+        (egui::Key::F2, false) => Tool::SelectImage,
+        (egui::Key::F3, false) => Tool::TextRectBox,
+        (egui::Key::F3, true) => Tool::TextOvalBox,
+        (egui::Key::F4, false) => Tool::Text,
+        (egui::Key::F5, false) => Tool::Number,
+        (egui::Key::F6, false) => Tool::Line,
+        (egui::Key::F6, true) => Tool::Line2,
+        (egui::Key::F7, false) => Tool::Polyline,
+        (egui::Key::F7, true) => Tool::Eraser,
+        (egui::Key::F8, false) => Tool::PLine,
+        (egui::Key::F8, true) => Tool::Polygon,
+        (egui::Key::F9, false) => Tool::Rectangle1,
+        (egui::Key::F9, true) => Tool::Rectangle2,
+        (egui::Key::F10, false) => Tool::Ellipse1,
+        (egui::Key::F10, true) => Tool::Ellipse2,
+        (egui::Key::F11, false) => Tool::LMarker,
+        (egui::Key::F12, false) => Tool::Marker,
+        _ => return None,
+    };
+    Some(t)
+}
+
+// ----------------------------------------------------------------------
+// icons: vector approximations of the DFM PNG bitmaps (no image assets
+// ship with the reverse-engineering tree, so every glyph is marked [U])
+// ----------------------------------------------------------------------
+
+fn line(p: &egui::Painter, a: Pos2, b: Pos2, c: Color32, w: f32) {
+    p.line_segment([a, b], Stroke::new(w, c));
+}
+
+fn poly(p: &egui::Painter, pts: &[Pos2], c: Color32, w: f32, closed: bool) {
+    if pts.len() < 2 {
+        return;
+    }
+    if closed {
+        p.add(egui::Shape::closed_line(pts.to_vec(), Stroke::new(w, c)));
+    } else {
+        p.add(egui::Shape::line(pts.to_vec(), Stroke::new(w, c)));
+    }
+}
+
+fn paint_icon(p: &egui::Painter, rect: Rect, item: RailItem, c: Color32) {
+    let b = rect.shrink(6.0);
+    let (l, t, r, bo) = (b.min.x, b.min.y, b.max.x, b.max.y);
+    let w = 1.4;
+    match item {
+        Tool(T::Select) => {
+            poly(
+                p,
+                &[
+                    Pos2::new(l + 2.0, t + 1.0),
+                    Pos2::new(l + 2.0, bo - 3.0),
+                    Pos2::new(l + 10.0, t + 8.5),
+                    Pos2::new(l + 7.0, t + 8.5),
+                    Pos2::new(l + 11.0, bo - 1.0),
+                    Pos2::new(l + 13.5, bo - 2.5),
+                    Pos2::new(l + 9.5, t + 10.0),
+                    Pos2::new(l + 14.0, t + 10.5),
+                ],
+                c,
+                w,
+                true,
+            );
+        }
+        Tool(T::SelectImage) => {
+            let dash = 2.5;
+            let mut x = l + 1.0;
+            while x < r - 1.0 {
+                line(
+                    p,
+                    Pos2::new(x, t + 1.0),
+                    Pos2::new((x + dash).min(r - 1.0), t + 1.0),
+                    c,
+                    w,
+                );
+                line(
+                    p,
+                    Pos2::new(x, bo - 1.0),
+                    Pos2::new((x + dash).min(r - 1.0), bo - 1.0),
+                    c,
+                    w,
+                );
+                x += dash * 2.0;
+            }
+            let mut y = t + 1.0;
+            while y < bo - 1.0 {
+                line(
+                    p,
+                    Pos2::new(l + 1.0, y),
+                    Pos2::new(l + 1.0, (y + dash).min(bo - 1.0)),
+                    c,
+                    w,
+                );
+                line(
+                    p,
+                    Pos2::new(r - 1.0, y),
+                    Pos2::new(r - 1.0, (y + dash).min(bo - 1.0)),
+                    c,
+                    w,
+                );
+                y += dash * 2.0;
+            }
+            p.circle_stroke(b.center(), 2.0, Stroke::new(w, c));
+        }
+        Tool(T::Text) | Tool(T::TextRectBox) | Tool(T::TextOvalBox) => {
+            if matches!(item, Tool(T::TextRectBox)) {
+                p.rect_stroke(b, 0.0, Stroke::new(w, c), StrokeKind::Inside);
+            } else if matches!(item, Tool(T::TextOvalBox)) {
+                p.circle_stroke(
+                    b.center(),
+                    b.width().min(b.height()) / 2.0,
+                    Stroke::new(w, c),
+                );
+            }
+            p.text(
+                b.center(),
+                Align2::CENTER_CENTER,
+                "T",
+                FontId::proportional(11.0),
+                c,
+            );
+        }
+        Tool(T::Number) => {
+            p.circle_stroke(
+                b.center(),
+                b.width().min(b.height()) / 2.0,
+                Stroke::new(w, c),
+            );
+            p.text(
+                b.center(),
+                Align2::CENTER_CENTER,
+                "1",
+                FontId::proportional(9.5),
+                c,
+            );
+        }
+        Tool(T::Line) => {
+            line(
+                p,
+                Pos2::new(l + 1.0, bo - 1.0),
+                Pos2::new(r - 1.0, t + 1.0),
+                c,
+                w,
+            );
+            line(
+                p,
+                Pos2::new(r - 1.0, t + 1.0),
+                Pos2::new(r - 5.5, t + 1.5),
+                c,
+                w,
+            );
+            line(
+                p,
+                Pos2::new(r - 1.0, t + 1.0),
+                Pos2::new(r - 1.5, t + 5.5),
+                c,
+                w,
+            );
+        }
+        Tool(T::LLine) => {
+            line(
+                p,
+                Pos2::new(l + 1.0, bo - 1.0),
+                Pos2::new(r - 1.0, t + 1.0),
+                c,
+                w,
+            );
+        }
+        Tool(T::Line2) => {
+            poly(
+                p,
+                &[
+                    Pos2::new(l + 1.0, bo - 4.0),
+                    Pos2::new(l + 5.0, t + 3.0),
+                    Pos2::new(l + 9.0, bo - 3.0),
+                    Pos2::new(r - 1.0, t + 2.0),
+                ],
+                c,
+                w,
+                false,
+            );
+        }
+        Tool(T::Polyline) | Tool(T::PLine) => {
+            let pts = [
+                Pos2::new(l + 1.0, bo - 2.0),
+                Pos2::new(l + 6.0, t + 3.0),
+                Pos2::new(r - 5.0, t + 6.0),
+                Pos2::new(r - 1.0, bo - 3.0),
+            ];
+            poly(p, &pts, c, w, false);
+            for q in pts {
+                p.circle_filled(q, 1.6, c);
+            }
+        }
+        Tool(T::Rectangle1) => {
+            p.rect_stroke(b, 0.0, Stroke::new(w, c), StrokeKind::Inside);
+        }
+        Tool(T::Rectangle2) => {
+            p.rect_filled(b, 0.0, c.gamma_multiply(0.55));
+            p.rect_stroke(b, 0.0, Stroke::new(w, c), StrokeKind::Inside);
+        }
+        Tool(T::Ellipse1) => {
+            p.circle_stroke(
+                b.center(),
+                b.width().min(b.height()) / 2.0,
+                Stroke::new(w, c),
+            );
+        }
+        Tool(T::Ellipse2) => {
+            p.circle_filled(
+                b.center(),
+                b.width().min(b.height()) / 2.0,
+                c.gamma_multiply(0.55),
+            );
+            p.circle_stroke(
+                b.center(),
+                b.width().min(b.height()) / 2.0,
+                Stroke::new(w, c),
+            );
+        }
+        Tool(T::Polygon) => {
+            let ctr = b.center();
+            let rad = b.width().min(b.height()) / 2.0;
+            let mut pts = Vec::new();
+            for i in 0..5 {
+                let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::TAU / 5.0;
+                pts.push(ctr + Vec2::angled(a) * rad);
+            }
+            p.add(egui::Shape::convex_polygon(
+                pts.clone(),
+                c.gamma_multiply(0.55),
+                Stroke::new(w, c),
+            ));
+        }
+        Tool(T::LMarker) => {
+            line(
+                p,
+                Pos2::new(l + 2.0, bo - 3.0),
+                Pos2::new(r - 3.0, t + 3.0),
+                c.gamma_multiply(0.7),
+                6.0,
+            );
+        }
+        Tool(T::Marker) => {
+            let r2 = Rect::from_min_max(
+                Pos2::new(l + 1.0, b.center().y - 3.0),
+                Pos2::new(r - 1.0, b.center().y + 3.0),
+            );
+            p.rect_filled(r2, 2.0, c.gamma_multiply(0.7));
+        }
+        Tool(T::FloodFill) => {
+            poly(
+                p,
+                &[
+                    Pos2::new(l + 2.0, bo - 5.0),
+                    Pos2::new(l + 9.0, t + 1.0),
+                    Pos2::new(r - 1.0, bo - 7.0),
+                    Pos2::new(l + 6.0, bo - 1.0),
+                ],
+                c,
+                w,
+                true,
+            );
+            p.circle_filled(Pos2::new(r - 1.5, bo - 2.0), 1.8, c);
+        }
+        Tool(T::Eraser) => {
+            poly(
+                p,
+                &[
+                    Pos2::new(l + 2.0, bo - 2.0),
+                    Pos2::new(l + 8.0, t + 1.0),
+                    Pos2::new(r - 1.0, bo - 7.0),
+                    Pos2::new(l + 5.0, bo - 1.0),
+                ],
+                c,
+                w,
+                true,
+            );
+            line(p, Pos2::new(l + 1.0, bo), Pos2::new(r, bo), c, w);
+        }
+        Tool(T::Blur) => {
+            for (i, y) in [t + 3.0, b.center().y, bo - 3.0].iter().enumerate() {
+                let mut x = l + 1.0 + (i as f32) * 1.5;
+                while x < r - 1.0 {
+                    line(
+                        p,
+                        Pos2::new(x, *y),
+                        Pos2::new((x + 2.0).min(r - 1.0), *y),
+                        c,
+                        w,
+                    );
+                    x += 4.0;
+                }
+            }
+        }
+        Tool(T::Bracket) => {
+            poly(
+                p,
+                &[
+                    Pos2::new(l + 1.0, t + 1.0),
+                    Pos2::new(l + 1.0, bo - 1.0),
+                    Pos2::new(l + 5.0, bo - 1.0),
+                ],
+                c,
+                w,
+                false,
+            );
+            poly(
+                p,
+                &[
+                    Pos2::new(r - 1.0, t + 1.0),
+                    Pos2::new(r - 1.0, bo - 1.0),
+                    Pos2::new(r - 5.0, bo - 1.0),
+                ],
+                c,
+                w,
+                false,
+            );
+        }
+        Tool(T::Magnifier) => {
+            p.circle_stroke(Pos2::new(l + 7.0, t + 6.0), 5.0, Stroke::new(w, c));
+            line(
+                p,
+                Pos2::new(l + 10.5, t + 9.5),
+                Pos2::new(r - 1.0, bo - 1.0),
+                c,
+                w + 0.6,
+            );
+        }
+        InsertImage => {
+            p.rect_stroke(b, 1.0, Stroke::new(w, c), StrokeKind::Inside);
+            poly(
+                p,
+                &[
+                    Pos2::new(l + 1.0, bo - 2.0),
+                    Pos2::new(l + 6.0, t + 6.0),
+                    Pos2::new(l + 10.0, bo - 4.0),
+                    Pos2::new(r - 4.0, t + 3.0),
+                    Pos2::new(r - 1.0, bo - 2.0),
+                ],
+                c,
+                w,
+                false,
+            );
+            p.circle_filled(Pos2::new(r - 4.0, t + 3.0), 1.6, c);
+        }
+        ExpandCanvas => {
+            line(
+                p,
+                Pos2::new(l + 6.0, b.center().y),
+                Pos2::new(r - 2.0, b.center().y),
+                c,
+                w,
+            );
+            line(
+                p,
+                Pos2::new(b.center().x, t + 6.0),
+                Pos2::new(b.center().x, bo - 2.0),
+                c,
+                w,
+            );
+            line(
+                p,
+                Pos2::new(r - 2.0, b.center().y),
+                Pos2::new(r - 5.0, b.center().y - 2.0),
+                c,
+                w,
+            );
+            line(
+                p,
+                Pos2::new(r - 2.0, b.center().y),
+                Pos2::new(r - 5.0, b.center().y + 2.0),
+                c,
+                w,
+            );
+            line(
+                p,
+                Pos2::new(b.center().x, bo - 2.0),
+                Pos2::new(b.center().x - 2.0, bo - 5.0),
+                c,
+                w,
+            );
+            line(
+                p,
+                Pos2::new(b.center().x, bo - 2.0),
+                Pos2::new(b.center().x + 2.0, bo - 5.0),
+                c,
+                w,
+            );
+        }
+        Delete => {
+            p.rect_stroke(
+                Rect::from_min_max(Pos2::new(l + 3.0, t + 5.0), Pos2::new(r - 3.0, bo - 1.0)),
+                1.0,
+                Stroke::new(w, c),
+                StrokeKind::Inside,
+            );
+            line(
+                p,
+                Pos2::new(l + 2.0, t + 3.0),
+                Pos2::new(r - 2.0, t + 3.0),
+                c,
+                w,
+            );
+            line(
+                p,
+                Pos2::new(b.center().x - 2.0, t + 1.0),
+                Pos2::new(b.center().x + 2.0, t + 1.0),
+                c,
+                w,
+            );
+        }
+        Undo | Redo => {
+            let flip = if matches!(item, Redo) { -1.0 } else { 1.0 };
+            let ctr = b.center();
+            let pts = [
+                ctr + Vec2::new(-6.0 * flip, 4.0),
+                ctr + Vec2::new(-2.0 * flip, -4.0),
+                ctr + Vec2::new(5.0 * flip, -2.0),
+                ctr + Vec2::new(5.0 * flip, 4.0),
+            ];
+            poly(p, &pts, c, w, false);
+            let tip = ctr + Vec2::new(-6.0 * flip, 4.0);
+            line(p, tip, tip + Vec2::new(4.0 * flip, -1.0), c, w);
+            line(p, tip, tip + Vec2::new(-1.0 * flip, -4.0), c, w);
+        }
+        ZoomIn => {
+            p.circle_stroke(Pos2::new(l + 7.0, t + 6.0), 5.0, Stroke::new(w, c));
+            line(
+                p,
+                Pos2::new(l + 10.5, t + 9.5),
+                Pos2::new(r - 1.0, bo - 1.0),
+                c,
+                w + 0.6,
+            );
+            line(
+                p,
+                Pos2::new(l + 4.5, t + 6.0),
+                Pos2::new(l + 9.5, t + 6.0),
+                c,
+                w,
+            );
+            line(
+                p,
+                Pos2::new(l + 7.0, t + 3.5),
+                Pos2::new(l + 7.0, t + 8.5),
+                c,
+                w,
+            );
+        }
+        ActualSize => {
+            p.text(
+                b.center(),
+                Align2::CENTER_CENTER,
+                "1:1",
+                FontId::proportional(9.0),
+                c,
+            );
+        }
+        Fit => {
+            p.rect_stroke(b, 1.0, Stroke::new(w, c), StrokeKind::Inside);
+            line(
+                p,
+                Pos2::new(l + 1.0, t + 5.0),
+                Pos2::new(l + 5.0, t + 1.0),
+                c,
+                w,
+            );
+            line(
+                p,
+                Pos2::new(r - 1.0, bo - 5.0),
+                Pos2::new(r - 5.0, bo - 1.0),
+                c,
+                w,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editor::model::{DrawObject, Style};
+
+    fn obj(kind: Kind) -> DrawObject {
+        DrawObject::new(
+            0,
+            kind,
+            Geom::Box {
+                l: 0.0,
+                t: 0.0,
+                r: 10.0,
+                b: 10.0,
+                round: 0.0,
+                oval: false,
+            },
+        )
+    }
+
+    #[test]
+    fn panel_layout_matches_the_dfm_rectangles() {
+        let vp = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1182.0, 572.0));
+        let (rail, action, page, canvas) = panel_layout(vp);
+        assert_eq!(rail.width(), 60.0);
+        assert_eq!(canvas.left(), 61.0);
+        assert_eq!(canvas.right(), 977.0, "ImageEnV right edge");
+        assert_eq!(canvas.top(), 0.0);
+        assert_eq!(canvas.bottom(), 479.0, "ImageEnV bottom edge");
+        assert_eq!(page.left(), 61.0);
+        assert_eq!(page.right(), 1180.0, "PagesPanel right edge");
+        assert_eq!(page.top(), 482.0, "3 px gap below the canvas");
+        assert_eq!(page.bottom(), 562.0, "10 px bottom margin");
+        assert_eq!(action.bottom(), canvas.bottom(), "action column ends at 479");
+    }
+
+    #[test]
+    fn emoji_palette_matches_the_dfm_count() {
+        assert_eq!(EMOJI.len(), 61);
+        assert_eq!(CURSOR_NAMES.len(), 19);
+    }
+
+    #[test]
+    fn every_tool_selects_a_titled_page() {
+        assert_eq!(PageId::ALL.len(), 27, "TTEXTBOARD has 27 Pages tabs");
+        for p in PageId::ALL {
+            assert!(!p.title().is_empty(), "{p:?} has no page title");
+        }
+        for t in Tool::ALL {
+            let p = PageId::from_tool(t);
+            assert!(!p.title().is_empty(), "{t:?} has no page title");
+        }
+        assert_eq!(PageId::from_tool(Tool::Rectangle1), PageId::Rect);
+        assert_eq!(PageId::from_tool(Tool::Rectangle2), PageId::RectFill);
+        assert_eq!(PageId::from_tool(Tool::Ellipse1), PageId::Oval);
+        assert_eq!(PageId::from_tool(Tool::Ellipse2), PageId::OvalFill);
+        assert_eq!(PageId::from_tool(Tool::Number), PageId::Step);
+        assert_eq!(PageId::from_tool(Tool::TextRectBox), PageId::TextBox);
+        assert_eq!(PageId::from_tool(Tool::TextOvalBox), PageId::TextOval);
+    }
+
+    #[test]
+    fn selected_object_switches_to_its_own_page() {
+        // spec 06 §1.5: the object's own face wins over the armed tool.
+        let mut hollow = obj(Kind::Rect);
+        assert_eq!(PageId::from_object(&hollow), PageId::Rect);
+        hollow.style.fill = Some(Color32::RED);
+        assert_eq!(PageId::from_object(&hollow), PageId::RectFill);
+
+        let mut oval = obj(Kind::Ellipse);
+        assert_eq!(PageId::from_object(&oval), PageId::Oval);
+        oval.geom = Geom::Box {
+            l: 0.0,
+            t: 0.0,
+            r: 10.0,
+            b: 10.0,
+            round: 0.0,
+            oval: true,
+        };
+        assert_eq!(PageId::from_object(&oval), PageId::Oval);
+
+        assert_eq!(PageId::from_object(&obj(Kind::Text)), PageId::TextPlain);
+        assert_eq!(PageId::from_object(&obj(Kind::Number)), PageId::Step);
+        let mut letter = obj(Kind::Number);
+        letter.badge.is_letter = true;
+        assert_eq!(PageId::from_object(&letter), PageId::StepABC);
+        assert_eq!(PageId::from_object(&obj(Kind::Picture)), PageId::Image);
+        let mut boxed = obj(Kind::TextBox);
+        boxed.geom = Geom::Box {
+            l: 0.0,
+            t: 0.0,
+            r: 10.0,
+            b: 10.0,
+            round: 0.0,
+            oval: true,
+        };
+        assert_eq!(PageId::from_object(&boxed), PageId::TextOval);
+        let mut rect_box = obj(Kind::TextBox);
+        rect_box.style = Style::default();
+        assert_eq!(PageId::from_object(&rect_box), PageId::TextBox);
+    }
+}

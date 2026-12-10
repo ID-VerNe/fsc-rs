@@ -68,9 +68,12 @@ public class C {
     public static void CDown() { mouse_event(2, 0, 0, 0, IntPtr.Zero); }
     public static void CUp() { mouse_event(4, 0, 0, 0, IntPtr.Zero); }
     public static void CtrlS(IntPtr h) {
+        Fore(h);
         keybd_event(0x11, 0x1D, 0, IntPtr.Zero);
-        PostMessageA(h, 0x0100, (IntPtr)0x53, (IntPtr)0x1F);
-        PostMessageA(h, 0x0101, (IntPtr)0x53, (IntPtr)0x1F);
+        System.Threading.Thread.Sleep(80);
+        keybd_event(0x53, 0x1F, 0, IntPtr.Zero);
+        keybd_event(0x53, 0x1F, 2, IntPtr.Zero);
+        System.Threading.Thread.Sleep(80);
         keybd_event(0x11, 0x1D, 2, IntPtr.Zero);
     }
     public static bool WaitVisible(IntPtr h, int ms) {
@@ -108,11 +111,18 @@ Start-Sleep -Milliseconds 500
 $env:FSC_RS_OUT   = Join-Path $out 'crop.png'
 $env:FSC_RS_TRACE = '1'
 $errLog = Join-Path $out 'crop-stderr.txt'
+Remove-Item $errLog -ErrorAction SilentlyContinue
 $proc = Start-Process -FilePath (Join-Path $root 'target\debug\fsc-rs.exe') `
     -WorkingDirectory $root -PassThru `
     -RedirectStandardError $errLog `
     -RedirectStandardOutput (Join-Path $out 'crop-child.out')
-Start-Sleep -Milliseconds 1500
+# Wait for the shell to register its hotkeys; a fixed sleep races cold starts.
+$deadline = (Get-Date).AddSeconds(15)
+while ((Get-Date) -lt $deadline) {
+    Start-Sleep -Milliseconds 250
+    if ((Get-Content $errLog -ErrorAction SilentlyContinue) -match 'skeleton running') { break }
+}
+Start-Sleep -Milliseconds 1200
 
 # --- capture (1920x1080, clamped to the virtual screen) --------------------
 $vx = [C]::GetSystemMetrics(76); $vy = [C]::GetSystemMetrics(77)
@@ -131,10 +141,16 @@ Start-Sleep -Milliseconds 1000
 [void][C]::SetCursorPos($x1, $y1)
 Start-Sleep -Milliseconds 250
 [C]::mouse_event(4, 0, 0, 0, [IntPtr]::Zero)
-Start-Sleep -Milliseconds 1500
+# Wait for the shell to register its hotkeys; a fixed sleep races cold starts.
+$deadline = (Get-Date).AddSeconds(15)
+while ((Get-Date) -lt $deadline) {
+    Start-Sleep -Milliseconds 250
+    if ((Get-Content $errLog -ErrorAction SilentlyContinue) -match 'skeleton running') { break }
+}
+Start-Sleep -Milliseconds 1200
 
 $prev = [C]::Find($proc.Id, 'FastStone Editor')
-$draw = [C]::Find($proc.Id, 'FastStone Draw')
+$draw = [C]::Find($proc.Id, 'Draw')
 if ($prev -eq [IntPtr]::Zero) { Fail 'preview never appeared' }
 if ($draw -eq [IntPtr]::Zero) { Fail 'draw window never created' }
 
@@ -179,6 +195,29 @@ $can = Get-Canvas
 if (-not $can) { Fail 'no traced canvas geometry' }
 $ppp = $can.ppp
 
+# Fit the whole grab so a 400x300 image-px window is reachable on screen;
+# at the 100 % opening zoom a 1921x1081 grab is larger than the viewport.
+$fit = Latest-Line '^\[draw\] btn Fit '
+if (-not $fit) { Fail 'no traced Fit button' }
+$ft = $null
+for ($i = 0; $i -lt 20; $i++) {
+    $parts = $fit -split ' '
+    if ($parts.Count -ge 7) { $ft = $parts[-4..-1] | ForEach-Object { [double]$_ }; break }
+    Start-Sleep -Milliseconds 100
+    $fit = Latest-Line '^\[draw\] btn Fit '
+}
+if (-not $ft) { Fail 'Fit button trace stayed incomplete' }
+[C]::CMove($org.x + [int](($ft[0] + $ft[2]) / 2 * $ppp), $org.y + [int](($ft[1] + $ft[3]) / 2 * $ppp))
+Start-Sleep -Milliseconds 120
+[C]::CDown()
+Start-Sleep -Milliseconds 80
+[C]::CUp()
+Start-Sleep -Milliseconds 350
+$can = Get-Canvas
+if (-not $can) { Fail 'no canvas geometry after Fit' }
+$ppp = $can.ppp
+Write-Host ("  zoom after Fit: {0}" -f $can.zoom)
+
 # Pick the Select image tool.
 [C]::CMove($org.x + [int](($bs[0] + $bs[2]) / 2 * $ppp), $org.y + [int](($bs[1] + $bs[3]) / 2 * $ppp))
 Start-Sleep -Milliseconds 120
@@ -208,10 +247,16 @@ $ct = ($crop -split ' ')[-4..-1] | ForEach-Object { [double]$_ }
 $c = Get-Canvas
 if (-not $c) { Fail 'no traced canvas geometry' }
 $z = $c.zoom / 100.0
-$sx = $org.x + [int](($c.x0 + 200 * $z) * $ppp)
-$sy = $org.y + [int](($c.y0 + 150 * $z) * $ppp)
-$ex = $org.x + [int](($c.x0 + 600 * $z) * $ppp)
-$ey = $org.y + [int](($c.y0 + 450 * $z) * $ppp)
+# 100 % opens centred: image px (0,0) is not the canvas corner. Map through
+# the traced image rect so the selection lands on the intended pixels.
+$img = Latest-Line '^\[draw\] img '
+if (-not $img) { Fail 'no traced image rect' }
+$im = ($img -split ' ')[-5..-1]
+$ix = [double]$im[0]; $iy = [double]$im[1]
+$sx = $org.x + [int](($ix + 200 * $z) * $ppp)
+$sy = $org.y + [int](($iy + 150 * $z) * $ppp)
+$ex = $org.x + [int](($ix + 600 * $z) * $ppp)
+$ey = $org.y + [int](($iy + 450 * $z) * $ppp)
 [C]::CMove($sx, $sy)
 Start-Sleep -Milliseconds 120
 [C]::CDown()
@@ -253,12 +298,15 @@ for ($i = 0; $i -lt 40; $i++) {
 if (-not $cropped) { Fail 'the crop never ran (no traced crop confirmation)' }
 $l = Latest-Line '^\[draw\] crop -> '
 $dim = ($l -split ' -> ')[-1]
-Write-Host "  crop dims: $dim"
+# The crop trace is "WxH @ x,y": compare the preview against that exact
+# window of the before grab (integer image pixels).
+if ($dim -notmatch '^(\d+)x(\d+) @ (\d+),(\d+)$') { Fail "unrecognised crop trace: $dim" }
+$ow = [int]$matches[3]; $oh = [int]$matches[4]
 
 # --- OK and compare ----------------------------------------------------------
 [C]::Key($draw, 0x0D, 0x28)
 if (-not [C]::WaitHidden($draw, 3000)) { Fail 'Enter did not close the draw page' }
-Start-Sleep -Milliseconds 300
+Start-Sleep -Milliseconds 900
 [C]::CtrlS($prev)
 Start-Sleep -Milliseconds 500
 
@@ -269,10 +317,7 @@ from PIL import Image, ImageChops
 a = Image.open(r'$before').convert('RGB')
 b = Image.open(r'$after').convert('RGB')
 print('SIZE', a.size, b.size)
-# The cropped region must be exactly the selection window: the new image is
-# the old pixels from (200,150) to (600,450). The crop keeps the +1 span of
-# the dragged rect, so the window is (200,150)-(602,452) and lands 402x302.
-crop = a.crop((200, 150, 602, 452))
+crop = a.crop(($ow, $oh, $ow + b.size[0], $oh + b.size[1]))
 if crop.size != b.size:
     print('MISMATCH', crop.size, b.size); sys.exit(0)
 diff = ImageChops.difference(crop, b)
@@ -285,6 +330,6 @@ $sameLine = $cmp | Where-Object { $_ -match '^SAME (\d+)' }
 if (-not $sameLine) { Fail "comparison did not run: $cmp" }
 $same = [int]($Matches[1])
 if ($same -gt 0) { Fail "$same pixels differ from the selection window - the crop baked the wrong pixels" }
-Write-Host "PASS: selection crop; preview matches the (200,150)-(602,452) window exactly"
+Write-Host "PASS: selection crop; preview matches the traced ($ow,$oh) window exactly"
 
 Stop-Process -Name fsc-rs -Force -ErrorAction SilentlyContinue

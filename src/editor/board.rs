@@ -16,7 +16,9 @@
 //! vectors at the current zoom and stays crisp. Recorded as a known gap for
 //! the user rather than silently accepted — see spec 05 §6.
 
-use crate::editor::model::{BadgeSpec, Dash, DrawObject, Geom, Kind, Picture, SelShape, Style, TextSpec, handle_at};
+use crate::editor::model::{
+    handle_at, BadgeSpec, Dash, DrawObject, Geom, Kind, Picture, SelShape, Style, TextSpec,
+};
 use crate::editor::raster::{self, Canvas};
 use ab_glyph::FontArc;
 use egui::{Color32, Pos2, Rect, Vec2};
@@ -125,11 +127,27 @@ impl Tool {
 
     /// The 22 persisted tool ids, in `LastDrawTool` order.
     pub const ALL: [Tool; 22] = [
-        Tool::SelectImage, Tool::Text, Tool::TextOvalBox, Tool::TextRectBox,
-        Tool::Number, Tool::Line, Tool::Line2, Tool::Polyline, Tool::Eraser,
-        Tool::LLine, Tool::PLine, Tool::Rectangle1, Tool::Rectangle2,
-        Tool::Ellipse1, Tool::Ellipse2, Tool::LMarker, Tool::Marker,
-        Tool::FloodFill, Tool::Blur, Tool::Bracket, Tool::Magnifier,
+        Tool::SelectImage,
+        Tool::Text,
+        Tool::TextOvalBox,
+        Tool::TextRectBox,
+        Tool::Number,
+        Tool::Line,
+        Tool::Line2,
+        Tool::Polyline,
+        Tool::Eraser,
+        Tool::LLine,
+        Tool::PLine,
+        Tool::Rectangle1,
+        Tool::Rectangle2,
+        Tool::Ellipse1,
+        Tool::Ellipse2,
+        Tool::LMarker,
+        Tool::Marker,
+        Tool::FloodFill,
+        Tool::Blur,
+        Tool::Bracket,
+        Tool::Magnifier,
         Tool::Polygon,
     ];
 
@@ -139,7 +157,11 @@ impl Tool {
 
     /// Out-of-range falls back to Select (spec 05 §12).
     pub fn from_setting_id(id: u32) -> Tool {
-        Tool::ALL.iter().copied().find(|t| *t as u32 == id).unwrap_or(Tool::Select)
+        Tool::ALL
+            .iter()
+            .copied()
+            .find(|t| *t as u32 == id)
+            .unwrap_or(Tool::Select)
     }
 
     /// The object kind this tool drags out on empty canvas.
@@ -154,14 +176,11 @@ impl Tool {
             Tool::TextRectBox | Tool::TextOvalBox => Some(Kind::TextBox),
             Tool::Number => Some(Kind::Number),
             Tool::Blur => Some(Kind::Blur),
-            Tool::Select
-            | Tool::SelectImage
-            | Tool::Eraser
-            | Tool::LMarker
-            | Tool::Marker
-            | Tool::FloodFill
-            | Tool::Bracket
-            | Tool::Magnifier => None,
+            Tool::LMarker => Some(Kind::LineMarker),
+            Tool::Marker => Some(Kind::Highlighter),
+            Tool::Bracket => Some(Kind::Bracket),
+            Tool::Magnifier => Some(Kind::Magnifier),
+            Tool::Select | Tool::SelectImage | Tool::Eraser | Tool::FloodFill => None,
         }
     }
 
@@ -176,9 +195,8 @@ impl Tool {
     /// 4-level #3): the original's paired tools differ in fill mode or
     /// gesture, and the label says which (spec 06 §2.3/§2.4/§2.7-§2.9/
     /// §2.11/§2.12). A label must never promise behaviour the code does
-    /// not implement (review B2): LMarker/Marker are toolbar placeholders
-    /// (`creates()` is None, no pointer branch consumes them), so their
-    /// labels say so instead of describing a highlighter gesture.
+    /// not implement (review B2); every label below now matches a real
+    /// gesture or object kind.
     pub fn label(self) -> &'static str {
         match self {
             Tool::Select => "Select",
@@ -193,12 +211,12 @@ impl Tool {
             Tool::Eraser => "Eraser",
             Tool::LLine => "Line (2-point)",
             Tool::PLine => "Polyline (click-click)",
-            Tool::Rectangle1 => "Rectangle (outline)",
-            Tool::Rectangle2 => "Rectangle (filled)",
-            Tool::Ellipse1 => "Ellipse (outline)",
-            Tool::Ellipse2 => "Ellipse (filled)",
-            Tool::LMarker => "Highlighter (not implemented)",
-            Tool::Marker => "Highlighter block (not implemented)",
+            Tool::Rectangle1 => "Rectangle",
+            Tool::Rectangle2 => "Filled Rectangle",
+            Tool::Ellipse1 => "Ellipse",
+            Tool::Ellipse2 => "Filled Ellipse",
+            Tool::LMarker => "Line Highlighter",
+            Tool::Marker => "Highlighter",
             Tool::FloodFill => "Flood fill",
             Tool::Blur => "Blur",
             Tool::Bracket => "Bracket",
@@ -229,13 +247,80 @@ impl Tool {
             Tool::Rectangle2 => "Drag a filled rectangle",
             Tool::Ellipse1 => "Drag an outline ellipse",
             Tool::Ellipse2 => "Drag a filled ellipse",
-            Tool::LMarker => "Highlighter tool placeholder; not implemented yet",
-            Tool::Marker => "Block highlighter tool placeholder; not implemented yet",
+            Tool::LMarker => "Drag a translucent highlighter line",
+            Tool::Marker => "Drag a translucent highlighter block",
             Tool::FloodFill => "Click to fill a connected region",
             Tool::Blur => "Drag a box to blur the pixels under it",
             Tool::Bracket => "Drag bracket arms around an area",
             Tool::Magnifier => "Magnify part of the image",
             Tool::Polygon => "Click point by point for a closed polygon",
+        }
+    }
+
+    /// True when the tool has a working gesture or object kind. Every
+    /// rail tool now creates either an object or a pixel edit; the rail
+    /// still dims selection verbs when their precondition is missing.
+    pub fn implemented(self) -> bool {
+        match self {
+            Tool::Select | Tool::SelectImage | Tool::Eraser | Tool::FloodFill => true,
+            t => t.creates().is_some(),
+        }
+    }
+
+    /// Short caption for the rail tooltip header (DFM `Hint` vocabulary,
+    /// spec 06 §1.4). Kept separate from `label()`: the latter is the
+    /// stable `FSC_RS_TRACE` button id the e2e harness parses.
+    pub fn short_name(self) -> &'static str {
+        match self {
+            Tool::Select => "Select",
+            Tool::SelectImage => "Select Canvas",
+            Tool::Text => "Text",
+            Tool::TextOvalBox => "Oval Text Box",
+            Tool::TextRectBox => "Rectangular Text Box",
+            Tool::Number => "Step",
+            Tool::Line => "Line",
+            Tool::Line2 => "Fancy Line",
+            Tool::Polyline => "Polyline",
+            Tool::Eraser => "Eraser",
+            Tool::LLine => "L-Line",
+            Tool::PLine => "Polyline (click)",
+            Tool::Rectangle1 => "Rectangle",
+            Tool::Rectangle2 => "Filled Rectangle",
+            Tool::Ellipse1 => "Oval",
+            Tool::Ellipse2 => "Filled Oval",
+            Tool::LMarker => "Line Highlighter",
+            Tool::Marker => "Highlighter",
+            Tool::FloodFill => "Fill with Color",
+            Tool::Blur => "Blur",
+            Tool::Bracket => "Bracket",
+            Tool::Magnifier => "Magnifier",
+            Tool::Polygon => "Filled Polygon",
+        }
+    }
+
+    /// Keyboard shortcut from the DFM `Hint` suffixes (F1…F12, Ctrl+F3/6/
+    /// 7/8/9/10). `""` = the original declares none.
+    pub fn shortcut(self) -> &'static str {
+        match self {
+            Tool::Select => "F1",
+            Tool::SelectImage => "F2",
+            Tool::TextRectBox => "F3",
+            Tool::Text => "F4",
+            Tool::Number => "F5",
+            Tool::Line => "F6",
+            Tool::Polyline => "F7",
+            Tool::PLine => "F8",
+            Tool::Rectangle1 => "F9",
+            Tool::Rectangle2 => "Ctrl+F9",
+            Tool::Ellipse1 => "F10",
+            Tool::Ellipse2 => "Ctrl+F10",
+            Tool::LMarker => "F11",
+            Tool::Marker => "F12",
+            Tool::Line2 => "Ctrl+F6",
+            Tool::Eraser => "Ctrl+F7",
+            Tool::Polygon => "Ctrl+F8",
+            Tool::TextOvalBox => "Ctrl+F3",
+            Tool::LLine | Tool::FloodFill | Tool::Blur | Tool::Bracket | Tool::Magnifier => "",
         }
     }
 }
@@ -392,9 +477,7 @@ impl SelRegion {
                 let ny = (p.y - self.rect.min.y - cy) / (cy + 0.5);
                 nx * nx + ny * ny <= 1.0
             }
-            SelShape::Freehand | SelShape::Polygon => {
-                point_in_poly(&self.pts, p)
-            }
+            SelShape::Freehand | SelShape::Polygon => point_in_poly(&self.pts, p),
         }
     }
 }
@@ -510,13 +593,24 @@ pub struct Board {
 pub enum UndoSnapshot {
     Objects(Vec<DrawObject>),
     Pixels(Vec<u8>),
-    Text { before: Box<DrawObject>, after: Box<DrawObject> },
+    Text {
+        before: Box<DrawObject>,
+        after: Box<DrawObject>,
+    },
     /// A pixel-tool stroke (spec 07 §6): the object list *and* the pixel
     /// layer both change, and one undo step must restore both.
-    Composite { objects: Vec<DrawObject>, pixels: Vec<u8> },
+    Composite {
+        objects: Vec<DrawObject>,
+        pixels: Vec<u8>,
+    },
     /// A crop (spec 07 §10.2): pixels, canvas dimensions and the object
     /// list all change; one undo step must restore all three.
-    Crop { pixels: Vec<u8>, w: usize, h: usize, objects: Vec<DrawObject> },
+    Crop {
+        pixels: Vec<u8>,
+        w: usize,
+        h: usize,
+        objects: Vec<DrawObject>,
+    },
 }
 
 impl std::fmt::Debug for UndoSnapshot {
@@ -620,7 +714,8 @@ impl Board {
             UndoSnapshot::Pixels(next) => {
                 let now = self.pixels.take();
                 self.pixels = Some(next);
-                self.redo.push(UndoSnapshot::Pixels(now.unwrap_or_default()));
+                self.redo
+                    .push(UndoSnapshot::Pixels(now.unwrap_or_default()));
             }
             UndoSnapshot::Text { before, after } => {
                 let id = before.id;
@@ -639,7 +734,12 @@ impl Board {
                     pixels: now_pixels.unwrap_or_default(),
                 });
             }
-            UndoSnapshot::Crop { pixels, w, h, objects } => {
+            UndoSnapshot::Crop {
+                pixels,
+                w,
+                h,
+                objects,
+            } => {
                 let now_objects = self.objects.clone();
                 let now_pixels = self.pixels.take();
                 let (nw, nh) = (self.pixel_w, self.pixel_h);
@@ -670,7 +770,8 @@ impl Board {
             UndoSnapshot::Pixels(next) => {
                 let now = self.pixels.take();
                 self.pixels = Some(next);
-                self.undo.push(UndoSnapshot::Pixels(now.unwrap_or_default()));
+                self.undo
+                    .push(UndoSnapshot::Pixels(now.unwrap_or_default()));
             }
             UndoSnapshot::Text { before, after } => {
                 let id = after.id;
@@ -689,7 +790,12 @@ impl Board {
                     pixels: now_pixels.unwrap_or_default(),
                 });
             }
-            UndoSnapshot::Crop { pixels, w, h, objects } => {
+            UndoSnapshot::Crop {
+                pixels,
+                w,
+                h,
+                objects,
+            } => {
                 let now_objects = self.objects.clone();
                 let now_pixels = self.pixels.take();
                 let (nw, nh) = (self.pixel_w, self.pixel_h);
@@ -835,9 +941,10 @@ impl Board {
         if self.selected.is_empty() {
             return &self.template(self.tool) != s;
         }
-        self.selected.iter().any(|i| {
-            self.objects.get(*i).map(|o| &o.style != s).unwrap_or(true)
-        }) || &self.template(self.tool) != s
+        self.selected
+            .iter()
+            .any(|i| self.objects.get(*i).map(|o| &o.style != s).unwrap_or(true))
+            || &self.template(self.tool) != s
     }
 
     // --- text options (spec 07 §2.3/§2.4/§13.5) ---------------------------
@@ -993,9 +1100,12 @@ impl Board {
         }
         let seed_i = ((y as usize) * self.pixel_w + (x as usize)) * 4;
         let seed = match self.pixels.as_ref() {
-            Some(pixels) => {
-                [pixels[seed_i], pixels[seed_i + 1], pixels[seed_i + 2], pixels[seed_i + 3]]
-            }
+            Some(pixels) => [
+                pixels[seed_i],
+                pixels[seed_i + 1],
+                pixels[seed_i + 2],
+                pixels[seed_i + 3],
+            ],
             None => return false,
         };
         let fill = [
@@ -1223,11 +1333,7 @@ impl Board {
         let before = self.pixels.clone().unwrap_or_default();
         self.push_undo(UndoSnapshot::Pixels(before));
         let pixels = self.pixels.as_mut().unwrap();
-        let mut c = raster::Canvas::from_rgba(
-            self.pixel_w,
-            self.pixel_h,
-            std::mem::take(pixels),
-        );
+        let mut c = raster::Canvas::from_rgba(self.pixel_w, self.pixel_h, std::mem::take(pixels));
         c.clear_region(
             0,
             0,
@@ -1491,8 +1597,7 @@ impl Board {
                             .round()
                             .clamp(0.0, 255.0) as u8;
                     }
-                    pixels[di + 3] = (img.rgba[si + 3] as f32 * a
-                        + pixels[di + 3] as f32)
+                    pixels[di + 3] = (img.rgba[si + 3] as f32 * a + pixels[di + 3] as f32)
                         .round()
                         .clamp(0.0, 255.0) as u8;
                 }
@@ -1568,9 +1673,7 @@ impl Board {
         let mut out = vec![0u8; nw * nh * 4];
         for y in 0..nh {
             for x in 0..nw {
-                let si = (((t + y as i64) as usize) * self.pixel_w
-                    + ((l + x as i64) as usize))
-                    * 4;
+                let si = (((t + y as i64) as usize) * self.pixel_w + ((l + x as i64) as usize)) * 4;
                 let di = (y * nw + x) * 4;
                 out[di..di + 4].copy_from_slice(&pixels[si..si + 4]);
             }
@@ -1794,6 +1897,65 @@ impl Board {
         self.add_object(o)
     }
 
+    /// Insert an emoji object centred on `(x, y)` image px (DFM
+    /// `BntEmoji`). `Style::pen_width` is the point size, `pen_color` the
+    /// tint, `transparency` the opacity.
+    pub fn insert_emoji(&mut self, ch: char, x: f32, y: f32) -> usize {
+        let mut st = self.template(Tool::Marker);
+        if st.pen_width < 8.0 {
+            st.pen_width = 64.0;
+        }
+        let half = st.pen_width / 2.0;
+        let mut o = DrawObject::new(
+            0,
+            Kind::Emoji,
+            Geom::Box {
+                l: x - half,
+                t: y - half,
+                r: x + half,
+                b: y + half,
+                round: 0.0,
+                oval: false,
+            },
+        );
+        o.style = st;
+        o.text.text = ch.to_string();
+        self.push_undo(UndoSnapshot::Objects(self.objects.clone()));
+        let idx = self.add_object(o);
+        self.selected = vec![idx];
+        self.modified = true;
+        idx
+    }
+
+    /// Insert one of the 19 cursor glyphs centred on `(x, y)` image px
+    /// (DFM `CursorPopupMenu`). `id` is the menu tag 1..19.
+    pub fn insert_cursor(&mut self, id: u8, x: f32, y: f32) -> usize {
+        let mut st = self.template(Tool::Select);
+        if st.pen_width < 8.0 {
+            st.pen_width = 48.0;
+        }
+        let half = st.pen_width / 2.0;
+        let mut o = DrawObject::new(
+            0,
+            Kind::Cursor,
+            Geom::Box {
+                l: x - half,
+                t: y - half,
+                r: x + half,
+                b: y + half,
+                round: 0.0,
+                oval: false,
+            },
+        );
+        st.style_index = id.saturating_sub(1) as u32;
+        o.style = st;
+        self.push_undo(UndoSnapshot::Objects(self.objects.clone()));
+        let idx = self.add_object(o);
+        self.selected = vec![idx];
+        self.modified = true;
+        idx
+    }
+
     /// Delete the current selection (spec 05 §3.2, `Del`).
     ///
     /// Indices are removed back to front so the ones still to come stay
@@ -1861,10 +2023,14 @@ impl Board {
         // is recorded as an object for undo / re-styling, the effect is
         // applied to the pixels as the drag proceeds.
         if self.tool == Tool::Eraser {
-            let mut o = DrawObject::new(0, Kind::Eraser, Geom::Points {
-                pts: vec![self.drag_origin_image],
-                closed: false,
-            });
+            let mut o = DrawObject::new(
+                0,
+                Kind::Eraser,
+                Geom::Points {
+                    pts: vec![self.drag_origin_image],
+                    closed: false,
+                },
+            );
             o.style = self.template(self.tool);
             self.push_undo(UndoSnapshot::Composite {
                 objects: self.objects.clone(),
@@ -1908,10 +2074,14 @@ impl Board {
                     pixels: self.pixels.clone().unwrap_or_default(),
                 });
             }
-            let mut o = DrawObject::new(0, kind, Geom::Points {
-                pts: vec![self.drag_origin_image, self.drag_origin_image],
-                closed: false,
-            });
+            let mut o = DrawObject::new(
+                0,
+                kind,
+                Geom::Points {
+                    pts: vec![self.drag_origin_image, self.drag_origin_image],
+                    closed: false,
+                },
+            );
             // Spec 06 §1.2: a new shape clones the template (object -1),
             // so option-panel settings are inherited. Text-family tools
             // additionally clone the per-tool text template (spec 07 §2.3).
@@ -1973,12 +2143,16 @@ impl Board {
                         // Eraser stroke: append the point, then erase a
                         // disc along the segment from the last point so
                         // fast drags do not leave gaps.
-                        let (radius, blur) = self.objects.get(i).map(|o| {
-                            (
-                                (o.style.eraser_size / 2.0).round().max(1.0) as i64,
-                                o.style.eraser_blur,
-                            )
-                        }).unwrap_or((1, true));
+                        let (radius, blur) = self
+                            .objects
+                            .get(i)
+                            .map(|o| {
+                                (
+                                    (o.style.eraser_size / 2.0).round().max(1.0) as i64,
+                                    o.style.eraser_blur,
+                                )
+                            })
+                            .unwrap_or((1, true));
                         let last = self.objects.get(i).and_then(|o| match &o.geom {
                             Geom::Points { pts, .. } => pts.last().copied(),
                             _ => None,
@@ -2039,16 +2213,14 @@ impl Board {
                 let z = self.zoom / 100.0;
                 self.move_selection(Vec2::new(delta.x / z, delta.y / z));
                 if let Some(r) = self.selection_rect() {
-                    self.size_readout =
-                        Some((r.width().round() as i32, r.height().round() as i32));
+                    self.size_readout = Some((r.width().round() as i32, r.height().round() as i32));
                 }
                 true
             }
             State::Resizing => {
                 self.resize_selection(self.resize_handle, delta);
                 if let Some(r) = self.selection_rect() {
-                    self.size_readout =
-                        Some((r.width().round() as i32, r.height().round() as i32));
+                    self.size_readout = Some((r.width().round() as i32, r.height().round() as i32));
                 }
                 true
             }
@@ -2157,7 +2329,10 @@ impl Board {
                     let covered = self
                         .canvas_selection
                         .as_ref()
-                        .map(|rs| rs.iter().any(|r| r.rect == region.rect && r.shape == region.shape))
+                        .map(|rs| {
+                            rs.iter()
+                                .any(|r| r.rect == region.rect && r.shape == region.shape)
+                        })
                         .unwrap_or(false);
                     match self.canvas_selection.as_mut() {
                         Some(rs) if covered => {
@@ -2181,7 +2356,9 @@ impl Board {
     // --- text editing -----------------------------------------------------
 
     pub fn begin_text_edit(&mut self, index: usize) {
-        let Some(o) = self.objects.get(index) else { return };
+        let Some(o) = self.objects.get(index) else {
+            return;
+        };
         if !matches!(o.kind, Kind::Text | Kind::TextBox) {
             return;
         }
@@ -2194,7 +2371,9 @@ impl Board {
     }
 
     pub fn commit_text_edit(&mut self) {
-        let Some(edit) = self.text_edit.take() else { return };
+        let Some(edit) = self.text_edit.take() else {
+            return;
+        };
         let changed = self
             .objects
             .iter()
@@ -2211,7 +2390,10 @@ impl Board {
                 .find(|o| o.id == edit.object_id)
                 .map(|o| Box::new(o.clone()));
             if let Some(after) = after {
-                self.push_undo(UndoSnapshot::Text { before: edit.before, after });
+                self.push_undo(UndoSnapshot::Text {
+                    before: edit.before,
+                    after,
+                });
             }
         }
         if self.state == State::TextEditing {
@@ -2267,8 +2449,15 @@ impl Board {
             return;
         }
         self.push_undo(UndoSnapshot::Objects(self.objects.clone()));
-        if shift && matches!(key, egui::Key::ArrowLeft | egui::Key::ArrowRight
-            | egui::Key::ArrowUp | egui::Key::ArrowDown) {
+        if shift
+            && matches!(
+                key,
+                egui::Key::ArrowLeft
+                    | egui::Key::ArrowRight
+                    | egui::Key::ArrowUp
+                    | egui::Key::ArrowDown
+            )
+        {
             let idx = self.selected.clone();
             for i in idx {
                 if let Some(o) = self.objects.get_mut(i) {
@@ -2352,7 +2541,13 @@ impl Board {
     /// The original's exact Flatten blending is an open question in spec
     /// 05 §11.14, so this is straightforward source-over; flagged for the
     /// user to confirm against the original.
-    pub fn flatten(&self, base_rgba: &[u8], width: usize, height: usize, font: &FontArc) -> Vec<u8> {
+    pub fn flatten(
+        &self,
+        base_rgba: &[u8],
+        width: usize,
+        height: usize,
+        font: &FontArc,
+    ) -> Vec<u8> {
         let mut canvas = Canvas::from_rgba(width, height, base_rgba.to_vec());
         self.paint(&mut canvas, font);
         canvas.data
@@ -2371,30 +2566,40 @@ fn rects_intersect(a: Rect, b: Rect) -> bool {
 /// each pair fall through to the point-list branch.
 fn apply_create(o: &mut DrawObject, from: Pos2, to: Pos2, tool: Tool) {
     match o.kind {
-        Kind::Rect | Kind::Ellipse | Kind::Text | Kind::TextBox | Kind::Number | Kind::Blur => {
+        Kind::Rect
+        | Kind::Ellipse
+        | Kind::Text
+        | Kind::TextBox
+        | Kind::Number
+        | Kind::Blur
+        | Kind::Highlighter
+        | Kind::Bracket
+        | Kind::Magnifier => {
             o.geom = Geom::Box {
                 l: from.x.min(to.x),
                 t: from.y.min(to.y),
                 r: from.x.max(to.x),
                 b: from.y.max(to.y),
-                round: 0.0,
-                oval: matches!(o.kind, Kind::Ellipse) || matches!(tool, Tool::TextOvalBox),
+                round: if o.kind == Kind::Highlighter && o.style.style_index & 0x03 == 1 {
+                    8.0
+                } else {
+                    0.0
+                },
+                oval: matches!(o.kind, Kind::Ellipse)
+                    || matches!(tool, Tool::TextOvalBox)
+                    || (o.kind == Kind::Highlighter && o.style.style_index & 0x03 == 2)
+                    || (o.kind == Kind::Magnifier && o.style.style_index & 0x10 != 0),
             };
         }
         Kind::Polygon => {
             // The original builds these click-by-click; a two-point drag
             // produces the same shape for the two-point case.
             o.geom = Geom::Points {
-                pts: vec![
-                    from,
-                    Pos2::new(to.x, from.y),
-                    to,
-                    Pos2::new(from.x, to.y),
-                ],
+                pts: vec![from, Pos2::new(to.x, from.y), to, Pos2::new(from.x, to.y)],
                 closed: matches!(tool, Tool::Polygon),
             };
         }
-        Kind::Line | Kind::Arrow => {
+        Kind::Line | Kind::Arrow | Kind::LineMarker => {
             o.geom = Geom::Points {
                 pts: vec![from, to],
                 closed: false,
@@ -2403,9 +2608,8 @@ fn apply_create(o: &mut DrawObject, from: Pos2, to: Pos2, tool: Tool) {
         // The eraser accumulates its stroke points in the drag handler,
         // not here.
         Kind::Eraser => {}
-        // Picture objects are never drag-created; they come from Insert
-        // Image.
-        Kind::Picture => {}
+        // Picture / emoji / cursor are inserted, never drag-created.
+        Kind::Picture | Kind::Emoji | Kind::Cursor => {}
     }
 }
 
@@ -2436,8 +2640,20 @@ fn paint_object(canvas: &mut Canvas, font: &FontArc, o: &DrawObject, edit: Optio
     let alpha = (100u8.saturating_sub(o.style.transparency) as f32 / 100.0).clamp(0.0, 1.0);
     let to_ab = |c: Color32| [c.r(), c.g(), c.b(), c.a()];
 
+    if o.kind == Kind::Magnifier {
+        paint_magnifier(canvas, o, alpha);
+        return;
+    }
+
     match &o.geom {
-        Geom::Box { l, t, r, b, round, oval } => {
+        Geom::Box {
+            l,
+            t,
+            r,
+            b,
+            round,
+            oval,
+        } => {
             let (li, ti) = (l.floor() as i64, t.floor() as i64);
             let (ri, bi) = (r.ceil() as i64, b.ceil() as i64);
             // Picture objects (spec 07 §11.1): optional matte behind the
@@ -2445,29 +2661,11 @@ fn paint_object(canvas: &mut Canvas, font: &FontArc, o: &DrawObject, edit: Optio
             if o.kind == Kind::Picture {
                 let bg = o.style.fill.unwrap_or(Color32::WHITE);
                 if o.style.shadow.on {
-                    canvas.fill_rect(
-                        li + o.style.shadow.dx as i64,
-                        ti + o.style.shadow.dy as i64,
-                        ri + o.style.shadow.dx as i64,
-                        bi + o.style.shadow.dy as i64,
-                        [
-                            o.style.shadow.color.r(),
-                            o.style.shadow.color.g(),
-                            o.style.shadow.color.b(),
-                            o.style.shadow.color.a(),
-                        ],
-                        alpha,
-                        0.0,
-                        false,
-                    );
+                    fill_soft_shadow(canvas, li, ti, ri, bi, o, alpha);
                 }
                 canvas.fill_rect(li, ti, ri, bi, to_ab(bg), alpha, 0.0, false);
                 if let Some(pic) = &o.picture {
-                    canvas.blit(
-                        li, ti, ri, bi,
-                        &pic.rgba, pic.width, pic.height,
-                        alpha,
-                    );
+                    canvas.blit(li, ti, ri, bi, &pic.rgba, pic.width, pic.height, alpha);
                 }
                 return;
             }
@@ -2508,6 +2706,86 @@ fn paint_object(canvas: &mut Canvas, font: &FontArc, o: &DrawObject, edit: Optio
                 );
                 return;
             }
+            if o.kind == Kind::Highlighter {
+                // DFM page 8: translucent block, optional border, optional
+                // indent and pixelation. The exact ImageEn matte maths is
+                // [U]; this is the behaviour the DFM exposes.
+                let fill = o.style.fill.unwrap_or(o.style.pen_color);
+                canvas.fill_rect(li, ti, ri, bi, to_ab(fill), alpha, *round, *oval);
+                if o.style.style_index & 0x10 != 0 || o.style.outline_width > 0 {
+                    canvas.stroke_rect(
+                        li,
+                        ti,
+                        ri,
+                        bi,
+                        to_ab(o.style.pen_color),
+                        alpha,
+                        o.style.outline_width.max(1) as f32,
+                        &[],
+                        *round,
+                        *oval,
+                    );
+                }
+                if o.style.style_index & 0x20 != 0 {
+                    // Indent: an inset second edge, as the DFM's Indent
+                    // toggle draws.
+                    let d = 4.0_f32;
+                    canvas.stroke_rect(
+                        li + d as i64,
+                        ti + d as i64,
+                        ri - d as i64,
+                        bi - d as i64,
+                        to_ab(o.style.pen_color),
+                        alpha,
+                        1.0,
+                        &[],
+                        *round,
+                        *oval,
+                    );
+                }
+                return;
+            }
+            if o.kind == Kind::Bracket {
+                paint_bracket(canvas, o, li, ti, ri, bi, alpha);
+                return;
+            }
+            if o.kind == Kind::Emoji {
+                let glyph = o.text.text.chars().next().unwrap_or('\u{1F642}');
+                let size = (bi - ti).min(ri - li).max(8) as f32;
+                let face = crate::editor::raster::emoji_font().unwrap_or_else(|| font.clone());
+                canvas.draw_text_block(
+                    &face,
+                    li as f32,
+                    ti as f32,
+                    &glyph.to_string(),
+                    size,
+                    to_ab(o.style.pen_color),
+                    alpha,
+                    0.0,
+                    0.0,
+                    0.0,
+                    to_ab(o.style.outline_color),
+                    crate::editor::model::Align::Center,
+                    (ri - li) as f32,
+                );
+                return;
+            }
+            if o.kind == Kind::Cursor {
+                paint_cursor(
+                    canvas,
+                    o.style.style_index.min(18) as u8 + 1,
+                    li,
+                    ti,
+                    ri,
+                    bi,
+                    to_ab(o.style.pen_color),
+                    alpha,
+                );
+                return;
+            }
+            if o.style.shadow.on {
+                fill_soft_shadow(canvas, li, ti, ri, bi, o, alpha);
+            }
             if let Some(fill) = o.style.fill {
                 canvas.fill_rect(li, ti, ri, bi, to_ab(fill), alpha, *round, *oval);
             }
@@ -2530,7 +2808,10 @@ fn paint_object(canvas: &mut Canvas, font: &FontArc, o: &DrawObject, edit: Optio
                     );
                 }
                 canvas.stroke_rect(
-                    li, ti, ri, bi,
+                    li,
+                    ti,
+                    ri,
+                    bi,
                     to_ab(o.style.pen_color),
                     alpha,
                     width,
@@ -2546,14 +2827,11 @@ fn paint_object(canvas: &mut Canvas, font: &FontArc, o: &DrawObject, edit: Optio
                 _ => o.text.text.clone(),
             };
             if !text.is_empty() {
-                let size = (o.text.size * (canvas.width.max(1) as f32 / 800.0).max(0.5))
-                    .max(6.0);
+                let size = (o.text.size * (canvas.width.max(1) as f32 / 800.0).max(0.5)).max(6.0);
                 let bw = (ri - li) as f32;
                 // Background first, then the text block on top.
                 if o.text.bg {
-                    canvas.fill_rect(
-                        li, ti, ri, bi, to_ab(o.text.bg_color), alpha, *round, *oval,
-                    );
+                    canvas.fill_rect(li, ti, ri, bi, to_ab(o.text.bg_color), alpha, *round, *oval);
                 }
                 let pad = 2.0;
                 canvas.draw_text_block(
@@ -2578,6 +2856,20 @@ fn paint_object(canvas: &mut Canvas, font: &FontArc, o: &DrawObject, edit: Optio
                 return;
             }
             let flat: Vec<(f32, f32)> = pts.iter().map(|p| (p.x, p.y)).collect();
+            if o.kind == Kind::LineMarker {
+                // DFM page 10: translucent stroke, width 1..60, flat or
+                // round caps. Flat is the default (ANDrew "Flat" glyph).
+                let w = o.style.pen_width.max(1.0);
+                canvas.stroke_polyline(&flat, false, to_ab(o.style.pen_color), alpha, w, &[]);
+                if o.style.style_index & 0x01 != 0 {
+                    // Round caps: the shared cap glyph 2 is a disc.
+                    if let (Some(a), Some(b)) = (pts.first(), pts.last()) {
+                        canvas.stroke_cap(2, a.x, a.y, w, to_ab(o.style.pen_color), alpha);
+                        canvas.stroke_cap(2, b.x, b.y, w, to_ab(o.style.pen_color), alpha);
+                    }
+                }
+                return;
+            }
             if o.kind == Kind::Polygon && !o.text.text.is_empty() {
                 // Filled polygons keep their fill if the style has one.
                 if let Some(fill) = o.style.fill {
@@ -2597,7 +2889,11 @@ fn paint_object(canvas: &mut Canvas, font: &FontArc, o: &DrawObject, edit: Optio
                 );
             }
             canvas.stroke_polyline(
-                &flat, *closed, to_ab(o.style.pen_color), alpha, width,
+                &flat,
+                *closed,
+                to_ab(o.style.pen_color),
+                alpha,
+                width,
                 o.style.dash.pattern(),
             );
             // End-style caps (spec 06 §3.1). Only line-family kinds carry
@@ -2606,7 +2902,14 @@ fn paint_object(canvas: &mut Canvas, font: &FontArc, o: &DrawObject, edit: Optio
             if matches!(o.kind, Kind::Line | Kind::Arrow) && !*closed {
                 if let (Some(first), Some(last)) = (pts.first(), pts.last()) {
                     let e = o.style.end();
-                    canvas.stroke_cap(e.a, first.x, first.y, width, to_ab(o.style.pen_color), alpha);
+                    canvas.stroke_cap(
+                        e.a,
+                        first.x,
+                        first.y,
+                        width,
+                        to_ab(o.style.pen_color),
+                        alpha,
+                    );
                     canvas.stroke_cap(e.b, last.x, last.y, width, to_ab(o.style.pen_color), alpha);
                 }
             }
@@ -2614,13 +2917,704 @@ fn paint_object(canvas: &mut Canvas, font: &FontArc, o: &DrawObject, edit: Optio
                 if let (Some(last), Some(prev)) = (pts.last(), pts.get(pts.len().saturating_sub(2)))
                 {
                     canvas.stroke_arrow(
-                        (prev.x, prev.y), (last.x, last.y),
-                        to_ab(o.style.pen_color), alpha, width,
+                        (prev.x, prev.y),
+                        (last.x, last.y),
+                        to_ab(o.style.pen_color),
+                        alpha,
+                        width,
                     );
                 }
             }
         }
     }
+}
+
+/// Soft shadow: expand the box by `blur` px in `steps` rings, fading the
+/// alpha towards the outside. The reverse spec marks the exact kernel [U];
+/// this gives the same visible falloff without inventing a pixel formula.
+fn fill_soft_shadow(
+    canvas: &mut Canvas,
+    l: i64,
+    t: i64,
+    r: i64,
+    b: i64,
+    o: &DrawObject,
+    alpha: f32,
+) {
+    let sh = &o.style.shadow;
+    let base = alpha * (sh.opacity as f32 / 100.0);
+    let c = [sh.color.r(), sh.color.g(), sh.color.b(), sh.color.a()];
+    let dx = sh.dx as i64;
+    let dy = sh.dy as i64;
+    let blur = sh.blur.max(0.0).round() as i64;
+    let steps = blur.clamp(1, 24);
+    let round = match &o.geom {
+        Geom::Box { round, .. } => *round,
+        _ => 0.0,
+    };
+    let oval = matches!(&o.geom, Geom::Box { oval: true, .. });
+    for i in (0..steps).rev() {
+        let grow = i;
+        let a = base * (1.0 - i as f32 / (steps + 1) as f32).powi(2);
+        canvas.fill_rect(
+            l + dx - grow,
+            t + dy - grow,
+            r + dx + grow,
+            b + dy + grow,
+            c,
+            a,
+            round + grow as f32,
+            oval,
+        );
+    }
+}
+
+/// Draw the bracket arms. `Style::style_index` selects one of the eight
+/// DFM layouts (both sides, left, right, top, bottom, corners, top+bottom,
+/// full frame). Arm length follows the shorter side.
+fn paint_bracket(canvas: &mut Canvas, o: &DrawObject, l: i64, t: i64, r: i64, b: i64, alpha: f32) {
+    let c = [
+        o.style.pen_color.r(),
+        o.style.pen_color.g(),
+        o.style.pen_color.b(),
+        o.style.pen_color.a(),
+    ];
+    let w = o.style.effective_width();
+    let arm = ((r - l).min(b - t) as f32 * 0.28).max(6.0);
+    let mode = o.style.style_index & 0x07;
+    let (left, right, top, bottom) = match mode {
+        0 => (true, true, false, false),
+        1 => (true, false, false, false),
+        2 => (false, true, false, false),
+        3 => (false, false, true, false),
+        4 => (false, false, false, true),
+        5 => (true, true, true, true),
+        6 => (false, false, true, true),
+        _ => (true, true, true, true),
+    };
+    let (lf, tf, rf, bf) = (l as f32, t as f32, r as f32, b as f32);
+    let seg = |canvas: &mut Canvas, x1: f32, y1: f32, x2: f32, y2: f32| {
+        canvas.stroke_line(x1, y1, x2, y2, c, alpha, w, &[]);
+    };
+    if left {
+        seg(canvas, lf, tf, lf, tf + arm);
+        seg(canvas, lf, bf, lf, bf - arm);
+    }
+    if right {
+        seg(canvas, rf, tf, rf, tf + arm);
+        seg(canvas, rf, bf, rf, bf - arm);
+    }
+    if top {
+        seg(canvas, lf, tf, lf + arm, tf);
+        seg(canvas, rf, tf, rf - arm, tf);
+    }
+    if bottom {
+        seg(canvas, lf, bf, lf + arm, bf);
+        seg(canvas, rf, bf, rf - arm, bf);
+    }
+}
+
+/// DFM `CursorPopupMenu` tag -> cell in the 20-cell `RCMOUSECURSORS` row.
+/// Cell 1 is a second arrow variant the menu never selects.
+fn cursor_cell(id: u8) -> usize {
+    match id {
+        1 => 0,
+        2 => 2,
+        3 => 3,
+        4 => 4,
+        5 => 5,
+        6 => 6,
+        7 => 7,
+        8 => 9,
+        9 => 8,
+        10 => 10,
+        11 => 11,
+        12 => 12,
+        13 => 13,
+        14 => 14,
+        15 => 15,
+        16 => 16,
+        17 => 17,
+        18 => 18,
+        19 => 19,
+        _ => 0,
+    }
+}
+
+/// The 19 cursor glyphs of the DFM `CursorPopupMenu`, drawn as compact
+/// vector silhouettes. `id` is 1..19 in menu order.
+fn paint_cursor(
+    canvas: &mut Canvas,
+    id: u8,
+    l: i64,
+    t: i64,
+    r: i64,
+    b: i64,
+    c: [u8; 4],
+    alpha: f32,
+) {
+    // Prefer the original resource: `RCMOUSECURSORS` is the same sheet the
+    // DFM picker renders, and it keeps the click/slash overlays intact.
+    if let Some(sheet) = crate::editor::raster::cursor_sheet() {
+        let cell_w = sheet.width() as f32 / 20.0;
+        let sx0 = cursor_cell(id) as f32 * cell_w;
+        canvas.blit_region(
+            l,
+            t,
+            r,
+            b,
+            sheet.as_raw(),
+            sheet.width() as usize,
+            sheet.height() as usize,
+            sx0,
+            0.0,
+            sx0 + cell_w,
+            sheet.height() as f32,
+            alpha,
+        );
+        return;
+    }
+    let x = l as f32;
+    let y = t as f32;
+    let w = (r - l) as f32;
+    let h = (b - t) as f32;
+    let line = |canvas: &mut Canvas, x1: f32, y1: f32, x2: f32, y2: f32, width: f32| {
+        canvas.stroke_line(x1, y1, x2, y2, c, alpha, width, &[]);
+    };
+    let bar = 2.0_f32.max(w.min(h) * 0.06);
+    match id {
+        1 | 18 | 19 => {
+            // Arrow, optionally with a click-button highlight.
+            line(
+                canvas,
+                x + w * 0.18,
+                y + h * 0.10,
+                x + w * 0.18,
+                y + h * 0.78,
+                bar,
+            );
+            line(
+                canvas,
+                x + w * 0.18,
+                y + h * 0.10,
+                x + w * 0.72,
+                y + h * 0.52,
+                bar,
+            );
+            line(
+                canvas,
+                x + w * 0.18,
+                y + h * 0.78,
+                x + w * 0.40,
+                y + h * 0.62,
+                bar,
+            );
+            line(
+                canvas,
+                x + w * 0.40,
+                y + h * 0.62,
+                x + w * 0.66,
+                y + h * 0.90,
+                bar,
+            );
+            if id == 18 {
+                line(
+                    canvas,
+                    x + w * 0.72,
+                    y + h * 0.10,
+                    x + w * 0.92,
+                    y + h * 0.10,
+                    bar * 2.0,
+                );
+            } else if id == 19 {
+                line(
+                    canvas,
+                    x + w * 0.62,
+                    y + h * 0.10,
+                    x + w * 0.92,
+                    y + h * 0.10,
+                    bar * 2.0,
+                );
+            }
+        }
+        2 => {
+            // Hand: palm plus four fingers.
+            canvas.fill_rect(
+                (x + w * 0.28) as i64,
+                (y + h * 0.45) as i64,
+                (x + w * 0.72) as i64,
+                (y + h * 0.86) as i64,
+                c,
+                alpha,
+                3.0,
+                false,
+            );
+            for i in 0..4 {
+                let fx = x + w * (0.30 + i as f32 * 0.12);
+                line(
+                    canvas,
+                    fx,
+                    y + h * 0.45,
+                    fx,
+                    y + h * (0.20 + i as f32 * 0.03),
+                    bar,
+                );
+            }
+        }
+        3 => {
+            // Text I-beam.
+            line(
+                canvas,
+                x + w * 0.30,
+                y + h * 0.18,
+                x + w * 0.70,
+                y + h * 0.18,
+                bar,
+            );
+            line(
+                canvas,
+                x + w * 0.50,
+                y + h * 0.18,
+                x + w * 0.50,
+                y + h * 0.82,
+                bar,
+            );
+            line(
+                canvas,
+                x + w * 0.30,
+                y + h * 0.82,
+                x + w * 0.70,
+                y + h * 0.82,
+                bar,
+            );
+        }
+        4 => {
+            line(
+                canvas,
+                x + w * 0.50,
+                y + h * 0.12,
+                x + w * 0.50,
+                y + h * 0.88,
+                bar,
+            );
+            line(
+                canvas,
+                x + w * 0.12,
+                y + h * 0.50,
+                x + w * 0.88,
+                y + h * 0.50,
+                bar,
+            );
+        }
+        5 => {
+            // Busy hourglass.
+            line(
+                canvas,
+                x + w * 0.22,
+                y + h * 0.15,
+                x + w * 0.78,
+                y + h * 0.15,
+                bar,
+            );
+            line(
+                canvas,
+                x + w * 0.22,
+                y + h * 0.85,
+                x + w * 0.78,
+                y + h * 0.85,
+                bar,
+            );
+            line(
+                canvas,
+                x + w * 0.22,
+                y + h * 0.15,
+                x + w * 0.78,
+                y + h * 0.85,
+                bar,
+            );
+            line(
+                canvas,
+                x + w * 0.78,
+                y + h * 0.15,
+                x + w * 0.22,
+                y + h * 0.85,
+                bar,
+            );
+        }
+        6 | 7 => {
+            let horizontal = id == 6;
+            let (a1, a2, b1, b2) = if horizontal {
+                (0.12, 0.50, 0.88, 0.50)
+            } else {
+                (0.50, 0.12, 0.50, 0.88)
+            };
+            line(canvas, x + w * a1, y + h * a2, x + w * b1, y + h * b2, bar);
+            let (hx, hy) = (x + w * b1, y + h * b2);
+            if horizontal {
+                line(canvas, hx, hy, hx - w * 0.16, hy - h * 0.12, bar);
+                line(canvas, hx, hy, hx - w * 0.16, hy + h * 0.12, bar);
+                line(
+                    canvas,
+                    x + w * a1,
+                    y + h * a2,
+                    x + w * a1 + w * 0.16,
+                    y + h * a2 - h * 0.12,
+                    bar,
+                );
+                line(
+                    canvas,
+                    x + w * a1,
+                    y + h * a2,
+                    x + w * a1 + w * 0.16,
+                    y + h * a2 + h * 0.12,
+                    bar,
+                );
+            } else {
+                line(canvas, hx, hy, hx - w * 0.12, hy - h * 0.16, bar);
+                line(canvas, hx, hy, hx + w * 0.12, hy - h * 0.16, bar);
+                line(
+                    canvas,
+                    x + w * a1,
+                    y + h * a2,
+                    x + w * a1 - w * 0.12,
+                    y + h * a2 + h * 0.16,
+                    bar,
+                );
+                line(
+                    canvas,
+                    x + w * a1,
+                    y + h * a2,
+                    x + w * a1 + w * 0.12,
+                    y + h * a2 + h * 0.16,
+                    bar,
+                );
+            }
+        }
+        8 | 9 => {
+            let (dx, dy) = if id == 8 { (-1.0, 1.0) } else { (1.0, 1.0) };
+            let (ax, ay) = if dx < 0.0 { (0.15, 0.85) } else { (0.85, 0.85) };
+            let (bx, by) = if dx < 0.0 { (0.82, 0.18) } else { (0.18, 0.18) };
+            line(canvas, x + w * ax, y + h * ay, x + w * bx, y + h * by, bar);
+            line(
+                canvas,
+                x + w * bx,
+                y + h * by,
+                x + w * bx - w * 0.14 * dx,
+                y + h * by,
+                bar,
+            );
+            line(
+                canvas,
+                x + w * bx,
+                y + h * by,
+                x + w * bx,
+                y + h * by - h * 0.14 * dy,
+                bar,
+            );
+        }
+        10 => {
+            line(
+                canvas,
+                x + w * 0.50,
+                y + h * 0.10,
+                x + w * 0.50,
+                y + h * 0.90,
+                bar,
+            );
+            line(
+                canvas,
+                x + w * 0.10,
+                y + h * 0.50,
+                x + w * 0.90,
+                y + h * 0.50,
+                bar,
+            );
+            for (px, py, sx, sy) in [
+                (0.50, 0.10, 0.0, -1.0),
+                (0.50, 0.90, 0.0, 1.0),
+                (0.10, 0.50, -1.0, 0.0),
+                (0.90, 0.50, 1.0, 0.0),
+            ] {
+                line(
+                    canvas,
+                    x + w * px,
+                    y + h * py,
+                    x + w * (px - sx * 0.12 + sy * 0.10),
+                    y + h * (py - sy * 0.12 + sx * 0.10),
+                    bar,
+                );
+                line(
+                    canvas,
+                    x + w * px,
+                    y + h * py,
+                    x + w * (px - sx * 0.12 - sy * 0.10),
+                    y + h * (py - sy * 0.12 - sx * 0.10),
+                    bar,
+                );
+            }
+        }
+        11 | 15 => {
+            canvas.stroke_rect(
+                (x + w * 0.15) as i64,
+                (y + h * 0.15) as i64,
+                (x + w * 0.85) as i64,
+                (y + h * 0.85) as i64,
+                c,
+                alpha,
+                bar,
+                &[],
+                2.0,
+                true,
+            );
+            line(
+                canvas,
+                x + w * 0.32,
+                y + h * 0.32,
+                x + w * 0.68,
+                y + h * 0.68,
+                bar,
+            );
+            line(
+                canvas,
+                x + w * 0.68,
+                y + h * 0.32,
+                x + w * 0.32,
+                y + h * 0.68,
+                bar,
+            );
+        }
+        12 => {
+            canvas.stroke_rect(
+                (x + w * 0.18) as i64,
+                (y + h * 0.18) as i64,
+                (x + w * 0.82) as i64,
+                (y + h * 0.82) as i64,
+                c,
+                alpha,
+                bar,
+                &[],
+                4.0,
+                true,
+            );
+            line(
+                canvas,
+                x + w * 0.46,
+                y + h * 0.32,
+                x + w * 0.62,
+                y + h * 0.40,
+                bar,
+            );
+            line(
+                canvas,
+                x + w * 0.62,
+                y + h * 0.40,
+                x + w * 0.50,
+                y + h * 0.56,
+                bar,
+            );
+            line(
+                canvas,
+                x + w * 0.50,
+                y + h * 0.56,
+                x + w * 0.50,
+                y + h * 0.62,
+                bar,
+            );
+            line(
+                canvas,
+                x + w * 0.50,
+                y + h * 0.74,
+                x + w * 0.50,
+                y + h * 0.76,
+                bar,
+            );
+        }
+        13 => {
+            canvas.stroke_rect(
+                (x + w * 0.18) as i64,
+                (y + h * 0.18) as i64,
+                (x + w * 0.82) as i64,
+                (y + h * 0.82) as i64,
+                c,
+                alpha,
+                bar,
+                &[],
+                4.0,
+                true,
+            );
+            line(
+                canvas,
+                x + w * 0.48,
+                y + h * 0.28,
+                x + w * 0.54,
+                y + h * 0.28,
+                bar * 2.0,
+            );
+            line(
+                canvas,
+                x + w * 0.51,
+                y + h * 0.28,
+                x + w * 0.51,
+                y + h * 0.72,
+                bar,
+            );
+            line(
+                canvas,
+                x + w * 0.40,
+                y + h * 0.72,
+                x + w * 0.62,
+                y + h * 0.72,
+                bar,
+            );
+        }
+        14 => {
+            line(
+                canvas,
+                x + w * 0.18,
+                y + h * 0.52,
+                x + w * 0.42,
+                y + h * 0.76,
+                bar * 1.4,
+            );
+            line(
+                canvas,
+                x + w * 0.42,
+                y + h * 0.76,
+                x + w * 0.84,
+                y + h * 0.26,
+                bar * 1.4,
+            );
+        }
+        16 => {
+            canvas.fill_rect(
+                (x + w * 0.12) as i64,
+                (y + h * 0.18) as i64,
+                (x + w * 0.88) as i64,
+                (y + h * 0.66) as i64,
+                c,
+                alpha,
+                3.0,
+                false,
+            );
+            line(
+                canvas,
+                x + w * 0.30,
+                y + h * 0.66,
+                x + w * 0.22,
+                y + h * 0.86,
+                bar,
+            );
+            line(
+                canvas,
+                x + w * 0.30,
+                y + h * 0.66,
+                x + w * 0.40,
+                y + h * 0.82,
+                bar,
+            );
+        }
+        17 => {
+            canvas.stroke_rect(
+                (x + w * 0.14) as i64,
+                (y + h * 0.14) as i64,
+                (x + w * 0.86) as i64,
+                (y + h * 0.86) as i64,
+                c,
+                alpha,
+                bar,
+                &[],
+                6.0,
+                true,
+            );
+            line(
+                canvas,
+                x + w * 0.34,
+                y + h * 0.38,
+                x + w * 0.36,
+                y + h * 0.40,
+                bar * 2.0,
+            );
+            line(
+                canvas,
+                x + w * 0.64,
+                y + h * 0.38,
+                x + w * 0.66,
+                y + h * 0.40,
+                bar * 2.0,
+            );
+            line(
+                canvas,
+                x + w * 0.34,
+                y + h * 0.64,
+                x + w * 0.50,
+                y + h * 0.72,
+                bar,
+            );
+            line(
+                canvas,
+                x + w * 0.50,
+                y + h * 0.72,
+                x + w * 0.66,
+                y + h * 0.64,
+                bar,
+            );
+        }
+        _ => {}
+    }
+}
+
+/// Render a magnifier lens. `style_index` low nibble selects the zoom
+/// step (2.0 + 0.5 * n, capped at 4x); bit 0x10 selects an oval lens.
+fn paint_magnifier(canvas: &mut Canvas, o: &DrawObject, alpha: f32) {
+    let Geom::Box {
+        l, t, r, b, oval, ..
+    } = &o.geom
+    else {
+        return;
+    };
+    let (li, ti, ri, bi) = (*l as i64, *t as i64, *r as i64, *b as i64);
+    if ri <= li || bi <= ti {
+        return;
+    }
+    let zoom = (2.0 + (o.style.style_index & 0x0F) as f32 * 0.5).min(4.0);
+    let cx = (li + ri) as f32 / 2.0;
+    let cy = (ti + bi) as f32 / 2.0;
+    let sw = (ri - li) as f32 / zoom;
+    let sh = (bi - ti) as f32 / zoom;
+    let src = canvas.data.clone();
+    let (cw, ch) = (canvas.width, canvas.height);
+    canvas.blit_region(
+        li,
+        ti,
+        ri,
+        bi,
+        &src,
+        cw,
+        ch,
+        cx - sw / 2.0,
+        cy - sh / 2.0,
+        cx + sw / 2.0,
+        cy + sh / 2.0,
+        alpha,
+    );
+    let ring = [
+        o.style.pen_color.r(),
+        o.style.pen_color.g(),
+        o.style.pen_color.b(),
+        o.style.pen_color.a(),
+    ];
+    canvas.stroke_rect(
+        li,
+        ti,
+        ri,
+        bi,
+        ring,
+        alpha,
+        o.style.effective_width().max(2.0),
+        &[],
+        8.0,
+        *oval,
+    );
 }
 
 /// Dash patterns, exposed for the option pages (spec 06).
@@ -2637,7 +3631,14 @@ mod tests {
         DrawObject {
             id: 1,
             kind: Kind::Rect,
-            geom: Geom::Box { l, t, r, b, round: 0.0, oval: false },
+            geom: Geom::Box {
+                l,
+                t,
+                r,
+                b,
+                round: 0.0,
+                oval: false,
+            },
             style: Style::default(),
             text: TextSpec::default(),
             number: 1,
@@ -2670,7 +3671,10 @@ mod tests {
         b.on_pointer_down(egui::pos2(10.0, 10.0), false);
         b.on_pointer_drag(egui::pos2(11.0, 11.0)); // 1.4 px < 3 px
         b.on_pointer_up(egui::pos2(11.0, 11.0));
-        assert!(b.objects.is_empty(), "a sub-threshold drag must not leave an object");
+        assert!(
+            b.objects.is_empty(),
+            "a sub-threshold drag must not leave an object"
+        );
         assert!(b.undo.is_empty(), "and must not leave an undo entry");
     }
 
@@ -2762,7 +3766,11 @@ mod tests {
         assert!((r.min.x - 1.0).abs() < 0.01);
         b.on_nav_key(egui::Key::ArrowDown, true, egui::vec2(100.0, 100.0));
         let r = b.objects[0].geom.bounding();
-        assert!((r.height() - 11.0).abs() < 0.01, "shift+arrow should resize, got {}", r.height());
+        assert!(
+            (r.height() - 11.0).abs() < 0.01,
+            "shift+arrow should resize, got {}",
+            r.height()
+        );
     }
 
     #[test]
@@ -2793,19 +3801,151 @@ mod tests {
     }
 
     #[test]
+    fn shadow_blur_softens_the_edge() {
+        let mut b = Board::new();
+        b.objects.push(rect_obj(6.0, 6.0, 14.0, 14.0));
+        b.objects[0].style.shadow.on = true;
+        b.objects[0].style.shadow.blur = 6.0;
+        b.objects[0].style.shadow.opacity = 100;
+        b.objects[0].style.fill = Some(egui::Color32::WHITE);
+        let base = vec![255u8; 20 * 20 * 4];
+        let Some(font) = raster::default_font() else { return };
+        let flat = b.flatten(&base, 20, 20, &font);
+        // A blurred shadow must reach outside the hard 6..14 box while the
+        // inner pixel stays the object's own colour (transparent).
+        let outside = (18 * 20 + 18) * 4;
+        assert_ne!(&flat[outside..outside + 3], &[255, 255, 255]);
+        let inside = (10 * 20 + 10) * 4;
+        assert_eq!(&flat[inside..inside + 3], &[255, 255, 255], "shadow must stay behind the object");
+    }
+
+    #[test]
+    fn marker_tool_creates_a_translucent_highlighter_block() {
+        let mut b = Board::new();
+        b.tool = Tool::Marker;
+        b.set_template(Tool::Marker, &{
+            let mut s = Style::default();
+            s.fill = Some(egui::Color32::YELLOW);
+            s.transparency = 50;
+            s
+        });
+        b.on_pointer_down(egui::pos2(2.0, 2.0), false);
+        b.on_pointer_drag(egui::pos2(18.0, 18.0));
+        b.on_pointer_up(egui::pos2(18.0, 18.0));
+        assert_eq!(b.objects.len(), 1);
+        assert_eq!(b.objects[0].kind, Kind::Highlighter);
+        let base = vec![255u8; 20 * 20 * 4];
+        let Some(font) = raster::default_font() else {
+            return;
+        };
+        let flat = b.flatten(&base, 20, 20, &font);
+        let i = (10 * 20 + 10) * 4;
+        assert!(flat[i + 2] < 255, "yellow must reduce the blue channel");
+        assert_ne!(&flat[i..i + 3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn line_marker_tool_creates_a_stroke() {
+        let mut b = Board::new();
+        b.tool = Tool::LMarker;
+        b.set_template(Tool::LMarker, &{
+            let mut s = Style::default();
+            s.pen_color = egui::Color32::BLUE;
+            s.pen_width = 6.0;
+            s
+        });
+        b.on_pointer_down(egui::pos2(2.0, 10.0), false);
+        b.on_pointer_drag(egui::pos2(18.0, 10.0));
+        b.on_pointer_up(egui::pos2(18.0, 10.0));
+        assert_eq!(b.objects.len(), 1);
+        assert_eq!(b.objects[0].kind, Kind::LineMarker);
+    }
+
+    #[test]
+    fn bracket_and_magnifier_create_objects() {
+        for tool in [Tool::Bracket, Tool::Magnifier] {
+            let mut b = Board::new();
+            b.tool = tool;
+            b.on_pointer_down(egui::pos2(2.0, 2.0), false);
+            b.on_pointer_drag(egui::pos2(30.0, 30.0));
+            b.on_pointer_up(egui::pos2(30.0, 30.0));
+            assert_eq!(b.objects.len(), 1, "{tool:?} did not create");
+            assert!(tool.implemented());
+        }
+    }
+
+    #[test]
+    fn cursor_sheet_is_the_dfm_resource() {
+        let sheet = crate::editor::raster::cursor_sheet().expect("RCMOUSECURSORS decodes");
+        assert_eq!(sheet.width(), 981);
+        assert_eq!(sheet.height(), 116);
+    }
+
+    #[test]
+    fn emoji_and_cursor_insert_at_the_requested_centre() {
+        let mut b = Board::new();
+        b.insert_emoji('🎯', 50.0, 40.0);
+        b.insert_cursor(1, 80.0, 60.0);
+        assert_eq!(b.objects.len(), 2);
+        assert_eq!(b.objects[0].kind, Kind::Emoji);
+        assert_eq!(b.objects[1].kind, Kind::Cursor);
+        assert_eq!(
+            b.objects[0].geom.bounding().center(),
+            egui::pos2(50.0, 40.0)
+        );
+        assert_eq!(
+            b.objects[1].geom.bounding().center(),
+            egui::pos2(80.0, 60.0)
+        );
+    }
+
+    #[test]
     fn flatten_produces_the_same_bytes_as_paint() {
         let mut b = Board::new();
         b.objects.push(rect_obj(2.0, 2.0, 8.0, 8.0));
         b.objects[0].style.fill = Some(egui::Color32::from_rgb(255, 0, 0));
         let base = vec![0u8; 20 * 20 * 4];
-        let Some(font) = raster::default_font() else { return };
+        let Some(font) = raster::default_font() else {
+            return;
+        };
         let flat = b.flatten(&base, 20, 20, &font);
         let mut canvas = Canvas::from_rgba(20, 20, base);
         b.paint(&mut canvas, &font);
-        assert_eq!(flat, canvas.data, "flatten and paint must agree byte for byte");
+        assert_eq!(
+            flat, canvas.data,
+            "flatten and paint must agree byte for byte"
+        );
         // The fill landed.
         let i = (5 * 20 + 5) * 4;
         assert_eq!(&flat[i..i + 3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn number_badge_flattens_visible_pixels() {
+        let mut b = Board::new();
+        b.objects.push(DrawObject::new(
+            1,
+            Kind::Number,
+            Geom::Box {
+                l: 2.0,
+                t: 2.0,
+                r: 18.0,
+                b: 18.0,
+                round: 0.0,
+                oval: false,
+            },
+        ));
+        let base = vec![255u8; 40 * 40 * 4];
+        let Some(font) = raster::default_font() else {
+            return;
+        };
+        let flat = b.flatten(&base, 40, 40, &font);
+        let changed = flat
+            .chunks_exact(4)
+            .zip(base.chunks_exact(4))
+            .filter(|(a, c)| a != c)
+            .count();
+        assert!(changed > 20, "number badge painted only {changed} px");
     }
 
     #[test]
@@ -2818,11 +3958,7 @@ mod tests {
         let before = labels.len();
         labels.sort_unstable();
         labels.dedup();
-        assert_eq!(
-            labels.len(),
-            before,
-            "every Tool::ALL label must be unique"
-        );
+        assert_eq!(labels.len(), before, "every Tool::ALL label must be unique");
         for t in Tool::ALL {
             assert!(
                 !t.tooltip().is_empty(),
@@ -2831,9 +3967,9 @@ mod tests {
             );
         }
         // The e2e scripts match the `[draw] btn Rectangle ` prefix; the
-        // disambiguated label must keep it.
-        assert!(Tool::Rectangle1.label().starts_with("Rectangle "));
-        assert!(Tool::Rectangle2.label().starts_with("Rectangle "));
+        // outline tool keeps that exact label, the filled one is distinct.
+        assert_eq!(Tool::Rectangle1.label(), "Rectangle");
+        assert_eq!(Tool::Rectangle2.label(), "Filled Rectangle");
     }
 
     #[test]
@@ -2951,7 +4087,10 @@ mod tests {
         // which is what rect_obj carries).
         let same = b.objects[0].style.clone();
         b.apply_option(&same);
-        assert!(b.undo.is_empty(), "no-op change must not create a checkpoint");
+        assert!(
+            b.undo.is_empty(),
+            "no-op change must not create a checkpoint"
+        );
     }
 
     #[test]
@@ -2968,9 +4107,18 @@ mod tests {
     // --- text options (spec 07 §2) ----------------------------------------
 
     fn text_obj(kind: Kind) -> DrawObject {
-        let mut o = DrawObject::new(0, kind, Geom::Box {
-            l: 0.0, t: 0.0, r: 40.0, b: 20.0, round: 0.0, oval: false,
-        });
+        let mut o = DrawObject::new(
+            0,
+            kind,
+            Geom::Box {
+                l: 0.0,
+                t: 0.0,
+                r: 40.0,
+                b: 20.0,
+                round: 0.0,
+                oval: false,
+            },
+        );
         o.text.text = "hi".into();
         o
     }
@@ -3005,7 +4153,9 @@ mod tests {
     #[test]
     fn resolve_object_font_falls_back_for_unknown_family() {
         use ab_glyph::{Font, ScaleFont};
-        let Some(fallback) = raster::default_font() else { return };
+        let Some(fallback) = raster::default_font() else {
+            return;
+        };
         // Unknown family -> fallback clone, never a panic.
         let f = resolve_object_font(&fallback, "NoSuchFontFace12345");
         assert_eq!(f.glyph_id('A'), fallback.glyph_id('A'));
@@ -3048,7 +4198,10 @@ mod tests {
         b.set_text_template(Tool::Text, &obj_text);
         let same = b.objects[0].text.clone();
         b.apply_text_option(&same);
-        assert!(b.undo.is_empty(), "no-op text change must not create a checkpoint");
+        assert!(
+            b.undo.is_empty(),
+            "no-op text change must not create a checkpoint"
+        );
     }
 
     #[test]
@@ -3068,9 +4221,18 @@ mod tests {
     // --- step / number tool (spec 07 §3) -----------------------------------
 
     fn number_obj(value: u32) -> DrawObject {
-        let mut o = DrawObject::new(0, Kind::Number, Geom::Box {
-            l: 0.0, t: 0.0, r: 20.0, b: 20.0, round: 0.0, oval: false,
-        });
+        let mut o = DrawObject::new(
+            0,
+            Kind::Number,
+            Geom::Box {
+                l: 0.0,
+                t: 0.0,
+                r: 20.0,
+                b: 20.0,
+                round: 0.0,
+                oval: false,
+            },
+        );
         o.number = value;
         o.badge.value = value;
         o
@@ -3170,10 +4332,7 @@ mod tests {
         // The badge face is the default blue, so any pixel that is not
         // blue is glyph ink.
         let blue = [0, 0, 255];
-        let ink = canvas
-            .data
-            .chunks(4)
-            .any(|p| [p[0], p[1], p[2]] != blue);
+        let ink = canvas.data.chunks(4).any(|p| [p[0], p[1], p[2]] != blue);
         assert!(ink, "the letter glyph must paint on the badge face");
         // The glyph is the letter, not the number: the numeric face for
         // value 3 must render to something different.
@@ -3182,7 +4341,10 @@ mod tests {
         o2.badge.is_letter = false;
         b.objects[0] = o2;
         b.paint(&mut num, &font);
-        assert_ne!(canvas.data, num.data, "letter and numeric faces must differ");
+        assert_ne!(
+            canvas.data, num.data,
+            "letter and numeric faces must differ"
+        );
     }
 
     #[test]
@@ -3211,7 +4373,10 @@ mod tests {
         let same = b.objects[0].badge.clone();
         b.set_badge_template(Tool::Number, &same);
         b.apply_badge_option(&same);
-        assert!(b.undo.is_empty(), "no-op badge change must not create a checkpoint");
+        assert!(
+            b.undo.is_empty(),
+            "no-op badge change must not create a checkpoint"
+        );
     }
 
     // --- eraser (spec 07 §6) ------------------------------------------------
@@ -3220,7 +4385,7 @@ mod tests {
     fn pixel_board() -> Board {
         let mut b = Board::new();
         let base = vec![120u8; 10 * 10 * 4]; // grey, alpha 0
-        // Give it an opaque alpha so erase_disc has something to average.
+                                             // Give it an opaque alpha so erase_disc has something to average.
         let mut base = base;
         for p in base.chunks_mut(4) {
             p[3] = 255;
@@ -3436,7 +4601,11 @@ mod tests {
         assert!(!b.objects.is_empty());
         b.undo_step();
         assert!(b.objects.is_empty(), "undo must remove the blur object");
-        assert_eq!(b.pixels.as_ref().unwrap(), &before, "undo must restore pixels");
+        assert_eq!(
+            b.pixels.as_ref().unwrap(),
+            &before,
+            "undo must restore pixels"
+        );
     }
 
     #[test]
@@ -3446,7 +4615,10 @@ mod tests {
         b.on_pointer_down(egui::pos2(5.0, 5.0), false);
         b.on_pointer_drag(egui::pos2(5.5, 5.5)); // sub-threshold
         b.on_pointer_up(egui::pos2(5.5, 5.5));
-        assert!(b.objects.is_empty(), "a click must not create a blur object");
+        assert!(
+            b.objects.is_empty(),
+            "a click must not create a blur object"
+        );
         assert!(b.undo.is_empty(), "and must not leave an undo entry");
     }
 
@@ -3463,7 +4635,10 @@ mod tests {
         assert_eq!(b.objects.len(), 2);
         // Toggle the style: every blur object flips.
         b.apply_blur_style(false);
-        assert!(b.objects.iter().all(|o| o.kind != Kind::Blur || !o.style.blur_style));
+        assert!(b
+            .objects
+            .iter()
+            .all(|o| o.kind != Kind::Blur || !o.style.blur_style));
         // And the template follows.
         assert!(!b.template(Tool::Blur).blur_style);
     }
@@ -3488,7 +4663,11 @@ mod tests {
         let corner = c.data[0];
         assert_eq!(corner, 0, "oval shape must leave the corner alone");
         let centre = c.data[(6 * 12 + 6) * 4];
-        assert!(centre > 0 && centre < 255, "centre must smear, got {}", centre);
+        assert!(
+            centre > 0 && centre < 255,
+            "centre must smear, got {}",
+            centre
+        );
     }
 
     #[test]
@@ -3504,7 +4683,7 @@ mod tests {
             alpha[3] = 255;
         }
         c.blur_region(0, 0, 7, 7, 2, true, 0, None);
-        let nb = c.data[((4 * 8 + 3)) * 4];
+        let nb = c.data[(4 * 8 + 3) * 4];
         assert!(nb > 0, "neighbour must pick up the dot's light, got {}", nb);
     }
 
@@ -3639,8 +4818,12 @@ mod tests {
         b.on_pointer_up(egui::pos2(10.0, 10.0));
         let regions = b.canvas_selection.as_ref().unwrap();
         assert_eq!(regions.len(), 2, "shift must keep both regions");
-        assert!(regions.iter().any(|r| r.rect.contains(egui::pos2(3.0, 3.0))));
-        assert!(regions.iter().any(|r| r.rect.contains(egui::pos2(9.0, 9.0))));
+        assert!(regions
+            .iter()
+            .any(|r| r.rect.contains(egui::pos2(3.0, 3.0))));
+        assert!(regions
+            .iter()
+            .any(|r| r.rect.contains(egui::pos2(9.0, 9.0))));
     }
 
     #[test]
@@ -3713,9 +4896,18 @@ mod tests {
     fn crop_moves_objects_with_the_canvas() {
         let mut b = grey_board();
         // Place an object inside the selection.
-        let mut o = DrawObject::new(0, Kind::Rect, Geom::Box {
-            l: 4.0, t: 4.0, r: 6.0, b: 6.0, round: 0.0, oval: false,
-        });
+        let mut o = DrawObject::new(
+            0,
+            Kind::Rect,
+            Geom::Box {
+                l: 4.0,
+                t: 4.0,
+                r: 6.0,
+                b: 6.0,
+                round: 0.0,
+                oval: false,
+            },
+        );
         o.style = Style::default();
         b.objects.push(o);
         drag_rect_selection(&mut b, egui::pos2(3.0, 3.0), egui::pos2(8.0, 8.0));
@@ -3815,14 +5007,20 @@ mod tests {
             width: 2,
             height: 2,
             // 50 % red over the grey.
-            rgba: vec![255, 0, 0, 128, 255, 0, 0, 128, 255, 0, 0, 128, 255, 0, 0, 128],
+            rgba: vec![
+                255, 0, 0, 128, 255, 0, 0, 128, 255, 0, 0, 128, 255, 0, 0, 128,
+            ],
         };
         assert!(b.paste_at(&img, 0, 0));
         let pixels = b.pixels.as_ref().unwrap();
         let i = 0;
         // Red channel rises toward 255, green falls toward 0.
         assert!(pixels[i] > 120, "red must rise, got {}", pixels[i]);
-        assert!(pixels[i + 1] < 120, "green must fall, got {}", pixels[i + 1]);
+        assert!(
+            pixels[i + 1] < 120,
+            "green must fall, got {}",
+            pixels[i + 1]
+        );
     }
 
     #[test]
@@ -3832,7 +5030,9 @@ mod tests {
         let img = crate::editor::clipboard::ClipImage {
             width: 2,
             height: 2,
-            rgba: vec![255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255],
+            rgba: vec![
+                255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255,
+            ],
         };
         b.paste_at(&img, 0, 0);
         b.undo_step();
@@ -3843,9 +5043,18 @@ mod tests {
     fn flatten_all_rasterises_and_removes_objects() {
         let mut b = grey_board();
         // A red rectangle object over the grey.
-        let mut o = DrawObject::new(0, Kind::Rect, Geom::Box {
-            l: 2.0, t: 2.0, r: 6.0, b: 6.0, round: 0.0, oval: false,
-        });
+        let mut o = DrawObject::new(
+            0,
+            Kind::Rect,
+            Geom::Box {
+                l: 2.0,
+                t: 2.0,
+                r: 6.0,
+                b: 6.0,
+                round: 0.0,
+                oval: false,
+            },
+        );
         o.style = Style::default();
         o.style.pen_color = Color32::from_rgb(255, 0, 0);
         o.style.pen_width = 2.0;
@@ -3862,9 +5071,18 @@ mod tests {
     #[test]
     fn flatten_undo_restores_objects_and_pixels() {
         let mut b = grey_board();
-        let mut o = DrawObject::new(0, Kind::Rect, Geom::Box {
-            l: 2.0, t: 2.0, r: 6.0, b: 6.0, round: 0.0, oval: false,
-        });
+        let mut o = DrawObject::new(
+            0,
+            Kind::Rect,
+            Geom::Box {
+                l: 2.0,
+                t: 2.0,
+                r: 6.0,
+                b: 6.0,
+                round: 0.0,
+                oval: false,
+            },
+        );
         o.style = Style::default();
         b.objects.push(o);
         let before_pixels = b.pixels.clone().unwrap();
@@ -3962,7 +5180,11 @@ mod tests {
         b.paint(&mut canvas, &font);
         // Red over a black matte at 50 % coverage is a dark red.
         let i = (8 * 20 + 8) * 4;
-        assert!(canvas.data[i] > 100 && canvas.data[i] < 160, "got {}", canvas.data[i]);
+        assert!(
+            canvas.data[i] > 100 && canvas.data[i] < 160,
+            "got {}",
+            canvas.data[i]
+        );
         // The transparent quadrant is pure matte black.
         let j = (11 * 20 + 11) * 4;
         assert_eq!(&canvas.data[j..j + 3], &[0, 0, 0]);
@@ -4009,9 +5231,18 @@ mod tests {
     /// A board with a 12x12 grey pixel layer and one red object.
     fn expand_board() -> Board {
         let mut b = grey_board();
-        let mut o = DrawObject::new(0, Kind::Rect, Geom::Box {
-            l: 2.0, t: 2.0, r: 6.0, b: 6.0, round: 0.0, oval: false,
-        });
+        let mut o = DrawObject::new(
+            0,
+            Kind::Rect,
+            Geom::Box {
+                l: 2.0,
+                t: 2.0,
+                r: 6.0,
+                b: 6.0,
+                round: 0.0,
+                oval: false,
+            },
+        );
         o.style.fill = Some(Color32::from_rgb(255, 0, 0));
         b.objects.push(o);
         b
@@ -4088,4 +5319,3 @@ mod tests {
         // The object moved out of the way: nothing to assert beyond no panic.
     }
 }
-
