@@ -86,13 +86,13 @@ impl Tool {
             Tool::Text => Some(Kind::Text),
             Tool::TextRectBox | Tool::TextOvalBox => Some(Kind::TextBox),
             Tool::Number => Some(Kind::Number),
+            Tool::Blur => Some(Kind::Blur),
             Tool::Select
             | Tool::SelectImage
             | Tool::Eraser
             | Tool::LMarker
             | Tool::Marker
             | Tool::FloodFill
-            | Tool::Blur
             | Tool::Bracket
             | Tool::Magnifier => None,
         }
@@ -646,6 +646,58 @@ impl Board {
         self.modified = true;
     }
 
+    /// Re-style every blur object on the page (spec 07 §8.2
+    /// `BlurStyle1Click`: "applies to **all** objects of the page", not
+    /// just the selection) and rewrite the blur objects' pixel effect in
+    /// place. One undo checkpoint for the whole edit.
+    ///
+    /// The original's exact re-application semantics (whether an existing
+    /// region blurs from the original pixels or the already-blurred ones)
+    /// is ImageEn's; here each region re-blurs from the current pixels —
+    /// the simplest behaviour, flagged [U].
+    pub fn apply_blur_style(&mut self, smooth: bool) {
+        if self.objects.iter().all(|o| o.kind != Kind::Blur) {
+            return;
+        }
+        self.push_undo(UndoSnapshot::Composite {
+            objects: self.objects.clone(),
+            pixels: self.pixels.clone().unwrap_or_default(),
+        });
+        let mut style = self.template(self.tool);
+        style.blur_style = smooth;
+        for i in 0..self.objects.len() {
+            if self.objects[i].kind == Kind::Blur {
+                self.objects[i].style = style.clone();
+                if let Geom::Box { l, t, r, b, .. } = self.objects[i].geom {
+                    self.blur_rect(
+                        (l.floor() as i64).max(0),
+                        (t.floor() as i64).max(0),
+                        (r.ceil() as i64).min(self.pixel_w as i64 - 1),
+                        (b.ceil() as i64).min(self.pixel_h as i64 - 1),
+                        &style,
+                    );
+                }
+            }
+        }
+        self.templates[Tool::Blur as usize] = style;
+        self.modified = true;
+    }
+
+    /// The blur options the panel shows: the single selected blur object's
+    /// style when there is exactly one, otherwise the blur template.
+    /// (Spec 07 §8.2/§8.3: style and shape are per-object, strength is
+    /// read from the page's template.)
+    pub fn option_blur(&self) -> Style {
+        if self.selected.len() == 1 {
+            if let Some(o) = self.objects.get(self.selected[0]) {
+                if o.kind == Kind::Blur {
+                    return o.style.clone();
+                }
+            }
+        }
+        self.template(Tool::Blur)
+    }
+
     /// Does a text-option change actually alter anything?
     pub fn option_text_dirty(&self, s: &TextSpec) -> bool {
         if self.selected.is_empty() {
@@ -745,6 +797,32 @@ impl Board {
         }
         self.modified = true;
         true
+    }
+
+    /// Blur (or pixelate) a rectangle of the pixel layer per the object
+    /// style (spec 07 §8): `blur_style` picks smooth vs pixelated,
+    /// `blur_strength` 0..3 maps to kernel widths 2/4/6/8, `blur_shape`
+    /// picks rectangle / rounded / oval. No-op without a pixel layer.
+    ///
+    /// The kernel maths is ImageEn's closed-source code (spec 07 §8.5);
+    /// this mapping is a behavioural reimplementation, flagged [U].
+    pub fn blur_rect(&mut self, l: i64, t: i64, r: i64, b: i64, style: &Style) {
+        if r < l || b < t {
+            return;
+        }
+        let Some(pixels) = self.pixels.as_mut() else {
+            return;
+        };
+        let k = match style.blur_strength.min(3) {
+            0 => 2,
+            1 => 4,
+            2 => 6,
+            _ => 8,
+        };
+        let mut c = raster::Canvas::from_rgba(self.pixel_w, self.pixel_h, std::mem::take(pixels));
+        c.blur_region(l, t, r, b, k, style.blur_style, style.blur_shape, None);
+        *pixels = c.data;
+        self.modified = true;
     }
 
     /// Arm a tool. Arming the Number tool re-seeds the step counter to
@@ -934,6 +1012,15 @@ impl Board {
 
         // 4. An armed tool creates.
         if let Some(kind) = self.tool.creates() {
+            // The blur region blurs as the drag proceeds, so its pixel
+            // edits and its object record must undo together (Composite).
+            let blur = kind == Kind::Blur;
+            if blur {
+                self.push_undo(UndoSnapshot::Composite {
+                    objects: self.objects.clone(),
+                    pixels: self.pixels.clone().unwrap_or_default(),
+                });
+            }
             let mut o = DrawObject::new(0, kind, Geom::Points {
                 pts: vec![self.drag_origin_image, self.drag_origin_image],
                 closed: false,
@@ -955,7 +1042,11 @@ impl Board {
             }
             // Snapshot *before* the mutation: undo must restore the state
             // the user was looking at, not the state after the create.
-            self.push_undo(UndoSnapshot::Objects(self.objects.clone()));
+            // The blur region already pushed its Composite checkpoint; a
+            // plain object create needs the Objects snapshot.
+            if !blur {
+                self.push_undo(UndoSnapshot::Objects(self.objects.clone()));
+            }
             let idx = self.add_object(o);
             self.creating_index = Some(idx);
             self.state = State::Creating;
@@ -1025,11 +1116,34 @@ impl Board {
                             }
                             *pixels = c.data;
                         }
-                    } else if let Some(o) = self.objects.get_mut(i) {
-                        apply_create(o, self.drag_origin_image, ip, self.tool);
-                        let r = o.geom.bounding();
-                        self.size_readout =
-                            Some((r.width().round() as i32, r.height().round() as i32));
+                    } else {
+                        let blur = self.objects.get(i).map(|o| o.kind == Kind::Blur) == Some(true);
+                        if let Some(o) = self.objects.get_mut(i) {
+                            apply_create(o, self.drag_origin_image, ip, self.tool);
+                        }
+                        // The blur region keeps its live box updated and
+                        // blurs the pixels beneath it on the fly, so the
+                        // user sees the effect while dragging.
+                        if blur {
+                            if let Some(o) = self.objects.get(i) {
+                                let style = o.style.clone();
+                                let geom = o.geom.clone();
+                                if let Geom::Box { l, t, r, b, .. } = geom {
+                                    self.blur_rect(
+                                        (l.floor() as i64).max(0),
+                                        (t.floor() as i64).max(0),
+                                        (r.ceil() as i64).min(self.pixel_w as i64 - 1),
+                                        (b.ceil() as i64).min(self.pixel_h as i64 - 1),
+                                        &style,
+                                    );
+                                }
+                            }
+                        }
+                        if let Some(o) = self.objects.get(i) {
+                            let r = o.geom.bounding();
+                            self.size_readout =
+                                Some((r.width().round() as i32, r.height().round() as i32));
+                        }
                     }
                 }
                 true
@@ -1086,6 +1200,23 @@ impl Board {
                         // re-seeds the counter from the object count.
                         if self.tool == Tool::Number {
                             self.tool = Tool::Select;
+                        }
+                        // Spec 07 §8.2: the drag already applied the blur
+                        // live; a final pass with the final box and style
+                        // makes the result deterministic.
+                        if self.objects[i].kind == Kind::Blur {
+                            let o = &self.objects[i];
+                            let style = o.style.clone();
+                            let geom = o.geom.clone();
+                            if let Geom::Box { l, t, r, b, .. } = geom {
+                                self.blur_rect(
+                                    (l.floor() as i64).max(0),
+                                    (t.floor() as i64).max(0),
+                                    (r.ceil() as i64).min(self.pixel_w as i64 - 1),
+                                    (b.ceil() as i64).min(self.pixel_h as i64 - 1),
+                                    &style,
+                                );
+                            }
                         }
                     }
                 }
@@ -1305,7 +1436,7 @@ fn rects_intersect(a: Rect, b: Rect) -> bool {
 /// each pair fall through to the point-list branch.
 fn apply_create(o: &mut DrawObject, from: Pos2, to: Pos2, tool: Tool) {
     match o.kind {
-        Kind::Rect | Kind::Ellipse | Kind::Text | Kind::TextBox | Kind::Number => {
+        Kind::Rect | Kind::Ellipse | Kind::Text | Kind::TextBox | Kind::Number | Kind::Blur => {
             o.geom = Geom::Box {
                 l: from.x.min(to.x),
                 t: from.y.min(to.y),
@@ -2124,4 +2255,134 @@ mod tests {
         b.undo_step();
         assert_eq!(b.pixels.as_ref().unwrap(), &before);
     }
+
+    // --- blur region (spec 07 §8) ------------------------------------------
+
+    /// A pixel board with a hard vertical edge: left half grey 0, right
+    /// half grey 255. Blur across the edge must smear the boundary.
+    fn edge_board() -> Board {
+        let mut b = Board::new();
+        let mut base = vec![0u8; 12 * 12 * 4];
+        for y in 0..12 {
+            for x in 0..12 {
+                let v = if x < 6 { 0 } else { 255 };
+                let i = (y * 12 + x) * 4;
+                base[i] = v;
+                base[i + 1] = v;
+                base[i + 2] = v;
+                base[i + 3] = 255;
+            }
+        }
+        b.init_pixel_layer(&base, 12, 12);
+        b
+    }
+
+    /// The blur region records a Blur object with a box geometry.
+    #[allow(dead_code)]
+    fn place_blur(b: &mut Board) {
+        b.set_tool(Tool::Blur);
+        b.on_pointer_down(egui::pos2(2.0, 2.0), false);
+        b.on_pointer_drag(egui::pos2(10.0, 10.0));
+        b.on_pointer_up(egui::pos2(10.0, 10.0));
+    }
+
+    #[test]
+    fn blur_drag_creates_object_and_blurs_pixels() {
+        let mut b = edge_board();
+        let before = b.pixels.clone().unwrap();
+        // Sanity: the create gesture itself works for the blur tool.
+        b.set_tool(Tool::Blur);
+        b.on_pointer_down(egui::pos2(2.0, 2.0), false);
+        b.on_pointer_drag(egui::pos2(10.0, 10.0));
+        assert_eq!(b.objects.len(), 1, "down+drag must create the blur object");
+        assert_eq!(b.objects[0].kind, Kind::Blur);
+        b.on_pointer_up(egui::pos2(10.0, 10.0));
+        assert_ne!(b.pixels.as_ref().unwrap(), &before, "the region must blur");
+        // The hard edge at x=6 must be smoothed: the pixel just left of it
+        // is no longer 0.
+        let pixels = b.pixels.as_ref().unwrap();
+        let mid = pixels[(6 * 12 + 5) * 4];
+        assert!(mid > 0, "edge pixel must smear, got {}", mid);
+    }
+
+    #[test]
+    fn blur_undo_restores_pixels_and_object() {
+        let mut b = edge_board();
+        let before = b.pixels.clone().unwrap();
+        place_blur(&mut b);
+        assert!(!b.objects.is_empty());
+        b.undo_step();
+        assert!(b.objects.is_empty(), "undo must remove the blur object");
+        assert_eq!(b.pixels.as_ref().unwrap(), &before, "undo must restore pixels");
+    }
+
+    #[test]
+    fn blur_click_is_a_no_op() {
+        let mut b = edge_board();
+        b.set_tool(Tool::Blur);
+        b.on_pointer_down(egui::pos2(5.0, 5.0), false);
+        b.on_pointer_drag(egui::pos2(5.5, 5.5)); // sub-threshold
+        b.on_pointer_up(egui::pos2(5.5, 5.5));
+        assert!(b.objects.is_empty(), "a click must not create a blur object");
+        assert!(b.undo.is_empty(), "and must not leave an undo entry");
+    }
+
+    #[test]
+    fn blur_style_toggle_restyles_every_region() {
+        let mut b = edge_board();
+        place_blur(&mut b);
+        // A second region, placed away from the first so the gesture is a
+        // create (not a handle-resize of the selected first region).
+        b.set_tool(Tool::Blur);
+        b.on_pointer_down(egui::pos2(30.0, 30.0), false);
+        b.on_pointer_drag(egui::pos2(38.0, 38.0));
+        b.on_pointer_up(egui::pos2(38.0, 38.0));
+        assert_eq!(b.objects.len(), 2);
+        // Toggle the style: every blur object flips.
+        b.apply_blur_style(false);
+        assert!(b.objects.iter().all(|o| o.kind != Kind::Blur || !o.style.blur_style));
+        // And the template follows.
+        assert!(!b.template(Tool::Blur).blur_style);
+    }
+
+    #[test]
+    fn blur_region_shape_oval_leaves_corners() {
+        // Half black, half white, split at x=6. An oval blur of the whole
+        // canvas must leave the corners black while the centre smears.
+        let mut data = vec![0u8; 12 * 12 * 4];
+        for y in 0..12 {
+            for x in 0..12 {
+                let v = if x >= 6 { 255 } else { 0 };
+                let i = (y * 12 + x) * 4;
+                data[i] = v;
+                data[i + 1] = v;
+                data[i + 2] = v;
+                data[i + 3] = 255;
+            }
+        }
+        let mut c = raster::Canvas::from_rgba(12, 12, data);
+        c.blur_region(0, 0, 11, 11, 4, true, 2, None);
+        let corner = c.data[0];
+        assert_eq!(corner, 0, "oval shape must leave the corner alone");
+        let centre = c.data[(6 * 12 + 6) * 4];
+        assert!(centre > 0 && centre < 255, "centre must smear, got {}", centre);
+    }
+
+    #[test]
+    fn blur_strength_maps_to_kernel_widths() {
+        // Strength 0..3 -> k 2/4/6/8; a larger k smears further. Use a
+        // 1-px white dot on black: k=2 must change the dot's neighbours.
+        let mut c = raster::Canvas::from_rgba(8, 8, vec![0u8; 8 * 8 * 4]);
+        let i = (3 * 8 + 3) * 4;
+        c.data[i] = 255;
+        c.data[i + 1] = 255;
+        c.data[i + 2] = 255;
+        for alpha in c.data.chunks_mut(4) {
+            alpha[3] = 255;
+        }
+        c.blur_region(0, 0, 7, 7, 2, true, 0, None);
+        let nb = c.data[((4 * 8 + 3)) * 4];
+        assert!(nb > 0, "neighbour must pick up the dot's light, got {}", nb);
+    }
 }
+

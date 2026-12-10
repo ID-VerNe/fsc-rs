@@ -32,7 +32,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
 
 use crate::editor::board::{Board, OptionChange, State, TextOption, Tool};
-use crate::editor::model::{Align, DASH_ORDER, Dash, Kind};
+use crate::editor::model::{Align, DASH_ORDER, Dash, Geom, Kind};
 use crate::editor::raster;
 use crate::image::RgbaImage;
 use egui::{Color32, ColorImage, Rect, TextureOptions, Vec2};
@@ -958,6 +958,79 @@ impl eframe::App for Page {
             });
             if es != es_prev {
                 self.board.apply_option(&es);
+                self.dirty = true;
+            }
+        }
+
+        // --- blur options (spec 07 §8) --------------------------------------
+        // Shown for the blur tool: smooth/pixelated radio, 25/50/75/100
+        // strength, rectangle/rounded/oval shape.
+        if self.board.tool == Tool::Blur {
+            ui.separator();
+            let mut bs = self.board.option_blur();
+            let bs_prev = bs.clone();
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Blur");
+                ui.separator();
+                if ui.selectable_label(bs.blur_style, "Smooth").clicked() {
+                    bs.blur_style = true;
+                }
+                if ui.selectable_label(!bs.blur_style, "Pixelated").clicked() {
+                    bs.blur_style = false;
+                }
+                ui.label("Strength");
+                // 25% / 50% / 75% / 100% (spec 07 §8.2), level 0..3.
+                let names = ["25%", "50%", "75%", "100%"];
+                egui::ComboBox::from_id_salt("blur_strength")
+                    .selected_text(names[bs.blur_strength.min(3) as usize])
+                    .show_ui(ui, |ui| {
+                        for (i, n) in names.iter().enumerate() {
+                            if ui.selectable_label(bs.blur_strength as usize == i, *n).clicked() {
+                                bs.blur_strength = i as u8;
+                            }
+                        }
+                    });
+                // Shape group: absent-first-two means oval (spec 07 §8.3).
+                ui.label("Shape");
+                if ui.selectable_label(bs.blur_shape == 0, "Rect").clicked() {
+                    bs.blur_shape = 0;
+                }
+                if ui.selectable_label(bs.blur_shape == 1, "Round").clicked() {
+                    bs.blur_shape = 1;
+                }
+                if ui.selectable_label(bs.blur_shape == 2, "Oval").clicked() {
+                    bs.blur_shape = 2;
+                }
+            });
+            if bs != bs_prev {
+                if bs.blur_style != bs_prev.blur_style {
+                    // Style toggles apply to every blur object on the page
+                    // (spec 07 §8.2), then the template follows.
+                    self.board.apply_blur_style(bs.blur_style);
+                    let mut t = self.board.template(Tool::Blur);
+                    t.blur_style = bs.blur_style;
+                    self.board.set_template(Tool::Blur, &t);
+                } else {
+                    // Strength / shape: write the selection when one exists,
+                    // else the template; re-apply live to a selected region.
+                    self.board.apply_option(&bs);
+                    if self.board.selected.len() == 1
+                        && self.board.objects[self.board.selected[0]].kind == Kind::Blur
+                    {
+                        if let Some(o) = self.board.objects.get(self.board.selected[0]) {
+                            let (style, geom) = (o.style.clone(), o.geom.clone());
+                            if let Geom::Box { l, t, r, b, .. } = geom {
+                                self.board.blur_rect(
+                                    (l.floor() as i64).max(0),
+                                    (t.floor() as i64).max(0),
+                                    (r.ceil() as i64).min(self.board.pixel_w as i64 - 1),
+                                    (b.ceil() as i64).min(self.board.pixel_h as i64 - 1),
+                                    &style,
+                                );
+                            }
+                        }
+                    }
+                }
                 self.dirty = true;
             }
         }

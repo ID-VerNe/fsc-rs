@@ -520,14 +520,54 @@ impl Canvas {
     /// these are behavioural reimplementations (spec 07 §6.1), flagged for
     /// human verification.
     pub fn erase_disc(&mut self, cx: i64, cy: i64, radius: i64, blur: bool) {
-        if radius <= 0 {
-            return;
-        }
         let l = (cx - radius).max(0);
         let t = (cy - radius).max(0);
         let r = (cx + radius).min(self.width as i64 - 1);
         let b = (cy + radius).min(self.height as i64 - 1);
         if r < l || b < t {
+            return;
+        }
+        let w = (r - l + 1) as usize;
+        let h = (b - t + 1) as usize;
+        let mut mask = vec![false; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let dx = x as i64 - radius;
+                let dy = y as i64 - radius;
+                mask[y * w + x] = dx * dx + dy * dy <= radius * radius;
+            }
+        }
+        // Box-blur radius = brush size / 2 (at least 1); pixelate block
+        // size = brush size.
+        let k = if blur { (radius / 2).max(1) } else { radius.max(1) };
+        // The eraser is always the rectangle shape; the disc mask does the
+        // shaping.
+        self.blur_region(l, t, r, b, k, blur, 0, Some(&mask));
+    }
+
+    /// Blur (smooth) or pixelate (pixelated) a region, per spec 07 §8.
+    ///
+    /// `k` is the kernel width: smooth averages a k-wide window around
+    /// each pixel, pixelated snaps to k-aligned blocks. `shape` cuts the
+    /// rectangle (0), the rounded rectangle (1) or the oval (2); outside
+    /// the shape the pixels are untouched. `mask` optionally restricts the
+    /// effect to a disc (the eraser); `None` blurs the whole region.
+    ///
+    /// The original's kernel maths is ImageEn's closed-source code
+    /// (spec 07 §8.5); this is a behavioural reimplementation, flagged
+    /// for human verification.
+    pub fn blur_region(
+        &mut self,
+        l: i64,
+        t: i64,
+        r: i64,
+        b: i64,
+        k: i64,
+        smooth: bool,
+        shape: u8,
+        mask: Option<&[bool]>,
+    ) {
+        if k <= 0 || r < l || b < t {
             return;
         }
         let w = (r - l + 1) as usize;
@@ -540,29 +580,60 @@ impl Canvas {
                 .copy_from_slice(&self.data[sy * 4..sy * 4 + w * 4]);
         }
         let px = |x: usize, y: usize| (y * w + x) * 4;
-        // Box-blur radius = brush size / 2 (at least 1); pixelate block
-        // size = brush size.
-        let k = if blur { (radius / 2).max(1) } else { radius.max(1) };
+        let k = k as usize;
+        // Corner radius for the rounded-rectangle shape: a quarter of the
+        // short side, never more than half of either.
+        let rad = ((w.min(h) as f32) / 4.0).floor().max(1.0) as i64;
+        let cx = (w as f32 - 1.0) / 2.0;
+        let cy = (h as f32 - 1.0) / 2.0;
+        let rx = (cx + 0.5).max(0.5);
+        let ry = (cy + 0.5).max(0.5);
         for y in 0..h {
             for x in 0..w {
-                let dx = x as i64 - radius;
-                let dy = y as i64 - radius;
-                if dx * dx + dy * dy > radius * radius {
+                // Shape mask: 0 = rectangle (always), 1 = rounded, 2 = oval.
+                let inside = match shape {
+                    1 => {
+                        let dx = (x as f32 + 0.5 - cx).abs();
+                        let dy = (y as f32 + 0.5 - cy).abs();
+                        let qx = rx - rad as f32;
+                        let qy = ry - rad as f32;
+                        if dx <= qx.max(0.0) || dy <= qy.max(0.0) {
+                            true
+                        } else {
+                            let ux = (dx - qx) / rad as f32;
+                            let uy = (dy - qy) / rad as f32;
+                            ux * ux + uy * uy <= 1.0
+                        }
+                    }
+                    2 => {
+                        let nx = (x as f32 + 0.5 - cx) / rx;
+                        let ny = (y as f32 + 0.5 - cy) / ry;
+                        nx * nx + ny * ny <= 1.0
+                    }
+                    _ => true,
+                };
+                if !inside {
                     continue;
                 }
-                // Block origin: blur averages a k-wide window around the
-                // pixel; pixelate snaps to a k-aligned block.
-                let (bx, by) = if blur {
-                    (x.saturating_sub(k as usize / 2), y.saturating_sub(k as usize / 2))
+                // Optional disc mask (eraser).
+                if let Some(m) = mask {
+                    if !m[y * w + x] {
+                        continue;
+                    }
+                }
+                // Kernel origin: smooth averages a k-wide window centred on
+                // the pixel; pixelated snaps to a k-aligned block.
+                let (bx, by) = if smooth {
+                    (x.saturating_sub(k / 2), y.saturating_sub(k / 2))
                 } else {
-                    ((x / k as usize) * k as usize, (y / k as usize) * k as usize)
+                    ((x / k) * k, (y / k) * k)
                 };
                 let mut sr = 0u32;
                 let mut sg = 0u32;
                 let mut sb = 0u32;
                 let mut n = 0u32;
-                for yy in by..(by + k as usize).min(h) {
-                    for xx in bx..(bx + k as usize).min(w) {
+                for yy in by..(by + k).min(h) {
+                    for xx in bx..(bx + k).min(w) {
                         let i = px(xx, yy);
                         sr += src[i] as u32;
                         sg += src[i + 1] as u32;
@@ -571,8 +642,9 @@ impl Canvas {
                     }
                 }
                 if n > 0 {
-                    let di =
-                        (((t + y as i64) as usize) * self.width + ((l + x as i64) as usize)) * 4;
+                    let di = (((t + y as i64) as usize) * self.width
+                        + ((l + x as i64) as usize))
+                        * 4;
                     self.data[di] = (sr / n) as u8;
                     self.data[di + 1] = (sg / n) as u8;
                     self.data[di + 2] = (sb / n) as u8;

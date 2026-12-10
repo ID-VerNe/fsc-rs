@@ -49,6 +49,11 @@ pub enum Kind {
     /// object for undo / re-styling; the effect itself is applied to the
     /// pixel layer, not rendered as a shape.
     Eraser,
+    /// FSC blur region (spec 07 §8): a rectangular drag creates a region
+    /// that blurs / pixelates the pixels beneath it. Like the eraser, the
+    /// effect is applied to the pixel layer; the object keeps the
+    /// parameters so re-styling is possible.
+    Blur,
 }
 
 impl Kind {
@@ -62,9 +67,9 @@ impl Kind {
             Kind::TextBox => 0x0A,
             Kind::Text => 100,
             Kind::Number => 200,
-            // The eraser stroke is an app-side record, not an ImageEn
-            // shape; 0 marks "no vector face".
-            Kind::Eraser => 0,
+            // The eraser stroke and the blur region are app-side records,
+            // not ImageEn shapes; 0 marks "no vector face".
+            Kind::Eraser | Kind::Blur => 0,
         }
     }
 }
@@ -331,6 +336,17 @@ pub struct Style {
     /// Eraser effect: `true` = blur, `false` = pixelate. The two are a
     /// mutually exclusive radio group (spec 07 §6.1).
     pub eraser_blur: bool,
+    /// Blur style: `true` = smooth, `false` = pixelated. Per-object bool
+    /// (object record `+0x6b8`, spec 07 §8.2); the toolbar button glyph
+    /// reflects the template's value.
+    pub blur_style: bool,
+    /// Blur strength level 0..3, rendered as 25% / 50% / 75% / 100%
+    /// (object record `+0x6bc`, spec 07 §8.2). Maps to a kernel width in
+    /// the rasteriser; the exact kernel maths is ImageEn's ([U]).
+    pub blur_strength: u8,
+    /// Blur shape: 0 = rectangle, 1 = rounded rectangle, 2 = oval
+    /// (spec 07 §8.3, object record `+0x2e0`).
+    pub blur_shape: u8,
 }
 
 impl Default for Style {
@@ -348,6 +364,11 @@ impl Default for Style {
             outline_color: Color32::WHITE,
             eraser_size: 8.0,
             eraser_blur: true,
+            // Spec 07 §8.2: the DFM has no ItemIndex, so the code's
+            // fallback clamps to 1 (= 50%) — the default follows suit.
+            blur_style: true,
+            blur_strength: 1,
+            blur_shape: 0,
         }
     }
 }
