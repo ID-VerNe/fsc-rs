@@ -29,7 +29,7 @@
 9. **插入表情 / 鼠标指针**：右列 `Insert` 区两个按钮打开选择器；Emoji 61 个（DFM 页数量，系统彩色 emoji 字形）、Cursor 19 种直接采样 DFM `RCMOUSECURSORS` 精灵表，插入到图像中心并进入对象页。
 10. **颜色面板**：19 色 swatch + RGB 内联编辑 + Hex + 系统取色器；任一颜色字段共用同一个 fly-out。
 11. **阴影设置**：`…` 按钮打开 `Shadow Options`（偏移 X/Y、Blur、Opacity、Color、Reset），通用图形对象也开始绘制阴影。
-12. **预览窗口 chrome**：`TIMGFRAME.MainDock` 三行命令带（File / View / 图像信息）+ `PageControl1` 的 `Screenshot` 标签条 + 底部状态条；8 个按钮与快捷键走同一动作函数，不是画上去的死控件。
+12. **预览窗口 chrome**：`TIMGFRAME.MainDock` 两行共 16 个动作（Save/Print/Draw/Copy/Cut/Paste/Close/Crop/Del/Sel/All/−/+/Fit/1:1/Width）+ 多标签 `Capture 1`/关闭框/`+` + `PageControl1` 的标签条 + 底部状态条；选区支持 DFM 六种模式（Pan/Rect/Oval/Freehand/Freehand2/Rounded），画 8 个手柄；右键菜单按 `PopupMenu1Popup` 的 image/selection/clipboard/tabs 条件启用。
 13. **选项条不溢出**：页面内容按 `with_main_wrap` 在 80 px 页内换行；文本页补 `Opacity`（写 `Style.transparency`，实机 alpha 生效）；椭圆文本框与纯文本不再显示 Background/Round（spec 07 §2.5/§2.6），形态差异在 UI 上可见。
 14. **27 个 Pages 全有页**：`PageId::ALL` 对应 `TTntPageControl.Pages` 的 27 个页签；`Step 1 2 3` 与 `Step A B C` 是两个页，`123/ABC` 切换时标题和选项随之切换；单测断言 27 个标题非空、字母 step 对象回落到 `StepABC`。
 
@@ -37,12 +37,22 @@
 
 | 表面 | DFM / SPEC | 当前实现 |
 | --- | --- | --- |
-| 预览外壳 | `TIMGFRAME` 994×450，`MainDock` 三条 dock、`StatusBar`、`MPanel` | `preview.rs` 顶部 98 px 三行命令带（File / View / image info）+ 22 px 标签条 + 20 px 状态条；图像区按剩余高度 Fit/居中 |
-| 预览动作 | Open/Save/Draw/Zoom/Fit/Close | Save 打开 Win32 另存为对话框（`FSC_RS_OUT` 保留为测试钩子）；右键菜单 Save…/Draw…/Close（`TIMGFRAME.PopupMenu`）；Draw、−、+、Fit、1:1、Width、Close 与 Ctrl+S、D、F、W、Esc 共用动作 |
+| 预览外壳 | `TIMGFRAME` 994×450，`MainDock` 三条 dock、`StatusBar`、`MPanel` | `preview.rs` 顶部 98 px 两行动作带（File / Edit / Selection）+ 多标签条 + 20 px 状态条；图像区按剩余高度 Fit/居中 |
+| 预览动作 | Open/Save/Print/Draw/Zoom/Fit/Close + Crop/Copy/Cut/Paste/Delete | 16 个按钮：Save/Print/Draw/Copy/Cut/Paste/Close/Crop/Del/Sel/All/−/+/Fit/1:1/Width；复制/剪切写 CF_DIB，粘贴读 CF_DIB 并新建标签；裁剪/删除作用于选区；Print 走系统 PNG 打印动词 |
+| 标签 | `PageControl1` + Close/Close-other/Close-all + Ctrl+Tab | `Preview.tabs` 多个 `Tab{name,image}`；点标签切换、X 关闭、`+` 打开文件；右键 New/Next/Previous/Close/Close-other/Close-all |
+| 选区 | Pan/rect/oval/freehand/freehand2/rounded、8 handles | `SelMode` 六态 + `SelBox`；拖拽画选区，矩形/椭圆/圆角/折线轮廓，8 个 6×6 手柄；`Sel` 与右键都能切模式 |
 | 选区层 | `TCAPTURERECTANGLE`：XOR 黄十字、橡皮筋、`W x H` 标签、双角 tips | `capture/overlay.rs` 的 `draw_crosshair`、`draw_band_rect`、`draw_size_label`、`draw_tips`；十字线宽 1/3、颜色 `0x00FFFF` 与 DFM 一致 |
 | 尺寸标签 | 选区外 `W x H`、淡黄底 | `draw_size_label` 在选区右下/左上避让，字号随 DPI |
 
 ![preview](img/preview.png)
+
+![preview-selection](img/preview-selection.png)
+
+选区拖拽实机截图：黄色虚线 + 8 个手柄，图像仍按 Fit 居中。
+
+![preview-menu](img/preview-menu.png)
+
+右键菜单实机截图：无选区时 Cut/Delete/Crop 灰显，单标签时 Save All/Close Other Tabs 灰显；底部六个 `Selection:` 模式与 `PopupMenu1Popup` 对应。
 
 预览窗口还修了一个实机可见的几何问题：`lastWidth/lastHeight` 大于桌面时，旧代码只把 `x` 夹到 `屏幕宽 - 100`，窗口右半截会跑到屏外。现在 `clamp_geometry` 先把宽高压到虚拟桌面内，再用**窗口尺寸**夹 `x/y`，单测覆盖 2066×1055 @ x=1968 和 5000×4000 两种越界。
 
@@ -90,7 +100,7 @@
 
 ## 4. 测试证据
 
-- `cargo test`：**172 passed, 0 failed**（主面板 12 槽不重叠/每个可点槽命中/标题按钮不拖动、预览几何夹取、DFM 精确矩形、Emoji 61 项、Cursor 精灵表 981×116 等）。
+- `cargo test`：**175 passed, 0 failed**（主面板 12 槽不重叠/每个可点槽命中/标题按钮不拖动、预览几何夹取、DFM 精确矩形、Emoji 61 项、Cursor 精灵表 981×116 等）。
 - `tests/e2e-*.ps1` 串行实机（Windows 真机、FSC_RS_TRACE）：
   - `e2e-draw`：D → 首帧 28.0 ms（阈值 100 ms），PASS
   - `e2e-annot`：矩形回写，DIFF 684，PASS

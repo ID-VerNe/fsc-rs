@@ -46,6 +46,23 @@ impl RgbaImage {
         [self.data[i], self.data[i + 1], self.data[i + 2]]
     }
 
+    /// Copy one RGBA pixel. Callers clamp coordinates to the image.
+    pub fn get(&self, x: u32, y: u32) -> [u8; 4] {
+        let i = self.idx(x as usize, y as usize);
+        [
+            self.data[i],
+            self.data[i + 1],
+            self.data[i + 2],
+            self.data[i + 3],
+        ]
+    }
+
+    /// Write one RGBA pixel. Callers clamp coordinates to the image.
+    pub fn put(&mut self, x: u32, y: u32, px: [u8; 4]) {
+        let i = self.idx(x as usize, y as usize);
+        self.data[i..i + 4].copy_from_slice(&px);
+    }
+
     /// Fill the whole buffer with one colour.
     pub fn fill(&mut self, c: [u8; 4]) {
         for px in self.data.chunks_exact_mut(4) {

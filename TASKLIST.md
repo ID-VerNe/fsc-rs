@@ -51,7 +51,7 @@
 - [x] 6.23 颜色面板 fly-out：19 色 swatch + RGB 内联编辑 + Hex 输入 + 系统取色器，替代 16 色固定 popup
 - [x] 6.24 阴影设置对话框：`TShadowSettings` 的偏移 X/Y、模糊、不透明度、颜色与 Reset；通用图形对象开始绘制阴影（此前只有图片/编号有）
 - [x] 6.25 字体面板：字体名下拉、大小、粗体/斜体、L/C/R 对齐（6.4 已完成，补记）
-- [x] 6.26 预览窗口 chrome：`TIMGFRAME.MainDock` 的三行命令带（Save/Draw/Close、−/+/Fit/1:1/Width、图像信息）+ 底部 `Screenshot` 标签条 + 状态条（缩放 + 快捷键），Save 走 `GetSaveFileNameW`，右键菜单 Save…/Draw…/Close；点击命中与快捷键共用同一动作
+- [x] 6.26 预览窗口 chrome：`TIMGFRAME.MainDock` 两行 16 个动作（Save/Print/Draw/Copy/Cut/Paste/Close/Crop/Del/Sel/All/−/+/Fit/1:1/Width）+ 多标签条（`Capture 1`/关闭框/`+`）+ 状态条；选区六模式与 8 手柄；右键菜单 Open/Save/Save All/Print/Copy/Cut/Paste/Delete/Crop/Draw/Zoom/Close/New/Next/Prev/Selection×6，按 image/selection/clipboard/tabs 启用；Copy/Cut 写 CF_DIB，Paste 读 CF_DIB 新标签，Print 走系统 PNG 打印动词
 - [x] 6.27 截图选择层复核：`TCAPTURERECTANGLE` 的 XOR 十字线、橡皮筋、`W x H` 尺寸标签、双角提示面板均已在 `capture/overlay.rs` 实现；补文档证据
 - [x] 6.28 Bracket / 花线 / 马克笔字形：Bracket 八种臂布局可实现；花线与马克笔的 DFM 字形位图缺失，按 [U] 以线段/半透明块行为实现并标注
 - [x] 6.29 主面板：`src/main_panel.rs` 309×60 无边框浮动工具条（24 px 标题 + 12 个 GDI 矢量图标），Open/Active/Window/Rect/Free/Full/Scroll/Fixed/Magnifier/Picker/Output/More；More 菜单列出 `TBXToolbar2` 全部 23 个顶层命令；托盘右键菜单按 DFM 树重建（Minimize/捕获/Output/Delay/Options/Open/工具/PDF/位置/Exit）

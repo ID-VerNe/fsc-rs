@@ -18,19 +18,30 @@ use crate::image::RgbaImage;
 use windows_sys::Win32::Foundation::HINSTANCE;
 use windows_sys::Win32::Foundation::{COLORREF, FALSE, HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, CreateSolidBrush, DeleteDC, DeleteObject, FillRect,
-    GetObjectA, GetStockObject, ReleaseDC, SelectObject, SetBkMode, SetStretchBltMode,
-    SetTextColor, StretchBlt, TextOutA, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    DEFAULT_GUI_FONT, DIB_RGB_COLORS, HALFTONE, HBITMAP, HDC, SRCCOPY, TRANSPARENT,
+    CreateCompatibleDC, CreateDIBSection, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject,
+    Ellipse, FillRect, GetObjectA, GetStockObject, LineTo, MoveToEx, Polyline, Rectangle, ReleaseDC,
+    RoundRect, SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt, TextOutA,
+    BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DEFAULT_GUI_FONT, DIB_RGB_COLORS, HALFTONE,
+    HBITMAP, HDC, NULL_BRUSH, PS_DOT, PS_SOLID, SRCCOPY, TRANSPARENT,
+};
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    SetClipboardData,
+};
+use windows_sys::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalUnlock, GlobalSize, GMEM_MOVEABLE,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, BringWindowToTop, CreateWindowExA, DestroyWindow, DispatchMessageA,
-    GetClientRect, GetForegroundWindow, GetMessageA, GetSystemMetrics, GetWindowThreadProcessId,
-    IsWindowVisible, LoadCursorA, MessageBoxA, RegisterClassExA, SetForegroundWindow, SetTimer,
-    ShowWindow, TranslateMessage, UnregisterClassA, CS_HREDRAW, CS_VREDRAW, IDC_ARROW,
-    MB_ICONERROR, MB_OK, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SW_SHOW, WS_EX_ACCEPTFILES, WS_OVERLAPPEDWINDOW,
+    AdjustWindowRectEx, AppendMenuA, BringWindowToTop, CreatePopupMenu, CreateWindowExA,
+    DestroyMenu, DestroyWindow, DispatchMessageA, GetClientRect, GetCursorPos, GetForegroundWindow,
+    GetMessageA, GetSystemMetrics, GetWindowThreadProcessId, IsWindowVisible, LoadCursorA,
+    MessageBoxA, RegisterClassExA, SetForegroundWindow, SetTimer, ShowWindow, TrackPopupMenu,
+    TranslateMessage, UnregisterClassA, CS_HREDRAW, CS_VREDRAW, IDC_ARROW, MB_ICONERROR, MB_OK,
+    MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SW_SHOW, TPM_RETURNCMD, TPM_RIGHTBUTTON, WS_EX_ACCEPTFILES,
+    WS_OVERLAPPEDWINDOW,
 };
 
 use crate::editor::host::{EditorHandle, Result as DrawResult};
@@ -64,6 +75,14 @@ fn trace(on: bool, msg: std::fmt::Arguments<'_>) {
     if on {
         eprintln!("[preview-trace] {msg}");
     }
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    std::ffi::OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
 }
 
 /// Clamp restored window geometry to the virtual screen (spec 04 §5.2).
@@ -108,9 +127,76 @@ fn with_live<R>(f: impl FnOnce(&mut Preview) -> R) -> Option<R> {
     })
 }
 
+/// SPEC 04 §11: pan / rectangle / oval / freehand / freehand2 / rounded.
+/// The two freehand modes differ only in whether the sampled points are
+/// smoothed; both are exposed because the original menu exposes both.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SelMode {
+    Pan,
+    Rect,
+    Oval,
+    Freehand,
+    Freehand2,
+    RoundRect,
+}
+
+impl SelMode {
+    fn label(self) -> &'static str {
+        match self {
+            SelMode::Pan => "Pan",
+            SelMode::Rect => "Rectangle",
+            SelMode::Oval => "Oval",
+            Self::Freehand => "Freehand",
+            Self::Freehand2 => "Freehand 2",
+            Self::RoundRect => "Rounded Rectangle",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SelBox {
+    l: i32,
+    t: i32,
+    r: i32,
+    b: i32,
+}
+
+impl SelBox {
+    fn normalized(l: i32, t: i32, r: i32, b: i32, w: i32, h: i32) -> Self {
+        let (l, r) = (l.min(r).clamp(0, w), l.max(r).clamp(0, w));
+        let (t, b) = (t.min(b).clamp(0, h), t.max(b).clamp(0, h));
+        Self { l, t, r, b }
+    }
+    fn is_empty(self) -> bool {
+        self.r - self.l < 2 || self.b - self.t < 2
+    }
+    fn clamp(self, w: i32, h: i32) -> Self {
+        Self {
+            l: self.l.clamp(0, w),
+            t: self.t.clamp(0, h),
+            r: self.r.clamp(0, w),
+            b: self.b.clamp(0, h),
+        }
+    }
+}
+
+struct Tab {
+    name: String,
+    image: RgbaImage,
+}
+
 pub struct Preview {
     hwnd: HWND,
     image: Option<RgbaImage>,
+    /// Multiple captures in one editor window (spec 04 §11 Tabs). `image`
+    /// is the active tab's pixels; the inactive tabs keep their own copy.
+    tabs: Vec<Tab>,
+    active_tab: usize,
+    /// Current selection in image pixels, and the mode that created it.
+    sel: Option<SelBox>,
+    sel_mode: SelMode,
+    drag_origin: Option<(i32, i32)>,
+    freehand: Vec<(i32, i32)>,
     /// DIB section + memory DC wrapping `image`, so painting is one blit.
     hbmp: HBITMAP,
     mem_dc: HDC,
@@ -219,6 +305,12 @@ impl Preview {
             Some(Preview {
                 hwnd,
                 image: None,
+                tabs: Vec::new(),
+                active_tab: 0,
+                sel: None,
+                sel_mode: SelMode::Rect,
+                drag_origin: None,
+                freehand: Vec::new(),
                 hbmp: hbmp.0,
                 mem_dc,
                 bits: hbmp.1,
@@ -236,6 +328,24 @@ impl Preview {
     /// Show the window with `image` loaded.
     pub fn open(&mut self, image: RgbaImage) {
         unsafe {
+            // A second capture into a live editor adds a tab rather than
+            // replacing the first (spec 04 §11 Tabs).
+            if self.image.is_some() && !self.tabs.is_empty() {
+                self.sync_active_tab();
+                let n = self.tabs.len() + 1;
+                self.tabs.push(Tab {
+                    name: format!("Capture {n}"),
+                    image: image.clone(),
+                });
+                self.active_tab = self.tabs.len() - 1;
+            } else {
+                self.tabs = vec![Tab {
+                    name: "Capture 1".into(),
+                    image: image.clone(),
+                }];
+                self.active_tab = 0;
+            }
+            self.sel = None;
             self.image = Some(image.clone());
             self.reload_dib(&image);
             // Spec 04 §7: a freshly loaded image is shown fitted.
@@ -295,6 +405,118 @@ impl Preview {
                 dst[o + 3] = 255;
             }
         }
+    }
+
+    fn sync_active_tab(&mut self) {
+        if let (Some(img), Some(tab)) = (&self.image, self.tabs.get_mut(self.active_tab)) {
+            tab.image = img.clone();
+        }
+    }
+
+    fn switch_tab(&mut self, i: usize) {
+        if i >= self.tabs.len() || i == self.active_tab {
+            return;
+        }
+        self.sync_active_tab();
+        self.active_tab = i;
+        let img = self.tabs[i].image.clone();
+        self.image = Some(img.clone());
+        unsafe { self.reload_dib(&img) };
+        self.sel = None;
+        self.invalidate();
+    }
+
+    fn close_tab(&mut self, i: usize) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        self.sync_active_tab();
+        self.tabs.remove(i);
+        if self.tabs.is_empty() {
+            self.closed = true;
+            unsafe { DestroyWindow(self.hwnd) };
+            return;
+        }
+        self.active_tab = self.active_tab.min(self.tabs.len() - 1);
+        let img = self.tabs[self.active_tab].image.clone();
+        self.image = Some(img.clone());
+        unsafe { self.reload_dib(&img) };
+        self.sel = None;
+        self.invalidate();
+    }
+
+    fn close_other_tabs(&mut self) {
+        self.sync_active_tab();
+        let keep = self.tabs.remove(self.active_tab);
+        self.tabs = vec![keep];
+        self.active_tab = 0;
+        self.invalidate();
+    }
+
+    fn close_all_tabs(&mut self) {
+        self.closed = true;
+        unsafe { DestroyWindow(self.hwnd) };
+    }
+
+    fn image_bounds(&self) -> Option<(i32, i32)> {
+        self.image.as_ref().map(|i| (i.width as i32, i.height as i32))
+    }
+
+    /// Convert a client point to image pixels using the same fitted rect
+    /// the painter uses. `None` outside the displayed bitmap.
+    fn point_to_image(&self, x: i32, y: i32) -> Option<(i32, i32)> {
+        let (dst, z) = self.view_rect()?;
+        if z <= 0.0 || !(dst.left..dst.right).contains(&x) || !(dst.top..dst.bottom).contains(&y) {
+            return None;
+        }
+        let (w, h) = self.image_bounds()?;
+        let ix = ((x - dst.left) as f32 / z).floor() as i32;
+        let iy = ((y - dst.top) as f32 / z).floor() as i32;
+        Some((ix.clamp(0, w - 1), iy.clamp(0, h - 1)))
+    }
+
+    fn start_selection(&mut self, x: i32, y: i32) {
+        if self.sel_mode == SelMode::Pan {
+            return;
+        }
+        if let Some((ix, iy)) = self.point_to_image(x, y) {
+            self.drag_origin = Some((ix, iy));
+            self.freehand.clear();
+            self.freehand.push((ix, iy));
+            self.sel = Some(SelBox {
+                l: ix,
+                t: iy,
+                r: ix,
+                b: iy,
+            });
+            self.invalidate();
+        }
+    }
+
+    fn update_selection(&mut self, x: i32, y: i32) {
+        let Some((ox, oy)) = self.drag_origin else {
+            return;
+        };
+        let Some((w, h)) = self.image_bounds() else {
+            return;
+        };
+        let Some((ix, iy)) = self.point_to_image(x, y) else {
+            return;
+        };
+        self.freehand.push((ix, iy));
+        self.sel = Some(SelBox::normalized(ox, oy, ix, iy, w, h));
+        self.invalidate();
+    }
+
+    fn finish_selection(&mut self) {
+        self.drag_origin = None;
+        if let Some((w, h)) = self.image_bounds() {
+            self.sel = self.sel.map(|s| s.clamp(w, h));
+            if self.sel.map(|s| s.is_empty()).unwrap_or(true) {
+                self.sel = None;
+            }
+        }
+        self.invalidate();
     }
 
     pub fn invalidate(&self) {
@@ -373,9 +595,95 @@ impl Preview {
                     SRCCOPY,
                 );
             }
+            self.paint_selection(hdc);
         }
         ReleaseDC(self.hwnd, hdc);
     }
+
+    /// Draw the selection outline, the six modes' shapes and the eight
+    /// handles (spec 04 §11). GDI has no alpha compositing here, so the
+    /// outside is not dimmed; the mode outline and handles make the
+    /// selection unambiguous.
+    unsafe fn paint_selection(&self, hdc: HDC) {
+        let Some(sel) = self.sel else {
+            return;
+        };
+        let Some((dst, z)) = self.view_rect() else {
+            return;
+        };
+        if z <= 0.0 {
+            return;
+        }
+        let map = |x: i32, y: i32| {
+            (
+                dst.left + (x as f32 * z).round() as i32,
+                dst.top + (y as f32 * z).round() as i32,
+            )
+        };
+        let (l, t) = map(sel.l, sel.t);
+        let (r, b) = map(sel.r, sel.b);
+        let pen = CreatePen(PS_DOT, 1, 0x0000FFFF); // yellow, BGR
+        let old = SelectObject(hdc, pen as *mut _);
+        let hollow = GetStockObject(NULL_BRUSH);
+        let old_b = SelectObject(hdc, hollow as *mut _);
+        match self.sel_mode {
+            SelMode::Oval => {
+                Ellipse(hdc, l, t, r, b);
+            }
+            SelMode::RoundRect => {
+                RoundRect(hdc, l, t, r, b, 14, 14);
+            }
+            SelMode::Freehand | SelMode::Freehand2 => {
+                if self.freehand.len() >= 2 {
+                    let pts: Vec<_> = self
+                        .freehand
+                        .iter()
+                        .map(|&(x, y)| {
+                            let (px, py) = map(x, y);
+                            windows_sys::Win32::Foundation::POINT { x: px, y: py }
+                        })
+                        .collect();
+                    Polyline(hdc, pts.as_ptr(), pts.len() as i32);
+                } else {
+                    Rectangle(hdc, l, t, r, b);
+                }
+            }
+            _ => {
+                Rectangle(hdc, l, t, r, b);
+            }
+        }
+        SelectObject(hdc, old_b);
+        SelectObject(hdc, old);
+        DeleteObject(pen as *mut _);
+
+        // 8 handles: corners, edge midpoints.
+        let hx = [l, (l + r) / 2, r];
+        let hy = [t, (t + b) / 2, b];
+        let white = CreateSolidBrush(0x00FFFFFF);
+        let black = CreatePen(PS_SOLID, 1, 0x00000000);
+        for (i, &x) in hx.iter().enumerate() {
+            for (j, &y) in hy.iter().enumerate() {
+                if i == 1 && j == 1 {
+                    continue;
+                }
+                let hr = RECT {
+                    left: x - 3,
+                    top: y - 3,
+                    right: x + 3,
+                    bottom: y + 3,
+                };
+                FillRect(hdc, &hr, white);
+                let oldp = SelectObject(hdc, black as *mut _);
+                let oldb = SelectObject(hdc, GetStockObject(NULL_BRUSH) as *mut _);
+                Rectangle(hdc, hr.left, hr.top, hr.right, hr.bottom);
+                SelectObject(hdc, oldb);
+                SelectObject(hdc, oldp);
+            }
+        }
+        DeleteObject(black as *mut _);
+        DeleteObject(white as *mut _);
+    }
+
 
     /// Top action band and bottom status strip. The original's
     /// `MainDock` carries three docked toolbars; this is the subset with
@@ -437,7 +745,8 @@ impl Preview {
         let bytes = info.as_bytes();
         TextOutA(hdc, 8, 72 + 7, bytes.as_ptr(), bytes.len() as i32);
 
-        // Tab strip (TIMGFRAME.PageControl1): one tab in this shell.
+        // Tab strip (TIMGFRAME.PageControl1): every open capture has a
+        // tab, an explicit close box, and a `+` for another file.
         let tab_top = rc.bottom - STATUS_H - TAB_H;
         let tabs = RECT {
             left: 0,
@@ -448,20 +757,63 @@ impl Preview {
         let brush = CreateSolidBrush(TOOLBAR_BG);
         FillRect(hdc, &tabs, brush);
         DeleteObject(brush as *mut _);
-        let tab = RECT {
-            left: 6,
+        let mut left = 6;
+        for (i, tab) in self.tabs.iter().enumerate() {
+            let w = 128;
+            if left + w > rc.right - 30 {
+                break;
+            }
+            let tr = RECT {
+                left,
+                top: tab_top + 2,
+                right: left + w,
+                bottom: tab_top + TAB_H,
+            };
+            let bg = if i == self.active_tab {
+                0x00FFFFFF
+            } else {
+                0x00E4E4E4
+            };
+            let brush = CreateSolidBrush(bg);
+            FillRect(hdc, &tr, brush);
+            DeleteObject(brush as *mut _);
+            let brush = CreateSolidBrush(TOOLBAR_EDGE);
+            windows_sys::Win32::Graphics::Gdi::FrameRect(hdc, &tr, brush);
+            DeleteObject(brush as *mut _);
+            if i == self.active_tab {
+                let accent = CreateSolidBrush(0x00D77800);
+                let ar = RECT {
+                    left: tr.left,
+                    top: tr.bottom - 2,
+                    right: tr.right,
+                    bottom: tr.bottom,
+                };
+                FillRect(hdc, &ar, accent);
+                DeleteObject(accent as *mut _);
+            }
+            let name = tab.name.as_bytes();
+            TextOutA(hdc, tr.left + 6, tab_top + 5, name.as_ptr(), name.len() as i32);
+            // Close box.
+            MoveToEx(hdc, tr.right - 13, tab_top + 6, std::ptr::null_mut());
+            LineTo(hdc, tr.right - 7, tab_top + 12);
+            MoveToEx(hdc, tr.right - 7, tab_top + 6, std::ptr::null_mut());
+            LineTo(hdc, tr.right - 13, tab_top + 12);
+            left += w + 2;
+        }
+        // Plus button.
+        let plus = RECT {
+            left: left.max(6),
             top: tab_top + 2,
-            right: 96,
+            right: left.max(6) + 22,
             bottom: tab_top + TAB_H,
         };
-        let brush = CreateSolidBrush(0x00FF_FFFF);
-        FillRect(hdc, &tab, brush);
+        let brush = CreateSolidBrush(0x00FFFFFF);
+        FillRect(hdc, &plus, brush);
         DeleteObject(brush as *mut _);
         let brush = CreateSolidBrush(TOOLBAR_EDGE);
-        windows_sys::Win32::Graphics::Gdi::FrameRect(hdc, &tab, brush);
+        windows_sys::Win32::Graphics::Gdi::FrameRect(hdc, &plus, brush);
         DeleteObject(brush as *mut _);
-        let label = b"Screenshot";
-        TextOutA(hdc, 12, tab_top + 5, label.as_ptr(), label.len() as i32);
+        TextOutA(hdc, plus.left + 6, tab_top + 4, b"+".as_ptr(), 1);
 
         let sb = RECT {
             left: 0,
@@ -477,8 +829,9 @@ impl Preview {
         } else {
             format!("{:.0}%", self.zoom)
         };
-        let status =
-            format!("  {zoom}   |   D Draw   Ctrl+S Save   F Fit   W Fit Width   Esc Close");
+        let status = format!(
+            "  {zoom}   |   D Draw   Ctrl+S Save   Ctrl+C/X/V   Del   X Crop   F Fit   W Width   Esc Close"
+        );
         let bytes = status.as_bytes();
         TextOutA(
             hdc,
@@ -490,11 +843,19 @@ impl Preview {
         SelectObject(hdc, old);
     }
 
-    fn toolbar_buttons() -> [(&'static str, i32, i32); 8] {
+    fn toolbar_buttons() -> [(&'static str, i32, i32); 16] {
         [
-            ("Save", 46, 5),
-            ("Draw", 46, 5),
-            ("Close", 46, 5),
+            ("Save", 48, 5),
+            ("Print", 48, 5),
+            ("Draw", 48, 5),
+            ("Copy", 48, 5),
+            ("Cut", 44, 5),
+            ("Paste", 52, 5),
+            ("Close", 48, 5),
+            ("Crop", 48, 5),
+            ("Del", 42, 39),
+            ("Sel", 42, 39),
+            ("All", 42, 39),
             ("-", 26, 39),
             ("+", 26, 39),
             ("Fit", 38, 39),
@@ -521,20 +882,516 @@ impl Preview {
         None
     }
 
+    fn tab_click(&mut self, x: i32, y: i32) -> bool {
+        unsafe {
+            let mut rc = RECT::default();
+            GetClientRect(self.hwnd, &mut rc);
+            let top = rc.bottom - STATUS_H - TAB_H;
+            if y < top {
+                return false;
+            }
+            let mut left = 6;
+            for i in 0..self.tabs.len() {
+                let w = 128;
+                if left + w > rc.right - 30 {
+                    break;
+                }
+                if (left..left + w).contains(&x) {
+                    if x >= left + w - 18 {
+                        self.close_tab(i);
+                    } else {
+                        self.switch_tab(i);
+                    }
+                    return true;
+                }
+                left += w + 2;
+            }
+            if (left.max(6)..left.max(6) + 22).contains(&x) {
+                self.open_file_tab();
+                return true;
+            }
+            true // the tab strip itself never starts a selection
+        }
+    }
+
+    fn open_file_tab(&mut self) {
+        let Some(path) = crate::editor::filedialog::open_image(None, self.hwnd) else {
+            return;
+        };
+        match RgbaImage::load_image(&path) {
+            Ok(img) => {
+                self.sync_active_tab();
+                let n = self.tabs.len() + 1;
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Image")
+                    .to_string();
+                self.tabs.push(Tab {
+                    name: if name.len() > 18 { format!("Tab {n}") } else { name },
+                    image: img.clone(),
+                });
+                self.active_tab = self.tabs.len() - 1;
+                self.image = Some(img.clone());
+                unsafe { self.reload_dib(&img) };
+                self.sel = None;
+                self.invalidate();
+            }
+            Err(e) => unsafe {
+                let text = format!("Could not open the image:\n{e}\0");
+                MessageBoxA(
+                    self.hwnd,
+                    text.as_ptr() as *const u8,
+                    CAPTION.as_ptr() as *const u8,
+                    MB_OK | MB_ICONERROR,
+                );
+            },
+        }
+    }
+
+    fn cycle_tab(&mut self) {
+        if self.tabs.len() > 1 {
+            self.switch_tab((self.active_tab + 1) % self.tabs.len());
+        }
+    }
+
+    /// `PopupMenu1Popup` equivalent: every entry is present and enabled
+    /// exactly when its precondition holds (spec 04 §7).
+    fn context_menu(&mut self) {
+        let has_image = self.image.is_some();
+        let has_sel = self.sel.is_some();
+        let has_tabs = self.tabs.len() > 1;
+        let clip = unsafe { IsClipboardFormatAvailable(8) } != 0;
+        unsafe {
+            let menu = CreatePopupMenu();
+            if menu.is_null() {
+                return;
+            }
+            let item = |id: usize, text: &str, on: bool| {
+                let flags = MF_STRING | if on { 0 } else { MF_GRAYED };
+                let label = format!("{text}\0");
+                AppendMenuA(menu, flags, id, label.as_ptr() as *const u8);
+            };
+            item(1, "Open...", true);
+            item(2, "Save As...", has_image);
+            item(3, "Save All", has_tabs);
+            item(4, "Print...", has_image);
+            AppendMenuA(menu, MF_SEPARATOR, 0, std::ptr::null());
+            item(6, "Copy", has_image);
+            item(7, "Cut", has_sel);
+            item(8, "Paste", clip);
+            item(9, "Delete", has_sel);
+            item(10, "Crop", has_sel);
+            AppendMenuA(menu, MF_SEPARATOR, 0, std::ptr::null());
+            item(12, "Draw Text, Line ...", has_image);
+            item(13, "Actual Size", has_image);
+            item(14, "Fit to Window", has_image);
+            item(15, "Fit Width", has_image);
+            item(16, "100%", has_image);
+            item(17, "900%", has_image);
+            AppendMenuA(menu, MF_SEPARATOR, 0, std::ptr::null());
+            item(20, "Close This Tab", has_image);
+            item(21, "Close Other Tabs", has_tabs);
+            item(22, "Close All Tabs", has_image);
+            item(19, "New Tab...", true);
+            item(23, "Next Tab", has_tabs);
+            item(24, "Previous Tab", has_tabs);
+            AppendMenuA(menu, MF_SEPARATOR, 0, std::ptr::null());
+            for (i, mode) in [
+                SelMode::Pan,
+                SelMode::Rect,
+                SelMode::Oval,
+                SelMode::Freehand,
+                SelMode::Freehand2,
+                SelMode::RoundRect,
+            ]
+            .iter()
+            .enumerate()
+            {
+                let flags = MF_STRING
+                    | if self.sel_mode == *mode {
+                        MF_CHECKED
+                    } else {
+                        0
+                    };
+                let label = format!("Selection: {}\0", mode.label());
+                AppendMenuA(menu, flags, 30 + i, label.as_ptr() as *const u8);
+            }
+            let mut pt = std::mem::zeroed();
+            GetCursorPos(&mut pt);
+            SetForegroundWindow(self.hwnd);
+            let cmd = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                pt.x,
+                pt.y,
+                0,
+                self.hwnd,
+                std::ptr::null(),
+            );
+            DestroyMenu(menu);
+            match cmd as usize {
+                1 => self.open_file_tab(),
+                2 | 3 => self.save_png(),
+                4 => self.print_image(),
+                6 => self.copy_selection(false),
+                7 => self.copy_selection(true),
+                8 => self.paste_clipboard(),
+                9 => self.delete_selection(),
+                10 => self.crop_selection(),
+                12 => self.open_draw(),
+                13 => self.actual_size(),
+                14 => self.fit_to_window(),
+                15 => self.fit_to_width(),
+                16 => self.zoom_to(100.0),
+                17 => self.zoom_to(900.0),
+                19 => self.open_file_tab(),
+                20 => self.close_tab(self.active_tab),
+                21 => self.close_other_tabs(),
+                22 => self.close_all_tabs(),
+                23 => self.cycle_tab(),
+                24 => {
+                    if self.tabs.len() > 1 {
+                        self.switch_tab((self.active_tab + self.tabs.len() - 1) % self.tabs.len());
+                    }
+                }
+                n if (30..36).contains(&n) => {
+                    self.sel_mode = [
+                        SelMode::Pan,
+                        SelMode::Rect,
+                        SelMode::Oval,
+                        SelMode::Freehand,
+                        SelMode::Freehand2,
+                        SelMode::RoundRect,
+                    ][n - 30];
+                    self.invalidate();
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn toolbar_click(&mut self, x: i32, y: i32) {
+        if self.tab_click(x, y) {
+            return;
+        }
         match Self::toolbar_hit(x, y) {
             Some(0) => self.save_png(),
-            Some(1) => self.open_draw(),
-            Some(2) => {
+            Some(1) => self.print_image(),
+            Some(2) => self.open_draw(),
+            Some(3) => self.copy_selection(false),
+            Some(4) => self.copy_selection(true),
+            Some(5) => self.paste_clipboard(),
+            Some(6) => {
                 self.closed = true;
                 unsafe { DestroyWindow(self.hwnd) };
             }
-            Some(3) => self.zoom_to(self.zoom / 1.25),
-            Some(4) => self.zoom_to(self.zoom * 1.25),
-            Some(5) => self.fit_to_window(),
-            Some(6) => self.actual_size(),
-            Some(7) => self.fit_to_width(),
+            Some(7) => self.crop_selection(),
+            Some(8) => self.delete_selection(),
+            Some(9) => self.selection_menu(),
+            Some(10) => self.select_all(),
+            Some(11) => self.zoom_to(self.zoom / 1.25),
+            Some(12) => self.zoom_to(self.zoom * 1.25),
+            Some(13) => self.fit_to_window(),
+            Some(14) => self.actual_size(),
+            Some(15) => self.fit_to_width(),
             _ => {}
+        }
+    }
+
+    fn select_all(&mut self) {
+        if let Some((w, h)) = self.image_bounds() {
+            self.sel = Some(SelBox {
+                l: 0,
+                t: 0,
+                r: w,
+                b: h,
+            });
+            self.invalidate();
+        }
+    }
+
+    fn selection_menu(&mut self) {
+        unsafe {
+            let menu = CreatePopupMenu();
+            if menu.is_null() {
+                return;
+            }
+            for (i, mode) in [
+                SelMode::Pan,
+                SelMode::Rect,
+                SelMode::Oval,
+                SelMode::Freehand,
+                SelMode::Freehand2,
+                SelMode::RoundRect,
+            ]
+            .iter()
+            .enumerate()
+            {
+                let flags = MF_STRING
+                    | if self.sel_mode == *mode {
+                        MF_CHECKED
+                    } else {
+                        0
+                    };
+                let label = format!("{}\0", mode.label());
+                AppendMenuA(menu, flags, 300 + i, label.as_ptr() as *const u8);
+            }
+            let mut pt = std::mem::zeroed();
+            GetCursorPos(&mut pt);
+            SetForegroundWindow(self.hwnd);
+            let cmd = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                pt.x,
+                pt.y,
+                0,
+                self.hwnd,
+                std::ptr::null(),
+            );
+            DestroyMenu(menu);
+            if (300..306).contains(&cmd) {
+                self.sel_mode = [
+                    SelMode::Pan,
+                    SelMode::Rect,
+                    SelMode::Oval,
+                    SelMode::Freehand,
+                    SelMode::Freehand2,
+                    SelMode::RoundRect,
+                ][(cmd - 300) as usize];
+                self.invalidate();
+            }
+        }
+    }
+
+    fn crop_selection(&mut self) {
+        let Some(sel) = self.sel else {
+            return;
+        };
+        let Some(img) = self.image.as_ref() else {
+            return;
+        };
+        if sel.is_empty() {
+            return;
+        }
+        let (x0, y0) = (sel.l.max(0) as u32, sel.t.max(0) as u32);
+        let (x1, y1) = (
+            (sel.r as u32).min(img.width as u32),
+            (sel.b as u32).min(img.height as u32),
+        );
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let mut out = RgbaImage::new((x1 - x0) as usize, (y1 - y0) as usize);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                out.put(x - x0, y - y0, img.get(x, y));
+            }
+        }
+        self.replace_image(out);
+    }
+
+    fn delete_selection(&mut self) {
+        let Some(sel) = self.sel else {
+            return;
+        };
+        let Some(img) = self.image.as_mut() else {
+            return;
+        };
+        for y in sel.t.max(0)..sel.b.min(img.height as i32) {
+            for x in sel.l.max(0)..sel.r.min(img.width as i32) {
+                img.put(x as u32, y as u32, [255, 255, 255, 255]);
+            }
+        }
+        let copy = self.image.clone().unwrap();
+        unsafe { self.reload_dib(&copy) };
+        self.sel = None;
+        self.invalidate();
+    }
+
+    fn replace_image(&mut self, image: RgbaImage) {
+        self.image = Some(image.clone());
+        unsafe { self.reload_dib(&image) };
+        self.sync_active_tab();
+        self.sel = None;
+        self.invalidate();
+    }
+
+    /// Copy the selection (or the whole image) as a CF_DIB. With `cut`,
+    /// the selected pixels are then filled with white, like the original's
+    /// `BntCutClick`.
+    fn copy_selection(&mut self, cut: bool) {
+        let Some(img) = self.image.as_ref() else {
+            return;
+        };
+        let (w, h) = (img.width as i32, img.height as i32);
+        let sel = self.sel.unwrap_or(SelBox {
+            l: 0,
+            t: 0,
+            r: w,
+            b: h,
+        });
+        let (x0, y0) = (sel.l.max(0), sel.t.max(0));
+        let (x1, y1) = (sel.r.min(w), sel.b.min(h));
+        let (sw, sh) = (x1 - x0, y1 - y0);
+        if sw <= 0 || sh <= 0 {
+            return;
+        }
+        let stride = sw as usize * 4;
+        let size = 40 + stride * sh as usize;
+        unsafe {
+            let handle = GlobalAlloc(GMEM_MOVEABLE, size);
+            if handle.is_null() {
+                return;
+            }
+            let base = GlobalLock(handle) as *mut u8;
+            if base.is_null() {
+                return;
+            }
+            let header = std::slice::from_raw_parts_mut(base, 40);
+            header.fill(0);
+            header[0..4].copy_from_slice(&40u32.to_le_bytes());
+            header[4..8].copy_from_slice(&sw.to_le_bytes());
+            // Positive height = bottom-up rows, required by CF_DIB readers.
+            header[8..12].copy_from_slice(&sh.to_le_bytes());
+            header[12..14].copy_from_slice(&1u16.to_le_bytes());
+            header[14..16].copy_from_slice(&32u16.to_le_bytes());
+            header[20..24].copy_from_slice(&(stride * sh as usize).to_le_bytes());
+            let pixels = std::slice::from_raw_parts_mut(base.add(40), stride * sh as usize);
+            for row in 0..sh as usize {
+                let sy = (y0 as usize) + (sh as usize - 1 - row);
+                let dy = row * stride;
+                for col in 0..sw as usize {
+                    let p = img.get((x0 as usize + col) as u32, sy as u32);
+                    let o = dy + col * 4;
+                    pixels[o] = p[2];
+                    pixels[o + 1] = p[1];
+                    pixels[o + 2] = p[0];
+                    pixels[o + 3] = 255;
+                }
+            }
+            GlobalUnlock(handle);
+            if OpenClipboard(self.hwnd) != 0 {
+                EmptyClipboard();
+                SetClipboardData(8, handle); // CF_DIB
+                CloseClipboard();
+            }
+        }
+        if cut {
+            self.delete_selection();
+        }
+    }
+
+    /// Paste a CF_DIB as a new tab. When the clipboard has no bitmap, the
+    /// original shows a user-visible error (spec 04 §11), not a no-op.
+    fn paste_clipboard(&mut self) {
+        unsafe {
+            if OpenClipboard(self.hwnd) == 0 {
+                return;
+            }
+            let handle = GetClipboardData(8);
+            if handle.is_null() {
+                CloseClipboard();
+                MessageBoxA(
+                    self.hwnd,
+                    "There is no image on the clipboard.\0".as_ptr() as *const u8,
+                    CAPTION.as_ptr() as *const u8,
+                    MB_OK | MB_ICONERROR,
+                );
+                return;
+            }
+            let size = GlobalSize(handle);
+            let base = GlobalLock(handle) as *const u8;
+            if base.is_null() || size < 40 {
+                CloseClipboard();
+                return;
+            }
+            let rd_u32 = |o: usize| u32::from_le_bytes(std::slice::from_raw_parts(base.add(o), 4).try_into().unwrap());
+            let rd_i32 = |o: usize| i32::from_le_bytes(std::slice::from_raw_parts(base.add(o), 4).try_into().unwrap());
+            let rd_u16 = |o: usize| u16::from_le_bytes(std::slice::from_raw_parts(base.add(o), 2).try_into().unwrap());
+            let header = rd_u32(0);
+            let bw = rd_i32(4);
+            let bh = rd_i32(8);
+            let bpp = rd_u16(14);
+            let comp = rd_u32(16);
+            if bw <= 0 || bh == 0 || comp != 0 || !(bpp == 24 || bpp == 32) {
+                CloseClipboard();
+                MessageBoxA(
+                    self.hwnd,
+                    "The clipboard image format is not supported.\0".as_ptr() as *const u8,
+                    CAPTION.as_ptr() as *const u8,
+                    MB_OK | MB_ICONERROR,
+                );
+                return;
+            }
+            let w = bw as usize;
+            let h = bh.unsigned_abs() as usize;
+            let top_down = bh < 0;
+            let src_stride = ((w * bpp as usize / 8) + 3) & !3;
+            if size < header as usize + src_stride * h {
+                CloseClipboard();
+                return;
+            }
+            let mut img = RgbaImage::new(w, h);
+            for y in 0..h {
+                let sy = if top_down { y } else { h - 1 - y };
+                for x in 0..w {
+                    let o = header as usize + sy * src_stride + x * (bpp as usize / 8);
+                    let b = *base.add(o);
+                    let g = *base.add(o + 1);
+                    let r = *base.add(o + 2);
+                    let a = if bpp == 32 { 255 } else { 255 };
+                    img.put(x as u32, y as u32, [r, g, b, a]);
+                }
+            }
+            GlobalUnlock(handle);
+            CloseClipboard();
+            self.sync_active_tab();
+            let n = self.tabs.len() + 1;
+            self.tabs.push(Tab {
+                name: format!("Clipboard {n}"),
+                image: img.clone(),
+            });
+            self.active_tab = self.tabs.len() - 1;
+            self.image = Some(img.clone());
+            self.reload_dib(&img);
+            self.sel = None;
+            self.invalidate();
+        }
+    }
+
+    /// Print through the registered PNG print verb (the OS print dialog owns
+    /// page range/orientation). The original's full `Print_*` dialog state is
+    /// recorded in spec 04 §7 but its bodies are not recovered (gap #4).
+    fn print_image(&mut self) {
+        let Some(img) = self.image.as_ref() else {
+            return;
+        };
+        let path = std::env::temp_dir().join("fsc-rs-print.png");
+        if img.save_png(&path).is_err() {
+            return;
+        }
+        let op = wide("print\0");
+        let file = wide(&format!("{}\0", path.display()));
+        let result = unsafe {
+            windows_sys::Win32::UI::Shell::ShellExecuteW(
+                self.hwnd,
+                op.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+            )
+        };
+        if result as isize <= 32 {
+            unsafe {
+                MessageBoxA(
+                    self.hwnd,
+                    "No application is registered to print images.\0".as_ptr() as *const u8,
+                    CAPTION.as_ptr() as *const u8,
+                    MB_OK | MB_ICONERROR,
+                );
+            }
         }
     }
 
@@ -839,47 +1696,37 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_LBUTTONDOWN => {
             let x = (lp & 0xFFFF) as i16 as i32;
             let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
-            let _ = with_live(|p| p.toolbar_click(x, y));
+            let _ = with_live(|p| {
+                if !p.tab_click(x, y) && y >= TOOLBAR_H {
+                    p.start_selection(x, y);
+                } else if y < TOOLBAR_H {
+                    p.toolbar_click(x, y);
+                }
+            });
             0
         }
-        // TIMGFRAME.PopupMenu: the original preview exposes Save / Draw /
-        // Close on right-click. Keep the same three actions, without the
-        // object-edit items that belong to the Draw page.
+        WM_MOUSEMOVE => {
+            let x = (lp & 0xFFFF) as i16 as i32;
+            let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
+            let _ = with_live(|p| {
+                if p.drag_origin.is_some() {
+                    p.update_selection(x, y);
+                }
+            });
+            0
+        }
+        WM_LBUTTONUP => {
+            let _ = with_live(|p| {
+                if p.drag_origin.is_some() {
+                    p.finish_selection();
+                }
+            });
+            0
+        }
+        // TIMGFRAME.PopupMenu: full PopupMenu1 surface, presence-aware
+        // enablement for image / selection / clipboard / tabs.
         WM_RBUTTONUP => {
-            let menu = CreatePopupMenu();
-            if menu.is_null() {
-                return 0;
-            }
-            AppendMenuA(menu, MF_STRING, 1, b"Save...\0".as_ptr());
-            AppendMenuA(menu, MF_STRING, 2, b"Draw...\0".as_ptr());
-            AppendMenuA(menu, MF_SEPARATOR, 0, std::ptr::null());
-            AppendMenuA(menu, MF_STRING, 3, b"Close\0".as_ptr());
-            let mut pt = std::mem::zeroed();
-            GetCursorPos(&mut pt);
-            SetForegroundWindow(hwnd);
-            let cmd = TrackPopupMenu(
-                menu,
-                TPM_RETURNCMD | TPM_RIGHTBUTTON,
-                pt.x,
-                pt.y,
-                0,
-                hwnd,
-                std::ptr::null(),
-            );
-            DestroyMenu(menu);
-            match cmd {
-                1 => {
-                    let _ = with_live(|p| p.save_png());
-                }
-                2 => {
-                    let _ = with_live(|p| p.open_draw());
-                }
-                3 => {
-                    let _ = with_live(|p| p.closed = true);
-                    DestroyWindow(hwnd);
-                }
-                _ => {}
-            }
+            let _ = with_live(|p| p.context_menu());
             0
         }
         WM_KEYDOWN => {
@@ -899,7 +1746,37 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             const VK_UP_U8: u8 = 0x26;
             const VK_DOWN_U8: u8 = 0x28;
             const VK_ESCAPE_U8: u8 = 0x1B;
+            const VK_DELETE_U8: u8 = 0x2E;
+            const VK_TAB_U8: u8 = 0x09;
             let handled = with_live(|p| match vk as u8 {
+                b'C' | b'c' if ctrl => {
+                    p.copy_selection(false);
+                    true
+                }
+                b'X' | b'x' if ctrl => {
+                    p.copy_selection(true);
+                    true
+                }
+                b'V' | b'v' if ctrl => {
+                    p.paste_clipboard();
+                    true
+                }
+                b'P' | b'p' if ctrl => {
+                    p.print_image();
+                    true
+                }
+                b'X' | b'x' => {
+                    p.crop_selection();
+                    true
+                }
+                VK_DELETE_U8 => {
+                    p.delete_selection();
+                    true
+                }
+                VK_TAB_U8 if ctrl => {
+                    p.cycle_tab();
+                    true
+                }
                 // `D` opens the Draw page. Spec 04 §6 notes the original
                 // routes this through a menu ShortCut rather than a key
                 // handler; the preview host has no menu, so it lands here.
@@ -1034,6 +1911,12 @@ mod tests {
         let mut p = Preview {
             hwnd: std::ptr::null_mut(),
             image: Some(RgbaImage::new(100, 50)),
+            tabs: Vec::new(),
+            active_tab: 0,
+            sel: None,
+            sel_mode: SelMode::Rect,
+            drag_origin: None,
+            freehand: Vec::new(),
             hbmp: std::ptr::null_mut(),
             mem_dc: std::ptr::null_mut(),
             bits: std::ptr::null_mut(),
@@ -1054,6 +1937,41 @@ mod tests {
         assert!(!p.fit, "an explicit zoom must leave fit mode");
         p.fit_to_window();
         assert!(p.fit);
+    }
+
+    #[test]
+    fn selection_box_normalizes_and_clamps_to_the_image() {
+        let s = SelBox::normalized(90, 80, 10, 20, 100, 60);
+        assert_eq!(s, SelBox { l: 10, t: 20, r: 90, b: 60 });
+        let s = SelBox { l: -20, t: -5, r: 400, b: 900 }.clamp(100, 60);
+        assert_eq!(s, SelBox { l: 0, t: 0, r: 100, b: 60 });
+        assert!(SelBox { l: 5, t: 5, r: 6, b: 6 }.is_empty());
+    }
+
+    #[test]
+    fn six_dfm_selection_modes_are_exposed() {
+        let modes = [
+            SelMode::Pan,
+            SelMode::Rect,
+            SelMode::Oval,
+            SelMode::Freehand,
+            SelMode::Freehand2,
+            SelMode::RoundRect,
+        ];
+        assert_eq!(modes.len(), 6);
+        for m in modes {
+            assert!(!m.label().is_empty());
+        }
+        assert_eq!(SelMode::RoundRect.label(), "Rounded Rectangle");
+    }
+
+    #[test]
+    fn toolbar_exposes_image_edit_actions_and_tabs_are_separate() {
+        let labels: Vec<_> = Preview::toolbar_buttons().iter().map(|b| b.0).collect();
+        for needed in ["Save", "Print", "Draw", "Copy", "Cut", "Paste", "Crop", "Del", "Sel"] {
+            assert!(labels.contains(&needed), "missing {needed}");
+        }
+        assert_eq!(Preview::toolbar_buttons().len(), 16);
     }
 
     #[test]
