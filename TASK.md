@@ -107,7 +107,7 @@
 
 ### 5.8 步骤 6：标注工具（spec 07，提交 `7a42a13`→`31f24a0`）
 
-- **6A 文本框选项**：边框色/背景色+Background 复选框/圆角/边框宽 1..60/行距 1..60/透明度 0..100（共享 style/text 字段）；椭圆文本框（`Geom::Box.oval`）；纯文本选项（颜色/轮廓宽 0..10/透明度/大小/粗斜体/对齐）。字体名下列表未做（6.4）
+- **6A 文本框选项**：边框色/背景色+Background 复选框/圆角/边框宽 1..60/行距 1..60/透明度 0..100（共享 style/text 字段）；椭圆文本框（`Geom::Box.oval`）；纯文本选项（颜色/轮廓宽 0..10/透明度/大小/粗斜体/对齐）。字体名下列表见 5.10（6.4 已完成）
 - **6B 步骤编号**：Number 对象模型（数字 0..99 / 字母 A..Z 变体，record flags）；计数器种子 `value = count + 1`（spec 07 §3.3），放置后回落 Select；NumberValueChange 重编号所有编号对象；徽章渲染（圆/方徽章 + 边框/背景/字形三色 + 阴影，FUN_007be3b0 app 侧契约）
 - **6C 像素编辑工具**（闭源 ImageEn 内核行为自实现并标 [U]）：橡皮（模糊/像素化互斥 radio，笔画记为对象可撤销，Composite undo）；填充（4-连通 + 曼哈顿颜色距离，容差 0..255 默认 32，Reset 仅当 ≠32 启用）；模糊（smooth/pixelated 每对象，强度 25/50/75/100 → 核宽 2/4/6/8，矩形/圆角/椭圆，style 切换重写全页对象）；聚光灯（选区变 spotlight，破坏性 + Pixels undo，暗度/背景模糊/边缘羽化/灰度/Reset/Spot Light 按钮，参数未接 settings 持久化）
 - **6D 选区与画布操作**：Select Canvas 五形状（矩形/椭圆/自由/多边形/圆角矩形）+ Shift 多选 toggle + 双击裁剪；多边形被 crop/spotlight 拒绝（spec 07 §10.2）；选区操作 Crop/Cut/Copy/Paste/Delete/Fill/Flatten（剪贴板 Win32 CF_DIB，`editor/clipboard.rs`；Paste 叠加到画布中心 [U]）；插入图片（文件对话框 + `Kind::Picture` 对象，最近邻缩放，背景/透明度/阴影走共享 style；角柄保比例未做 [U]）；扩展画布（modeless 面板，九宫格锚点，背景色，实时应用，像素层同步回 base；边缘效果未做）
@@ -168,8 +168,8 @@ powershell -NoProfile -File tests/e2e-crop.ps1      # PASS: preview == (200,150)
 | 3 预览窗口宿主 | 完成 | D 复用不重建 |
 | 4 编辑页核心 | 完成 | 对象模型/光栅化/状态机/撤销/文本，e2e-annot 通过 |
 | 5 形状工具选项系统 | 完成 | 见 §5.7，e2e-option 通过 |
-| 6 标注工具（spec 07） | 完成 | 见 §5.8 / TASKLIST.md；124 单元测试 + 3 个 e2e（number/textopt/crop）通过 |
-| 7 窗口截图 + 滚动截图 | 进行中 | 7.1 窗口截图完成（见下）；7.2 滚动截图完成（见下，待真人验证） |
+| 6 标注工具（spec 07） | 完成 | 见 §5.8 / TASKLIST.md；124 单元测试 + 3 个 e2e（number/textopt/crop）通过；6.4 字体名下拉见 §5.10 |
+| 7 窗口截图 + 滚动截图 | 完成 | 7.1 窗口截图完成（见下）；7.2 滚动截图完成（见下，待真人验证） |
 | 放大镜（TScreenMagnifier，spec 01 §5） | 未开始 | 可选窗口模式，不在四功能内但属 01 范围 |
 
 ### 步骤 5 的范围（已完成，2026-12-10）
@@ -225,9 +225,20 @@ powershell -NoProfile -File tests/e2e-crop.ps1      # PASS: preview == (200,150)
 
 未决点（[U]/真人验证）：滚动全流程（自动模式、自定义模式、ESC/SPACE 停止、拼接质量、sticky header 只出现一次、尾部补丁）；空白页 stall limit 5 vs 20；delta 检测简化版对噪声页面（视频、动画）的稳定性。
 
+### 5.10 步骤 6.4：字体名下拉（已完成，2026-12-10，提交 `26ac34b`）
+
+按 spec 07 §13.5 实现 `FontNameList` 等价物（文本样式面板「Font」下拉）：
+
+1. **面板控件**（`editor/host.rs`）：不可编辑 ComboBox（原版 KeyPress 吞字符 = 下拉列表非可编辑）；选择即应用，走与其他文本选项相同的 dispatcher 路径（`TextOption::Font` → `apply_text_option` → 选中对象 + 模板，对应原版 kind 1 语义）；字体族列表缓存在 egui memory（每进程枚举一次，等价于原版 DropDown 前刷新——安装集静态时不可区分）
+2. **族枚举**（`raster::font_families`）：屏幕 DC 上 `EnumFontFamiliesExA`（零 LOGFONT + DEFAULT_CHARSET）；过滤 GDI 位图字体（tmHeight<=0：System/Terminal 等）与 `@` 开头的竖排变体；排序去重。**坑**：`CreateDCA` 全空参数在当前 Windows 返回 NULL（gle 6），必须用 `GetDC(null)`——独立探针实测确认
+3. **族名解析**（`raster::font_by_name`）：`%SystemRoot%\Fonts` 下按文件名形式尝试（小写/去空格 stem/.ttf/.ttc/.otf），再目录扫描兜底（文件名与族名不一致的字体，如 Microsoft YaHei → msyh.ttc）；解析失败回退默认 Tahoma face
+4. **渲染接线**：`Board::paint` 与 `flatten_objects` 按对象自己的 `TextSpec::font` 解析 face（thread_local 缓存，字体文件进程生命周期内不变），未安装则回退默认 face；Number 徽章仍用默认 face（徽章字形不随文本字体变化）
+5. **验证**：147 单元测试通过（新增 4 个：族枚举排序+Tahoma 在列、Tahoma 可解析/垃圾名拒绝、TextOption::Font 往返、未知族回退）
+
+未决点（真人验证）：下拉列表实际观感（宽度 160、选中项高亮）；解析失败的族回退 Tahoma 是否符合预期（原版 FontNameList 允许任意已安装族名，这里只加载能拿到文件的）。
+
 ### 之后
 
-- 步骤 6 遗留：6.4 字体名下拉（spec 07 §13.5，Size/B/I/Align 已在文本面板）
 - 放大镜（spec 01 §5）随步骤 7 或单独做
 - audit 修复（issue #2，用户明确推后）
 
