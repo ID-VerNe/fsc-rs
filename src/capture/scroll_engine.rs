@@ -239,9 +239,231 @@ pub unsafe fn copy_block(
     }
 }
 
+// --- delta detection (spec 02 §8, simplified [S]) ------------------------
+
+/// A 24-bit frame: `w x h` pixels, `stride` bytes per row, BGR order.
+pub struct Frame<'a> {
+    pub bits: &'a [u8],
+    pub w: i32,
+    pub h: i32,
+    pub stride: usize,
+}
+
+impl<'a> Frame<'a> {
+    pub fn px(&self, x: i32, y: i32) -> (u8, u8, u8) {
+        let i = y as usize * self.stride + x as usize * 3;
+        (self.bits[i], self.bits[i + 1], self.bits[i + 2])
+    }
+}
+
+/// Fraction of horizontal colour changes along one row, sampled at most
+/// every `step` px. The original's "structured line" test
+/// (`0x6c861c` vs `_DAT_006c8a68`); the exact threshold constant is not
+/// decoded, we use 1/8 as a reasonable structure gate [S].
+fn structure_fraction(f: &Frame, y: i32, step: i32) -> f32 {
+    let mut changes = 0u32;
+    let mut samples = 0u32;
+    let mut prev = f.px(0, y);
+    let mut x = step;
+    while x < f.w {
+        let cur = f.px(x, y);
+        if cur != prev {
+            changes += 1;
+        }
+        prev = cur;
+        samples += 1;
+        x += step;
+    }
+    if samples == 0 {
+        0.0
+    } else {
+        changes as f32 / samples as f32
+    }
+}
+
+/// Best vertical offset `d` (content moved up by `d` px) such that the
+/// current frame's rows `[y0, y1)` match the previous frame's rows
+/// `[y0 + d, y1 + d)`. Searches `d` in `1..=max_search`, sampling every
+/// `row_step` rows within the band. Returns -1 when nothing matches.
+///
+/// This is the simplified stand-in for the original's two scan-line
+/// probe families + vote (§8.1): one band, structured-row gated, exact
+/// row comparison with a mismatch budget.
+fn match_offset(prev: &Frame, cur: &Frame, y0: i32, y1: i32, max_search: i32, row_step: i32) -> i32 {
+    if y1 <= y0 || max_search <= 0 {
+        return -1;
+    }
+    let rows: Vec<i32> = (y0..y1).step_by(row_step.max(1) as usize).collect();
+    if rows.is_empty() {
+        return -1;
+    }
+    // Mismatch budget: a band of `rows.len()` rows tolerates up to 20%
+    // differing samples (antialiasing, caret blink) [S].
+    let budget = ((rows.len() / 5).max(1)) as i32;
+    let mut best = -1i32;
+    let mut best_mismatches = i32::MAX;
+    for d in 1..=max_search {
+        let mut mismatches = 0i32;
+        for &y in &rows {
+            let py = y + d;
+            if py >= prev.h {
+                mismatches = i32::MAX;
+                break;
+            }
+            // Compare the row at a coarse x step for speed.
+            let mut x = 0;
+            while x < cur.w {
+                if prev.px(x, py) != cur.px(x, y) {
+                    mismatches += 1;
+                    if mismatches > budget {
+                        break;
+                    }
+                }
+                x += 4;
+            }
+            if mismatches > budget {
+                break;
+            }
+        }
+        if mismatches < best_mismatches {
+            best_mismatches = mismatches;
+            best = d;
+        }
+    }
+    if best_mismatches <= budget {
+        best
+    } else {
+        -1
+    }
+}
+
+/// Detect the vertical scroll delta between two frames (spec 02 §8).
+///
+/// Returns the content's upward movement in px (>= 0), or 0 when no
+/// alignment was found. `max_search` bounds the search (the caller uses
+/// the running `maxD` plus a margin, so a big jump is still found).
+pub fn detect_delta(prev: &Frame, cur: &Frame, max_search: i32) -> i32 {
+    // Four bands down the frame (spec 02 §8.1 family 1: bands 0..3).
+    let band_h = cur.h / 4;
+    if band_h < 8 {
+        return 0;
+    }
+    let mut candidates: Vec<i32> = Vec::new();
+    for b in 0..4 {
+        let y0 = b * band_h;
+        let y1 = if b == 3 { cur.h } else { y0 + band_h };
+        // Structured-row gate: only probe bands with enough texture.
+        let mid = (y0 + y1) / 2;
+        if structure_fraction(cur, mid, 4) < 0.125 {
+            continue;
+        }
+        let c = match_offset(prev, cur, y0 + 2, y1 - 2, max_search, 3);
+        if c > 0 {
+            candidates.push(c);
+        }
+    }
+    resolve_vote(&candidates, 0)
+}
+
+/// Majority vote over candidates (spec 02 §8.1 step 5): the value with
+/// at least 2 votes wins; without a majority, the candidate closest to
+/// `prev_delta`; otherwise the largest.
+pub fn resolve_vote(candidates: &[i32], prev_delta: i32) -> i32 {
+    if candidates.is_empty() {
+        return 0;
+    }
+    // Count votes; ties go to the first value reaching the count.
+    let mut best_val = candidates[0];
+    let mut best_votes = 0usize;
+    for &c in candidates {
+        let votes = candidates.iter().filter(|&&x| x == c).count();
+        if votes > best_votes {
+            best_votes = votes;
+            best_val = c;
+        }
+    }
+    if best_votes >= 2 {
+        return best_val;
+    }
+    // No majority: closest to the previous delta. The spec does not say
+    // which candidate wins a distance tie; we take the largest, which
+    // matches the "else the largest" fallback for prev_delta = 0 and is
+    // the conservative choice (a bigger delta means more new content).
+    let mut best = candidates[0];
+    let mut best_dist = (best - prev_delta).abs();
+    for &c in candidates {
+        let dist = (c - prev_delta).abs();
+        if dist < best_dist || (dist == best_dist && c > best) {
+            best_dist = dist;
+            best = c;
+        }
+    }
+    best
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Build a frame of `h` rows, each row filled with a distinct
+    /// greyscale byte derived from its row index.
+    fn striped_frame(w: i32, h: i32) -> Frame<'static> {
+        let stride = (w as usize * 3 + 3) & !3;
+        let mut bits = vec![0u8; stride * h as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let v = (y as u32 * 7 + x as u32) as u8;
+                let i = y as usize * stride + x as usize * 3;
+                bits[i] = v;
+                bits[i + 1] = v.wrapping_mul(3);
+                bits[i + 2] = v.wrapping_mul(5);
+            }
+        }
+        // Leak: the frame outlives the test through a raw slice. Safe
+        // for a unit test; the memory is tiny and the process exits.
+        let bits: &'static [u8] = Box::leak(bits.into_boxed_slice());
+        Frame { bits, w, h, stride }
+    }
+
+    #[test]
+    fn detect_delta_finds_shift() {
+        // prev has rows 0..100; cur is the same content shifted up by
+        // 12 px: cur row y == prev row y+12.
+        let prev = striped_frame(64, 112);
+        let mut cur_bits = vec![0u8; prev.stride * 100];
+        for y in 0..100 {
+            for x in 0..64 {
+                let src = (y + 12) as usize * prev.stride + x as usize * 3;
+                let dst = y as usize * prev.stride + x as usize * 3;
+                cur_bits[dst] = prev.bits[src];
+                cur_bits[dst + 1] = prev.bits[src + 1];
+                cur_bits[dst + 2] = prev.bits[src + 2];
+            }
+        }
+        let cur_bits: &'static [u8] = Box::leak(cur_bits.into_boxed_slice());
+        let cur = Frame { bits: cur_bits, w: 64, h: 100, stride: prev.stride };
+        let d = detect_delta(&prev, &cur, 40);
+        assert_eq!(d, 12, "expected a 12 px shift");
+    }
+
+    #[test]
+    fn detect_delta_zero_on_identical_frames() {
+        let f = striped_frame(64, 100);
+        let d = detect_delta(&f, &f, 40);
+        assert_eq!(d, 0);
+    }
+
+    #[test]
+    fn vote_majority_wins() {
+        assert_eq!(resolve_vote(&[5, 5, 7], 0), 5); // majority
+        // No majority: closest to the previous delta; ties go to the
+        // larger. prev=8 -> |5-8|=3, |7-8|=1, |9-8|=1 -> 7 and 9 tie,
+        // 9 wins.
+        assert_eq!(resolve_vote(&[5, 7, 9], 8), 9);
+        // prev=0 -> |5-0|=5, |7-0|=7, |9-0|=9 -> 5 is closest.
+        assert_eq!(resolve_vote(&[5, 7, 9], 0), 5);
+        assert_eq!(resolve_vote(&[], 0), 0);
+    }
 
     #[test]
     fn delay_table() {
