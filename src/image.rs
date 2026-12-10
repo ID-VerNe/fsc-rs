@@ -72,9 +72,19 @@ impl RgbaImage {
         out
     }
 
+    /// Decode a PNG from disk (the only format this build ships a decoder
+    /// for). Used by Open File in Editor.
+    pub fn load_png(path: &std::path::Path) -> std::io::Result<RgbaImage> {
+        let img = image::open(path)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?
+            .to_rgba8();
+        let (w, h) = img.dimensions();
+        RgbaImage::from_raw(w as usize, h as usize, img.into_raw())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad RGBA size"))
+    }
+
     /// PNG bytes. Only PNG output is required (locked stack decision).
-    pub fn save_png(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
+    pub fn save_png(&self, path: &std::path::Path) -> std::io::Result<()> {        let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
             ImageBuffer::from_raw(self.width as u32, self.height as u32, self.data.clone())
                 .ok_or_else(|| {
                     std::io::Error::new(

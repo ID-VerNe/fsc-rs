@@ -66,6 +66,27 @@ fn trace(on: bool, msg: std::fmt::Arguments<'_>) {
     }
 }
 
+/// Clamp restored window geometry to the virtual screen (spec 04 §5.2).
+/// A window larger than the screen is shrunk first; then the origin is
+/// clamped by the *window size*, not by a fixed 100 px, so a saved
+/// `lastX` near the right edge cannot push most of the frame off-screen.
+fn clamp_geometry(
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    vx: i32,
+    vy: i32,
+    vw: i32,
+    vh: i32,
+) -> (i32, i32, i32, i32) {
+    let w = w.clamp(320, vw - 40);
+    let h = h.clamp(240, vh - 80);
+    let x = x.clamp(vx, vx + vw - w);
+    let y = y.clamp(vy, vy + vh - h);
+    (x, y, w, h)
+}
+
 /// Set `FSC_RS_TRACE` to log the preview's message loop.
 fn tracing() -> bool {
     std::env::var_os("FSC_RS_TRACE").is_some()
@@ -143,22 +164,20 @@ impl Preview {
             // exact clamping rule [?], so this uses the conservative
             // "at least 100x60 px must stay on the virtual screen" form and
             // is flagged for the user to confirm against the original.
-            let mut x = settings.last_x.unwrap_or(327) as i32;
-            let mut y = settings.last_y.unwrap_or(191) as i32;
-            let mut w = settings.last_width.unwrap_or(698) as i32;
-            let mut h = settings.last_height.unwrap_or(478) as i32;
-            if w < 200 {
-                w = 698;
-            }
-            if h < 150 {
-                h = 478;
-            }
             let va = GetSystemMetrics(SM_XVIRTUALSCREEN);
             let vt = GetSystemMetrics(SM_YVIRTUALSCREEN);
             let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
             let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-            x = x.clamp(va, va + vw - 100);
-            y = y.clamp(vt, vt + vh - 60);
+            let (x, y, w, h) = clamp_geometry(
+                settings.last_x.unwrap_or(327) as i32,
+                settings.last_y.unwrap_or(191) as i32,
+                settings.last_width.unwrap_or(698) as i32,
+                settings.last_height.unwrap_or(478) as i32,
+                va,
+                vt,
+                vw.max(800),
+                vh.max(600),
+            );
 
             let style = WS_OVERLAPPEDWINDOW;
             let exstyle = WS_EX_ACCEPTFILES;
@@ -686,6 +705,11 @@ impl Preview {
     /// Service messages until the window closes.
     pub fn run(&mut self) {
         let on = tracing();
+        // Make the window procedure see this instance. `run_preview` also
+        // installs the pointer for the Box it owns; setting it here as well
+        // makes a directly constructed `Preview` (the --preview-test /
+        // --preview-demo harnesses) paint through the same path.
+        LIVE.with(|c| c.set(Some(self as *mut Preview)));
         unsafe {
             ShowWindow(self.hwnd, SW_SHOW);
             let mut msg: MSG = std::mem::zeroed();
@@ -710,6 +734,7 @@ impl Preview {
                 }
             }
         }
+        LIVE.with(|c| c.set(None));
     }
 
     pub fn hwnd(&self) -> HWND {
@@ -1029,6 +1054,23 @@ mod tests {
         assert!(!p.fit, "an explicit zoom must leave fit mode");
         p.fit_to_window();
         assert!(p.fit);
+    }
+
+    #[test]
+    fn restored_geometry_is_kept_fully_on_screen() {
+        // 2066x1055 saved at x=1968 on a 2560x1440 desktop used to leave
+        // 1000 px of the frame off the right edge because only x was
+        // clamped. The size and origin must both be clamped.
+        let (x, y, w, h) = clamp_geometry(1968, 154, 2066, 1055, 0, 0, 2560, 1440);
+        assert!(x + w <= 2560, "right edge {} > 2560", x + w);
+        assert!(y + h <= 1440, "bottom edge {} > 1440", y + h);
+        assert_eq!(w, 2066);
+        assert_eq!(h, 1055);
+
+        // A window larger than the desktop is shrunk, not just moved.
+        let (x, y, w, h) = clamp_geometry(5000, 5000, 5000, 4000, 0, 0, 2560, 1440);
+        assert_eq!((w, h), (2520, 1360));
+        assert_eq!((x, y), (40, 80));
     }
 
     #[test]

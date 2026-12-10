@@ -169,7 +169,11 @@ fn main() {
     // Preview-host smoke test: open the window with a synthetic gradient,
     // let it paint, then close it. Verifies window creation, DIB setup and
     // the paint path without needing a real capture or a keyboard.
-    if let Some(pos) = args.iter().position(|a| a == "--preview-test") {
+    if let Some(pos) = args
+        .iter()
+        .position(|a| a == "--preview-test" || a == "--preview-demo")
+    {
+        let strict = args[pos] == "--preview-test";
         let millis: u64 = args
             .get(pos + 1)
             .and_then(|s| s.parse().ok())
@@ -187,8 +191,19 @@ fn main() {
             }
         }
         let t = std::time::Instant::now();
+        // `--preview-demo` is the screenshot harness: use TIMGFRAME's
+        // 994×450 design size instead of whatever lastWidth/lastHeight the
+        // local fsc.db happens to hold, so the evidence image is comparable
+        // across machines.
+        let mut demo_settings = settings.clone();
+        if !strict {
+            demo_settings.last_x = Some(100);
+            demo_settings.last_y = Some(100);
+            demo_settings.last_width = Some(994);
+            demo_settings.last_height = Some(450);
+        }
         // No Draw page here: this mode measures the Win32 preview only.
-        let preview = crate::preview::Preview::new(settings.clone(), None);
+        let preview = crate::preview::Preview::new(demo_settings, None);
         let create_us = t.elapsed().as_micros();
         let Some(mut preview) = preview else {
             eprintln!("preview-test FAILED: window creation returned null");
@@ -201,7 +216,7 @@ fn main() {
             "preview-test: window {} us, open+first-paint {} us",
             create_us, open_us
         );
-        if create_us > 100_000 {
+        if strict && create_us > 100_000 {
             eprintln!("preview-test FAILED: window creation took {} us", create_us);
             std::process::exit(2);
         }
@@ -220,7 +235,11 @@ fn main() {
             }
         });
         preview.run();
-        println!("preview-test OK");
+        if strict {
+            println!("preview-test OK");
+        } else {
+            println!("preview-demo OK");
+        }
         return;
     }
 

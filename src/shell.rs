@@ -17,11 +17,13 @@ use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconA, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NOTIFYICONDATAA,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuA, CreatePopupMenu, CreateWindowExA, DefWindowProcA, DestroyMenu, DestroyWindow,
-    DispatchMessageA, GetCursorPos, GetMessageA, PostQuitMessage, RegisterClassExA, SetForegroundWindow,
-    ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW, MF_GRAYED, MF_SEPARATOR,
-    MF_STRING, SW_HIDE, SW_SHOW, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DESTROY, WM_HOTKEY,
-    WNDCLASSEXA, WS_EX_NOACTIVATE, WS_POPUP,
+    AppendMenuA, CreatePopupMenu, CreateWindowExA, DefWindowProcA, DestroyMenu,
+    DestroyWindow, DispatchMessageA, GetCursorPos, GetMessageA, GetSystemMetrics, GetWindowRect,
+    MoveWindow, PostQuitMessage, RegisterClassExA, SetForegroundWindow, ShowWindow, TrackPopupMenu,
+    TranslateMessage, CS_HREDRAW, CS_VREDRAW, HMENU, MF_CHECKED, MF_DISABLED,
+    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DESTROY, WM_HOTKEY, WNDCLASSEXA, WS_EX_NOACTIVATE,
+    WS_POPUP,
 };
 
 use crate::config::ProgramSettings;
@@ -314,7 +316,7 @@ pub fn run(settings: ProgramSettings) -> Result<(), String> {
                     }
                 } else if event == 0x0205 {
                     // Right click: the TMainPanel.TrayMenu subset.
-                    if let Some(cmd) = tray_menu(hwnd, panel) {
+                    if let Some(cmd) = tray_menu(hwnd, panel, &settings_ref) {
                         if cmd == crate::main_panel::CMD_EXIT {
                             break;
                         }
@@ -348,21 +350,113 @@ pub fn run(settings: ProgramSettings) -> Result<(), String> {
     Ok(())
 }
 
-/// Tray menu, the subset of `TMainPanel.TrayMenu` this build implements.
-/// Returns the capture command, or handles panel/exit locally.
-fn tray_menu(owner: HWND, panel: HWND) -> Option<i32> {
+/// Tray menu, mirroring `TMainPanel.TrayMenu` (spec 04 §2.2). The DFM has
+/// capture entries, Output/Destination, Delay, Options, Open File, tools,
+/// PDF/Join, Settings and panel-position commands; this builds the same
+/// tree instead of a hand-written subset. Commands this build has no
+/// backend for stay visible but greyed, so the surface is never shortened.
+fn tray_menu(owner: HWND, panel: HWND, settings: &ProgramSettings) -> Option<i32> {
     unsafe {
         let menu = CreatePopupMenu();
         if menu.is_null() {
             return None;
         }
-        AppendMenuA(menu, MF_STRING, 1001, b"Show Capture Panel\0".as_ptr());
-        AppendMenuA(menu, MF_SEPARATOR, 0, std::ptr::null());
-        for item in crate::main_panel::ITEMS {
-            let flags = if item.enabled { MF_STRING } else { MF_STRING | MF_GRAYED };
-            let label = format!("{}\0", item.label);
-            AppendMenuA(menu, flags, item.cmd as usize, label.as_ptr());
-        }
+        let item = |m: HMENU, flags: u32, id: usize, text: &str| {
+            let label = format!("{text}\0");
+            AppendMenuA(m, flags, id, label.as_ptr());
+        };
+        let sep = |m: HMENU| AppendMenuA(m, MF_SEPARATOR, 0, std::ptr::null());
+        let sub = |m: HMENU, text: &str, build: &dyn Fn(HMENU)| {
+            let child = CreatePopupMenu();
+            build(child);
+            let label = format!("{text}\0");
+            AppendMenuA(m, MF_POPUP, child as usize, label.as_ptr());
+        };
+
+        item(menu, MF_STRING, TRAY_MINIMIZE, "Minimize");
+        sep(menu);
+
+        item(menu, MF_STRING, crate::main_panel::CMD_ACTIVE_WINDOW as usize, "Capture Active Window");
+        item(menu, MF_STRING, crate::main_panel::CMD_WINDOW_OBJECT as usize, "Capture Window / Object");
+        item(menu, MF_STRING, crate::main_panel::CMD_RECTANGLE as usize, "Capture Rectangular Region");
+        item(menu, MF_GRAYED | MF_STRING, 1401, "Capture Freehand Region");
+        item(menu, MF_STRING, crate::main_panel::CMD_FULL_SCREEN as usize, "Capture Full Screen");
+        item(menu, MF_STRING, crate::main_panel::CMD_SCROLLING as usize, "Capture Scrolling Window");
+        item(menu, MF_GRAYED | MF_STRING, 1402, "Capture Fixed-Size Region");
+        item(menu, MF_STRING, crate::main_panel::CMD_REPEAT as usize, "Repeat Last Capture");
+        sep(menu);
+
+        sub(menu, "Output", &|m| {
+            item(m, MF_STRING | MF_DISABLED, 0, "Destination:");
+            sep(m);
+            for (i, text) in DESTINATIONS.iter().enumerate() {
+                let id = TRAY_DEST_BASE + i;
+                let mut flags = MF_STRING;
+                if CAPTURE_DEST.load(std::sync::atomic::Ordering::Relaxed) == i as i32 {
+                    flags |= MF_CHECKED;
+                }
+                if matches!(i, 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11) {
+                    flags |= MF_GRAYED;
+                }
+                item(m, flags, id, text);
+            }
+        });
+        sub(menu, "Options", &|m| {
+            sub(m, "Delay before Capture", &|m| {
+                let cur = DELAY_SECS.load(std::sync::atomic::Ordering::Relaxed);
+                for (i, text) in DELAY_LABELS.iter().enumerate() {
+                    let mut flags = MF_STRING;
+                    if cur == i as i32 {
+                        flags |= MF_CHECKED;
+                    }
+                    item(m, flags, TRAY_DELAY_BASE + i, text);
+                }
+                sep(m);
+                item(m, MF_GRAYED | MF_STRING, 0, "Auto-Reset to 0");
+            });
+            sep(m);
+            item(
+                m,
+                MF_STRING | if INCLUDE_CURSOR.load(std::sync::atomic::Ordering::Relaxed) { MF_CHECKED } else { 0 },
+                TRAY_TOGGLE_BASE,
+                "Include Mouse Pointer",
+            );
+            item(m, MF_GRAYED | MF_STRING, TRAY_TOGGLE_BASE + 1, "Copy to Clipboard");
+            item(m, MF_GRAYED | MF_STRING, TRAY_TOGGLE_BASE + 2, "Auto Caption");
+            item(m, MF_GRAYED | MF_STRING, TRAY_TOGGLE_BASE + 3, "Auto Edge/Watermark");
+            item(m, MF_GRAYED | MF_STRING, TRAY_TOGGLE_BASE + 4, "Preview in Editor");
+        });
+        sep(menu);
+
+        sub(menu, "Open File in Editor", &|m| {
+            item(m, MF_GRAYED | MF_STRING, 1500, "New");
+            item(m, MF_GRAYED | MF_STRING, 1501, "Open");
+            item(m, MF_GRAYED | MF_STRING, 1502, "Import from Clipboard");
+        });
+        item(menu, MF_GRAYED | MF_STRING, 1503, "Open Last File Location");
+        sep(menu);
+
+        item(menu, MF_GRAYED | MF_STRING, 1510, "Auto Screen Capture");
+        item(menu, MF_GRAYED | MF_STRING, 1511, "Screen Recorder");
+        item(menu, MF_GRAYED | MF_STRING, 1512, "Screen Focus");
+        item(menu, MF_STRING, crate::main_panel::CMD_MAGNIFIER as usize, "Screen Magnifier");
+        item(menu, MF_GRAYED | MF_STRING, 1513, "Screen Color Picker");
+        item(menu, MF_GRAYED | MF_STRING, 1514, "Screen Crosshair");
+        item(menu, MF_GRAYED | MF_STRING, 1515, "Screen Ruler");
+        sep(menu);
+
+        item(menu, MF_GRAYED | MF_STRING, 1520, "Acquire Images from Scanner");
+        item(menu, MF_GRAYED | MF_STRING, 1521, "Convert Images into a Single PDF File");
+        item(menu, MF_GRAYED | MF_STRING, 1522, "Combine Images into a Single Image File");
+        sep(menu);
+
+        item(menu, MF_GRAYED | MF_STRING, 1530, "Settings");
+        item(menu, MF_STRING, TRAY_RESET_POS, "Reset Capture Panel Position");
+        item(menu, MF_STRING, TRAY_POS_UR, "Upper Right");
+        item(menu, MF_STRING, TRAY_POS_LR, "Lower Right");
+        sep(menu);
+        item(menu, MF_STRING, crate::main_panel::CMD_EXIT as usize, "Exit");
+
         let mut pt = mem::zeroed();
         GetCursorPos(&mut pt);
         SetForegroundWindow(owner);
@@ -376,25 +470,136 @@ fn tray_menu(owner: HWND, panel: HWND) -> Option<i32> {
             std::ptr::null(),
         );
         DestroyMenu(menu);
-        match cmd {
-            1001 => {
-                if !panel.is_null() {
-                    ShowWindow(panel, SW_SHOW);
-                }
-                None
-            }
-            0 => None,
-            c => Some(c),
+        if cmd == 0 {
+            return None;
         }
+        let cmd = cmd as i32;
+        if tray_local_command(cmd, panel, settings) {
+            return None;
+        }
+        Some(cmd)
+    }
+}
+
+/// DFM tray-menu command ids that do not go through `run_panel_command`.
+const TRAY_MINIMIZE: usize = 1002;
+const TRAY_RESET_POS: usize = 1531;
+const TRAY_POS_UR: usize = 1532;
+const TRAY_POS_LR: usize = 1533;
+const TRAY_DEST_BASE: usize = 1600;
+const TRAY_DELAY_BASE: usize = 1612;
+const TRAY_TOGGLE_BASE: usize = 1630;
+
+const DESTINATIONS: [&str; 12] = [
+    "To Editor",
+    "To Draw (Skip Editor)",
+    "To Clipboard",
+    "To File",
+    "To File (Auto Save)",
+    "To Printer",
+    "To Email",
+    "To OneNote",
+    "To Word",
+    "To Excel",
+    "To PowerPoint",
+    "To Web (FTP)",
+];
+const DELAY_LABELS: [&str; 11] = [
+    "No Delay",
+    "\u{2014}",
+    "1 second",
+    "2 seconds",
+    "3 seconds",
+    "4 seconds",
+    "5 seconds",
+    "6 seconds",
+    "7 seconds",
+    "8 seconds",
+    "9 seconds",
+];
+
+static CAPTURE_DEST: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(2);
+static DELAY_SECS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static INCLUDE_CURSOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn tray_local_command(cmd: i32, panel: HWND, _settings: &ProgramSettings) -> bool {
+    use std::sync::atomic::Ordering;
+    match cmd as usize {
+        TRAY_MINIMIZE => {
+            if !panel.is_null() {
+                unsafe { ShowWindow(panel, SW_HIDE) };
+            }
+            true
+        }
+        TRAY_RESET_POS => {
+            move_panel(panel, 528, 240);
+            true
+        }
+        TRAY_POS_UR => {
+            let x = unsafe { GetSystemMetrics(SM_CXSCREEN) } - panel_width(panel) - 24;
+            move_panel(panel, x, 24);
+            true
+        }
+        TRAY_POS_LR => {
+            let x = unsafe { GetSystemMetrics(SM_CXSCREEN) } - panel_width(panel) - 24;
+            let y = unsafe { GetSystemMetrics(SM_CYSCREEN) } - panel_height(panel) - 64;
+            move_panel(panel, x, y);
+            true
+        }
+        n if (TRAY_DEST_BASE..TRAY_DEST_BASE + DESTINATIONS.len()).contains(&n) => {
+            CAPTURE_DEST.store((n - TRAY_DEST_BASE) as i32, Ordering::Relaxed);
+            true
+        }
+        n if (TRAY_DELAY_BASE..TRAY_DELAY_BASE + DELAY_LABELS.len()).contains(&n) => {
+            let i = n - TRAY_DELAY_BASE;
+            DELAY_SECS.store(if i < 2 { 0 } else { (i - 1) as i32 }, Ordering::Relaxed);
+            true
+        }
+        TRAY_TOGGLE_BASE => {
+            INCLUDE_CURSOR.fetch_xor(true, Ordering::Relaxed);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn panel_rect(panel: HWND) -> (i32, i32, i32, i32) {
+    if panel.is_null() {
+        return (0, 0, 309, 192);
+    }
+    let mut rc = windows_sys::Win32::Foundation::RECT::default();
+    unsafe {
+        GetWindowRect(panel, &mut rc);
+    }
+    (rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top)
+}
+
+fn panel_width(panel: HWND) -> i32 {
+    panel_rect(panel).2
+}
+
+fn panel_height(panel: HWND) -> i32 {
+    panel_rect(panel).3
+}
+
+fn move_panel(panel: HWND, x: i32, y: i32) {
+    if panel.is_null() {
+        return;
+    }
+    let (_, _, w, h) = panel_rect(panel);
+    unsafe {
+        MoveWindow(panel, x, y, w, h, 1);
+        ShowWindow(panel, SW_SHOW);
     }
 }
 
 fn run_panel_command(cmd: i32, settings: &ProgramSettings, editor: &Option<EditorHandle>) {
     use crate::main_panel::{
-        CMD_ACTIVE_WINDOW, CMD_FULL_SCREEN, CMD_MAGNIFIER, CMD_RECTANGLE, CMD_REPEAT,
+        CMD_ACTIVE_WINDOW, CMD_FULL_SCREEN, CMD_MAGNIFIER, CMD_OPEN_FILE, CMD_RECTANGLE, CMD_REPEAT,
         CMD_SCROLLING, CMD_WINDOW_OBJECT,
     };
     match cmd {
+        CMD_OPEN_FILE => open_file_in_editor(settings, editor),
         CMD_WINDOW_OBJECT => dispatch_mode(MODE_WINDOW_OBJECT, settings, editor),
         CMD_RECTANGLE => dispatch_mode(MODE_RECTANGLE, settings, editor),
         CMD_SCROLLING => dispatch_mode(MODE_SCROLLING, settings, editor),
@@ -413,6 +618,37 @@ fn run_panel_command(cmd: i32, settings: &ProgramSettings, editor: &Option<Edito
 
 /// Last capture mode for `BntRepeat`; 0 means nothing captured yet.
 static LAST_MODE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// `BntOpenFile` / `TRAY` Open: choose a PNG and show it in the same
+/// preview window a capture uses (spec 04 §7: open/save/copy all operate on
+/// the editor's image). A decode error is visible, not silent.
+fn open_file_in_editor(settings: &ProgramSettings, editor: &Option<EditorHandle>) {
+    let Some(path) = crate::editor::filedialog::open_image(None, std::ptr::null_mut()) else {
+        return;
+    };
+    match crate::image::RgbaImage::load_png(&path) {
+        Ok(img) => {
+            println!("[open] {} ({}x{})", path.display(), img.width, img.height);
+            drop(crate::preview::run_preview(
+                settings.clone(),
+                img,
+                editor.clone(),
+            ));
+        }
+        Err(e) => {
+            let text = format!("Could not open {}:\n{e}\0", path.display());
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxA(
+                    std::ptr::null_mut(),
+                    text.as_ptr() as *const u8,
+                    b"FastStone Capture\0".as_ptr() as *const u8,
+                    windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONERROR
+                        | windows_sys::Win32::UI::WindowsAndMessaging::MB_OK,
+                );
+            }
+        }
+    }
+}
 
 fn capture_active_window(settings: &ProgramSettings, editor: &Option<EditorHandle>) {
     // The panel hid itself in the caller; let focus return to the window the

@@ -41,14 +41,20 @@
 | 选区层 | `TCAPTURERECTANGLE`：XOR 黄十字、橡皮筋、`W x H` 标签、双角 tips | `capture/overlay.rs` 的 `draw_crosshair`、`draw_band_rect`、`draw_size_label`、`draw_tips`；十字线宽 1/3、颜色 `0x00FFFF` 与 DFM 一致 |
 | 尺寸标签 | 选区外 `W x H`、淡黄底 | `draw_size_label` 在选区右下/左上避让，字号随 DPI |
 
+![preview](img/preview.png)
+
+预览窗口还修了一个实机可见的几何问题：`lastWidth/lastHeight` 大于桌面时，旧代码只把 `x` 夹到 `屏幕宽 - 100`，窗口右半截会跑到屏外。现在 `clamp_geometry` 先把宽高压到虚拟桌面内，再用**窗口尺寸**夹 `x/y`，单测覆盖 2066×1055 @ x=1968 和 5000×4000 两种越界。
+
 ### 2.2 主面板 / 托盘 / 其它捕获入口
 
-`TMainPanel` 是 309×192 的无边框浮动工具条；旧实现只有托盘图标和全局热键，窗口截图、滚动截图、屏幕放大镜没有任何可见入口。新增 `src/main_panel.rs`：
+`TMainPanel` 是 309 px 宽的无边框浮动工具条（9.x/10.x 的实机截图是 309×75：24 px 标题条 + 一行 16 px 图标）。旧实现只有托盘图标和全局热键，窗口截图、滚动截图、屏幕放大镜没有任何可见入口。新增 `src/main_panel.rs`：
 
-- 309×192 置顶无边框面板，标题带可拖动，5×5 网格完整列出 `TBXToolbar2` 的 23 个顶层命令：Open、Active、Window、Rect、Free、Full、Scroll、Fixed、Auto、Record、Focus、Magnify、Picker、Cross、Ruler、Repeat、Scan、PDF、Join、Delay、Output、Setup、Exit。
-- 有后端的 8 项可点：Active、Window/Object、Rectangle、Full Screen、Scrolling、Magnifier、Repeat、Exit；其余按 DFM 布尔状态灰显，保留命令位置而不是删短工具栏。
+- 309×60：24 px 标题条（应用红/绿三角标、`FastStone Capture`、最小化/关闭）+ 一行 12 个 23×23 图标按钮；图标用 GDI 矢量绘制，100/125/150% 下不糊。
+- 12 个按钮：Open、Active、Window、Rect、Freehand、Full、Scroll、Fixed、Magnifier、Picker、Output、More；有后端的可点，无后端的灰显但保留 DFM 位置。
+- `More` 打开 23 项 `TBXToolbar2` 顶层命令菜单（Open/Active/Window/Rect/Free/Full/Scroll/Fixed/Auto/Record/Focus/Magnify/Picker/Cross/Ruler/Repeat/Scan/PDF/Join/Delay/Output/Setup/Exit），所以命令一个不少，主条也不必挤成 5 行。
 - 按钮通过 `WM_USER_FSC_PANEL` 回到 shell 的 `dispatch_mode`，与热键走同一路径；捕获期间面板隐藏，预览关闭后恢复。
-- 托盘左键/双击恢复面板；右键菜单由同一 `ITEMS` 表生成全部 23 项（灰显项仍可见），不再是手写的 6 项子集。
+- `Open` 走 `GetOpenFileNameW` + `RgbaImage::load_png`，打开的文件进同一个预览窗口。
+- 托盘右键菜单按 `TMainPanel.TrayMenu` 重建：Minimize、7 个捕获命令、Output（12 个 Destination）、Options（Delay 0–9 / Include Mouse Pointer 等）、Open File、屏幕工具、PDF/Join、Settings、三种面板位置和 Exit；无后端的项仍显示但灰显。
 - `Active` 走 `GetForegroundWindow` + `run_window_headless`，不弹出窗口选择层；所有入口最终都进同一个预览窗口。
 
 ![main-panel](img/main-panel.png)
@@ -83,7 +89,7 @@
 
 ## 4. 测试证据
 
-- `cargo test`：**170 passed, 0 failed**（本轮新增 5 个用例：主面板六键不漏命中/不重叠、DFM 精确矩形、Emoji 61 项、Cursor 精灵表 981×116）。
+- `cargo test`：**172 passed, 0 failed**（主面板 12 槽不重叠/每个可点槽命中/标题按钮不拖动、预览几何夹取、DFM 精确矩形、Emoji 61 项、Cursor 精灵表 981×116 等）。
 - `tests/e2e-*.ps1` 串行实机（Windows 真机、FSC_RS_TRACE）：
   - `e2e-draw`：D → 首帧 28.0 ms（阈值 100 ms），PASS
   - `e2e-annot`：矩形回写，DIFF 684，PASS

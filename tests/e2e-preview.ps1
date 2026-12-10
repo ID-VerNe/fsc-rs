@@ -57,6 +57,7 @@ Get-Process -Name fsc-rs -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 400
 
 $env:FSC_RS_OUT = Join-Path $out 'saved.png'
+$errLog = Join-Path $out 'stderr.txt'
 Remove-Item $errLog -ErrorAction SilentlyContinue
 $proc = Start-Process -FilePath (Join-Path $root 'target\debug\fsc-rs.exe') `
     -WorkingDirectory $root -PassThru `
@@ -99,6 +100,15 @@ $shot = Join-Path $root 'target\debug\examples\shot.exe'
 $png  = Join-Path $out 'preview.png'
 & $shot $png ('0x' + $hwnd)
 if ($LASTEXITCODE -ne 0) { Write-Host "FAIL: shot exited $LASTEXITCODE"; exit 1 }
+Add-Type -AssemblyName System.Drawing
+$im = [System.Drawing.Image]::FromFile($png)
+if ($im.Width -lt 900 -or $im.Height -lt 400) {
+    Write-Host "FAIL: preview shot is $($im.Width)x$($im.Height), expected the 994x450 shell"
+    $im.Dispose()
+    exit 1
+}
+$im.Dispose()
+Write-Host "PASS: preview shell present and non-empty ($png)"
 
 Stop-Process -Name fsc-rs -Force -ErrorAction SilentlyContinue
 Write-Host "wrote $png"
