@@ -8,3 +8,8 @@ tests/out/
 
 # Reverse-engineering specs: stay local, never pushed (private repo or not).
 spec/
+
+# Pipeline worktrees and install backups never enter version control
+# (PIPE-WT-002 / PIPE-ADOPT-005).
+.worktrees/
+.pipeline/backup/
