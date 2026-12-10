@@ -117,6 +117,7 @@ enum PageId {
     TextOval,
     TextPlain,
     Step,
+    StepABC,
     Line,
     Pencil,
     LLine,
@@ -141,6 +142,37 @@ enum PageId {
 }
 
 impl PageId {
+    /// The 27 `TTntPageControl.Pages` tabs of TTEXTBOARD, in DFM order.
+    const ALL: [PageId; 27] = [
+        PageId::Ready,
+        PageId::TextBox,
+        PageId::Step,
+        PageId::StepABC,
+        PageId::TextOval,
+        PageId::TextPlain,
+        PageId::Line,
+        PageId::Pencil,
+        PageId::LLine,
+        PageId::PLine,
+        PageId::FancyLine,
+        PageId::Rect,
+        PageId::RectFill,
+        PageId::Oval,
+        PageId::OvalFill,
+        PageId::Polygon,
+        PageId::Image,
+        PageId::SelectCanvas,
+        PageId::Fill,
+        PageId::Eraser,
+        PageId::Blur,
+        PageId::Highlighter,
+        PageId::LineHighlighter,
+        PageId::Bracket,
+        PageId::Magnifier,
+        PageId::Emoji,
+        PageId::Cursor,
+    ];
+
     fn title(self) -> &'static str {
         match self {
             PageId::Ready => "Ready",
@@ -148,6 +180,7 @@ impl PageId {
             PageId::TextOval => "Oval Text Box",
             PageId::TextPlain => "Text",
             PageId::Step => "Step 1 2 3 ...",
+            PageId::StepABC => "Step A B C ...",
             PageId::Line => "Line",
             PageId::Pencil => "Pencil",
             PageId::LLine => "L - Line",
@@ -215,7 +248,13 @@ impl PageId {
                     PageId::TextBox
                 }
             }
-            Kind::Number => PageId::Step,
+            Kind::Number => {
+                if o.badge.is_letter {
+                    PageId::StepABC
+                } else {
+                    PageId::Step
+                }
+            }
             Kind::Picture => PageId::Image,
             Kind::Blur => PageId::Blur,
             Kind::Eraser => PageId::Eraser,
@@ -995,7 +1034,11 @@ impl Page {
                 return PageId::from_object(o);
             }
         }
-        PageId::from_tool(self.board.tool)
+        let page = PageId::from_tool(self.board.tool);
+        if page == PageId::Step && self.board.option_badge().is_letter {
+            return PageId::StepABC;
+        }
+        page
     }
 
     fn option_panel(&mut self, ui: &mut Ui, rect: Rect, canvas_size: Vec2) {
@@ -1058,7 +1101,7 @@ impl Page {
                 ui.label(RichText::new(txt).size(10.5).color(MUTED));
             }
             PageId::TextBox | PageId::TextOval | PageId::TextPlain => self.text_page(ui, page),
-            PageId::Step => self.step_page(ui),
+            PageId::Step | PageId::StepABC => self.step_page(ui),
             PageId::Line | PageId::Pencil | PageId::LLine | PageId::PLine | PageId::FancyLine => {
                 self.line_page(ui)
             }
@@ -2683,6 +2726,10 @@ mod tests {
 
     #[test]
     fn every_tool_selects_a_titled_page() {
+        assert_eq!(PageId::ALL.len(), 27, "TTEXTBOARD has 27 Pages tabs");
+        for p in PageId::ALL {
+            assert!(!p.title().is_empty(), "{p:?} has no page title");
+        }
         for t in Tool::ALL {
             let p = PageId::from_tool(t);
             assert!(!p.title().is_empty(), "{t:?} has no page title");
@@ -2718,6 +2765,9 @@ mod tests {
 
         assert_eq!(PageId::from_object(&obj(Kind::Text)), PageId::TextPlain);
         assert_eq!(PageId::from_object(&obj(Kind::Number)), PageId::Step);
+        let mut letter = obj(Kind::Number);
+        letter.badge.is_letter = true;
+        assert_eq!(PageId::from_object(&letter), PageId::StepABC);
         assert_eq!(PageId::from_object(&obj(Kind::Picture)), PageId::Image);
         let mut boxed = obj(Kind::TextBox);
         boxed.geom = Geom::Box {

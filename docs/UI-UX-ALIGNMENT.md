@@ -31,6 +31,7 @@
 11. **阴影设置**：`…` 按钮打开 `Shadow Options`（偏移 X/Y、Blur、Opacity、Color、Reset），通用图形对象也开始绘制阴影。
 12. **预览窗口 chrome**：`TIMGFRAME.MainDock` 三行命令带（File / View / 图像信息）+ `PageControl1` 的 `Screenshot` 标签条 + 底部状态条；8 个按钮与快捷键走同一动作函数，不是画上去的死控件。
 13. **选项条不溢出**：页面内容按 `with_main_wrap` 在 80 px 页内换行；文本页补 `Opacity`（写 `Style.transparency`，实机 alpha 生效）；椭圆文本框与纯文本不再显示 Background/Round（spec 07 §2.5/§2.6），形态差异在 UI 上可见。
+14. **27 个 Pages 全有页**：`PageId::ALL` 对应 `TTntPageControl.Pages` 的 27 个页签；`Step 1 2 3` 与 `Step A B C` 是两个页，`123/ABC` 切换时标题和选项随之切换；单测断言 27 个标题非空、字母 step 对象回落到 `StepABC`。
 
 ### 2.1 预览窗口与选区层
 
@@ -53,7 +54,7 @@
 - 12 个按钮：Open、Active、Window、Rect、Freehand、Full、Scroll、Fixed、Magnifier、Picker、Output、More；有后端的可点，无后端的灰显但保留 DFM 位置。
 - `More` 打开 23 项 `TBXToolbar2` 顶层命令菜单（Open/Active/Window/Rect/Free/Full/Scroll/Fixed/Auto/Record/Focus/Magnify/Picker/Cross/Ruler/Repeat/Scan/PDF/Join/Delay/Output/Setup/Exit），所以命令一个不少，主条也不必挤成 5 行。
 - 按钮通过 `WM_USER_FSC_PANEL` 回到 shell 的 `dispatch_mode`，与热键走同一路径；捕获期间面板隐藏，预览关闭后恢复。
-- `Open` 走 `GetOpenFileNameW` + `RgbaImage::load_png`，打开的文件进同一个预览窗口。
+- `Open` 走 `GetOpenFileNameW` + `RgbaImage::load_image`（PNG/JPEG/GIF/BMP/TIFF，与对话框过滤器一致），打开的文件进同一个预览窗口。
 - 托盘右键菜单按 `TMainPanel.TrayMenu` 重建：Minimize、7 个捕获命令、Output（12 个 Destination）、Options（Delay 0–9 / Include Mouse Pointer 等）、Open File、屏幕工具、PDF/Join、Settings、三种面板位置和 Exit；无后端的项仍显示但灰显。
 - `Active` 走 `GetForegroundWindow` + `run_window_headless`，不弹出窗口选择层；所有入口最终都进同一个预览窗口。
 

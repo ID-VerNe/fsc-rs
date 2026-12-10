@@ -72,9 +72,10 @@ impl RgbaImage {
         out
     }
 
-    /// Decode a PNG from disk (the only format this build ships a decoder
-    /// for). Used by Open File in Editor.
-    pub fn load_png(path: &std::path::Path) -> std::io::Result<RgbaImage> {
+    /// Decode any image format the Open dialog offers. The editor still
+    /// saves PNG only, but `GetOpenFileNameW` lists bmp/gif/jpeg/tiff too,
+    /// so those must load rather than fail after selection.
+    pub fn load_image(path: &std::path::Path) -> std::io::Result<RgbaImage> {
         let img = image::open(path)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?
             .to_rgba8();

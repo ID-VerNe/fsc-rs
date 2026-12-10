@@ -626,7 +626,7 @@ fn open_file_in_editor(settings: &ProgramSettings, editor: &Option<EditorHandle>
     let Some(path) = crate::editor::filedialog::open_image(None, std::ptr::null_mut()) else {
         return;
     };
-    match crate::image::RgbaImage::load_png(&path) {
+    match crate::image::RgbaImage::load_image(&path) {
         Ok(img) => {
             println!("[open] {} ({}x{})", path.display(), img.width, img.height);
             drop(crate::preview::run_preview(
