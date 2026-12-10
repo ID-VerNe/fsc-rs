@@ -13,7 +13,8 @@ use std::path::{Path, PathBuf};
 
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::Controls::Dialogs::{
-    GetOpenFileNameW, OPENFILENAMEW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_PATHMUSTEXIST,
+    GetOpenFileNameW, GetSaveFileNameW, OPENFILENAMEW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY,
+    OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
 };
 
 /// The image filter shown in the dialog. The original uses ImageEn's own
@@ -54,4 +55,48 @@ pub fn open_image(initial_dir: Option<&Path>, owner: HWND) -> Option<PathBuf> {
         return None;
     }
     Some(path)
+}
+
+/// Show a Save-As dialog for a PNG. Returns `None` on cancel. The preview's
+/// Save button used to print "set FSC_RS_OUT", which is a test hook leaking
+/// into the product UI; the shell now offers the same dialog the original
+/// preview does.
+pub fn save_image(
+    default_name: &str,
+    initial_dir: Option<&Path>,
+    owner: HWND,
+) -> Option<PathBuf> {
+    const SAVE_FILTER: &str = "PNG image\0*.png\0All files\0*.*\0\0";
+    let filter: Vec<u16> = OsStr::new(SAVE_FILTER).encode_wide().collect();
+    let ext: Vec<u16> = OsStr::new("png").encode_wide().chain(std::iter::once(0)).collect();
+    let initial: Vec<u16> = initial_dir
+        .and_then(|d| d.to_str())
+        .map(|s| OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect())
+        .unwrap_or_default();
+    let mut file_buf = vec![0u16; 260];
+    for (dst, src) in file_buf.iter_mut().zip(OsStr::new(default_name).encode_wide()) {
+        *dst = src;
+    }
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: filter.as_ptr(),
+        lpstrFile: file_buf.as_mut_ptr(),
+        nMaxFile: file_buf.len() as u32,
+        lpstrInitialDir: initial.as_ptr(),
+        lpstrDefExt: ext.as_ptr(),
+        Flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST,
+        ..Default::default()
+    };
+    let ok = unsafe { GetSaveFileNameW(&mut ofn) };
+    if ok == 0 {
+        return None;
+    }
+    let end = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+    let path = PathBuf::from(OsString::from_wide(&file_buf[..end]));
+    if path.as_os_str().is_empty() {
+        None
+    } else {
+        Some(path)
+    }
 }

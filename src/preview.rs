@@ -29,7 +29,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetForegroundWindow, GetMessageA, GetSystemMetrics, GetWindowThreadProcessId,
     IsWindowVisible, LoadCursorA, MessageBoxA, RegisterClassExA, SetForegroundWindow, SetTimer,
     ShowWindow, TranslateMessage, UnregisterClassA, CS_HREDRAW, CS_VREDRAW, IDC_ARROW,
-    MB_ICONWARNING, MB_OK, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    MB_ICONERROR, MB_OK, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
     SM_YVIRTUALSCREEN, SW_SHOW, WS_EX_ACCEPTFILES, WS_OVERLAPPEDWINDOW,
 };
 
@@ -521,18 +521,23 @@ impl Preview {
 
     /// Save through `FSC_RS_OUT` (the shell owns the file dialog).
     fn save_png(&mut self) {
-        match std::env::var_os("FSC_RS_OUT") {
-            Some(out) => {
-                let _ = self.save_to(std::path::Path::new(&out));
-            }
-            None => unsafe {
+        let target = std::env::var_os("FSC_RS_OUT")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                crate::editor::filedialog::save_image("Screenshot.png", None, self.hwnd)
+            });
+        let Some(path) = target else {
+            return;
+        };
+        if self.save_to(&path).is_err() {
+            unsafe {
                 MessageBoxA(
-                    std::ptr::null_mut(),
-                    "Set FSC_RS_OUT to a .png path to save.\0".as_ptr() as *const u8,
+                    self.hwnd,
+                    "Could not save the image.\0".as_ptr() as *const u8,
                     CAPTION.as_ptr() as *const u8,
-                    MB_OK | MB_ICONWARNING,
+                    MB_OK | MB_ICONERROR,
                 );
-            },
+            }
         }
     }
 

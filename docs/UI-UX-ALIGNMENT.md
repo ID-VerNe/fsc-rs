@@ -37,7 +37,7 @@
 | 表面 | DFM / SPEC | 当前实现 |
 | --- | --- | --- |
 | 预览外壳 | `TIMGFRAME` 994×450，`MainDock` 三条 dock、`StatusBar`、`MPanel` | `preview.rs` 顶部 98 px 三行命令带（File / View / image info）+ 22 px 标签条 + 20 px 状态条；图像区按剩余高度 Fit/居中 |
-| 预览动作 | Open/Save/Draw/Zoom/Fit/Close | Save、Draw、−、+、Fit、1:1、Width、Close 八个按钮全部命中；与 Ctrl+S、D、F、W、Esc 共用 `save_png`/`open_draw`/`zoom_to` |
+| 预览动作 | Open/Save/Draw/Zoom/Fit/Close | Save 打开 Win32 另存为对话框（`FSC_RS_OUT` 保留为测试钩子）；Draw、−、+、Fit、1:1、Width、Close 与 Ctrl+S、D、F、W、Esc 共用动作 |
 | 选区层 | `TCAPTURERECTANGLE`：XOR 黄十字、橡皮筋、`W x H` 标签、双角 tips | `capture/overlay.rs` 的 `draw_crosshair`、`draw_band_rect`、`draw_size_label`、`draw_tips`；十字线宽 1/3、颜色 `0x00FFFF` 与 DFM 一致 |
 | 尺寸标签 | 选区外 `W x H`、淡黄底 | `draw_size_label` 在选区右下/左上避让，字号随 DPI |
 
@@ -59,13 +59,13 @@
 
 - `cargo test`：**165 passed, 0 failed**（新增 6 个用例：Marker 半透明块、LMarker 线、Bracket/Magnifier 创建、Emoji/Cursor 插入中心、预览工具带命中、阴影模糊边缘）。
 - `tests/e2e-*.ps1` 串行实机（Windows 真机、FSC_RS_TRACE）：
-  - `e2e-draw`：D → 首帧 82.3 ms（阈值 100 ms），PASS
+  - `e2e-draw`：D → 首帧 28.0 ms（阈值 100 ms），PASS
   - `e2e-annot`：矩形回写，DIFF 684，PASS
   - `e2e-option`：笔色改蓝后回写，边框 blue=222 / red=0，PASS
   - `e2e-textopt`：文本 + 蓝色字，DIFF 850 / BLUE 287，PASS
   - `e2e-number`：3 个序号图章，DIFF 4017，PASS
   - `e2e-crop`：选区裁剪 401×302 与源图窗口逐像素一致，PASS
-  - `e2e-roundtrip`：D → OK / Cancel 往返，D#1=202 ms / D#2=125 ms，PASS
+  - `e2e-roundtrip`：D → OK / Cancel 往返，D#1=136 ms / D#2=60 ms，PASS
 - `pipeline-check.ps1 -Repo . -Level L1`：不符合 0。
 
 ## 5. SPEC [U] 项的实现口径
@@ -74,7 +74,7 @@
 - Emoji / Cursor 走 RGBA 位图管线：Emoji 从系统彩色字形生成 40 个可放置位图，Cursor 从 DFM 的 19 个菜单标签生成 19 个剪影位图；DFM 资源包里的 61/19 张原始位图不在本仓库，条目语义与菜单顺序保持一致。
 - 阴影支持 `Blur 0–40`：按半径分层衰减绘制，`Opacity` 乘进每层 alpha；`Shadow Options` 的偏移、颜色、Reset 全部写回 style 并可撤销。
 - 调色板是 19 色 swatch + RGB/Hex 内联编辑 + 系统取色器；popup 的 egui sizing pass 只影响首帧，测试与截图读稳定帧。
-- 预览窗口按 `TIMGFRAME` 的 `MainDock`（三行）/`PageControl1`（`Screenshot` 标签）/`StatusBar` 结构绘制；按钮命中与快捷键共用动作函数。
+- 预览窗口按 `TIMGFRAME` 的 `MainDock`（三行）/`PageControl1`（`Screenshot` 标签）/`StatusBar` 结构绘制；按钮命中与快捷键共用动作函数；Save 走 `GetSaveFileNameW`，`FSC_RS_OUT` 只作为 e2e 的无对话框钩子。
 - 截图选择层的 XOR 十字线、橡皮筋、`W x H` 尺寸标签、双角 tips 均在 `capture/overlay.rs`；DFM 的 tips 文案随语言资源变化，英文串按 DFM 默认。
 
 ## 6. 对 issue #7 描述的更正
