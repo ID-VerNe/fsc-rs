@@ -14,12 +14,12 @@ use std::mem;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
 use windows_sys::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NOTIFYICONDATAA, Shell_NotifyIconA,
+    Shell_NotifyIconA, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NOTIFYICONDATAA,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExA, CS_HREDRAW, CS_VREDRAW, DefWindowProcA, DestroyWindow, DispatchMessageA,
-    GetMessageA, PostQuitMessage, RegisterClassExA, TranslateMessage, WNDCLASSEXA,
-    WS_EX_NOACTIVATE, WS_POPUP, WM_DESTROY, WM_HOTKEY,
+    CreateWindowExA, DefWindowProcA, DestroyWindow, DispatchMessageA, GetMessageA, PostQuitMessage,
+    RegisterClassExA, TranslateMessage, CS_HREDRAW, CS_VREDRAW, WM_DESTROY, WM_HOTKEY, WNDCLASSEXA,
+    WS_EX_NOACTIVATE, WS_POPUP,
 };
 
 use crate::config::ProgramSettings;
@@ -95,7 +95,9 @@ fn ctrl_code(s: &ProgramSettings, n: usize) -> Option<(u32, u32)> {
 
 /// Spec 04 §1.3: bit0=Alt, bit1=Ctrl, bit2=Shift, bit3=Win.
 fn mods_to_win32(ctrl: u32) -> u32 {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN,
+    };
     let mut m = 0u32;
     if ctrl & 1 != 0 {
         m |= MOD_ALT;
@@ -159,7 +161,8 @@ pub fn run(settings: ProgramSettings) -> Result<(), String> {
     // the hotkey, or on the `D` press, where it would blow the 100 ms budget
     // by 2.5x. Starting it first is the entire reason the architecture is
     // shaped this way.
-    let editor = crate::editor::host::spawn_once();
+    let theme = crate::editor::host::Theme::from_settings(&settings);
+    let editor = crate::editor::host::spawn_once(theme);
     match &editor {
         Some(_) => println!("[draw] page spawned, window built hidden"),
         None => eprintln!("[draw] page thread failed to start; D will not work"),
@@ -246,7 +249,11 @@ pub fn run(settings: ProgramSettings) -> Result<(), String> {
         eprintln!(
             "hotkey registration failed for slot(s) {}{}",
             list.join(", "),
-            if suppress { " (warning suppressed)" } else { "" }
+            if suppress {
+                " (warning suppressed)"
+            } else {
+                ""
+            }
         );
     }
 
@@ -255,7 +262,10 @@ pub fn run(settings: ProgramSettings) -> Result<(), String> {
     println!("skeleton running, {} hotkey slot(s):", slots.len());
     for s in &slots {
         if s.registered {
-            println!("  slot {:2}  mods={:#04x} vk={:#04x}  mode={}", s.id, s.mods, s.vk, s.mode);
+            println!(
+                "  slot {:2}  mods={:#04x} vk={:#04x}  mode={}",
+                s.id, s.mods, s.vk, s.mode
+            );
         }
     }
     println!("press Ctrl+C to exit");
@@ -386,7 +396,11 @@ fn open_preview(
             println!(
                 "[preview] closed after {} ms{}",
                 t.elapsed().as_millis(),
-                if preview.draw_requested { " (D pressed)" } else { "" }
+                if preview.draw_requested {
+                    " (D pressed)"
+                } else {
+                    ""
+                }
             );
         }
         None => eprintln!("[preview] window creation failed"),

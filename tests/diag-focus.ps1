@@ -47,7 +47,7 @@ Start-Sleep -Milliseconds 1000
 [D]::mouse_event(4,0,0,0,[IntPtr]::Zero);Start-Sleep -Milliseconds 1200
 
 $prev = [D]::Find($p.Id,'FastStone Editor')
-$draw = [D]::Find($p.Id,'FastStone Draw')
+$draw = [D]::Find($p.Id,'Draw')
 Write-Host ("prev=0x{0:X} draw=0x{1:X}" -f $prev,$draw)
 Write-Host ("foreground BEFORE = 0x{0:X} cls={1} title='{2}'" -f [D]::GetForegroundWindow(),[D]::Cls([D]::GetForegroundWindow()),[D]::Ttl([D]::GetForegroundWindow()))
 

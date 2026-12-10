@@ -40,18 +40,18 @@ use std::mem;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BitBlt, CreatePen, CreateSolidBrush, DeleteObject, FrameRect, GetDC, ReleaseDC, Rectangle,
-    SelectObject, SetROP2, SRCCOPY, StretchBlt,
-};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExA, DefWindowProcA, DestroyWindow, DispatchMessageA, GetMessageA,
-    GetSystemMetrics, KBDLLHOOKSTRUCT, MSLLHOOKSTRUCT, PostQuitMessage, RegisterClassExA,
-    SetWindowsHookExA, ShowWindow, TranslateMessage, UnhookWindowsHookEx, WNDCLASSEXA,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WM_DESTROY,
-    HC_ACTION, WH_KEYBOARD_LL, WH_MOUSE_LL,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    BitBlt, CreatePen, CreateSolidBrush, DeleteObject, FrameRect, GetDC, Rectangle, ReleaseDC,
+    SelectObject, SetROP2, StretchBlt, SRCCOPY,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_MENU};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, CreateWindowExA, DefWindowProcA, DestroyWindow, DispatchMessageA, GetMessageA,
+    GetSystemMetrics, PostQuitMessage, RegisterClassExA, SetWindowsHookExA, ShowWindow,
+    TranslateMessage, UnhookWindowsHookEx, HC_ACTION, KBDLLHOOKSTRUCT, MSLLHOOKSTRUCT,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WH_KEYBOARD_LL,
+    WH_MOUSE_LL, WM_DESTROY, WNDCLASSEXA, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
+};
 
 use crate::config::ProgramSettings;
 
@@ -130,7 +130,16 @@ fn settings_for(s: &ProgramSettings) -> (f64, i32, bool, bool, bool, i32, bool, 
     let hair_type = s.magnifier_hair_type.unwrap_or(0) as i32;
     let hair_thin = s.magnifier_hair_thin.unwrap_or(true);
     let pixel_move = s.magnifier_pixel_move.unwrap_or(false);
-    (zoom, shape, half_height, border, crosshair, hair_type, hair_thin, pixel_move)
+    (
+        zoom,
+        shape,
+        half_height,
+        border,
+        crosshair,
+        hair_type,
+        hair_thin,
+        pixel_move,
+    )
 }
 
 /// Run the magnifier until the user closes it. Blocks the caller (the shell
@@ -157,9 +166,8 @@ pub fn run(settings: &ProgramSettings) {
     let dpi = crate::capture::tips::screen_dpi();
 
     let class_name = b"FSCaptureMagnifier\0";
-    let hinstance = unsafe {
-        windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(std::ptr::null())
-    };
+    let hinstance =
+        unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(std::ptr::null()) };
     let wc = WNDCLASSEXA {
         cbSize: mem::size_of::<WNDCLASSEXA>() as u32,
         style: 0,
@@ -385,7 +393,15 @@ fn handle_key(vk: i32) -> bool {
 /// panel (the original's local_18/local_1c shift).
 fn layout(m: &Magnifier, cursor: POINT) -> (RECT, RECT) {
     let mon = unsafe { crate::capture::tips::monitor_at(cursor.x, cursor.y) };
+    layout_on(m, cursor, mon)
+}
 
+/// `layout` with the monitor supplied by the caller. Tests must call this
+/// with the same monitor snapshot they assert against: a second
+/// `monitor_at` call can observe a different DPI awareness (another test
+/// thread flips it) and report the virtualised 2048-px width instead of
+/// the physical 2560, which made the pin test flaky under parallel runs.
+fn layout_on(m: &Magnifier, cursor: POINT, mon: crate::capture::tips::MonitorInfo) -> (RECT, RECT) {
     let scale = m.dpi / 96;
     let panel_w = PANEL_W * scale;
     let panel_h = if m.half_height { PANEL_H * 2 } else { PANEL_H } * scale;
@@ -518,18 +534,38 @@ fn repaint(m: &mut Magnifier) {
                     match m.hair_type {
                         1 => {
                             // horizontal only
-                            let r = RECT { left: dx, top: cy, right: dx + pw, bottom: cy + 1 };
+                            let r = RECT {
+                                left: dx,
+                                top: cy,
+                                right: dx + pw,
+                                bottom: cy + 1,
+                            };
                             Rectangle(hdc_win, r.left, r.top, r.right, r.bottom);
                         }
                         2 => {
                             // vertical only
-                            let r = RECT { left: cx, top: dy, right: cx + 1, bottom: dy + ph };
+                            let r = RECT {
+                                left: cx,
+                                top: dy,
+                                right: cx + 1,
+                                bottom: dy + ph,
+                            };
                             Rectangle(hdc_win, r.left, r.top, r.right, r.bottom);
                         }
                         _ => {
-                            let r = RECT { left: dx, top: cy, right: dx + pw, bottom: cy + 1 };
+                            let r = RECT {
+                                left: dx,
+                                top: cy,
+                                right: dx + pw,
+                                bottom: cy + 1,
+                            };
                             Rectangle(hdc_win, r.left, r.top, r.right, r.bottom);
-                            let r = RECT { left: cx, top: dy, right: cx + 1, bottom: dy + ph };
+                            let r = RECT {
+                                left: cx,
+                                top: dy,
+                                right: cx + 1,
+                                bottom: dy + ph,
+                            };
                             Rectangle(hdc_win, r.left, r.top, r.right, r.bottom);
                         }
                     }
@@ -544,7 +580,12 @@ fn repaint(m: &mut Magnifier) {
             if m.border {
                 let brush = CreateSolidBrush(BORDER_COLOR);
                 if !brush.is_null() {
-                    let r = RECT { left: dx, top: dy, right: dx + pw, bottom: dy + ph };
+                    let r = RECT {
+                        left: dx,
+                        top: dy,
+                        right: dx + pw,
+                        bottom: dy + ph,
+                    };
                     match m.shape {
                         1 => {
                             // Rounded rectangle: draw the straight edges
@@ -629,10 +670,8 @@ unsafe extern "system" fn keyboard_ll_proc(code: i32, wp: WPARAM, lp: LPARAM) ->
                 }
                 // Any other key closes the magnifier when it is open.
                 let active = with(|m| m.active).unwrap_or(false);
-                if active
-                    && vk != VK_CONTROL as i32
-                    && vk != VK_MENU as i32
-                    && vk != 0x10 // Shift
+                if active && vk != VK_CONTROL as i32 && vk != VK_MENU as i32 && vk != 0x10
+                // Shift
                 {
                     close();
                     return 1;
@@ -686,7 +725,12 @@ mod tests {
             hwnd: std::ptr::null_mut(),
             hook: std::ptr::null_mut(),
             kbd_hook: std::ptr::null_mut(),
-            desktop: RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+            desktop: RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
             dpi,
             zoom,
             shape,
@@ -708,7 +752,7 @@ mod tests {
         let mut m = test_mag(0, 3.0, 96, false);
         let cursor = POINT { x: 960, y: 540 };
         let mon = unsafe { crate::capture::tips::monitor_at(cursor.x, cursor.y) };
-        let (panel, src) = layout(&m, cursor);
+        let (panel, src) = layout_on(&m, cursor, mon);
         let pw = panel.right - panel.left;
         let ph = panel.bottom - panel.top;
         let sw = src.right - src.left;
@@ -727,7 +771,7 @@ mod tests {
     fn layout_strip_shape_pins_to_monitor_right_edge() {
         let mut m = test_mag(3, 3.0, 96, false);
         let mon = unsafe { crate::capture::tips::monitor_at(100, 100) };
-        let (panel, _src) = layout(&m, POINT { x: 100, y: 100 });
+        let (panel, _src) = layout_on(&m, POINT { x: 100, y: 100 }, mon);
         // Full monitor height, pinned right.
         assert_eq!(panel.right, mon.right);
         assert_eq!(panel.top, mon.top);

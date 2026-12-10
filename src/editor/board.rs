@@ -238,6 +238,74 @@ impl Tool {
             Tool::Polygon => "Click point by point for a closed polygon",
         }
     }
+
+    /// True when the tool has a working gesture or object kind. The four
+    /// placeholders (Bracket, Magnifier, LMarker, Marker) have neither, and
+    /// the rail shows them disabled instead of letting a click promise
+    /// behaviour that does not exist.
+    pub fn implemented(self) -> bool {
+        match self {
+            Tool::Select | Tool::SelectImage | Tool::Eraser | Tool::FloodFill => true,
+            t => t.creates().is_some(),
+        }
+    }
+
+    /// Short caption for the rail tooltip header (DFM `Hint` vocabulary,
+    /// spec 06 §1.4). Kept separate from `label()`: the latter is the
+    /// stable `FSC_RS_TRACE` button id the e2e harness parses.
+    pub fn short_name(self) -> &'static str {
+        match self {
+            Tool::Select => "Select",
+            Tool::SelectImage => "Select Canvas",
+            Tool::Text => "Text",
+            Tool::TextOvalBox => "Oval Text Box",
+            Tool::TextRectBox => "Rectangular Text Box",
+            Tool::Number => "Step",
+            Tool::Line => "Line",
+            Tool::Line2 => "Fancy Line",
+            Tool::Polyline => "Polyline",
+            Tool::Eraser => "Eraser",
+            Tool::LLine => "L-Line",
+            Tool::PLine => "Polyline (click)",
+            Tool::Rectangle1 => "Rectangle",
+            Tool::Rectangle2 => "Filled Rectangle",
+            Tool::Ellipse1 => "Oval",
+            Tool::Ellipse2 => "Filled Oval",
+            Tool::LMarker => "Line Highlighter",
+            Tool::Marker => "Highlighter",
+            Tool::FloodFill => "Fill with Color",
+            Tool::Blur => "Blur",
+            Tool::Bracket => "Bracket",
+            Tool::Magnifier => "Magnifier",
+            Tool::Polygon => "Filled Polygon",
+        }
+    }
+
+    /// Keyboard shortcut from the DFM `Hint` suffixes (F1…F12, Ctrl+F3/6/
+    /// 7/8/9/10). `""` = the original declares none.
+    pub fn shortcut(self) -> &'static str {
+        match self {
+            Tool::Select => "F1",
+            Tool::SelectImage => "F2",
+            Tool::TextRectBox => "F3",
+            Tool::Text => "F4",
+            Tool::Number => "F5",
+            Tool::Line => "F6",
+            Tool::Polyline => "F7",
+            Tool::PLine => "F8",
+            Tool::Rectangle1 => "F9",
+            Tool::Rectangle2 => "Ctrl+F9",
+            Tool::Ellipse1 => "F10",
+            Tool::Ellipse2 => "Ctrl+F10",
+            Tool::LMarker => "F11",
+            Tool::Marker => "F12",
+            Tool::Line2 => "Ctrl+F6",
+            Tool::Eraser => "Ctrl+F7",
+            Tool::Polygon => "Ctrl+F8",
+            Tool::TextOvalBox => "Ctrl+F3",
+            Tool::LLine | Tool::FloodFill | Tool::Blur | Tool::Bracket | Tool::Magnifier => "",
+        }
+    }
 }
 
 /// Interaction state (spec 05 §3.2).
@@ -2806,6 +2874,25 @@ mod tests {
         // The fill landed.
         let i = (5 * 20 + 5) * 4;
         assert_eq!(&flat[i..i + 3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn number_badge_flattens_visible_pixels() {
+        let mut b = Board::new();
+        b.objects.push(DrawObject::new(
+            1,
+            Kind::Number,
+            Geom::Box { l: 2.0, t: 2.0, r: 18.0, b: 18.0, round: 0.0, oval: false },
+        ));
+        let base = vec![255u8; 40 * 40 * 4];
+        let Some(font) = raster::default_font() else { return };
+        let flat = b.flatten(&base, 40, 40, &font);
+        let changed = flat
+            .chunks_exact(4)
+            .zip(base.chunks_exact(4))
+            .filter(|(a, c)| a != c)
+            .count();
+        assert!(changed > 20, "number badge painted only {changed} px");
     }
 
     #[test]

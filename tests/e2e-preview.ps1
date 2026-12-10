@@ -57,6 +57,7 @@ Get-Process -Name fsc-rs -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 400
 
 $env:FSC_RS_OUT = Join-Path $out 'saved.png'
+Remove-Item $errLog -ErrorAction SilentlyContinue
 $proc = Start-Process -FilePath (Join-Path $root 'target\debug\fsc-rs.exe') `
     -WorkingDirectory $root -PassThru `
     -RedirectStandardError (Join-Path $out 'stderr.txt')

@@ -1,5 +1,5 @@
 $ErrorActionPreference = 'Stop'
-$root = 'C:\Users\VerNe\Desktop\fsc-rs'
+$root = Split-Path -Parent $PSScriptRoot
 $out = Join-Path $root 'tests\out'
 
 Add-Type -TypeDefinition @'
@@ -75,7 +75,7 @@ Start-Sleep -Milliseconds 1000
 [E]::mouse_event(4,0,0,0,[IntPtr]::Zero);Start-Sleep -Milliseconds 1200
 
 $prev = [E]::Find($p.Id,'FastStone Editor')
-$draw = [E]::Find($p.Id,'FastStone Draw')
+$draw = [E]::Find($p.Id,'Draw')
 [E]::Key($prev, 0x44, 0x20)
 Start-Sleep -Milliseconds 1500
 

@@ -72,9 +72,12 @@ public class A {
     public static void CUp() { mouse_event(4, 0, 0, 0, IntPtr.Zero); }
     /// Ctrl+S the way the preview reads it: global Ctrl state plus the key.
     public static void CtrlS(IntPtr h) {
+        Fore(h);
         keybd_event(0x11, 0x1D, 0, IntPtr.Zero);
-        PostMessageA(h, 0x0100, (IntPtr)0x53, (IntPtr)0x1F);
-        PostMessageA(h, 0x0101, (IntPtr)0x53, (IntPtr)0x1F);
+        System.Threading.Thread.Sleep(80);
+        keybd_event(0x53, 0x1F, 0, IntPtr.Zero);
+        keybd_event(0x53, 0x1F, 2, IntPtr.Zero);
+        System.Threading.Thread.Sleep(80);
         keybd_event(0x11, 0x1D, 2, IntPtr.Zero);
     }
     public static bool WaitVisible(IntPtr h, int ms) {
@@ -112,11 +115,18 @@ Start-Sleep -Milliseconds 500
 $env:FSC_RS_OUT   = Join-Path $out 'annot.png'
 $env:FSC_RS_TRACE = '1'
 $errLog = Join-Path $out 'annot-stderr.txt'
+Remove-Item $errLog -ErrorAction SilentlyContinue
 $proc = Start-Process -FilePath (Join-Path $root 'target\debug\fsc-rs.exe') `
     -WorkingDirectory $root -PassThru `
     -RedirectStandardError $errLog `
     -RedirectStandardOutput (Join-Path $out 'annot-child.out')
-Start-Sleep -Milliseconds 1500
+# Wait for the shell to register its hotkeys; a fixed sleep races cold starts.
+$deadline = (Get-Date).AddSeconds(15)
+while ((Get-Date) -lt $deadline) {
+    Start-Sleep -Milliseconds 250
+    if ((Get-Content $errLog -ErrorAction SilentlyContinue) -match 'skeleton running') { break }
+}
+Start-Sleep -Milliseconds 1200
 
 # --- capture (1920x1080, clamped to the virtual screen) --------------------
 $vx = [A]::GetSystemMetrics(76); $vy = [A]::GetSystemMetrics(77)
@@ -135,10 +145,16 @@ Start-Sleep -Milliseconds 1000
 [void][A]::SetCursorPos($x1, $y1)
 Start-Sleep -Milliseconds 250
 [A]::mouse_event(4, 0, 0, 0, [IntPtr]::Zero)
-Start-Sleep -Milliseconds 1500
+# Wait for the shell to register its hotkeys; a fixed sleep races cold starts.
+$deadline = (Get-Date).AddSeconds(15)
+while ((Get-Date) -lt $deadline) {
+    Start-Sleep -Milliseconds 250
+    if ((Get-Content $errLog -ErrorAction SilentlyContinue) -match 'skeleton running') { break }
+}
+Start-Sleep -Milliseconds 1200
 
 $prev = [A]::Find($proc.Id, 'FastStone Editor')
-$draw = [A]::Find($proc.Id, 'FastStone Draw')
+$draw = [A]::Find($proc.Id, 'Draw')
 if ($prev -eq [IntPtr]::Zero) { Fail 'preview never appeared' }
 if ($draw -eq [IntPtr]::Zero) { Fail 'draw window never created' }
 
@@ -162,8 +178,12 @@ $can = $log | Where-Object { $_ -match '^\[draw\] canvas ' } | Select-Object -Fi
 if (-not $btn) { Fail 'no traced Rectangle button (is FSC_RS_TRACE honoured?)' }
 if (-not $can) { Fail 'no traced canvas rect' }
 $bt = ($btn -split ' ')[-4..-1] | ForEach-Object { [double]$_ }
-$ct = ($can -split ' ')[-6..-3] | ForEach-Object { [double]$_ }
-$ppp = [double](($can -split ' ')[-1])
+# [draw] canvas x0 y0 x1 y1 @ ppp zoom=z
+if ($can -notmatch '^\[draw\] canvas ([\d.]+) ([\d.]+) ([\d.]+) ([\d.]+) @ ([\d.]+) zoom=') {
+    Fail "unrecognised canvas trace: $can"
+}
+$ct = @([double]$matches[1], [double]$matches[2], [double]$matches[3], [double]$matches[4])
+$ppp = [double]$matches[5]
 Write-Host ("ppp={0} btn=({1},{2})-({3},{4}) canvas=({5},{6})-({7},{8})" -f `
     $ppp, $bt[0], $bt[1], $bt[2], $bt[3], $ct[0], $ct[1], $ct[2], $ct[3])
 
@@ -199,7 +219,7 @@ Start-Sleep -Milliseconds 300
 # --- OK and compare ---------------------------------------------------------
 [A]::Key($draw, 0x0D, 0x28)
 if (-not [A]::WaitHidden($draw, 3000)) { Fail 'Enter did not close the draw page' }
-Start-Sleep -Milliseconds 300
+Start-Sleep -Milliseconds 900
 [A]::CtrlS($prev)
 Start-Sleep -Milliseconds 500
 
