@@ -52,6 +52,16 @@
 
 ![main-panel](img/main-panel.png)
 
+### 2.3 窗口 / 滚动 / 放大镜捕获表面
+
+| 模式 | DFM / SPEC | 当前实现 |
+| --- | --- | --- |
+| 窗口 / 对象 | `TWindowFrame` 高亮 + 名称提示 + 点击/双击接受 | `capture/window_overlay.rs`：hover 高亮、对象/窗口切换、accept 后进预览；`--window-test` 已实机 1586×921 PASS |
+| 滚动窗口 | 选区橡皮筋 + `Scroll` 提示面板 + 自动拼接 | `capture/scroll.rs`：红框 `draw_band`、`hint_lines`/`draw_hint_panel`（Auto Scroll / Stop / Accept）、`scroll_engine` 重叠带匹配 |
+| 屏幕放大镜 | `TScreenMagnifier`：全屏透镜、形状/边框/十字线/像素移动 | `capture/magnifier.rs`：`WS_EX_TOPMOST/TRANSPARENT/NOACTIVATE` 全屏窗口，live 透镜 + `BORDER_COLOR 0x808080`，鼠标/键盘低级钩子控制 |
+
+三个入口都已挂到主面板与托盘菜单，不再是只能靠全局热键的隐藏功能；窗口截图有独立 e2e，滚动/放大镜的窗口与绘制路径在各自模块的单测中覆盖。
+
 ## 3. 前后对比
 
 旧实现（`draw_full.png`）：顶部横向工具栏折行，Cancel/OK 在左上，画布无页面板。
