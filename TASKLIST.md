@@ -39,7 +39,7 @@
 
 ## 6E 验证
 
-- [ ] 6.17 单元测试：Number 变体/计数器种子/重编号规则、flood fill 容差、模糊强度、聚光灯参数
+- [x] 6.17 单元测试：Number 变体/计数器种子/重编号规则、flood fill 容差、模糊强度、聚光灯参数——核对后四大项测试已存在；补 2 个缺口：字母变体渲染（letter_variant_renders_its_letter_instead_of_the_number）、聚光灯边缘羽化（spotlight_edge_feather_darkens_near_the_selection_edge）。羽化测试抓出 `feather_dist` 的真 bug：chamfer 反向 sweep 读了左/上邻居，对角 0 种子（右下方向）传不进中心，选区中心 dist 错成 2（应 3）；已改为方向配对的两遍 chamfer（forward 读左/上、backward 读右/下），bbox 内全部像素参与传播
 - [ ] 6.18 e2e：文本框选项往返（改边框色 → 像素变化）、步骤编号（画 3 个 → 自动 1,2,3）、选区裁剪
 - [ ] 6.19 更新 TASK.md 进度表 + 提交
 

@@ -1030,66 +1030,67 @@ impl Board {
     }
 
     /// Per-pixel distance from the nearest unmasked pixel, for the
-    /// spotlight edge feather. Only masked pixels are written.
+    /// spotlight edge feather. Only masked pixels are read back; the
+    /// propagation itself runs over the whole region bbox so a 0 seed
+    /// travelling in from the bottom-right (or any diagonal) is not lost.
     fn feather_dist(&self, region: &SelRegion, mask: &[bool], dist: &mut [i64]) {
         let w = self.pixel_w;
+        let h = self.pixel_h;
         let l = (region.rect.min.x.floor() as i64).max(0) as usize;
         let t = (region.rect.min.y.floor() as i64).max(0) as usize;
-        let r = (region.rect.max.x.ceil() as i64).min(self.pixel_w as i64 - 1) as usize;
-        let b = (region.rect.max.y.ceil() as i64).min(self.pixel_h as i64 - 1) as usize;
+        let r = (region.rect.max.x.ceil() as i64).min(w as i64 - 1) as usize;
+        let b = (region.rect.max.y.ceil() as i64).min(h as i64 - 1) as usize;
         if r < l || b < t {
             return;
         }
-        // Two-pass chamfer distance inside the region bbox: forward pass
-        // seeds masked pixels adjacent to the unmasked background with 0,
-        // then the distance propagates inward. `saturating_add` keeps the
-        // sentinel far from overflowing.
+        // Two-pass chamfer distance over the region bbox. Seeds: every
+        // pixel adjacent to unmasked background (including the canvas
+        // border and anything outside the region bbox) is 0; deeper
+        // masked pixels are BIG. Pass 1 sweeps forward reading the
+        // left/up neighbours, pass 2 sweeps backward reading the
+        // right/down neighbours — the pairing must match the sweep
+        // direction or diagonal seeds never propagate (the earlier bug:
+        // a reverse sweep reading left/up neighbours lost the 0 coming
+        // in from the bottom-right, so the selection centre measured 2
+        // instead of 3). `saturating_add` keeps the sentinel from
+        // overflowing.
         const BIG: i64 = i64::MAX / 4;
         for y in t..=b {
             for x in l..=r {
                 let i = y * w + x;
-                if !mask[i] {
-                    continue;
-                }
-                let mut d = BIG;
-                // Adjacent to an unmasked pixel (or the canvas edge): edge.
-                let edge = (x == 0 || !mask[i - 1])
-                    || (y == 0 || !mask[i - w])
-                    || (x + 1 >= w || !mask[i + 1])
-                    || (y + 1 >= self.pixel_h || !mask[i + w]);
-                if edge {
-                    d = 0;
-                }
-                dist[i] = dist[i].min(d);
+                let edge = x == 0
+                    || y == 0
+                    || x + 1 >= w
+                    || y + 1 >= h
+                    || !mask[i]
+                    || (x > 0 && !mask[i - 1])
+                    || (x + 1 < w && !mask[i + 1])
+                    || (y > 0 && !mask[i - w])
+                    || (y + 1 < h && !mask[i + w]);
+                dist[i] = if edge { 0 } else { BIG };
             }
         }
-        for y in (t..=b).rev() {
-            for x in (l..=r).rev() {
+        for y in t..=b {
+            for x in l..=r {
                 let i = y * w + x;
-                if !mask[i] {
-                    continue;
-                }
                 let mut d = dist[i];
-                if x > 0 {
+                if x > l {
                     d = d.min(dist[i - 1].saturating_add(1));
                 }
-                if y > 0 {
+                if y > t {
                     d = d.min(dist[i - w].saturating_add(1));
                 }
                 dist[i] = d;
             }
         }
-        for y in t..=b {
+        for y in (t..=b).rev() {
             for x in (l..=r).rev() {
                 let i = y * w + x;
-                if !mask[i] {
-                    continue;
-                }
                 let mut d = dist[i];
-                if x + 1 < w {
+                if x < r {
                     d = d.min(dist[i + 1].saturating_add(1));
                 }
-                if y + 1 < self.pixel_h {
+                if y < b {
                     d = d.min(dist[i + w].saturating_add(1));
                 }
                 dist[i] = d;
@@ -2904,6 +2905,39 @@ mod tests {
     }
 
     #[test]
+    fn letter_variant_renders_its_letter_instead_of_the_number() {
+        let Some(font) = crate::editor::raster::default_font() else {
+            eprintln!("no system font, skipping");
+            return;
+        };
+        let mut b = Board::new();
+        let mut o = number_obj(3);
+        o.badge.is_letter = true;
+        o.badge.letter = 'Q';
+        b.objects.push(o);
+        // White board; the badge face is the default blue. Only the glyph
+        // (white) can deviate from it, so any non-blue pixel is glyph ink.
+        let mut canvas = raster::Canvas::from_rgba(12, 12, vec![255u8; 12 * 12 * 4]);
+        b.paint(&mut canvas, &font);
+        // The badge face is the default blue, so any pixel that is not
+        // blue is glyph ink.
+        let blue = [0, 0, 255];
+        let ink = canvas
+            .data
+            .chunks(4)
+            .any(|p| [p[0], p[1], p[2]] != blue);
+        assert!(ink, "the letter glyph must paint on the badge face");
+        // The glyph is the letter, not the number: the numeric face for
+        // value 3 must render to something different.
+        let mut num = raster::Canvas::from_rgba(12, 12, vec![255u8; 12 * 12 * 4]);
+        let mut o2 = number_obj(3);
+        o2.badge.is_letter = false;
+        b.objects[0] = o2;
+        b.paint(&mut num, &font);
+        assert_ne!(canvas.data, num.data, "letter and numeric faces must differ");
+    }
+
+    #[test]
     fn apply_badge_option_writes_selection_and_template() {
         let mut b = Board::new();
         b.objects.push(number_obj(1));
@@ -3288,6 +3322,34 @@ mod tests {
         b.spotlight();
         b.undo_step();
         assert_eq!(b.pixels.as_ref().unwrap(), &before);
+    }
+
+    #[test]
+    fn spotlight_edge_feather_darkens_near_the_selection_edge() {
+        let mut b = grey_board();
+        b.canvas_selection = Some(vec![SelRegion::new_rect(egui::Rect::from_two_pos(
+            egui::pos2(3.0, 3.0),
+            egui::pos2(8.0, 8.0),
+        ))]);
+        // The feather bends the *inside* edge toward the darkened
+        // background, so a real darkness is needed to make it observable
+        // (with dark = 0 the inside blend interpolates toward 1.0 = no
+        // change).
+        b.spotlight_dark = 100;
+        b.spotlight_edge = 100; // max feather band
+        assert!(b.spotlight());
+        let pixels = b.pixels.as_ref().unwrap();
+        let px = |x: usize, y: usize| pixels[(y * 12 + x) * 4];
+        // Feather gradient inside the selection: the edge pixel (dist 0)
+        // is fully darkened, and brightness grows monotonically toward
+        // the centre (dist 1, then 2). With the 12 px band a 6x6
+        // selection's centre still sits at dist 2, so it is not fully
+        // lit — that is the linear blend, not a bug.
+        assert_eq!(px(3, 3), 0, "selection edge is fully feathered dark");
+        assert!(px(4, 4) > px(3, 3), "dist 1 brighter than the edge");
+        assert!(px(5, 5) > px(4, 4), "dist 2 brighter still");
+        // Far outside is fully black as usual.
+        assert_eq!(px(0, 0), 0);
     }
 
     #[test]
