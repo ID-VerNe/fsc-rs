@@ -3,6 +3,7 @@ mod capture;
 mod dpi;
 mod editor;
 mod image;
+mod preview;
 mod shell;
 
 use std::path::PathBuf;
@@ -89,6 +90,64 @@ fn main() {
                 std::process::exit(2);
             }
         }
+        return;
+    }
+
+    // Preview-host smoke test: open the window with a synthetic gradient,
+    // let it paint, then close it. Verifies window creation, DIB setup and
+    // the paint path without needing a real capture or a keyboard.
+    if let Some(pos) = args.iter().position(|a| a == "--preview-test") {
+        let millis: u64 = args
+            .get(pos + 1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1500);
+        let w = 640u32;
+        let h = 400u32;
+        let mut img = crate::image::RgbaImage::new(w as usize, h as usize);
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let i = img.idx(x, y);
+                img.data[i] = (x * 255 / w as usize) as u8;
+                img.data[i + 1] = (y * 255 / h as usize) as u8;
+                img.data[i + 2] = 128;
+                img.data[i + 3] = 255;
+            }
+        }
+        let t = std::time::Instant::now();
+        // No Draw page here: this mode measures the Win32 preview only.
+        let preview = crate::preview::Preview::new(settings.clone(), None);
+        let create_us = t.elapsed().as_micros();
+        let Some(mut preview) = preview else {
+            eprintln!("preview-test FAILED: window creation returned null");
+            std::process::exit(2);
+        };
+        let t = std::time::Instant::now();
+        preview.open(img);
+        let open_us = t.elapsed().as_micros();
+        println!(
+            "preview-test: window {} us, open+first-paint {} us",
+            create_us, open_us
+        );
+        if create_us > 100_000 {
+            eprintln!("preview-test FAILED: window creation took {} us", create_us);
+            std::process::exit(2);
+        }
+        // Close it from a timer thread so the test is unattended. Only the
+        // HWND crosses the boundary; the Preview itself stays on this thread.
+        let hwnd = preview.hwnd() as usize;
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(millis));
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::PostMessageA(
+                    hwnd as _,
+                    windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE,
+                    windows_sys::Win32::Foundation::WPARAM::default(),
+                    windows_sys::Win32::Foundation::LPARAM::default(),
+                );
+            }
+        });
+        preview.run();
+        println!("preview-test OK");
         return;
     }
 

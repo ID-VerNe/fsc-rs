@@ -155,7 +155,7 @@ impl FrozenDesktop {
             // Enumerate the monitors first: we need their rects both to
             // decide whether a white pre-fill is necessary and to drive the
             // per-monitor blits below.
-            #[derive(Clone, Copy)]
+            #[derive(Clone, Copy, Debug)]
             struct MonitorRect {
                 dst_x: i32,
                 dst_y: i32,
@@ -284,29 +284,54 @@ impl FrozenDesktop {
                         for m in &mons {
                             let mem_dc = mem_dc as usize;
                             let m = *m;
-                            handles.push(
+                            handles.push((
+                                m,
                                 std::thread::spawn(move || {
                                     let mem_dc = mem_dc as HDC;
-                                        let hdc = GetDC(std::ptr::null_mut());
-                                        if !hdc.is_null() {
-                                            BitBlt(
-                                                mem_dc,
-                                                m.dst_x,
-                                                m.dst_y,
-                                                m.w,
-                                                m.h,
-                                                hdc,
-                                                m.src_x,
-                                                m.src_y,
-                                                rop,
-                                            );
-                                            ReleaseDC(std::ptr::null_mut(), hdc);
-                                        }
-                                    }),
-                            );
+                                    let hdc = GetDC(std::ptr::null_mut());
+                                    if hdc.is_null() {
+                                        return false;
+                                    }
+                                    let ok = BitBlt(
+                                        mem_dc,
+                                        m.dst_x,
+                                        m.dst_y,
+                                        m.w,
+                                        m.h,
+                                        hdc,
+                                        m.src_x,
+                                        m.src_y,
+                                        rop,
+                                    ) != 0;
+                                    ReleaseDC(std::ptr::null_mut(), hdc);
+                                    ok
+                                }),
+                            ));
                         }
-                        for h in handles {
-                            let _ = h.join();
+                        // An unchecked BitBlt failure leaves the monitor's
+                        // region at the DIB's zero-initialised black: a
+                        // silently all-black capture that looks like a
+                        // rendering bug but is not one. Retry the failed
+                        // rects once on the calling thread.
+                        let mut retry: Vec<MonitorRect> = Vec::new();
+                        for (m, h) in handles {
+                            if !h.join().unwrap_or(false) {
+                                retry.push(m);
+                            }
+                        }
+                        for m in &retry {
+                            eprintln!("[freeze] BitBlt failed for {m:?}; retrying");
+                            let _ = BitBlt(
+                                mem_dc,
+                                m.dst_x,
+                                m.dst_y,
+                                m.w,
+                                m.h,
+                                hdc_desktop,
+                                m.src_x,
+                                m.src_y,
+                                rop,
+                            );
                         }
                     } else {
                         let m = mons[0];

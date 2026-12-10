@@ -1,0 +1,638 @@
+//! The Draw page's host: an egui window created **once** and kept hidden
+//! until `D` asks for it.
+//!
+//! This answers spec 04 §6.5 directly. That section measured the original
+//! at 2.6–3.2 s per `D` because it destroys and rebuilds ~53 child windows
+//! on every press (`FUN_007a9d80` on exit, `FUN_00795a10` on open, plus two
+//! `GWL_HWNDPARENT` changes), and prescribes:
+//!
+//! > build the draw page's 53 windows **once at first use**, keep them
+//! > alive, and on subsequent `D` only swap the image/selection references
+//! > and re-show
+//!
+//! Measured on this machine (`examples/spike_eframe.rs`): creating an eframe
+//! window costs **205–260 ms** to its first `ui` call; re-showing an
+//! already-created one costs **22–29 ms**. So the page is spawned at process
+//! start, before any capture, and `D` pays the second number.
+//!
+//! **In-place contract** (spec 04 §6.4). The original hands the page the
+//! *live* image object and expects it to mutate that; there is no
+//! copy-back, and a Cancel must undo the page's own edits. Here the page
+//! owns the pixel buffer and hands the flattened result back only on OK —
+//! the caller keeps its own copy, so Cancel is a no-op by construction
+//! rather than a restore.
+//!
+//! **Two textures.** The base grab is uploaded once on `Open`; annotations
+//! live in a second, transparent RGBA buffer re-rasterised only when the
+//! board actually changes. Re-uploading the base on every drag frame would
+//! cost ~48 MB for a 12 Mpx grab.
+
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Instant;
+
+use crate::editor::board::{Board, State, Tool};
+use crate::editor::raster;
+use crate::image::RgbaImage;
+use egui::{Color32, ColorImage, Rect, TextureOptions, Vec2};
+
+/// What the shell asks the page to do.
+pub enum Cmd {
+    /// Show the page editing `image`. Taking the pixels by value is the
+    /// in-place handoff of spec 04 §6.4.
+    ///
+    /// `t` is when the `D` keypress happened, stamped by the *sender*. The
+    /// page only learns about the request on its next frame, so measuring
+    /// from inside `drain` would hide up to a whole frame of latency — which
+    /// is exactly the number this project is trying to hit.
+    Open { image: RgbaImage, t: Instant },
+    /// Hide the page, keeping the window and its tree alive for the next `D`.
+    Close,
+    /// Flatten and write a PNG (harness path; the interactive save will grow
+    /// a real dialog).
+    Save { path: PathBuf },
+}
+
+/// What the page reports back.
+pub enum Result {
+    /// OK pressed: `pixels` is the flattened RGBA buffer.
+    Accepted { pixels: Vec<u8>, width: u32, height: u32 },
+    /// Cancel pressed; the caller's copy is untouched.
+    Cancelled,
+    /// A save completed.
+    Saved(PathBuf),
+}
+
+/// Cloneable handle the shell holds.
+///
+/// `Receiver` is not `Clone`, so the out channel sits behind a mutex; the
+/// shell polls it, and only one thread ever does.
+#[derive(Clone)]
+pub struct EditorHandle {
+    tx: Sender<Cmd>,
+    out: std::sync::Arc<std::sync::Mutex<Receiver<Result>>>,
+}
+
+impl EditorHandle {
+    pub fn open(&self, image: RgbaImage) {
+        let _ = self.tx.send(Cmd::Open {
+            image,
+            t: Instant::now(),
+        });
+    }
+    pub fn close(&self) {
+        let _ = self.tx.send(Cmd::Close);
+    }
+    pub fn save(&self, path: PathBuf) {
+        let _ = self.tx.send(Cmd::Save { path });
+    }
+    /// Drain whatever the page has reported. Non-blocking.
+    pub fn poll(&self) -> Vec<Result> {
+        let Ok(guard) = self.out.lock() else { return Vec::new() };
+        let mut out = Vec::new();
+        while let Ok(r) = guard.try_recv() {
+            out.push(r);
+        }
+        out
+    }
+}
+
+/// Spawn the page on its own thread and return the shell's handle.
+///
+/// egui/winit needs a thread running its own message loop. On Windows that
+/// thread need not be the process main thread, so the page can live beside
+/// the Win32 preview instead of replacing it.
+pub fn spawn() -> Option<EditorHandle> {
+    let (tx, rx) = mpsc::channel();
+    let (out_tx, out_rx) = mpsc::channel();
+    let handle = EditorHandle {
+        tx,
+        out: std::sync::Arc::new(std::sync::Mutex::new(out_rx)),
+    };
+    std::thread::Builder::new()
+        .name("draw-page".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || run(rx, out_tx))
+        .ok()?;
+    Some(handle)
+}
+
+/// The process-wide page, created at most once.
+///
+/// Spec 04 §6.5's whole point is that the window tree is built once and
+/// reused, so there must be exactly one page per process no matter how many
+/// code paths ask for one (the shell, the preview smoke test, a future
+/// toolbar button). `OnceLock` also means the ~260 ms first-frame cost is
+/// paid on the first call and never again.
+static PAGE: std::sync::OnceLock<Option<EditorHandle>> = std::sync::OnceLock::new();
+
+pub fn spawn_once() -> Option<EditorHandle> {
+    PAGE.get_or_init(spawn).clone()
+}
+
+/// True once the page thread has been started. Useful for tests that want to
+/// know whether a request could possibly have been served.
+pub fn is_spawned() -> bool {
+    PAGE.get().is_some()
+}
+
+struct Page {
+    rx: Receiver<Cmd>,
+    tx: Sender<Result>,
+    board: Board,
+    /// The grab before annotations. Kept so an undo can re-rasterise without
+    /// asking the caller for a copy.
+    base: Option<RgbaImage>,
+    base_tex: Option<egui::TextureHandle>,
+    annot_tex: Option<egui::TextureHandle>,
+    font: Option<ab_glyph::FontArc>,
+    /// Wall clock of the frame that serviced `Open`, for the D-to-first-paint
+    /// measurement.
+    opened_at: Option<Instant>,
+    /// Set once the frame after an `Open` has been drawn.
+    reported_first_paint: bool,
+    /// Mirrors the viewport's visibility. Tracked locally because it decides
+    /// two things the channel cannot: whether a second `Open` should reset
+    /// the board or merely re-foreground, and how hard to repaint.
+    visible: bool,
+    /// Set by any mutation that changes what the canvas must show.
+    dirty: bool,
+    /// One-shot diagnostics log, see `ui`.
+    log_once: bool,
+    /// True once we have countermanded eframe's forced first-frame show.
+    ///
+    /// eframe calls `window.set_visible(true)` unconditionally after the
+    /// first paint (`epi_integration.rs`, "We keep hidden until we've
+    /// painted something"), which defeats `with_visible(false)`. Without
+    /// this the Draw window would sit on the desktop from process start.
+    countered_show: bool,
+    status: String,
+}
+
+fn run(rx: Receiver<Cmd>, tx: Sender<Result>) {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("FastStone Draw")
+            .with_inner_size([1000.0, 700.0])
+            // The whole point: the window exists before anyone presses D.
+            .with_visible(false),
+        // winit refuses to build an event loop off the main thread unless
+        // told explicitly (winit 0.30 `event_loop.rs:190`). This page *must*
+        // be off the main thread: the Win32 shell owns that thread's message
+        // loop and cannot hand it to winit. `any_thread` is the sanctioned
+        // escape hatch; on Windows it means the loop uses this thread's own
+        // message queue, which is exactly what we want.
+        event_loop_builder: Some(Box::new(|builder| {
+            use winit::platform::windows::EventLoopBuilderExtWindows;
+            builder.with_any_thread(true);
+        })),
+        ..Default::default()
+    };
+    // A failure here used to be silent, which presented as "D does nothing"
+    // with no clue why. Say it out loud.
+    let result = eframe::run_native(
+        "FastStone Draw",
+        options,
+        Box::new(move |_cc| {
+            let page = Page {
+                rx,
+                tx,
+                board: Board::new(),
+                base: None,
+                base_tex: None,
+                annot_tex: None,
+                font: raster::default_font(),
+                opened_at: None,
+                reported_first_paint: false,
+                visible: false,
+                dirty: false,
+                countered_show: false,
+                log_once: false,
+                status: String::new(),
+            };
+            Ok(Box::new(page) as Box<dyn eframe::App>)
+        }),
+    );
+    match result {
+        Err(e) => eprintln!("[draw] event loop failed: {e}"),
+        Ok(()) => println!("[draw] page thread finished"),
+    }
+}
+
+impl Page {
+    // --- shell channel ---------------------------------------------------
+
+    fn drain(&mut self, ctx: &egui::Context) {
+        while let Ok(cmd) = self.rx.try_recv() {
+            match cmd {
+                Cmd::Open { image, t } => {
+                    // Already showing? Then `D` means "bring it forward", not
+                    // "throw away what I drew". Resetting here would silently
+                    // destroy annotations every time the user re-pressed the
+                    // key, which is the opposite of spec 04 §6.5's intent.
+                    if self.visible {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        continue;
+                    }
+                    self.base_tex = Some(upload(ctx, "base", &image));
+                    self.base = Some(image);
+                    self.board = Board::new();
+                    // Spec 05 §6: a freshly opened page shows the whole image.
+                    if let Some(b) = self.base.as_ref() {
+                        self.board.fit(
+                            b.width as u32,
+                            b.height as u32,
+                            Vec2::new(980.0, 620.0),
+                        );
+                    }
+                    self.dirty = true;
+                    self.reported_first_paint = false;
+                    // Stamped by the sender, so this measures the real
+                    // keypress-to-pixels interval rather than frame-to-frame.
+                    self.opened_at = Some(t);
+                    self.visible = true;
+                    self.log_once = std::env::var_os("FSC_RS_TRACE").is_some();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                }
+                Cmd::Close => {
+                    self.visible = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                }
+                Cmd::Save { path } => {
+                    if let Some((pixels, w, h)) = self.flatten_current() {
+                        let saved = match RgbaImage::from_raw(w as usize, h as usize, pixels) {
+                            Some(img) => img.save_png(&path).is_ok(),
+                            None => {
+                                self.status = "flatten produced a bad buffer".into();
+                                false
+                            }
+                        };
+                        self.status = if saved {
+                            format!("saved {}", path.display())
+                        } else {
+                            format!("could not write {}", path.display())
+                        };
+                        if saved {
+                            let _ = self.tx.send(Result::Saved(path));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn flatten_current(&self) -> Option<(Vec<u8>, u32, u32)> {
+        let base = self.base.as_ref()?;
+        let font = self.font.clone()?;
+        let pixels = self
+            .board
+            .flatten(&base.data, base.width, base.height, &font);
+        Some((pixels, base.width as u32, base.height as u32))
+    }
+
+    // --- textures --------------------------------------------------------
+
+    /// Re-rasterise the annotation layer and upload it.
+    fn retexture(&mut self, ctx: &egui::Context) {
+        let Some(base) = self.base.as_ref() else { return };
+        let Some(font) = self.font.clone() else { return };
+        // An empty vector layer must not cost a full-size texture. The
+        // annotation layer is transparent until something is drawn, and
+        // uploading a zeroed image the size of the grab dominated the first
+        // frame of a freshly opened page (~10 ms of memcpy for a 1080p grab).
+        if self.board.objects.is_empty() {
+            self.annot_tex = None;
+            self.dirty = false;
+            return;
+        }
+        let mut canvas = raster::Canvas::from_rgba(base.width, base.height, vec![0; base.data.len()]);
+        self.board.paint(&mut canvas, &font);
+        let img = ColorImage::from_rgba_unmultiplied(
+            [base.width, base.height],
+            &canvas.data,
+        );
+        self.annot_tex = Some(ctx.load_texture(
+            "annotations",
+            img,
+            TextureOptions::LINEAR,
+        ));
+        self.dirty = false;
+    }
+
+    // --- canvas painting -------------------------------------------------
+
+    fn draw_canvas(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, rect: Rect) {
+        // Clip to the canvas: the image can be larger than the viewport.
+        ui.set_clip_rect(rect);
+        let painter = ui.painter();
+
+        let z = self.board.zoom / 100.0;
+        let off = Vec2::new(-self.board.scroll.x * z, -self.board.scroll.y * z);
+        let Some(base) = self.base.as_ref() else { return };
+        let iw = base.width as f32 * z;
+        let ih = base.height as f32 * z;
+        let min = rect.min.to_vec2() + off;
+        let img_rect = Rect::from_two_pos(min.to_pos2(), (min + Vec2::new(iw, ih)).to_pos2());
+        let uv = Rect::from_two_pos(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+
+        if let Some(t) = &self.base_tex {
+            painter.image(t.id(), img_rect, uv, Color32::WHITE);
+        }
+        if let Some(t) = &self.annot_tex {
+            painter.image(t.id(), img_rect, uv, Color32::WHITE);
+        }
+
+        // Selection outline + the 8 handles, drawn in screen space so they
+        // stay a constant size at any zoom (spec 05 §3.2).
+        if let Some(r) = self.board.selection_rect() {
+            let o = rect.min.to_vec2() + off;
+            let sr = Rect::from_two_pos(
+                (o + r.min.to_vec2()).to_pos2(),
+                (o + r.max.to_vec2()).to_pos2(),
+            );
+            let blue = Color32::from_rgb(0, 120, 215);
+            painter.rect_stroke(
+                sr, 0.0, egui::Stroke::new(1.0, blue), egui::StrokeKind::Inside,
+            );
+            let sw = sr.width().max(1.0);
+            let sh = sr.height().max(1.0);
+            for (fx, fy) in crate::editor::model::HANDLES {
+                let p = egui::pos2(sr.min.x + fx * sw, sr.min.y + fy * sh);
+                let box_ = Rect::from_center_size(p, egui::vec2(7.0, 7.0));
+                painter.rect_filled(box_, 0.0, Color32::WHITE);
+                painter.rect_stroke(box_, 0.0, egui::Stroke::new(1.0, blue), egui::StrokeKind::Inside);
+            }
+        }
+
+        // Rubber band.
+        if self.board.state == State::RubberBand {
+            if let Some(from) = self.board.rubber_from_screen() {
+                if let Some(to) = ui.ctx().pointer_interact_pos() {
+                    let band = Rect::from_two_pos(from, to);
+                    painter.rect_stroke(
+                        band,
+                        0.0,
+                        egui::Stroke::new(1.0, Color32::from_rgb(0, 120, 215)),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            }
+        }
+        let _ = ctx;
+    }
+}
+
+fn upload(ctx: &egui::Context, name: &'static str, img: &RgbaImage) -> egui::TextureHandle {
+    let ci = ColorImage::from_rgba_unmultiplied([img.width, img.height], &img.data);
+    ctx.load_texture(name, ci, TextureOptions::LINEAR)
+}
+
+impl eframe::App for Page {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.drain(&ctx);
+
+        // egui lays out in points. If `available_size` disagrees with the
+        // window's physical size divided by pixels_per_point, the toolbar is
+        // being laid out for a width the window does not have and will clip.
+        if self.log_once {
+            self.log_once = false;
+            eprintln!(
+                "[draw] ui available {:?} pts @ {:.2}x",
+                ui.available_size(),
+                ctx.pixels_per_point()
+            );
+        }
+
+        // eframe force-shows the window on its first frame, so undo that
+        // until a capture actually asks for the page. See `countered_show`.
+        if !self.visible && !self.countered_show {
+            self.countered_show = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+
+        // --- keyboard ----------------------------------------------------
+        let mut cancel = false;
+        let mut accepted = false;
+        let events: Vec<egui::Event> = ctx.input(|i| i.events.clone());
+        for ev in &events {
+            if let egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } = ev
+            {
+                let ctrl = modifiers.command || modifiers.ctrl;
+                match key {
+                    egui::Key::Z if ctrl => {
+                        if let Some(base) = self.base.as_ref() {
+                            let mut px = base.data.clone();
+                            self.board.undo_step(&mut px);
+                            self.dirty = true;
+                        }
+                    }
+                    egui::Key::Y if ctrl => {
+                        if let Some(base) = self.base.as_ref() {
+                            let mut px = base.data.clone();
+                            self.board.redo_step(&mut px);
+                            self.dirty = true;
+                        }
+                    }
+                    egui::Key::Escape => {
+                        // Esc first backs out of whatever is in flight; only
+                        // a page with nothing left to cancel closes.
+                        if !self.board.on_escape() {
+                            cancel = true;
+                        }
+                    }
+                    egui::Key::Enter => {
+                        if self.board.state == State::TextEditing {
+                            self.board.commit_text_edit();
+                            self.dirty = true;
+                        } else {
+                            accepted = true;
+                        }
+                    }
+                    egui::Key::Delete | egui::Key::Backspace => {
+                        if !self.board.selected.is_empty()
+                            && self.board.state != State::TextEditing
+                        {
+                            self.board.delete_selected();
+                            self.dirty = true;
+                        }
+                    }
+                    k @ (egui::Key::ArrowLeft
+                    | egui::Key::ArrowRight
+                    | egui::Key::ArrowUp
+                    | egui::Key::ArrowDown
+                    | egui::Key::PageUp
+                    | egui::Key::PageDown
+                    | egui::Key::Home
+                    | egui::Key::End) => {
+                        if self.board.selected.is_empty() {
+                            self.board.on_nav_key(*k, modifiers.shift, ui.available_size());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // --- toolbar -----------------------------------------------------
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .selectable_label(self.board.tool == Tool::Select, "Select")
+                .on_hover_text("Pick and move objects")
+                .clicked()
+            {
+                self.board.tool = Tool::Select;
+            }
+            ui.separator();
+            for t in Tool::ALL {
+                if ui
+                    .selectable_label(self.board.tool == t, t.label())
+                    .on_hover_text(format!("tool id {}", t.setting_id()))
+                    .clicked()
+                {
+                    self.board.tool = t;
+                }
+            }
+            ui.separator();
+            if ui.add_enabled(self.board.can_undo(), egui::Button::new("Undo")).clicked() {
+                if let Some(base) = self.base.as_ref() {
+                    let mut px = base.data.clone();
+                    self.board.undo_step(&mut px);
+                    self.dirty = true;
+                }
+            }
+            if ui.add_enabled(self.board.can_redo(), egui::Button::new("Redo")).clicked() {
+                if let Some(base) = self.base.as_ref() {
+                    let mut px = base.data.clone();
+                    self.board.redo_step(&mut px);
+                    self.dirty = true;
+                }
+            }
+            ui.separator();
+            ui.label(format!("{:.0}%", self.board.zoom));
+            if ui.button("Fit").clicked() {
+                if let Some(b) = self.base.as_ref() {
+                    self.board
+                        .fit(b.width as u32, b.height as u32, ui.available_size());
+                }
+            }
+            if ui.button("1:1").clicked() {
+                self.board.zoom_to(100.0);
+            }
+            ui.separator();
+            if ui.button("Cancel").clicked() {
+                cancel = true;
+            }
+            if ui.button("OK").clicked() {
+                accepted = true;
+            }
+        });
+        ui.separator();
+
+        // --- canvas ------------------------------------------------------
+        let size = ui.available_size();
+        let (rect, response) = ui.allocate_at_least(size, egui::Sense::drag());
+
+        if self.base.is_some() {
+            let shift = ctx.input(|i| i.modifiers.shift);
+            let ctrl = ctx.input(|i| i.modifiers.ctrl);
+
+            if let Some(p) = response.interact_pointer_pos() {
+                let local = (p - rect.min).to_pos2();
+                if response.drag_started() {
+                    self.board.on_pointer_down(local, shift || ctrl);
+                    self.dirty = true;
+                } else if response.dragged() {
+                    if self.board.on_pointer_drag(local) {
+                        self.dirty = true;
+                    }
+                } else if response.drag_stopped() {
+                    self.board.on_pointer_up(local);
+                    self.dirty = true;
+                }
+            }
+
+            // `smooth_scroll_delta` is already in points, so the 1/120
+            // conversion a raw wheel count needs does not apply here.
+            let wheel = ctx.input(|i| i.smooth_scroll_delta.y);
+            if wheel != 0.0 {
+                if ctrl {
+                    self.board
+                        .zoom_to(self.board.zoom * if wheel > 0.0 { 1.2 } else { 1.0 / 1.2 });
+                } else {
+                    self.board.wheel_scroll(-wheel / 40.0);
+                }
+            }
+
+            if self.dirty {
+                self.retexture(&ctx);
+            }
+            self.draw_canvas(ui, &ctx, rect);
+        } else {
+            ui.centered_and_justified(|ui| {
+                ui.label("No image loaded.");
+            });
+        }
+
+        // --- status line --------------------------------------------------
+        ui.horizontal(|ui| {
+            if let Some((w, h)) = self.board.size_readout {
+                ui.label(format!("{w} x {h}"));
+                ui.separator();
+            }
+            ui.label(format!("{} object(s)", self.board.objects.len()));
+            if !self.status.is_empty() {
+                ui.separator();
+                ui.label(&self.status);
+            }
+        });
+
+        // --- D-to-first-paint measurement ---------------------------------
+        if let Some(t) = self.opened_at {
+            if !self.reported_first_paint && self.base_tex.is_some() {
+                self.reported_first_paint = true;
+                eprintln!(
+                    "[draw] Open -> first canvas paint: {:.1} ms",
+                    t.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+        }
+
+        // --- report back --------------------------------------------------
+        if accepted {
+            if let Some((pixels, w, h)) = self.flatten_current() {
+                let _ = self.tx.send(Result::Accepted { pixels: pixels.clone(), width: w, height: h });
+                // Bake the result in as the new base and drop the vector
+                // layer. Spec 04 §6.4's in-place contract means the page's
+                // buffer *is* the image after an OK: pressing D again must
+                // show the annotated result, not the grab as it arrived.
+                // Without this the second D would silently discard the edits.
+                if let Some(img) = crate::image::RgbaImage::from_raw(w as usize, h as usize, pixels) {
+                    self.base_tex = Some(upload(&ctx, "base", &img));
+                    self.base = Some(img);
+                    self.board = Board::new();
+                }
+                self.dirty = false;
+            }
+            self.visible = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+        if cancel {
+            let _ = self.tx.send(Result::Cancelled);
+            self.visible = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+
+        // Heartbeat. While hidden the page only needs to notice a `D`, so a
+        // slow tick is enough and keeps an idle process from burning a core;
+        // while visible egui repaints on input anyway and this is just a
+        // safety net for a drag that ended outside the window.
+        let tick = if self.visible { 16 } else { 80 };
+        ctx.request_repaint_after(std::time::Duration::from_millis(tick));
+    }
+}

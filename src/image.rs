@@ -25,6 +25,16 @@ impl RgbaImage {
         }
     }
 
+    /// Wrap an existing buffer. Returns `None` when the length does not
+    /// match `width * height * 4`, so a bad flatten result is reported
+    /// rather than producing a corrupt PNG.
+    pub fn from_raw(width: usize, height: usize, data: Vec<u8>) -> Option<RgbaImage> {
+        if data.len() != width * height * 4 {
+            return None;
+        }
+        Some(RgbaImage { width, height, data })
+    }
+
     pub fn idx(&self, x: usize, y: usize) -> usize {
         (y * self.width + x) * 4
     }
@@ -143,7 +153,7 @@ mod tests {
         dib[stride + 1] = 255;
         dib[stride + 2] = 0;
 
-        let img = unsafe { dib24_to_rgba(dib.as_ptr(), w, h, stride) };
+        let img = dib24_to_rgba(dib.as_ptr(), w, h, stride);
         assert_eq!(img.get_rgb(0, 0), [0, 255, 0], "row 0 must be the DIB's last row");
         assert_eq!(img.get_rgb(0, 1), [255, 0, 0]);
         // Padding bytes must not leak into the image.

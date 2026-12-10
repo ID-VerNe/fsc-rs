@@ -31,7 +31,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExA, DefWindowProcA, DestroyWindow, DispatchMessageA, GetMessageA, GetCursorPos,
-    LoadCursorA, PostQuitMessage, RegisterClassExA, SetCursor, SetForegroundWindow, ShowWindow,
+    LoadCursorA, RegisterClassExA, SetCursor, SetForegroundWindow, ShowWindow,
     TranslateMessage, WindowFromPoint, WNDCLASSEXA, WS_POPUP, WM_CLOSE, WM_DESTROY, WM_KEYDOWN,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, SW_SHOW,
 };
@@ -573,7 +573,18 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_DESTROY => {
             with_overlay(|ov| ov.state = State::Done);
-            PostQuitMessage(0);
+            // Deliberately **no** `PostQuitMessage` here. The overlay runs
+            // its message loop nested inside the shell's WM_HOTKEY
+            // dispatch, and that loop exits on the `State::Done` flag, not
+            // on WM_QUIT. Posting a quit leaves one sitting in the thread
+            // queue, and the *next* loop on this thread — the preview
+            // window's — then dequeues it on its first `GetMessageA` and
+            // returns without ever showing a window. That is exactly how
+            // "capture, then the preview flashes and vanishes" happened.
+            //
+            // Safe to omit: every path that sets `State::Done` does so
+            // inside a dispatched message, so the loop always gets a
+            // chance to see the flag before it blocks again.
             0
         }
         WM_CLOSE => {

@@ -5,5 +5,6 @@
 //! form"), so the `D` key never pays window-creation cost.
 
 pub mod board;
+pub mod host;
 pub mod model;
 pub mod raster;

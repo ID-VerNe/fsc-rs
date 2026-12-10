@@ -23,6 +23,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::ProgramSettings;
+use crate::editor::host::EditorHandle;
 
 /// Capture-mode ids (spec 04 §1.4: slot number == mode id for 1..13,15).
 pub const MODE_WINDOW_OBJECT: i32 = 2;
@@ -146,6 +147,18 @@ fn add_tray(hwnd: HWND) {
 const WM_USER_FSC_TRAY: u32 = 0x8001;
 
 pub fn run(settings: ProgramSettings) -> Result<(), String> {
+    // Spawn the Draw page *before* anything else. Its first egui frame costs
+    // 205-260 ms on this machine (see src/editor/host.rs), and that cost has
+    // to land somewhere: either here, while the user is still reaching for
+    // the hotkey, or on the `D` press, where it would blow the 100 ms budget
+    // by 2.5x. Starting it first is the entire reason the architecture is
+    // shaped this way.
+    let editor = crate::editor::host::spawn_once();
+    match &editor {
+        Some(_) => println!("[draw] page spawned, window built hidden"),
+        None => eprintln!("[draw] page thread failed to start; D will not work"),
+    }
+
     let class_name = b"FSCaptureSkeletonPanel\0";
     let hinstance = unsafe { GetModuleHandleA(std::ptr::null()) };
 
@@ -257,7 +270,7 @@ pub fn run(settings: ProgramSettings) -> Result<(), String> {
                 let id = msg.wParam as i32;
                 if let Some(s) = slots.iter().find(|s| s.id == id) {
                     if s.registered {
-                        dispatch_mode(s.mode, &settings_ref);
+                        dispatch_mode(s.mode, &settings_ref, &editor);
                     }
                 }
             }
@@ -292,7 +305,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     }
 }
 
-fn dispatch_mode(mode: i32, settings: &ProgramSettings) {
+fn dispatch_mode(mode: i32, settings: &ProgramSettings, editor: &Option<EditorHandle>) {
     match mode {
         MODE_RECTANGLE => {
             println!("[hotkey] rectangle capture (mode 3)");
@@ -302,10 +315,7 @@ fn dispatch_mode(mode: i32, settings: &ProgramSettings) {
                         "[capture] accepted {}x{} at ({},{})",
                         r.width, r.height, r.left, r.top
                     );
-                    // Step 3 will open the preview host with this bitmap;
-                    // for now save a PNG next to the executable so the
-                    // crop can be inspected.
-                    save_debug_png(&r);
+                    open_preview(settings, &r, editor);
                 }
                 None => println!("[capture] cancelled"),
             }
@@ -317,6 +327,48 @@ fn dispatch_mode(mode: i32, settings: &ProgramSettings) {
         0 => println!("[hotkey] slot registered but no handler wired yet"),
         m => println!("[hotkey] mode {m} -- not implemented"),
     }
+}
+
+/// Hand a capture to the preview window (spec 04 §4.2/§5).
+///
+/// The original encodes the crop into a memory stream and lets the frame
+/// decode it; here the pixels are already in memory, so this is a format
+/// conversion and nothing more. That difference is most of the original's
+/// 143 ms post-capture stall.
+fn open_preview(
+    settings: &ProgramSettings,
+    r: &crate::capture::overlay::CaptureResult,
+    editor: &Option<EditorHandle>,
+) {
+    let image = bgr_to_rgba(r);
+    // Always leave a PNG behind for the harness, exactly as before: the
+    // preview is interactive, and a test run must not depend on anyone
+    // clicking Save.
+    save_debug_png(r);
+    let t = std::time::Instant::now();
+    match crate::preview::run_preview(settings.clone(), image, editor.clone()) {
+        Some(preview) => {
+            println!(
+                "[preview] closed after {} ms{}",
+                t.elapsed().as_millis(),
+                if preview.draw_requested { " (D pressed)" } else { "" }
+            );
+        }
+        None => eprintln!("[preview] window creation failed"),
+    }
+}
+
+/// DIB BGR -> RGBA.
+fn bgr_to_rgba(r: &crate::capture::overlay::CaptureResult) -> crate::image::RgbaImage {
+    let mut out = crate::image::RgbaImage::new(r.width as usize, r.height as usize);
+    for (i, px) in r.pixels.chunks_exact(3).enumerate() {
+        let o = i * 4;
+        out.data[o] = px[2];
+        out.data[o + 1] = px[1];
+        out.data[o + 2] = px[0];
+        out.data[o + 3] = 255;
+    }
+    out
 }
 
 fn save_debug_png(r: &crate::capture::overlay::CaptureResult) {

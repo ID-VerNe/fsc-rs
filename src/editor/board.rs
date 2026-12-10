@@ -318,6 +318,11 @@ impl Board {
 
     // --- selection --------------------------------------------------------
 
+    /// Screen-space origin of the rubber band in flight, for painting.
+    pub fn rubber_from_screen(&self) -> Option<egui::Pos2> {
+        self.rubber_from
+    }
+
     pub fn clear_selection(&mut self) {
         self.selected.clear();
     }
@@ -384,6 +389,26 @@ impl Board {
         self.next_id += 1;
         self.objects.push(o);
         self.objects.len() - 1
+    }
+
+    /// Delete the current selection (spec 05 §3.2, `Del`).
+    ///
+    /// Indices are removed back to front so the ones still to come stay
+    /// valid.
+    pub fn delete_selected(&mut self) {
+        if self.selected.is_empty() {
+            return;
+        }
+        self.push_undo(UndoSnapshot::Objects(self.objects.clone()));
+        let mut idx = self.selected.clone();
+        idx.sort_unstable();
+        for i in idx.iter().rev() {
+            if *i < self.objects.len() {
+                self.objects.remove(*i);
+            }
+        }
+        self.selected.clear();
+        self.modified = true;
     }
 
     pub fn move_selection(&mut self, d: Vec2) {

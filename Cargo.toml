@@ -26,6 +26,14 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow"] }
 egui = "0.38"
 
+# eframe pulls winit in; this dependency exists for exactly one call,
+# `EventLoopBuilderExtWindows::any_thread`. eframe builds its event loop on
+# whichever thread calls `run_native`, and winit panics if that is not the
+# process main thread — but the Draw page has to live on a thread of its own
+# so the Win32 shell keeps its message loop. The version range matches
+# eframe's own dependency so cargo resolves a single copy.
+winit = "0.30"
+
 # Glyph rasterisation for the Draw canvas. The editor rasterises every
 # annotation on the CPU into one RGBA buffer and uploads that as a texture,
 # so "what is on screen" and "what flatten() produces" are the same code

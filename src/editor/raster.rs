@@ -13,7 +13,7 @@
 //! hand-rolled bitmap face.
 
 use ab_glyph::{point, Font, FontArc, PxScale, ScaleFont};
-use egui::{Color32, Pos2, Rect, Vec2};
+use egui::Vec2;
 
 /// An RGBA canvas, top-left origin, row-major, 4 bytes per pixel.
 #[derive(Clone, Debug)]
