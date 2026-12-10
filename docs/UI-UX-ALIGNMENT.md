@@ -58,13 +58,13 @@
 
 - `cargo test`：**164 passed, 0 failed**（新增 5 个用例：Marker 半透明块、LMarker 线、Bracket/Magnifier 创建、Emoji/Cursor 插入中心、预览工具带命中）。
 - `tests/e2e-*.ps1` 串行实机（Windows 真机、FSC_RS_TRACE）：
-  - `e2e-draw`：D → 首帧 56.4 ms（阈值 100 ms），PASS
+  - `e2e-draw`：D → 首帧 82.3 ms（阈值 100 ms），PASS
   - `e2e-annot`：矩形回写，DIFF 684，PASS
   - `e2e-option`：笔色改蓝后回写，边框 blue=222 / red=0，PASS
   - `e2e-textopt`：文本 + 蓝色字，DIFF 850 / BLUE 287，PASS
-  - `e2e-number`：3 个序号图章，DIFF 3139，PASS
+  - `e2e-number`：3 个序号图章，DIFF 4017，PASS
   - `e2e-crop`：选区裁剪 401×302 与源图窗口逐像素一致，PASS
-  - `e2e-roundtrip`：D → OK / Cancel 往返，PASS
+  - `e2e-roundtrip`：D → OK / Cancel 往返，D#1=202 ms / D#2=125 ms，PASS
 - `pipeline-check.ps1 -Repo . -Level L1`：不符合 0。
 
 ## 5. SPEC 未解项的本轮处理
