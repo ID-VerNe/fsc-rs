@@ -6,6 +6,7 @@
 
 pub mod board;
 pub mod clipboard;
+pub mod filedialog;
 pub mod host;
 pub mod model;
 pub mod raster;

@@ -175,6 +175,11 @@ struct Page {
     /// painted something"), which defeats `with_visible(false)`. Without
     /// this the Draw window would sit on the desktop from process start.
     countered_show: bool,
+    /// Last-used image directory (spec 07 §11.1 `Watermark*` persistence
+    /// family, simplified to the path only): pre-selects the Insert Image
+    /// dialog's initial folder. Process-lifetime; the original persists
+    /// it in fsc.db.
+    last_image_dir: Option<PathBuf>,
     status: String,
 }
 
@@ -216,6 +221,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Result>) {
                 visible: false,
                 dirty: false,
                 countered_show: false,
+                last_image_dir: None,
                 log_once: false,
                 trace_ui: false,
                 trace_io: std::env::var_os("FSC_RS_TRACE").is_some(),
@@ -307,6 +313,42 @@ impl Page {
             .board
             .flatten(base_data, base.width, base.height, &font);
         Some((pixels, base.width as u32, base.height as u32))
+    }
+
+    /// Insert Image (spec 07 §11.1): open the file dialog, load the
+    /// chosen image, and place it as a picture object at the canvas
+    /// centre. The chosen file's directory becomes the dialog's initial
+    /// folder next time.
+    fn insert_image(&mut self) {
+        let path = match crate::editor::filedialog::open_image(
+            self.last_image_dir.as_deref(),
+            std::ptr::null_mut(),
+        ) {
+            Some(p) => p,
+            None => {
+                self.status = "Insert Image cancelled".into();
+                return;
+            }
+        };
+        // Remember the folder for the next dialog.
+        if let Some(dir) = path.parent() {
+            self.last_image_dir = Some(dir.to_path_buf());
+        }
+        // Only PNG decodes in this build (locked stack: image crate with
+        // the png feature only).
+        let loaded = image::open(&path).ok().map(|img| img.to_rgba8());
+        let Some(img) = loaded else {
+            self.status = format!("could not load {}", path.display());
+            return;
+        };
+        let (w, h) = (img.width() as usize, img.height() as usize);
+        let pic = crate::editor::model::Picture::new(w, h, img.into_raw());
+        // Canvas centre in image px.
+        let cx = (self.board.pixel_w as f32 / 2.0).max(1.0);
+        let cy = (self.board.pixel_h as f32 / 2.0).max(1.0);
+        self.board.insert_picture(pic, cx, cy);
+        self.dirty = true;
+        self.status = format!("inserted {}", path.display());
     }
 
     // --- textures --------------------------------------------------------
@@ -656,6 +698,12 @@ impl eframe::App for Page {
                 self.board.zoom_to(100.0);
             }
             ui.separator();
+            // Insert Image (spec 07 §11.1 `BntWatermark`): pick a file and
+            // place it as a picture object at the canvas centre.
+            if ui.button("Insert Image").clicked() {
+                self.insert_image();
+            }
+            ui.separator();
             if ui.button("Cancel").clicked() {
                 cancel = true;
             }
@@ -965,6 +1013,47 @@ impl eframe::App for Page {
             });
             if bs != bs_prev {
                 self.board.apply_badge_option(&bs);
+                self.dirty = true;
+            }
+        }
+
+        // --- picture options (spec 07 §11.1) ---------------------------------
+        // Shown when a single picture object is selected. The options are
+        // the shared style record: background (the matte behind a
+        // transparent PNG), transparency and shadow.
+        let single_picture = self.board.selected.len() == 1
+            && self.board.objects.get(self.board.selected[0])
+                .map(|o| o.kind == Kind::Picture)
+                .unwrap_or(false);
+        if single_picture {
+            ui.separator();
+            let mut ps = self.board.option_style();
+            let ps_prev = ps.clone();
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Picture");
+                ui.separator();
+                // Background colour (WatermarkBackground): the matte
+                // behind a transparent PNG.
+                ui.label("BG");
+                let mut bg = ps.fill.unwrap_or(Color32::WHITE);
+                color_swatch(ui, &mut bg);
+                if bg != ps.fill.unwrap_or(Color32::WHITE) {
+                    ps.fill = Some(bg);
+                }
+                // Opacity (WatermarkTrans, 0..100 % transparent).
+                ui.label("Trans");
+                let mut tr = ps.transparency;
+                if ui
+                    .add(egui::DragValue::new(&mut tr).range(0..=100u8).speed(1.0))
+                    .changed()
+                {
+                    ps.transparency = tr;
+                }
+                // Shadow.
+                if ui.checkbox(&mut ps.shadow.on, "Shadow").changed() {}
+            });
+            if ps != ps_prev {
+                self.board.apply_option(&ps);
                 self.dirty = true;
             }
         }

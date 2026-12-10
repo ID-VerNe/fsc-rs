@@ -25,6 +25,10 @@ pub struct DrawObject {
     pub number: u32,
     /// Step-badge appearance (kind == Number only, spec 07 §3).
     pub badge: BadgeSpec,
+    /// Picture bitmap (kind == Picture only, spec 07 §11.1): top-down
+    /// RGBA at the object's natural size, scaled to the geom box when
+    /// painted.
+    pub picture: Option<Picture>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +58,11 @@ pub enum Kind {
     /// effect is applied to the pixel layer; the object keeps the
     /// parameters so re-styling is possible.
     Blur,
+    /// FSC picture object (spec 07 §11.1 Insert Image): a loaded image
+    /// placed on the board as an object. Like the eraser and blur, the
+    /// effect is rasterised, but unlike them the object keeps its bitmap
+    /// (`picture`) so it can be moved / resized / re-styled until flatten.
+    Picture,
 }
 
 impl Kind {
@@ -67,9 +76,10 @@ impl Kind {
             Kind::TextBox => 0x0A,
             Kind::Text => 100,
             Kind::Number => 200,
-            // The eraser stroke and the blur region are app-side records,
-            // not ImageEn shapes; 0 marks "no vector face".
-            Kind::Eraser | Kind::Blur => 0,
+            // The eraser stroke, the blur region and the picture object
+            // are app-side records, not ImageEn shapes; 0 marks "no
+            // vector face".
+            Kind::Eraser | Kind::Blur | Kind::Picture => 0,
         }
     }
 }
@@ -535,6 +545,25 @@ impl BadgeSpec {
     }
 }
 
+/// A picture object's bitmap (spec 07 §11.1). Kept separate from the
+/// pixel layer so the object stays vector-ish until flatten: it can be
+/// moved, resized (aspect-preserving on corners) and re-styled.
+#[derive(Clone, Debug)]
+pub struct Picture {
+    /// Natural width in px.
+    pub width: usize,
+    /// Natural height in px.
+    pub height: usize,
+    /// Top-down RGBA, row-major, `width * height * 4` bytes.
+    pub rgba: Vec<u8>,
+}
+
+impl Picture {
+    pub fn new(width: usize, height: usize, rgba: Vec<u8>) -> Self {
+        Picture { width, height, rgba }
+    }
+}
+
 impl DrawObject {
     pub fn new(id: u64, kind: Kind, geom: Geom) -> Self {
         DrawObject {
@@ -545,6 +574,7 @@ impl DrawObject {
             text: TextSpec::default(),
             number: 1,
             badge: BadgeSpec::default(),
+            picture: None,
         }
     }
 
@@ -559,6 +589,7 @@ impl DrawObject {
                 let r = self.geom.bounding();
                 r.expand(tol).contains(p)
             }
+            // Picture objects carry a bitmap; the same bbox test as boxes.
             Geom::Points { pts, closed } => {
                 let n = pts.len();
                 if n == 0 {

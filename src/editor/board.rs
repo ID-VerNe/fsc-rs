@@ -16,7 +16,7 @@
 //! vectors at the current zoom and stays crisp. Recorded as a known gap for
 //! the user rather than silently accepted — see spec 05 §6.
 
-use crate::editor::model::{BadgeSpec, Dash, DrawObject, Geom, Kind, SelShape, Style, TextSpec, handle_at};
+use crate::editor::model::{BadgeSpec, Dash, DrawObject, Geom, Kind, Picture, SelShape, Style, TextSpec, handle_at};
 use crate::editor::raster::{self, Canvas};
 use ab_glyph::FontArc;
 use egui::{Color32, Pos2, Rect, Vec2};
@@ -1561,6 +1561,35 @@ impl Board {
         self.objects.len() - 1
     }
 
+    /// Insert a picture object at the canvas centre (spec 07 §11.1
+    /// `BntWatermarkClick`): the loaded bitmap becomes a vector object
+    /// (icon family with a custom image index), freely movable / resizable
+    /// like any other object, with the object's style supplying the matte
+    /// (background), transparency and shadow. One undo checkpoint.
+    ///
+    /// `x, y` is the centre in image px; the object is placed so its
+    /// centre lands there. The geom box is the bitmap's natural size, so
+    /// the first paint is 1:1.
+    pub fn insert_picture(&mut self, pic: Picture, x: f32, y: f32) -> usize {
+        let l = x - pic.width as f32 / 2.0;
+        let t = y - pic.height as f32 / 2.0;
+        let mut o = DrawObject::new(
+            0,
+            Kind::Picture,
+            Geom::Box {
+                l,
+                t,
+                r: l + pic.width as f32,
+                b: t + pic.height as f32,
+                round: 0.0,
+                oval: false,
+            },
+        );
+        o.picture = Some(pic);
+        self.push_undo(UndoSnapshot::Objects(self.objects.clone()));
+        self.add_object(o)
+    }
+
     /// Delete the current selection (spec 05 §3.2, `Del`).
     ///
     /// Indices are removed back to front so the ones still to come stay
@@ -2152,6 +2181,9 @@ fn apply_create(o: &mut DrawObject, from: Pos2, to: Pos2, tool: Tool) {
         // The eraser accumulates its stroke points in the drag handler,
         // not here.
         Kind::Eraser => {}
+        // Picture objects are never drag-created; they come from Insert
+        // Image.
+        Kind::Picture => {}
     }
 }
 
@@ -2165,6 +2197,37 @@ fn paint_object(canvas: &mut Canvas, font: &FontArc, o: &DrawObject) {
         Geom::Box { l, t, r, b, round, oval } => {
             let (li, ti) = (l.floor() as i64, t.floor() as i64);
             let (ri, bi) = (r.ceil() as i64, b.ceil() as i64);
+            // Picture objects (spec 07 §11.1): optional matte behind the
+            // bitmap, then the bitmap itself. No border / text.
+            if o.kind == Kind::Picture {
+                let bg = o.style.fill.unwrap_or(Color32::WHITE);
+                if o.style.shadow.on {
+                    canvas.fill_rect(
+                        li + o.style.shadow.dx as i64,
+                        ti + o.style.shadow.dy as i64,
+                        ri + o.style.shadow.dx as i64,
+                        bi + o.style.shadow.dy as i64,
+                        [
+                            o.style.shadow.color.r(),
+                            o.style.shadow.color.g(),
+                            o.style.shadow.color.b(),
+                            o.style.shadow.color.a(),
+                        ],
+                        alpha,
+                        0.0,
+                        false,
+                    );
+                }
+                canvas.fill_rect(li, ti, ri, bi, to_ab(bg), alpha, 0.0, false);
+                if let Some(pic) = &o.picture {
+                    canvas.blit(
+                        li, ti, ri, bi,
+                        &pic.rgba, pic.width, pic.height,
+                        alpha,
+                    );
+                }
+                return;
+            }
             // Step badges are a distinct face (spec 07 §3.1): background,
             // border and centred glyph from the badge record, not the
             // object's style box.
@@ -2331,6 +2394,7 @@ mod tests {
             text: TextSpec::default(),
             number: 1,
             badge: crate::editor::model::BadgeSpec::default(),
+            picture: None,
         }
     }
 
@@ -3414,6 +3478,127 @@ mod tests {
         let font = raster::default_font().unwrap();
         assert!(!b.flatten_objects(&font, None));
         assert!(b.undo.is_empty());
+    }
+
+    // --- insert image (spec 07 §11.1) --------------------------------------
+
+    /// A 4x4 picture with a known RGBA pattern: red top-left quadrant,
+    /// blue top-right, green bottom-left, transparent bottom-right.
+    fn test_picture() -> Picture {
+        let mut rgba = vec![0u8; 4 * 4 * 4];
+        for (i, c) in [
+            [255, 0, 0, 255],
+            [0, 0, 255, 255],
+            [0, 255, 0, 255],
+            [0, 0, 0, 0],
+        ]
+        .iter()
+        .enumerate()
+        {
+            let (qx, qy) = (i % 2, i / 2);
+            for y in 0..2 {
+                for x in 0..2 {
+                    let idx = ((qy * 2 + y) * 4 + (qx * 2 + x)) * 4;
+                    rgba[idx..idx + 4].copy_from_slice(c);
+                }
+            }
+        }
+        Picture::new(4, 4, rgba)
+    }
+
+    #[test]
+    fn insert_picture_places_the_object_at_the_canvas_centre() {
+        let mut b = Board::new();
+        b.pixel_w = 20;
+        b.pixel_h = 20;
+        let idx = b.insert_picture(test_picture(), 10.0, 10.0);
+        assert_eq!(idx, 0);
+        assert_eq!(b.objects.len(), 1);
+        let o = &b.objects[0];
+        assert_eq!(o.kind, Kind::Picture);
+        // The geom box is centred on (10, 10) at the natural size.
+        let r = o.geom.bounding();
+        assert!((r.min.x - 8.0).abs() < 0.01 && (r.min.y - 8.0).abs() < 0.01);
+        assert!((r.max.x - 12.0).abs() < 0.01 && (r.max.y - 12.0).abs() < 0.01);
+        assert!(o.picture.is_some());
+        // One undo checkpoint.
+        assert_eq!(b.undo.len(), 1);
+    }
+
+    #[test]
+    fn picture_paints_its_bitmap_and_matte() {
+        let mut b = Board::new();
+        b.pixel_w = 20;
+        b.pixel_h = 20;
+        b.insert_picture(test_picture(), 10.0, 10.0);
+        // White matte, no shadow.
+        b.objects[0].style.fill = Some(Color32::from_rgb(255, 255, 255));
+        let font = raster::default_font().unwrap();
+        let mut canvas = Canvas::from_rgba(20, 20, vec![0u8; 20 * 20 * 4]);
+        b.paint(&mut canvas, &font);
+        // The bitmap's red quadrant lands at the object's top-left.
+        let i = (8 * 20 + 8) * 4;
+        assert_eq!(&canvas.data[i..i + 3], &[255, 0, 0]);
+        // The transparent quadrant leaves the matte white.
+        let j = (11 * 20 + 11) * 4;
+        assert_eq!(&canvas.data[j..j + 3], &[255, 255, 255]);
+        assert_eq!(canvas.data[j + 3], 255, "matte is opaque");
+    }
+
+    #[test]
+    fn picture_transparency_blends_with_the_matte() {
+        let mut b = Board::new();
+        b.pixel_w = 20;
+        b.pixel_h = 20;
+        b.insert_picture(test_picture(), 10.0, 10.0);
+        // A black matte, 50 % transparent object.
+        b.objects[0].style.fill = Some(Color32::from_rgb(0, 0, 0));
+        b.objects[0].style.transparency = 50;
+        let font = raster::default_font().unwrap();
+        let mut canvas = Canvas::from_rgba(20, 20, vec![0u8; 20 * 20 * 4]);
+        b.paint(&mut canvas, &font);
+        // Red over a black matte at 50 % coverage is a dark red.
+        let i = (8 * 20 + 8) * 4;
+        assert!(canvas.data[i] > 100 && canvas.data[i] < 160, "got {}", canvas.data[i]);
+        // The transparent quadrant is pure matte black.
+        let j = (11 * 20 + 11) * 4;
+        assert_eq!(&canvas.data[j..j + 3], &[0, 0, 0]);
+    }
+
+    #[test]
+    fn picture_shadow_lands_behind_the_object() {
+        let mut b = Board::new();
+        b.pixel_w = 20;
+        b.pixel_h = 20;
+        b.insert_picture(test_picture(), 10.0, 10.0);
+        b.objects[0].style.shadow.on = true;
+        b.objects[0].style.shadow.dx = 1.0;
+        b.objects[0].style.shadow.dy = 1.0;
+        let font = raster::default_font().unwrap();
+        let mut canvas = Canvas::from_rgba(20, 20, vec![0u8; 20 * 20 * 4]);
+        b.paint(&mut canvas, &font);
+        // The shadow is an offset copy: pixel (9, 9) is inside the object
+        // but also covered by the shadow shifted by (1, 1). The matte at
+        // the shadow position (9, 9) is white-ish, and (13, 13) is the
+        // bottom-right shadow corner.
+        let i = (9 * 20 + 9) * 4;
+        assert_eq!(canvas.data[i + 3], 255, "shadow must be opaque");
+        // Outside the shadow's reach stays transparent.
+        let j = (15 * 20 + 15) * 4;
+        assert_eq!(canvas.data[j + 3], 0);
+    }
+
+    #[test]
+    fn picture_undo_removes_the_object() {
+        let mut b = Board::new();
+        b.pixel_w = 20;
+        b.pixel_h = 20;
+        b.insert_picture(test_picture(), 10.0, 10.0);
+        b.undo_step();
+        assert!(b.objects.is_empty());
+        assert!(b.can_redo());
+        b.redo_step();
+        assert_eq!(b.objects.len(), 1);
     }
 }
 

@@ -512,6 +512,45 @@ impl Canvas {
         self.draw_text(font, gx, gy, glyph, font_size, font_color, a, 0.0, 0.0, [0, 0, 0, 0]);
     }
 
+    /// Blit a top-down RGBA bitmap into the canvas, scaling it to the
+    /// box `l..r` × `t..b`. Source-over blend; the bitmap's own alpha is
+    /// scaled by the object's coverage `a`. Used by picture objects
+    /// (spec 07 §11.1).
+    ///
+    /// Scaling is nearest-neighbour: the Draw canvas rasterises at image
+    /// resolution, and the original's ImageEn picture objects do the same
+    /// (their bitmap is a TIEBitmap, not a GPU texture), so a placeholder
+    /// resampler is the honest choice. A better resampler is listed for
+    /// human verification, not silently upgraded.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit(
+        &mut self,
+        l: i64,
+        t: i64,
+        r: i64,
+        b: i64,
+        rgba: &[u8],
+        src_w: usize,
+        src_h: usize,
+        a: f32,
+    ) {
+        if src_w == 0 || src_h == 0 || r < l || b < t || a <= 0.0 {
+            return;
+        }
+        let dw = (r - l + 1) as f32;
+        let dh = (b - t + 1) as f32;
+        let sx = src_w as f32 / dw;
+        let sy = src_h as f32 / dh;
+        for y in t..=b {
+            let src_y = ((y - t) as f32 * sy).min(src_h as f32 - 1.0) as usize;
+            for x in l..=r {
+                let src_x = ((x - l) as f32 * sx).min(src_w as f32 - 1.0) as usize;
+                let i = (src_y * src_w + src_x) * 4;
+                self.blend(x, y, [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]], a);
+            }
+        }
+    }
+
     /// Eraser effect over a disc of `radius` centred on `(cx, cy)`.
     ///
     /// `blur` = box blur of the disc region (radius = brush size / 2);
