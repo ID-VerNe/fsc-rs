@@ -40,7 +40,7 @@
 ## 6E 验证
 
 - [x] 6.17 单元测试：Number 变体/计数器种子/重编号规则、flood fill 容差、模糊强度、聚光灯参数——核对后四大项测试已存在；补 2 个缺口：字母变体渲染（letter_variant_renders_its_letter_instead_of_the_number）、聚光灯边缘羽化（spotlight_edge_feather_darkens_near_the_selection_edge）。羽化测试抓出 `feather_dist` 的真 bug：chamfer 反向 sweep 读了左/上邻居，对角 0 种子（右下方向）传不进中心，选区中心 dist 错成 2（应 3）；已改为方向配对的两遍 chamfer（forward 读左/上、backward 读右/下），bbox 内全部像素参与传播
-- [ ] 6.18 e2e：文本框选项往返（改边框色 → 像素变化）、步骤编号（画 3 个 → 自动 1,2,3）、选区裁剪
+- [x] 6.18 e2e：文本框选项往返（改边框色 → 像素变化）、步骤编号（画 3 个 → 自动 1,2,3）、选区裁剪。三个脚本 tests/e2e-number.ps1 / e2e-textopt.ps1 / e2e-crop.ps1，全部 PASS。过程中修出三个真 bug：(1) on_pointer_up 的 Creating 分支无条件 `state = Idle`，把 begin_text_edit 刚设的 TextEditing 冲掉，Enter 直接关页（host 的 Enter 改为以 text_edit.is_some() 判断）；(2) 文本编辑没有键盘输入接线，"AB" 打不进去——补 egui Key→char 映射（board.rs `egui_key_to_char`，host 每帧把可打印键追加进 draft，draft 实时渲染在对象上，Enter 提交 / Esc 取消）；(3) flatten_current 用 base 尺寸而非 pixel 层尺寸，crop/expand 后预览尺寸错误
 - [ ] 6.19 更新 TASK.md 进度表 + 提交
 
 ## 明确不做（本轮不碰，后续补足）

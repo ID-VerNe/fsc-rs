@@ -21,6 +21,73 @@ use crate::editor::raster::{self, Canvas};
 use ab_glyph::FontArc;
 use egui::{Color32, Pos2, Rect, Vec2};
 
+/// Printable character of a plain (non-modifier, non-control) key press,
+/// or `None` for navigation/editing keys. US-layout letters and digits;
+/// punctuation covers the common ones. Shift handling is left to the host
+/// (it passes the raw key here), so shifted letters come back lowercase.
+/// This covers the ASCII the inline editor accepts; IME / dead keys are
+/// out of scope for now.
+pub fn egui_key_to_char(key: egui::Key) -> Option<char> {
+    Some(match key {
+        egui::Key::A => 'a',
+        egui::Key::B => 'b',
+        egui::Key::C => 'c',
+        egui::Key::D => 'd',
+        egui::Key::E => 'e',
+        egui::Key::F => 'f',
+        egui::Key::G => 'g',
+        egui::Key::H => 'h',
+        egui::Key::I => 'i',
+        egui::Key::J => 'j',
+        egui::Key::K => 'k',
+        egui::Key::L => 'l',
+        egui::Key::M => 'm',
+        egui::Key::N => 'n',
+        egui::Key::O => 'o',
+        egui::Key::P => 'p',
+        egui::Key::Q => 'q',
+        egui::Key::R => 'r',
+        egui::Key::S => 's',
+        egui::Key::T => 't',
+        egui::Key::U => 'u',
+        egui::Key::V => 'v',
+        egui::Key::W => 'w',
+        egui::Key::X => 'x',
+        egui::Key::Y => 'y',
+        egui::Key::Z => 'z',
+        egui::Key::Num0 => '0',
+        egui::Key::Num1 => '1',
+        egui::Key::Num2 => '2',
+        egui::Key::Num3 => '3',
+        egui::Key::Num4 => '4',
+        egui::Key::Num5 => '5',
+        egui::Key::Num6 => '6',
+        egui::Key::Num7 => '7',
+        egui::Key::Num8 => '8',
+        egui::Key::Num9 => '9',
+        egui::Key::Space => ' ',
+        egui::Key::Minus => '-',
+        egui::Key::Plus => '+',
+        egui::Key::Comma => ',',
+        egui::Key::Period => '.',
+        egui::Key::Colon => ':',
+        egui::Key::Semicolon => ';',
+        egui::Key::Slash => '/',
+        egui::Key::Backslash => '\\',
+        egui::Key::OpenBracket => '[',
+        egui::Key::CloseBracket => ']',
+        egui::Key::Quote => '\'',
+        egui::Key::Equals => '=',
+        egui::Key::Exclamationmark => '!',
+        egui::Key::Questionmark => '?',
+        egui::Key::Pipe => '|',
+        egui::Key::Backtick => '`',
+        egui::Key::OpenCurlyBracket => '{',
+        egui::Key::CloseCurlyBracket => '}',
+        _ => return None,
+    })
+}
+
 /// Toolbar / `LastDrawTool` ids (spec 05 §3.1 table A). Id 0 is the idle
 /// select mode and is deliberately absent: the original keeps
 /// `BntSelectObject` outside the persisted 1…0x16 range.
@@ -1420,7 +1487,7 @@ impl Board {
         let pixels = self.pixels.as_mut().unwrap();
         let mut canvas = Canvas::from_rgba(self.pixel_w, self.pixel_h, std::mem::take(pixels));
         for &i in &targets {
-            paint_object(&mut canvas, font, &before_objects[i]);
+            paint_object(&mut canvas, font, &before_objects[i], None);
         }
         *pixels = canvas.data;
         // Remove the flattened objects, highest index first.
@@ -1979,6 +2046,14 @@ impl Board {
                         self.undo.pop();
                     } else {
                         self.selected = vec![i];
+                        if std::env::var_os("FSC_RS_TRACE").is_some() {
+                            eprintln!(
+                                "[board] created idx={i} kind={:?} tool={:?} edits_text={}",
+                                self.objects[i].kind,
+                                self.tool,
+                                self.tool.edits_text()
+                            );
+                        }
                         if self.tool.edits_text() {
                             self.begin_text_edit(i);
                         }
@@ -2008,7 +2083,11 @@ impl Board {
                     }
                 }
                 self.creating_index = None;
-                self.state = State::Idle;
+                // begin_text_edit may have armed the editor; do not clobber
+                // TextEditing here (the branch below stays out of the way).
+                if self.state == State::Creating {
+                    self.state = State::Idle;
+                }
             }
             State::Dragging | State::Resizing => self.state = State::Idle,
             State::RubberBand => {
@@ -2215,7 +2294,7 @@ impl Board {
     /// Coordinates are image px, so the canvas must be image-sized.
     pub fn paint(&self, canvas: &mut Canvas, font: &FontArc) {
         for o in &self.objects {
-            paint_object(canvas, font, o);
+            paint_object(canvas, font, o, self.text_edit.as_ref());
         }
     }
 
@@ -2282,7 +2361,7 @@ fn apply_create(o: &mut DrawObject, from: Pos2, to: Pos2, tool: Tool) {
 }
 
 /// Paint one object into the canvas.
-fn paint_object(canvas: &mut Canvas, font: &FontArc, o: &DrawObject) {
+fn paint_object(canvas: &mut Canvas, font: &FontArc, o: &DrawObject, edit: Option<&TextEdit>) {
     // Transparency is 0-100 % "transparent", so coverage is its complement.
     let alpha = (100u8.saturating_sub(o.style.transparency) as f32 / 100.0).clamp(0.0, 1.0);
     let to_ab = |c: Color32| [c.r(), c.g(), c.b(), c.a()];
@@ -2390,8 +2469,13 @@ fn paint_object(canvas: &mut Canvas, font: &FontArc, o: &DrawObject) {
                     *oval,
                 );
             }
-            if !o.text.text.is_empty() {
-                let text = o.text.text.clone();
+            // While the inline editor is open on this object, the draft
+            // replaces the committed text so the typing is visible live.
+            let text = match edit {
+                Some(e) if e.object_id == o.id => e.draft.clone(),
+                _ => o.text.text.clone(),
+            };
+            if !text.is_empty() {
                 let size = (o.text.size * (canvas.width.max(1) as f32 / 800.0).max(0.5))
                     .max(6.0);
                 let bw = (ri - li) as f32;
@@ -2490,6 +2574,23 @@ mod tests {
             badge: crate::editor::model::BadgeSpec::default(),
             picture: None,
         }
+    }
+
+    #[test]
+    fn text_tool_up_stays_in_text_editing() {
+        // The Creating branch of on_pointer_up used to clear the state
+        // unconditionally, wiping the TextEditing flag begin_text_edit had
+        // just set; the host's Enter then treated the page as finished.
+        let mut b = Board::new();
+        b.tool = Tool::Text;
+        b.on_pointer_down(egui::pos2(10.0, 10.0), false);
+        b.on_pointer_drag(egui::pos2(60.0, 40.0));
+        b.on_pointer_up(egui::pos2(60.0, 40.0));
+        assert_eq!(b.state, State::TextEditing);
+        assert!(b.text_edit.is_some());
+        b.commit_text_edit();
+        assert_eq!(b.state, State::Idle);
+        assert!(b.text_edit.is_none());
     }
 
     #[test]

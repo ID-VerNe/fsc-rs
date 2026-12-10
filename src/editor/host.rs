@@ -31,7 +31,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
 
-use crate::editor::board::{Board, OptionChange, State, TextOption, Tool};
+use crate::editor::board::{self, Board, OptionChange, State, TextOption, Tool};
 use crate::editor::model::{Align, DASH_ORDER, Dash, Geom, Kind, SelShape};
 use crate::editor::raster;
 use crate::image::RgbaImage;
@@ -334,16 +334,15 @@ impl Page {
         let base = self.base.as_ref()?;
         let font = self.font.clone()?;
         // Pixel tools edit the layer in place; flatten from it when present
-        // so the edited pixels are what gets handed to the caller.
-        let base_data: &[u8] = self
-            .board
-            .pixels
-            .as_deref()
-            .unwrap_or(&base.data);
-        let pixels = self
-            .board
-            .flatten(base_data, base.width, base.height, &font);
-        Some((pixels, base.width as u32, base.height as u32))
+        // so the edited pixels are what gets handed to the caller. The
+        // crop resizes the pixel layer, so its dimensions — not the base
+        // grab's — are what the result must carry.
+        let (data, w, h) = match self.board.pixels.as_deref() {
+            Some(pixels) => (pixels, self.board.pixel_w, self.board.pixel_h),
+            None => (&base.data[..], base.width, base.height),
+        };
+        let pixels = self.board.flatten(data, w, h, &font);
+        Some((pixels, w as u32, h as u32))
     }
 
     /// Insert Image (spec 07 §11.1): open the file dialog, load the
@@ -553,7 +552,28 @@ impl Page {
 /// egui 0.38 has no built-in colour picker widget, so this is a swatch
 /// button plus a 16-colour palette popup — the simplest thing that meets
 /// the requirement. (The original opens the Win32 colour dialog.)
-fn color_swatch(ui: &mut egui::Ui, color: &mut Color32) -> egui::Response {
+/// The 16-colour palette the original's fly-out uses (spec 07 §13), in
+/// the same order for every swatch so the e2e harness can address palette
+/// entries by name (`pal red ...`).
+const PALETTE: [Color32; 16] = [
+    Color32::BLACK, Color32::WHITE, Color32::RED, Color32::GREEN,
+    Color32::BLUE, Color32::YELLOW, Color32::CYAN, Color32::MAGENTA,
+    Color32::GRAY, Color32::DARK_GRAY, Color32::LIGHT_RED,
+    Color32::LIGHT_GREEN, Color32::LIGHT_BLUE, Color32::ORANGE,
+    Color32::PURPLE, Color32::BROWN,
+];
+
+const PALETTE_NAMES: [&str; 16] = [
+    "black", "white", "red", "green", "blue", "yellow", "cyan", "magenta",
+    "gray", "dark gray", "light red", "light green", "light blue",
+    "orange", "purple", "brown",
+];
+
+/// A colour swatch. `name` labels the swatch in the `FSC_RS_TRACE` log
+/// ("" = unlabelled, as before); palette entries are always traced with
+/// their colour name, so a harness can click e.g. `pal red` after opening
+/// the `opt pen color` swatch.
+fn color_swatch(ui: &mut egui::Ui, color: &mut Color32, name: &str) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0, 18.0), egui::Sense::click());
     let painter = ui.painter();
     painter.rect_filled(rect, 2.0, *color);
@@ -563,19 +583,16 @@ fn color_swatch(ui: &mut egui::Ui, color: &mut Color32) -> egui::Response {
     // interaction outside, and we also close explicitly on pick).
     let popup = egui::Popup::from_toggle_button_response(&resp);
     let trace = std::env::var_os("FSC_RS_TRACE").is_some();
+    // Only the swatch itself is traced under `FSC_RS_TRACE`; palette
+    // entries are traced when their popup opens (see below), so a harness
+    // can address `pal red` after clicking the named swatch.
+    if trace && !name.is_empty() {
+        eprintln!(
+            "[draw] swatch {name} {:.2} {:.2} {:.2} {:.2}",
+            rect.min.x, rect.min.y, rect.max.x, rect.max.y
+        );
+    }
     popup.show(|ui| {
-        const PALETTE: [Color32; 16] = [
-            Color32::BLACK, Color32::WHITE, Color32::RED, Color32::GREEN,
-            Color32::BLUE, Color32::YELLOW, Color32::CYAN, Color32::MAGENTA,
-            Color32::GRAY, Color32::DARK_GRAY, Color32::LIGHT_RED,
-            Color32::LIGHT_GREEN, Color32::LIGHT_BLUE, Color32::ORANGE,
-            Color32::PURPLE, Color32::BROWN,
-        ];
-        let names = [
-            "black", "white", "red", "green", "blue", "yellow", "cyan", "magenta",
-            "gray", "dark gray", "light red", "light green", "light blue",
-            "orange", "purple", "brown",
-        ];
         ui.horizontal_wrapped(|ui| {
             for (i, c) in PALETTE.iter().enumerate() {
                 let (r, _) =
@@ -585,7 +602,7 @@ fn color_swatch(ui: &mut egui::Ui, color: &mut Color32) -> egui::Response {
                 if trace {
                     eprintln!(
                         "[draw] pal {} {:.2} {:.2} {:.2} {:.2}",
-                        names[i], r.min.x, r.min.y, r.max.x, r.max.y
+                        PALETTE_NAMES[i], r.min.x, r.min.y, r.max.x, r.max.y
                     );
                 }
                 // `resp.clicked()` needs the pointer to have been hovering
@@ -652,6 +669,41 @@ impl eframe::App for Page {
         let mut cancel = false;
         let mut accepted = false;
         let events: Vec<egui::Event> = ctx.input(|i| i.events.clone());
+
+        // Character input into the in-progress text edit (spec 05 §4.1):
+        // egui gives no built-in editor, so the board owns the draft and
+        // the host appends printable keys to it. The draft renders on the
+        // object while editing; Enter commits, Esc cancels.
+        let mut typed = false;
+        if self.board.text_edit.is_some() {
+            for ev in &events {
+                if let egui::Event::Key { key, pressed: true, modifiers, .. } = ev {
+                    let ctrl = modifiers.command || modifiers.ctrl;
+                    match key {
+                        egui::Key::Backspace => {
+                            if let Some(edit) = self.board.text_edit.as_mut() {
+                                edit.draft.pop();
+                                typed = true;
+                            }
+                        }
+                        egui::Key::Enter | egui::Key::Escape | egui::Key::Tab => {}
+                        _ if ctrl => {}
+                        egui::Key::ArrowLeft | egui::Key::ArrowRight
+                        | egui::Key::ArrowUp | egui::Key::ArrowDown => {}
+                        k => {
+                            let Some(c) = board::egui_key_to_char(*k) else { continue };
+                            if let Some(edit) = self.board.text_edit.as_mut() {
+                                edit.draft.push(c);
+                                typed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if typed {
+                self.dirty = true;
+            }
+        }
         for ev in &events {
             if let egui::Event::Key {
                 key,
@@ -678,7 +730,17 @@ impl eframe::App for Page {
                         }
                     }
                     egui::Key::Enter => {
-                        if self.board.state == State::TextEditing {
+                        if self.trace_io {
+                            eprintln!(
+                                "[draw] enter state={:?} editing={}",
+                                self.board.state,
+                                self.board.text_edit.is_some()
+                            );
+                        }
+                        // Editing is signalled by the draft, not the state:
+                        // a second pointer event can flip the state while
+                        // the edit is still open.
+                        if self.board.text_edit.is_some() {
                             self.board.commit_text_edit();
                             self.dirty = true;
                         } else {
@@ -687,7 +749,7 @@ impl eframe::App for Page {
                     }
                     egui::Key::Delete | egui::Key::Backspace => {
                         if !self.board.selected.is_empty()
-                            && self.board.state != State::TextEditing
+                            && self.board.text_edit.is_none()
                         {
                             self.board.delete_selected();
                             self.dirty = true;
@@ -786,6 +848,10 @@ impl eframe::App for Page {
         // Traced control rects for the e2e harness (FSC_RS_TRACE), same
         // mechanism as the toolbar buttons.
         let mut opt_traced: Vec<(&'static str, egui::Rect)> = Vec::new();
+        // Panel buttons traced every frame: the selection panel appears only
+        // once the Select image tool is active, long after the one-shot
+        // toolbar trace has fired.
+        let mut btn_traced: Vec<(&'static str, egui::Rect)> = Vec::new();
         ui.horizontal_wrapped(|ui| {
             ui.strong("Style");
             ui.separator();
@@ -809,7 +875,7 @@ impl eframe::App for Page {
             ui.label("Color");
             let pc_prev = style.pen_color;
             let mut pc = pc_prev;
-            let sw = color_swatch(ui, &mut pc);
+            let sw = color_swatch(ui, &mut pc, "opt pen color");
             if self.trace_ui {
                 opt_traced.push(("opt color", sw.rect));
             }
@@ -830,7 +896,7 @@ impl eframe::App for Page {
             if let Some(fill) = style.fill.as_mut() {
                 let f_prev = *fill;
                 let mut f = f_prev;
-                color_swatch(ui, &mut f);
+                color_swatch(ui, &mut f, "opt fill color");
                 if f != f_prev {
                     opt_changed = true;
                     OptionChange::Fill(Some(f)).apply(&mut style);
@@ -884,7 +950,7 @@ impl eframe::App for Page {
             if style.outline_width > 0 {
                 let oc_prev = style.outline_color;
                 let mut oc = oc_prev;
-                color_swatch(ui, &mut oc);
+                color_swatch(ui, &mut oc, "opt outline color");
                 if oc != oc_prev {
                     opt_changed = true;
                     OptionChange::OutlineColor(oc).apply(&mut style);
@@ -916,7 +982,7 @@ impl eframe::App for Page {
                 ui.label("Color");
                 let c_prev = ts.color;
                 let mut c = c_prev;
-                color_swatch(ui, &mut c);
+                color_swatch(ui, &mut c, "opt text color");
                 if c != c_prev {
                     TextOption::Color(c).apply(&mut ts);
                 }
@@ -926,7 +992,7 @@ impl eframe::App for Page {
                 if ts.bg {
                     let bc_prev = ts.bg_color;
                     let mut bc = bc_prev;
-                    color_swatch(ui, &mut bc);
+                    color_swatch(ui, &mut bc, "opt text bg color");
                     if bc != bc_prev {
                         ts.bg_color = bc;
                     }
@@ -942,7 +1008,7 @@ impl eframe::App for Page {
                 if ts.outline_width > 0.0 {
                     let oc_prev = ts.outline_color;
                     let mut oc = oc_prev;
-                    color_swatch(ui, &mut oc);
+                    color_swatch(ui, &mut oc, "opt text outline color");
                     if oc != oc_prev {
                         ts.outline_color = oc;
                     }
@@ -1054,19 +1120,19 @@ impl eframe::App for Page {
                 // Three colours: border / background / glyph (spec 07 §3.7).
                 ui.label("Border");
                 let mut bc = bs.border;
-                color_swatch(ui, &mut bc);
+                color_swatch(ui, &mut bc, "opt badge border");
                 if bc != bs.border {
                     bs.border = bc;
                 }
                 ui.label("BG");
                 let mut bgc = bs.bg;
-                color_swatch(ui, &mut bgc);
+                color_swatch(ui, &mut bgc, "opt badge bg");
                 if bgc != bs.bg {
                     bs.bg = bgc;
                 }
                 ui.label("Glyph");
                 let mut fc = bs.font;
-                color_swatch(ui, &mut fc);
+                color_swatch(ui, &mut fc, "opt badge glyph");
                 if fc != bs.font {
                     bs.font = fc;
                 }
@@ -1099,7 +1165,7 @@ impl eframe::App for Page {
                 // behind a transparent PNG.
                 ui.label("BG");
                 let mut bg = ps.fill.unwrap_or(Color32::WHITE);
-                color_swatch(ui, &mut bg);
+                color_swatch(ui, &mut bg, "opt picture bg");
                 if bg != ps.fill.unwrap_or(Color32::WHITE) {
                     ps.fill = Some(bg);
                 }
@@ -1172,7 +1238,7 @@ impl eframe::App for Page {
                 // Fill colour for the new area (ExpandCanvasColor).
                 ui.label("BG");
                 let mut bg = self.expand.color;
-                color_swatch(ui, &mut bg);
+                color_swatch(ui, &mut bg, "opt expand bg");
                 if bg != self.expand.color {
                     self.expand.color = bg;
                     self.apply_expand();
@@ -1295,7 +1361,7 @@ impl eframe::App for Page {
                 ui.separator();
                 ui.label("Color");
                 let mut fc = self.board.fill_color;
-                color_swatch(ui, &mut fc);
+                color_swatch(ui, &mut fc, "opt shadow color");
                 if fc != self.board.fill_color {
                     self.board.fill_color = fc;
                 }
@@ -1397,12 +1463,22 @@ impl eframe::App for Page {
                 ui.strong("Selection");
                 ui.separator();
                 let mut needs_layer = false;
-                if ui.add_enabled(has_sel, egui::Button::new("Crop")).clicked() {
+                let crop_resp = ui.add_enabled(has_sel, egui::Button::new("Crop"));
+                if self.trace_io {
+                    btn_traced.push(("Crop", crop_resp.rect));
+                }
+                if crop_resp.clicked() {
                     if let Some(b) = self.base.as_ref() {
                         self.board.init_pixel_layer(&b.data, b.width, b.height);
                     }
                     if self.board.crop_selection() {
                         self.dirty = true;
+                        if self.trace_io {
+                            eprintln!(
+                                "[draw] crop -> {}x{}",
+                                self.board.pixel_w, self.board.pixel_h
+                            );
+                        }
                     }
                 }
                 if ui.add_enabled(has_sel, egui::Button::new("Delete")).clicked() {
@@ -1497,6 +1573,14 @@ impl eframe::App for Page {
                 );
             }
         }
+        if self.trace_io {
+            for (label, r) in &btn_traced {
+                eprintln!(
+                    "[draw] btn {label} {:.2} {:.2} {:.2} {:.2}",
+                    r.min.x, r.min.y, r.max.x, r.max.y
+                );
+            }
+        }
 
         if opt_changed {
             self.board.apply_option(&style);
@@ -1516,13 +1600,20 @@ impl eframe::App for Page {
                     r.min.x, r.min.y, r.max.x, r.max.y
                 );
             }
+        }
+        // Canvas geometry every frame under `FSC_RS_TRACE`: the e2e
+        // harness needs it to map image coordinates to screen coordinates
+        // (zoom and scroll change as the user pans/zooms, and the
+        // one-shot trace above fires before the first image is drawn).
+        if self.trace_io && self.base.is_some() {
             eprintln!(
-                "[draw] canvas {:.2} {:.2} {:.2} {:.2} @ {:.2}",
+                "[draw] canvas {:.2} {:.2} {:.2} {:.2} @ {:.2} zoom={:.2}",
                 rect.min.x,
                 rect.min.y,
                 rect.max.x,
                 rect.max.y,
-                ctx.pixels_per_point()
+                ctx.pixels_per_point(),
+                self.board.zoom
             );
         }
 
@@ -1614,7 +1705,13 @@ impl eframe::App for Page {
                 ui.label(format!("{w} x {h}"));
                 ui.separator();
             }
-            ui.label(format!("{} object(s)", self.board.objects.len()));
+            let nobj = self.board.objects.len();
+            ui.label(format!("{nobj} object(s)"));
+            // Traced every frame under `FSC_RS_TRACE`: the e2e harness
+            // watches the object count to know when a placement landed.
+            if self.trace_io {
+                eprintln!("[draw] objects {nobj}");
+            }
             if !self.status.is_empty() {
                 ui.separator();
                 ui.label(&self.status);
