@@ -175,7 +175,10 @@ impl Tool {
     /// Toolbar label. Every label in `Tool::ALL` is unique (issue #2
     /// 4-level #3): the original's paired tools differ in fill mode or
     /// gesture, and the label says which (spec 06 §2.3/§2.4/§2.7-§2.9/
-    /// §2.11/§2.12).
+    /// §2.11/§2.12). A label must never promise behaviour the code does
+    /// not implement (review B2): LMarker/Marker are toolbar placeholders
+    /// (`creates()` is None, no pointer branch consumes them), so their
+    /// labels say so instead of describing a highlighter gesture.
     pub fn label(self) -> &'static str {
         match self {
             Tool::Select => "Select",
@@ -186,7 +189,7 @@ impl Tool {
             Tool::Number => "Number",
             Tool::Line => "Arrow line",
             Tool::Line2 => "Fancy line",
-            Tool::Polyline => "Pencil",
+            Tool::Polyline => "Polyline (2-point)",
             Tool::Eraser => "Eraser",
             Tool::LLine => "Line (2-point)",
             Tool::PLine => "Polyline (click-click)",
@@ -194,8 +197,8 @@ impl Tool {
             Tool::Rectangle2 => "Rectangle (filled)",
             Tool::Ellipse1 => "Ellipse (outline)",
             Tool::Ellipse2 => "Ellipse (filled)",
-            Tool::LMarker => "Highlighter (freehand)",
-            Tool::Marker => "Highlighter (block)",
+            Tool::LMarker => "Highlighter (not implemented)",
+            Tool::Marker => "Highlighter block (not implemented)",
             Tool::FloodFill => "Flood fill",
             Tool::Blur => "Blur",
             Tool::Bracket => "Bracket",
@@ -206,7 +209,8 @@ impl Tool {
 
     /// One-line human description for the tooltip (issue #2 3-level:
     /// `tool id 12` leaked an internal language into the UI). Gesture
-    /// plus product, no internal ids.
+    /// plus product, no internal ids; never promises unimplemented
+    /// behaviour (review B2).
     pub fn tooltip(self) -> &'static str {
         match self {
             Tool::Select => "Pick and move objects",
@@ -217,7 +221,7 @@ impl Tool {
             Tool::Number => "Click to stamp a step number",
             Tool::Line => "Drag a two-point arrow line",
             Tool::Line2 => "Drag a line with the chosen style variant",
-            Tool::Polyline => "Drag freehand",
+            Tool::Polyline => "Drag a two-point line",
             Tool::Eraser => "Drag to erase pixels",
             Tool::LLine => "Drag a two-point straight line",
             Tool::PLine => "Click point by point to draw a polyline",
@@ -225,8 +229,8 @@ impl Tool {
             Tool::Rectangle2 => "Drag a filled rectangle",
             Tool::Ellipse1 => "Drag an outline ellipse",
             Tool::Ellipse2 => "Drag a filled ellipse",
-            Tool::LMarker => "Drag a freehand highlighter stroke",
-            Tool::Marker => "Drag a block highlighter stroke",
+            Tool::LMarker => "Highlighter tool placeholder; not implemented yet",
+            Tool::Marker => "Block highlighter tool placeholder; not implemented yet",
             Tool::FloodFill => "Click to fill a connected region",
             Tool::Blur => "Drag a box to blur the pixels under it",
             Tool::Bracket => "Drag bracket arms around an area",
@@ -2880,6 +2884,33 @@ mod tests {
         assert_eq!(b.template(Tool::Rectangle2).pen_width, 9.0);
         // A different tool keeps the default.
         assert_eq!(b.template(Tool::Ellipse1).pen_width, 2.0);
+    }
+
+    /// Review B3 premise: with exactly one object selected, the option
+    /// panel edits that object's style regardless of the armed tool's
+    /// family. The host gates the Fill/Outline/Dash/End rows on
+    /// `!selected.is_empty()` for exactly this reason -- without the
+    /// selection term, a hollow rectangle selected while a non-shape
+    /// tool was armed would lose its Fill/Outline rows.
+    #[test]
+    fn option_style_returns_selected_object_style_for_any_tool() {
+        let mut b = Board::new();
+        b.objects.push(rect_obj(0.0, 0.0, 10.0, 10.0));
+        b.selected = vec![0];
+        // A non-shape, non-line tool: Pencil (Polyline).
+        b.tool = Tool::Polyline;
+        let mut s = Style::default();
+        s.fill = Some(egui::Color32::from_rgb(0, 128, 255));
+        s.outline_width = 3;
+        b.apply_option(&s);
+        // The write landed on the selected object even though the armed
+        // tool is not a shape tool.
+        assert_eq!(b.objects[0].style.fill, s.fill);
+        assert_eq!(b.objects[0].style.outline_width, 3);
+        // And the panel reads it back for editing.
+        let shown = b.option_style();
+        assert_eq!(shown.fill, s.fill);
+        assert_eq!(shown.outline_width, 3);
     }
 
     #[test]

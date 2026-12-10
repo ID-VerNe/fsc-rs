@@ -32,7 +32,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
 
 use crate::editor::board::{self, Board, OptionChange, State, TextOption, Tool};
-use crate::editor::model::{Align, DASH_ORDER, Dash, Geom, Kind, SelShape};
+use crate::editor::model::{self, Align, DASH_ORDER, Dash, Geom, Kind, SelShape};
 use crate::editor::raster;
 use crate::image::RgbaImage;
 use egui::{Color32, ColorImage, Rect, TextureOptions, Vec2};
@@ -591,7 +591,8 @@ impl Page {
 /// One tool button: strong selection highlight (issue #2 3-level: the
 /// current tool must be findable at a glance among the groups) plus a
 /// human tooltip. Traced under `FSC_RS_TRACE` with the same format as
-/// before so the e2e harness keeps working.
+/// before so the e2e harness keeps working; `trace` is the caller's
+/// `Page::trace_io` (the e2e contract flag), not a fresh env read.
 fn tool_button(
     ui: &mut egui::Ui,
     traced: &mut Vec<(&'static str, egui::Rect)>,
@@ -719,6 +720,32 @@ fn dash_label(d: Dash) -> &'static str {
         Dash::Dash => "Dash",
         Dash::DashDot => "Dash dot",
         Dash::DashDotDot => "Dash dot dot",
+    }
+}
+
+/// Cap-shape name for an `EndStyle` A/B value (spec 06 §3.1; the glyph
+/// geometry itself is [U], the names come from `raster::stroke_cap`:
+/// 0 = flat end, 1 = square block, 2 = round dot).
+fn cap_name(v: u8) -> &'static str {
+    match v {
+        0 => "Flat",
+        1 => "Block",
+        _ => "Dot",
+    }
+}
+
+/// The End combo's display label for one `END_STYLES` index. Derived
+/// from the authoritative table (`model::END_STYLES`) instead of a
+/// hand-written second list: a hand-written table drifted 8/10 in the
+/// issue #2 re-verification and no test caught it. Index 9 carries the
+/// `+0x194` special bit, which the renderer does not consume, so it
+/// shares index 8's label.
+fn end_label(i: usize) -> String {
+    let e = model::END_STYLES[i.min(9)];
+    if e.special {
+        format!("{} / {} *", cap_name(e.a), cap_name(e.b))
+    } else {
+        format!("{} / {}", cap_name(e.a), cap_name(e.b))
     }
 }
 
@@ -880,7 +907,6 @@ impl eframe::App for Page {
         // Expand Canvas cut off under the option panel).
         let vp0 = ctx.viewport_rect();
         let mut traced: Vec<(&'static str, egui::Rect)> = Vec::new();
-        let trace = std::env::var_os("FSC_RS_TRACE").is_some();
 
         let toolbar_h = 120.0f32.min(ui.available_height() * 0.5);
         let (full, _) = ui.allocate_exact_size(
@@ -903,7 +929,7 @@ impl eframe::App for Page {
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
         tool_ui.horizontal_wrapped(|ui| {
-            tool_button(ui, &mut traced, &mut self.board, Tool::Select, trace);
+            tool_button(ui, &mut traced, &mut self.board, Tool::Select, self.trace_io);
             ui.separator();
             // Selection / text family.
             for t in [
@@ -913,7 +939,7 @@ impl eframe::App for Page {
                 Tool::TextRectBox,
                 Tool::Number,
             ] {
-                tool_button(ui, &mut traced, &mut self.board, t, trace);
+                tool_button(ui, &mut traced, &mut self.board, t, self.trace_io);
             }
             ui.separator();
             // Line family.
@@ -925,7 +951,7 @@ impl eframe::App for Page {
                 Tool::PLine,
                 Tool::Bracket,
             ] {
-                tool_button(ui, &mut traced, &mut self.board, t, trace);
+                tool_button(ui, &mut traced, &mut self.board, t, self.trace_io);
             }
             ui.separator();
             // Shape family.
@@ -936,7 +962,7 @@ impl eframe::App for Page {
                 Tool::Ellipse2,
                 Tool::Polygon,
             ] {
-                tool_button(ui, &mut traced, &mut self.board, t, trace);
+                tool_button(ui, &mut traced, &mut self.board, t, self.trace_io);
             }
             ui.separator();
             // Pixel / annotation family.
@@ -948,7 +974,7 @@ impl eframe::App for Page {
                 Tool::Blur,
                 Tool::Magnifier,
             ] {
-                tool_button(ui, &mut traced, &mut self.board, t, trace);
+                tool_button(ui, &mut traced, &mut self.board, t, self.trace_io);
             }
             ui.separator();
             // Insert Image (spec 07 §11.1 `BntWatermark`) and Expand
@@ -1079,8 +1105,16 @@ impl eframe::App for Page {
             tool,
             Tool::Line | Tool::Line2 | Tool::Polyline | Tool::LLine | Tool::PLine | Tool::Bracket
         );
-        let show_shape = shape_tool || style.fill.is_some() || style.outline_width > 0;
-        let show_line = line_tool || style.dash != Dash::Solid || style.end_style != 0;
+        // A selected object must keep every row reachable: `option_style`
+        // returns the selected object's style, and Fill/Outline/Dash/End
+        // are legal writes for it regardless of the active tool's family
+        // (review B3 -- gating on the merged style alone hid the rows
+        // for a hollow rectangle selected while a non-shape tool armed).
+        let has_selection = !self.board.selected.is_empty();
+        let show_shape =
+            shape_tool || has_selection || style.fill.is_some() || style.outline_width > 0;
+        let show_line =
+            line_tool || has_selection || style.dash != Dash::Solid || style.end_style != 0;
 
         ui.horizontal_wrapped(|ui| {
             ui.strong("Style");
@@ -1156,27 +1190,18 @@ impl eframe::App for Page {
             // renderer draws: 0 = flat, 1 = square block, 2 = dot
             // (raster::stroke_cap). The glyphs' exact look is [U]; the
             // label names the permutation, not a bare index (issue #2
-            // 4-level #4).
+            // 4-level #4). Labels are derived from `model::END_STYLES`
+            // via `end_label`, never hand-written (a hand-written table
+            // drifted 8/10 and no test caught it).
             ui.label("End");
-            const END_LABELS: [&str; 10] = [
-                "Flat / Flat",
-                "Flat / Block",
-                "Block / Block",
-                "Flat / Dot",
-                "Dot / Dot",
-                "Dot / Block",
-                "Block / Flat",
-                "Dot / Flat",
-                "Block / Special",
-                "Special / Special",
-            ];
             let end_idx = style.end_style.min(9);
             egui::ComboBox::from_id_salt("end_style")
-                .selected_text(END_LABELS[end_idx])
+                .selected_text(end_label(end_idx))
                 .width(140.0)
                 .show_ui(ui, |ui| {
-                    for (i, lab) in END_LABELS.iter().enumerate() {
-                        if ui.selectable_label(i == end_idx, *lab).clicked() {
+                    for i in 0..10 {
+                        let lab = end_label(i);
+                        if ui.selectable_label(i == end_idx, &lab).clicked() {
                             opt_changed = true;
                             OptionChange::EndStyle(i).apply(&mut style);
                         }
@@ -1896,8 +1921,12 @@ impl eframe::App for Page {
         // zone's "Fit" needs it too); recompute from the flow cursor,
         // which now sits below every panel.
         let vp = ctx.viewport_rect();
+        // Clamp the top edge so a long panel flow (the window has no
+        // min size) can never invert the rect: the canvas shrinks to the
+        // status-line strip instead of silently anchoring elsewhere.
+        let canvas_top = (ui.min_rect().max.y).min(vp.max.y - STATUS_H);
         let canvas_rect = Rect::from_two_pos(
-            egui::pos2(vp.min.x, ui.min_rect().max.y),
+            egui::pos2(vp.min.x, canvas_top),
             egui::pos2(vp.max.x, vp.max.y - STATUS_H),
         );
 
@@ -2096,5 +2125,52 @@ impl eframe::App for Page {
         // safety net for a drag that ended outside the window.
         let tick = if self.visible { 16 } else { 80 };
         ctx.request_repaint_after(std::time::Duration::from_millis(tick));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::end_label;
+    use crate::editor::model::END_STYLES;
+
+    /// Review B1: the End combo labels must be derived from the
+    /// authoritative `END_STYLES` table, never a hand-written second
+    /// list (the hand-written one drifted 8/10 with no test catching
+    /// it). Pin the full expected table explicitly: if someone edits
+    /// `END_STYLES` or `cap_name` without checking the rendered combo,
+    /// this test fails.
+    #[test]
+    fn end_labels_match_end_styles_table() {
+        // Expanded from `END_STYLES` (model.rs) with cap_name:
+        // 0=Flat, 1=Block, 2=Dot; index 9 carries the special bit.
+        let expected = [
+            "Flat / Flat",   // (0,0)
+            "Flat / Dot",    // (0,2)
+            "Dot / Dot",     // (2,2)
+            "Flat / Block",  // (0,1)
+            "Dot / Block",   // (2,1)
+            "Block / Dot",   // (1,2)
+            "Dot / Flat",    // (2,0)
+            "Block / Block", // (1,1)
+            "Block / Flat",  // (1,0)
+            "Block / Flat *", // (1,0) + special
+        ];
+        for (i, e) in END_STYLES.iter().enumerate() {
+            assert_eq!(end_label(i), expected[i], "END_STYLES index {i}");
+            // The label must carry the same a/b as the table entry.
+            let lab = end_label(i);
+            assert!(lab.starts_with(&cap_word(e.a)));
+            assert!(lab.contains(&cap_word(e.b)));
+        }
+        // Out-of-range clamps to the last entry instead of panicking.
+        assert_eq!(end_label(99), end_label(9));
+    }
+
+    fn cap_word(v: u8) -> String {
+        match v {
+            0 => "Flat".into(),
+            1 => "Block".into(),
+            _ => "Dot".into(),
+        }
     }
 }
