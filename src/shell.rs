@@ -29,6 +29,11 @@ use crate::editor::host::EditorHandle;
 pub const MODE_WINDOW_OBJECT: i32 = 2;
 pub const MODE_RECTANGLE: i32 = 3;
 pub const MODE_SCROLLING: i32 = 6;
+/// Standalone Screen Magnifier (spec 01 §5). The original launches it from
+/// the main panel (`FUN_00778ad8`), not a capture hotkey slot; slot 1 is
+/// claimed here as its toggle. [S] slot assignment unverified against
+/// fsc.db -- see TASK.md.
+pub const MODE_MAGNIFIER: i32 = 1;
 
 /// One hotkey slot. RegisterHotKey id = slot index (the original uses
 /// GlobalAddAtom ids, an implementation detail unobservable to us).
@@ -109,6 +114,7 @@ fn mods_to_win32(ctrl: u32) -> u32 {
 
 fn mode_for_slot(slot: usize) -> i32 {
     match slot {
+        1 => MODE_MAGNIFIER,
         2 => MODE_WINDOW_OBJECT,
         3 => MODE_RECTANGLE,
         6 => MODE_SCROLLING,
@@ -348,6 +354,10 @@ fn dispatch_mode(mode: i32, settings: &ProgramSettings, editor: &Option<EditorHa
                 }
                 None => println!("[capture] cancelled"),
             }
+        }
+        MODE_MAGNIFIER => {
+            println!("[hotkey] screen magnifier (mode 1)");
+            crate::capture::magnifier::run(settings);
         }
         0 => println!("[hotkey] slot registered but no handler wired yet"),
         m => println!("[hotkey] mode {m} -- not implemented"),

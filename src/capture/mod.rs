@@ -11,6 +11,7 @@ pub mod hit;
 pub mod window_overlay;
 pub mod scroll;
 pub mod scroll_engine;
+pub mod magnifier;
 
 use crate::config::ProgramSettings;
 
