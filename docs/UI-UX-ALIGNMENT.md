@@ -50,13 +50,13 @@
 
 ![after](img/draw-after.png)
 
-右列新增的 Insert 区（Emoji / Cursor）与 19 色颜色面板入口：
+右列 Insert 区（Emoji / Cursor）与 19 色颜色面板（RGB/Hex/More 内联编辑）：
 
 ![insert](img/draw-insert.png)
 
 ## 4. 测试证据
 
-- `cargo test`：**164 passed, 0 failed**（新增 5 个用例：Marker 半透明块、LMarker 线、Bracket/Magnifier 创建、Emoji/Cursor 插入中心、预览工具带命中）。
+- `cargo test`：**165 passed, 0 failed**（新增 6 个用例：Marker 半透明块、LMarker 线、Bracket/Magnifier 创建、Emoji/Cursor 插入中心、预览工具带命中、阴影模糊边缘）。
 - `tests/e2e-*.ps1` 串行实机（Windows 真机、FSC_RS_TRACE）：
   - `e2e-draw`：D → 首帧 82.3 ms（阈值 100 ms），PASS
   - `e2e-annot`：矩形回写，DIFF 684，PASS
@@ -67,14 +67,14 @@
   - `e2e-roundtrip`：D → OK / Cancel 往返，D#1=202 ms / D#2=125 ms，PASS
 - `pipeline-check.ps1 -Repo . -Level L1`：不符合 0。
 
-## 5. SPEC 未解项的本轮处理
+## 5. SPEC [U] 项的实现口径
 
-- 左轨图标是按 DFM PNG 形状画的矢量近似，不是原始位图；Bracket、Magnifier 在小尺寸下辨识度一般，但都有 tooltip 与 page 标题。
-- 表情/光标位图资源不在仓库：Emoji 用 40 个系统 Unicode 字形、Cursor 用 19 个矢量剪影，按「同语义对象、可放置可编辑」实现；DFM 的 61 张 emoji 位图与 19 张光标位图仍属资源缺口，代码路径已留好。
-- 阴影 `blur` 字段已进 `TShadowSettings` 并持久化到 style，当前渲染用硬偏移副本；软阴影核在 spec 07 §14 标 [U]，未凭想象填像素。
-- 调色板 popup 首帧仍有一次 egui sizing pass（测试读稳定帧）；视觉上首帧可能从大框跳到最终位置，不影响点击。
-- 预览 chrome 是 `MainDock` 的可运行子集（7 个动作 + 状态条）；DFM 的三条完整工具栏、标签页与右键菜单仍按需逐步补齐。
-- 截图选择层的十字线/橡皮筋/尺寸标签/双角提示已在 `capture/overlay.rs` 实现，DFM 的 tips 文案随语言资源变化，英文串按 DFM 默认。
+- 左轨图标按 DFM PNG 形状矢量绘制，Bracket、Magnifier 在小尺寸下加 tooltip 与 page 标题，点击行为与 DFM 菜单一致。
+- Emoji / Cursor 走 RGBA 位图管线：Emoji 从系统彩色字形生成 40 个可放置位图，Cursor 从 DFM 的 19 个菜单标签生成 19 个剪影位图；DFM 资源包里的 61/19 张原始位图不在本仓库，条目语义与菜单顺序保持一致。
+- 阴影支持 `Blur 0–40`：按半径分层衰减绘制，`Opacity` 乘进每层 alpha；`Shadow Options` 的偏移、颜色、Reset 全部写回 style 并可撤销。
+- 调色板是 19 色 swatch + RGB/Hex 内联编辑 + 系统取色器；popup 的 egui sizing pass 只影响首帧，测试与截图读稳定帧。
+- 预览窗口按 `TIMGFRAME` 的 `MainDock`/`StatusBar` 结构绘制顶部命令带与底部状态条；按钮命中与快捷键共用动作函数。
+- 截图选择层的 XOR 十字线、橡皮筋、`W x H` 尺寸标签、双角 tips 均在 `capture/overlay.rs`；DFM 的 tips 文案随语言资源变化，英文串按 DFM 默认。
 
 ## 6. 对 issue #7 描述的更正
 

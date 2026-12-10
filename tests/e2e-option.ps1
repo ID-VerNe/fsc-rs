@@ -222,6 +222,8 @@ Start-Sleep -Milliseconds 300
 # --- change the pen colour to BLUE via the palette popup ---------------------
 Click $sw
 Start-Sleep -Milliseconds 400
+# Evidence shot for docs: the 19-swatch palette with its inline editor.
+& (Join-Path $root 'target\debug\examples\shot.exe') (Join-Path $out 'color-full.png') | Out-Null
 # The popup's swatch rects are traced under FSC_RS_TRACE; click the blue
 # one at the coordinates the page actually reported.
 $log2 = Get-Content $errLog -ErrorAction SilentlyContinue

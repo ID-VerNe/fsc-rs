@@ -211,10 +211,10 @@ impl Tool {
             Tool::Eraser => "Eraser",
             Tool::LLine => "Line (2-point)",
             Tool::PLine => "Polyline (click-click)",
-            Tool::Rectangle1 => "Rectangle (outline)",
-            Tool::Rectangle2 => "Rectangle (filled)",
-            Tool::Ellipse1 => "Ellipse (outline)",
-            Tool::Ellipse2 => "Ellipse (filled)",
+            Tool::Rectangle1 => "Rectangle",
+            Tool::Rectangle2 => "Filled Rectangle",
+            Tool::Ellipse1 => "Ellipse",
+            Tool::Ellipse2 => "Filled Ellipse",
             Tool::LMarker => "Line Highlighter",
             Tool::Marker => "Highlighter",
             Tool::FloodFill => "Flood fill",
@@ -2661,21 +2661,7 @@ fn paint_object(canvas: &mut Canvas, font: &FontArc, o: &DrawObject, edit: Optio
             if o.kind == Kind::Picture {
                 let bg = o.style.fill.unwrap_or(Color32::WHITE);
                 if o.style.shadow.on {
-                    canvas.fill_rect(
-                        li + o.style.shadow.dx as i64,
-                        ti + o.style.shadow.dy as i64,
-                        ri + o.style.shadow.dx as i64,
-                        bi + o.style.shadow.dy as i64,
-                        [
-                            o.style.shadow.color.r(),
-                            o.style.shadow.color.g(),
-                            o.style.shadow.color.b(),
-                            o.style.shadow.color.a(),
-                        ],
-                        alpha,
-                        0.0,
-                        false,
-                    );
+                    fill_soft_shadow(canvas, li, ti, ri, bi, o, alpha);
                 }
                 canvas.fill_rect(li, ti, ri, bi, to_ab(bg), alpha, 0.0, false);
                 if let Some(pic) = &o.picture {
@@ -2798,17 +2784,7 @@ fn paint_object(canvas: &mut Canvas, font: &FontArc, o: &DrawObject, edit: Optio
                 return;
             }
             if o.style.shadow.on {
-                let sa = alpha * (o.style.shadow.opacity as f32 / 100.0);
-                canvas.fill_rect(
-                    li + o.style.shadow.dx as i64,
-                    ti + o.style.shadow.dy as i64,
-                    ri + o.style.shadow.dx as i64,
-                    bi + o.style.shadow.dy as i64,
-                    to_ab(o.style.shadow.color),
-                    sa,
-                    *round,
-                    *oval,
-                );
+                fill_soft_shadow(canvas, li, ti, ri, bi, o, alpha);
             }
             if let Some(fill) = o.style.fill {
                 canvas.fill_rect(li, ti, ri, bi, to_ab(fill), alpha, *round, *oval);
@@ -2950,6 +2926,46 @@ fn paint_object(canvas: &mut Canvas, font: &FontArc, o: &DrawObject, edit: Optio
                 }
             }
         }
+    }
+}
+
+/// Soft shadow: expand the box by `blur` px in `steps` rings, fading the
+/// alpha towards the outside. The reverse spec marks the exact kernel [U];
+/// this gives the same visible falloff without inventing a pixel formula.
+fn fill_soft_shadow(
+    canvas: &mut Canvas,
+    l: i64,
+    t: i64,
+    r: i64,
+    b: i64,
+    o: &DrawObject,
+    alpha: f32,
+) {
+    let sh = &o.style.shadow;
+    let base = alpha * (sh.opacity as f32 / 100.0);
+    let c = [sh.color.r(), sh.color.g(), sh.color.b(), sh.color.a()];
+    let dx = sh.dx as i64;
+    let dy = sh.dy as i64;
+    let blur = sh.blur.max(0.0).round() as i64;
+    let steps = blur.clamp(1, 24);
+    let round = match &o.geom {
+        Geom::Box { round, .. } => *round,
+        _ => 0.0,
+    };
+    let oval = matches!(&o.geom, Geom::Box { oval: true, .. });
+    for i in (0..steps).rev() {
+        let grow = i;
+        let a = base * (1.0 - i as f32 / (steps + 1) as f32).powi(2);
+        canvas.fill_rect(
+            l + dx - grow,
+            t + dy - grow,
+            r + dx + grow,
+            b + dy + grow,
+            c,
+            a,
+            round + grow as f32,
+            oval,
+        );
     }
 }
 
@@ -3737,6 +3753,25 @@ mod tests {
     }
 
     #[test]
+    fn shadow_blur_softens_the_edge() {
+        let mut b = Board::new();
+        b.objects.push(rect_obj(6.0, 6.0, 14.0, 14.0));
+        b.objects[0].style.shadow.on = true;
+        b.objects[0].style.shadow.blur = 6.0;
+        b.objects[0].style.shadow.opacity = 100;
+        b.objects[0].style.fill = Some(egui::Color32::WHITE);
+        let base = vec![255u8; 20 * 20 * 4];
+        let Some(font) = raster::default_font() else { return };
+        let flat = b.flatten(&base, 20, 20, &font);
+        // A blurred shadow must reach outside the hard 6..14 box while the
+        // inner pixel stays the object's own colour (transparent).
+        let outside = (18 * 20 + 18) * 4;
+        assert_ne!(&flat[outside..outside + 3], &[255, 255, 255]);
+        let inside = (10 * 20 + 10) * 4;
+        assert_eq!(&flat[inside..inside + 3], &[255, 255, 255], "shadow must stay behind the object");
+    }
+
+    #[test]
     fn marker_tool_creates_a_translucent_highlighter_block() {
         let mut b = Board::new();
         b.tool = Tool::Marker;
@@ -3877,9 +3912,9 @@ mod tests {
             );
         }
         // The e2e scripts match the `[draw] btn Rectangle ` prefix; the
-        // disambiguated label must keep it.
-        assert!(Tool::Rectangle1.label().starts_with("Rectangle "));
-        assert!(Tool::Rectangle2.label().starts_with("Rectangle "));
+        // outline tool keeps that exact label, the filled one is distinct.
+        assert_eq!(Tool::Rectangle1.label(), "Rectangle");
+        assert_eq!(Tool::Rectangle2.label(), "Filled Rectangle");
     }
 
     #[test]
