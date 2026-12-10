@@ -962,6 +962,37 @@ impl eframe::App for Page {
             }
         }
 
+        // --- flood-fill options (spec 07 §7.2) ------------------------------
+        if self.board.tool == Tool::FloodFill {
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Fill");
+                ui.separator();
+                ui.label("Color");
+                let mut fc = self.board.fill_color;
+                color_swatch(ui, &mut fc);
+                if fc != self.board.fill_color {
+                    self.board.fill_color = fc;
+                }
+                ui.label("Tolerance");
+                let mut tol = self.board.fill_tolerance;
+                if ui
+                    .add(egui::DragValue::new(&mut tol).range(0..=255u8).speed(1.0))
+                    .changed()
+                {
+                    self.board.fill_tolerance = tol;
+                }
+                // Reset is enabled only when the tolerance differs from the
+                // default 32 (spec 07 §7.2 ToleranceReset).
+                if ui.add_enabled(
+                    self.board.fill_tolerance != 32,
+                    egui::Button::new("Reset"),
+                ).clicked() {
+                    self.board.fill_tolerance = 32;
+                }
+            });
+        }
+
         if self.trace_ui {
             for (label, r) in &opt_traced {
                 eprintln!(

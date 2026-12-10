@@ -276,6 +276,11 @@ pub struct Board {
     /// Pixel-layer dimensions, set by `init_pixel_layer`.
     pub pixel_w: usize,
     pub pixel_h: usize,
+    /// Flood-fill colour (spec 07 §7.2 `FillWithColor`, default clRed).
+    pub fill_color: Color32,
+    /// Flood-fill match tolerance 0..255 (spec 07 §7.2 `FillWithTolerance`,
+    /// default 32).
+    pub fill_tolerance: u8,
     pub state: State,
     /// Zoom percent; 100 = 100 % (spec 05 §6, `ImageEnV+0x3F8`).
     pub zoom: f32,
@@ -339,6 +344,8 @@ impl Board {
             pixels: None,
             pixel_w: 0,
             pixel_h: 0,
+            fill_color: Color32::from_rgb(255, 0, 0),
+            fill_tolerance: 32,
             state: State::Idle,
             zoom: 100.0,
             scroll: Vec2::ZERO,
@@ -675,6 +682,71 @@ impl Board {
         }
     }
 
+    /// Flood fill the pixel layer from `(x, y)` (spec 07 §7.1). 4-connected
+    /// region of pixels within `fill_tolerance` colour distance of the
+    /// seed's colour, replaced with `fill_color`. The original's flood
+    /// algorithm (connectivity, tolerance metric, anti-aliasing) is
+    /// ImageEn's closed-source kernel; this is a behavioural
+    /// reimplementation, flagged for human verification.
+    ///
+    /// Returns false when there is no pixel layer or the seed colour is
+    /// already the fill colour.
+    pub fn flood_fill(&mut self, x: i64, y: i64) -> bool {
+        let (w, h) = (self.pixel_w as i64, self.pixel_h as i64);
+        if x < 0 || y < 0 || x >= w || y >= h {
+            return false;
+        }
+        let seed_i = ((y as usize) * self.pixel_w + (x as usize)) * 4;
+        let seed = match self.pixels.as_ref() {
+            Some(pixels) => {
+                [pixels[seed_i], pixels[seed_i + 1], pixels[seed_i + 2], pixels[seed_i + 3]]
+            }
+            None => return false,
+        };
+        let fill = [
+            self.fill_color.r(),
+            self.fill_color.g(),
+            self.fill_color.b(),
+            self.fill_color.a(),
+        ];
+        if seed == fill {
+            return false;
+        }
+        let tol = self.fill_tolerance as i32;
+        let before = self.pixels.clone().unwrap();
+        self.push_undo(UndoSnapshot::Pixels(before));
+        let Some(pixels) = self.pixels.as_mut() else {
+            return false;
+        };
+        // Iterative 4-connected flood fill.
+        let mut stack = vec![(x, y)];
+        let mut visited = vec![false; self.pixel_w * self.pixel_h];
+        while let Some((cx, cy)) = stack.pop() {
+            if cx < 0 || cy < 0 || cx >= w || cy >= h {
+                continue;
+            }
+            let vi = (cy as usize) * self.pixel_w + (cx as usize);
+            if visited[vi] {
+                continue;
+            }
+            visited[vi] = true;
+            let i = vi * 4;
+            let d = (pixels[i] as i32 - seed[0] as i32).abs()
+                + (pixels[i + 1] as i32 - seed[1] as i32).abs()
+                + (pixels[i + 2] as i32 - seed[2] as i32).abs();
+            if d > tol {
+                continue;
+            }
+            pixels[i..i + 4].copy_from_slice(&fill);
+            stack.push((cx + 1, cy));
+            stack.push((cx - 1, cy));
+            stack.push((cx, cy + 1));
+            stack.push((cx, cy - 1));
+        }
+        self.modified = true;
+        true
+    }
+
     /// Arm a tool. Arming the Number tool re-seeds the step counter to
     /// `count + 1` (spec 07 §3.3 step 7): `count` is the total object
     /// count, which is the reading the spec records as definite for the
@@ -849,7 +921,18 @@ impl Board {
             return;
         }
 
-        // 3. An armed tool creates.
+        // 3. Flood fill: a click fills the connected region (spec 07 §7.1).
+        // The original deliberately deselects first so a canvas fill never
+        // fills only inside a selection.
+        if self.tool == Tool::FloodFill {
+            self.selected.clear();
+            let ip = self.to_image(p);
+            self.flood_fill(ip.x as i64, ip.y as i64);
+            self.state = State::Idle;
+            return;
+        }
+
+        // 4. An armed tool creates.
         if let Some(kind) = self.tool.creates() {
             let mut o = DrawObject::new(0, kind, Geom::Points {
                 pts: vec![self.drag_origin_image, self.drag_origin_image],
@@ -1979,5 +2062,66 @@ mod tests {
         // Pixels outside the disc are untouched.
         let outside = c.data[(6 * 12 + 0) * 4];
         assert_eq!(outside, 0);
+    }
+
+    // --- flood fill (spec 07 §7) --------------------------------------------
+
+    #[test]
+    fn flood_fill_replaces_a_connected_region() {
+        let mut b = pixel_board();
+        b.fill_color = egui::Color32::from_rgb(0, 255, 0);
+        b.fill_tolerance = 0;
+        // The whole layer is one uniform grey region; fill from the centre.
+        assert!(b.flood_fill(5, 5));
+        let pixels = b.pixels.as_ref().unwrap();
+        let i = (5 * 10 + 5) * 4;
+        assert_eq!(&pixels[i..i + 3], &[0, 255, 0]);
+        // Every pixel was uniform, so the whole layer changed.
+        assert!(pixels.chunks(4).all(|p| p[1] == 255));
+    }
+
+    #[test]
+    fn flood_fill_respects_tolerance() {
+        let mut b = Board::new();
+        // Left half near-grey, right half far-away; a 200 seed colour.
+        let mut base = vec![0u8; 10 * 10 * 4];
+        for y in 0..10 {
+            for x in 0..10 {
+                let v = if x < 5 { 100 } else { 200 };
+                let i = (y * 10 + x) * 4;
+                base[i] = v;
+                base[i + 1] = v;
+                base[i + 2] = v;
+                base[i + 3] = 255;
+            }
+        }
+        b.init_pixel_layer(&base, 10, 10);
+        b.fill_color = egui::Color32::from_rgb(0, 0, 0);
+        b.fill_tolerance = 20;
+        // Seed at (2, 5) is 100; the 200 half is 100 away, outside tol 20.
+        assert!(b.flood_fill(2, 5));
+        let pixels = b.pixels.as_ref().unwrap();
+        assert_eq!(pixels[(5 * 10 + 2) * 4], 0, "seed side fills");
+        assert_eq!(pixels[(5 * 10 + 7) * 4], 200, "far side stays");
+    }
+
+    #[test]
+    fn flood_fill_no_op_when_seed_is_already_fill_colour() {
+        let mut b = pixel_board();
+        // pixel_board is uniform grey 120; fill with the same colour.
+        b.fill_color = egui::Color32::from_gray(120);
+        assert!(!b.flood_fill(5, 5));
+        assert!(b.undo.is_empty(), "no-op fill must not create a checkpoint");
+    }
+
+    #[test]
+    fn flood_fill_undo_restores_pixels() {
+        let mut b = pixel_board();
+        let before = b.pixels.clone().unwrap();
+        b.fill_color = egui::Color32::from_rgb(0, 255, 0);
+        b.fill_tolerance = 0;
+        b.flood_fill(5, 5);
+        b.undo_step();
+        assert_eq!(b.pixels.as_ref().unwrap(), &before);
     }
 }
