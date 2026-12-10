@@ -53,7 +53,8 @@
 - [x] 6.25 字体面板：字体名下拉、大小、粗体/斜体、L/C/R 对齐（6.4 已完成，补记）
 - [x] 6.26 预览窗口 chrome：`TIMGFRAME.MainDock` 的三行命令带（Save/Draw/Close、−/+/Fit/1:1/Width、图像信息）+ 底部 `Screenshot` 标签条 + 状态条（缩放 + 快捷键），Save 走 `GetSaveFileNameW`，右键菜单 Save…/Draw…/Close；点击命中与快捷键共用同一动作
 - [x] 6.27 截图选择层复核：`TCAPTURERECTANGLE` 的 XOR 十字线、橡皮筋、`W x H` 尺寸标签、双角提示面板均已在 `capture/overlay.rs` 实现；补文档证据
-- [x] 6.28 Bracket / 花线 / 马克笔字形：Bracket 八种臂布局可实现；花线与马克笔的 DFM 字形位图缺失，按 [U] 以线段/半透明块行为实现并标注- [x] 6.29 主面板：`src/main_panel.rs` 309×192 置顶无边框面板，Window/Object、Active、Rectangle、Scrolling、Magnifier、Exit 六个命令；托盘左键恢复、右键菜单同集；命令与热键共用 `dispatch_mode`
+- [x] 6.28 Bracket / 花线 / 马克笔字形：Bracket 八种臂布局可实现；花线与马克笔的 DFM 字形位图缺失，按 [U] 以线段/半透明块行为实现并标注
+- [x] 6.29 主面板：`src/main_panel.rs` 309×192 置顶无边框面板，Window/Object、Active、Rectangle、Scrolling、Magnifier、Exit 六个命令；托盘左键恢复、右键菜单同集；命令与热键共用 `dispatch_mode`
 - [x] 6.30 精确几何：画布 479 + 3 px 间隔 + 页面板 80 + 底部 10 = 572；页面板横跨 x=61..1180，动作列在 y=479 结束
 - [x] 6.31 Active Window：`GetForegroundWindow` + `run_window_headless`，不弹窗口选择层；捕获前隐藏面板并等焦点回落
 - [x] 6.32 窗口截图 e2e：修复 `e2e-window.ps1` 的 `$errLog` 未定义，Notepad 1586×921 截图 SIZE/PIXEL 双 PASS
