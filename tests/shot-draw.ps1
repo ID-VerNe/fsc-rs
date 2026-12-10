@@ -1,3 +1,4 @@
+param([string]$Tool = '')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $out = Join-Path $root 'tests\out'
@@ -80,6 +81,15 @@ $prev = [E]::Find($p.Id,'FastStone Editor')
 $draw = [E]::Find($p.Id,'Draw')
 [E]::Key($prev, 0x44, 0x20)
 Start-Sleep -Milliseconds 1500
+
+# Optional tool switch for option-page screenshots: pass e.g. -Tool F9.
+$vk = switch ($Tool) {
+    'F9' { 0x78 } 'F10' { 0x79 } 'F11' { 0x7A } 'F12' { 0x7B } 'F4' { 0x73 } default { 0 }
+}
+if ($vk -ne 0) {
+    [E]::Key($draw, $vk, 0)
+    Start-Sleep -Milliseconds 700
+}
 
 # Raise the draw window above the terminal before shooting: a screenshot of a
 # covered region is a screenshot of the console, not of the app (that is what

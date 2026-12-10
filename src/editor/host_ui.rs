@@ -1070,7 +1070,7 @@ impl Page {
         let mut body_ui = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(body)
-                .layout(egui::Layout::left_to_right(egui::Align::TOP)),
+                .layout(egui::Layout::left_to_right(egui::Align::TOP).with_main_wrap(true)),
         );
         body_ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
         self.page_body(&mut body_ui, page, canvas_size);
@@ -1083,10 +1083,7 @@ impl Page {
                      Rectangles, Ovals and Highlights to the image.";
                 ui.label(RichText::new(txt).size(10.5).color(MUTED));
             }
-            PageId::TextBox | PageId::TextOval => {
-                self.text_page(ui, page == PageId::TextOval);
-            }
-            PageId::TextPlain => self.text_page(ui, false),
+            PageId::TextBox | PageId::TextOval | PageId::TextPlain => self.text_page(ui, page),
             PageId::Step => self.step_page(ui),
             PageId::Line | PageId::Pencil | PageId::LLine | PageId::PLine | PageId::FancyLine => {
                 self.line_page(ui)
@@ -1477,17 +1474,36 @@ impl Page {
         self.style_block(ui, &mut st, true, false, true);
     }
 
-    fn text_page(&mut self, ui: &mut Ui, oval: bool) {
+    fn text_page(&mut self, ui: &mut Ui, page: PageId) {
+        let oval = page == PageId::TextOval;
+        let boxed = page != PageId::TextPlain;
         let mut ts = self.board.option_text();
         let before = ts.clone();
+        let mut st = self.board.option_style();
+        let style_before = st.clone();
 
         field(ui, "Color");
         color_swatch(ui, &mut ts.color, "opt text color");
 
-        field(ui, "BG");
-        ui.checkbox(&mut ts.bg, "bg");
-        if ts.bg {
-            color_swatch(ui, &mut ts.bg_color, "opt text bg color");
+        field(ui, "Opacity");
+        let mut op = 100u8.saturating_sub(st.transparency);
+        if ui
+            .add(egui::Slider::new(&mut op, 0..=100).suffix("%"))
+            .changed()
+        {
+            st.transparency = 100u8.saturating_sub(op);
+        }
+
+        if boxed && !oval {
+            field(ui, "BG");
+            ui.checkbox(&mut ts.bg, "bg");
+            if ts.bg {
+                color_swatch(ui, &mut ts.bg_color, "opt text bg color");
+            }
+        } else {
+            // The oval box and plain text have no background option
+            // (spec 07 §2.5 / §2.6).
+            ts.bg = false;
         }
 
         field(ui, "Outline");
@@ -1547,7 +1563,7 @@ impl Page {
             }
         }
 
-        if !oval {
+        if boxed && !oval {
             field(ui, "Round");
             ui.add(
                 egui::DragValue::new(&mut ts.round)
@@ -1571,6 +1587,10 @@ impl Page {
 
         if ts != before {
             self.board.apply_text_option(&ts);
+            self.dirty = true;
+        }
+        if st != style_before {
+            self.board.apply_option(&st);
             self.dirty = true;
         }
     }

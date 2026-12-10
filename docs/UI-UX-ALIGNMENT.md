@@ -29,7 +29,8 @@
 9. **插入表情 / 鼠标指针**：右列 `Insert` 区两个按钮打开选择器；Emoji 40 个系统字形、Cursor 19 种 DFM 菜单光标，插入到图像中心并进入对象页。
 10. **颜色面板**：19 色 swatch + RGB 内联编辑 + Hex + 系统取色器；任一颜色字段共用同一个 fly-out。
 11. **阴影设置**：`…` 按钮打开 `Shadow Options`（偏移 X/Y、Blur、Opacity、Color、Reset），通用图形对象也开始绘制阴影。
-12. **预览窗口 chrome**：`TIMGFRAME.MainDock` 缩为顶部动作带 Save/Draw/−/+/Fit/1:1/Close 与底部状态条；按钮与快捷键走同一动作函数，不是画上去的死控件。
+12. **预览窗口 chrome**：`TIMGFRAME.MainDock` 三行命令带（File / View / 图像信息）+ `PageControl1` 的 `Screenshot` 标签条 + 底部状态条；8 个按钮与快捷键走同一动作函数，不是画上去的死控件。
+13. **选项条不溢出**：页面内容按 `with_main_wrap` 在 80 px 页内换行；文本页补 `Opacity`（写 `Style.transparency`，实机 alpha 生效）；椭圆文本框与纯文本不再显示 Background/Round（spec 07 §2.5/§2.6），形态差异在 UI 上可见。
 
 ### 2.1 预览窗口与选区层
 
@@ -73,7 +74,7 @@
 - Emoji / Cursor 走 RGBA 位图管线：Emoji 从系统彩色字形生成 40 个可放置位图，Cursor 从 DFM 的 19 个菜单标签生成 19 个剪影位图；DFM 资源包里的 61/19 张原始位图不在本仓库，条目语义与菜单顺序保持一致。
 - 阴影支持 `Blur 0–40`：按半径分层衰减绘制，`Opacity` 乘进每层 alpha；`Shadow Options` 的偏移、颜色、Reset 全部写回 style 并可撤销。
 - 调色板是 19 色 swatch + RGB/Hex 内联编辑 + 系统取色器；popup 的 egui sizing pass 只影响首帧，测试与截图读稳定帧。
-- 预览窗口按 `TIMGFRAME` 的 `MainDock`/`StatusBar` 结构绘制顶部命令带与底部状态条；按钮命中与快捷键共用动作函数。
+- 预览窗口按 `TIMGFRAME` 的 `MainDock`（三行）/`PageControl1`（`Screenshot` 标签）/`StatusBar` 结构绘制；按钮命中与快捷键共用动作函数。
 - 截图选择层的 XOR 十字线、橡皮筋、`W x H` 尺寸标签、双角 tips 均在 `capture/overlay.rs`；DFM 的 tips 文案随语言资源变化，英文串按 DFM 默认。
 
 ## 6. 对 issue #7 描述的更正
