@@ -407,6 +407,7 @@ fn color_swatch(ui: &mut egui::Ui, color: &mut Color32) -> egui::Response {
     // palette closes it (PopupCloseBehavior::Selection closes on any
     // interaction outside, and we also close explicitly on pick).
     let popup = egui::Popup::from_toggle_button_response(&resp);
+    let trace = std::env::var_os("FSC_RS_TRACE").is_some();
     popup.show(|ui| {
         const PALETTE: [Color32; 16] = [
             Color32::BLACK, Color32::WHITE, Color32::RED, Color32::GREEN,
@@ -415,14 +416,36 @@ fn color_swatch(ui: &mut egui::Ui, color: &mut Color32) -> egui::Response {
             Color32::LIGHT_GREEN, Color32::LIGHT_BLUE, Color32::ORANGE,
             Color32::PURPLE, Color32::BROWN,
         ];
+        let names = [
+            "black", "white", "red", "green", "blue", "yellow", "cyan", "magenta",
+            "gray", "dark gray", "light red", "light green", "light blue",
+            "orange", "purple", "brown",
+        ];
         ui.horizontal_wrapped(|ui| {
-            for c in PALETTE {
+            for (i, c) in PALETTE.iter().enumerate() {
                 let (r, resp) =
                     ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
-                ui.painter().rect_filled(r, 2.0, c);
+                ui.painter().rect_filled(r, 2.0, *c);
                 ui.painter().rect_stroke(r, 2.0, egui::Stroke::new(1.0, Color32::GRAY), egui::StrokeKind::Middle);
-                if resp.clicked() {
-                    *color = c;
+                if trace {
+                    eprintln!(
+                        "[draw] pal {} {:.2} {:.2} {:.2} {:.2}",
+                        names[i], r.min.x, r.min.y, r.max.x, r.max.y
+                    );
+                }
+                // `resp.clicked()` needs the pointer to have been hovering
+                // the swatch, but a popup opened this very frame has no
+                // hover history yet — the first click would be lost. Test
+                // the click position against the rect instead.
+                let clicked_here = ui.input(|i| {
+                    i.pointer
+                        .button_released(egui::PointerButton::Primary)
+                        .then(|| i.pointer.interact_pos())
+                        .flatten()
+                        .map_or(false, |p| r.contains(p))
+                });
+                if clicked_here {
+                    *color = *c;
                     ui.close();
                 }
             }
@@ -606,6 +629,9 @@ impl eframe::App for Page {
         // objects + the template (spec 06 §10.1).
         let mut opt_changed = false;
         let mut style = self.board.option_style();
+        // Traced control rects for the e2e harness (FSC_RS_TRACE), same
+        // mechanism as the toolbar buttons.
+        let mut opt_traced: Vec<(&'static str, egui::Rect)> = Vec::new();
         ui.horizontal_wrapped(|ui| {
             ui.strong("Style");
             ui.separator();
@@ -613,15 +639,27 @@ impl eframe::App for Page {
             // Pen width: 0..60, 0 = hairline (spec 06 §10.5).
             let mut w = style.pen_width;
             ui.label("Width");
-            if ui.add(egui::DragValue::new(&mut w).range(0.0..=60.0).speed(0.5)).changed() {
+            let wv = ui.add(egui::DragValue::new(&mut w).range(0.0..=60.0).speed(0.5));
+            if self.trace_ui {
+                opt_traced.push(("opt width", wv.rect));
+            }
+            if wv.changed() {
                 opt_changed = true;
                 OptionChange::PenWidth(w).apply(&mut style);
             }
 
-            // Pen colour (object record +0x2c).
+            // Pen colour (object record +0x2c). Compare against the
+            // previous value, not `Response::changed`: the palette popup
+            // edits `pc` from inside its own Area, and the swatch's own
+            // response never reports that change.
             ui.label("Color");
-            let mut pc = style.pen_color;
-            if color_swatch(ui, &mut pc).changed() {
+            let pc_prev = style.pen_color;
+            let mut pc = pc_prev;
+            let sw = color_swatch(ui, &mut pc);
+            if self.trace_ui {
+                opt_traced.push(("opt color", sw.rect));
+            }
+            if pc != pc_prev {
                 opt_changed = true;
                 OptionChange::PenColor(pc).apply(&mut style);
             }
@@ -636,8 +674,10 @@ impl eframe::App for Page {
                 OptionChange::Fill(if solid { Some(fill) } else { None }).apply(&mut style);
             }
             if let Some(fill) = style.fill.as_mut() {
-                let mut f = *fill;
-                if color_swatch(ui, &mut f).changed() {
+                let f_prev = *fill;
+                let mut f = f_prev;
+                color_swatch(ui, &mut f);
+                if f != f_prev {
                     opt_changed = true;
                     OptionChange::Fill(Some(f)).apply(&mut style);
                 }
@@ -688,13 +728,24 @@ impl eframe::App for Page {
                 OptionChange::OutlineWidth(ow).apply(&mut style);
             }
             if style.outline_width > 0 {
-                let mut oc = style.outline_color;
-                if color_swatch(ui, &mut oc).changed() {
+                let oc_prev = style.outline_color;
+                let mut oc = oc_prev;
+                color_swatch(ui, &mut oc);
+                if oc != oc_prev {
                     opt_changed = true;
                     OptionChange::OutlineColor(oc).apply(&mut style);
                 }
             }
         });
+
+        if self.trace_ui {
+            for (label, r) in &opt_traced {
+                eprintln!(
+                    "[draw] opt {label} {:.2} {:.2} {:.2} {:.2}",
+                    r.min.x, r.min.y, r.max.x, r.max.y
+                );
+            }
+        }
 
         if opt_changed {
             self.board.apply_option(&style);

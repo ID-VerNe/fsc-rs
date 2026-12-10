@@ -90,16 +90,26 @@
 
 ### 5.6 测试基建
 
-- 52 个单元测试（配置 2 + freeze/crop/rect 9 + model 6 + raster 8 + board 5 + preview 3 + 其它）
+- 61 个单元测试（配置 2 + freeze/crop/rect 9 + model 10 + raster 8 + board 10 + preview 3 + 其它）
 - `tests/run-tests.sh` — 自动化回归：unit + `--verify` + headless capture + PNG 校验 + pixel-consistency
-- 8 个 PowerShell e2e 脚本：`e2e-rect`（真实热键+拖拽，断言 (W+1)x(H+1)）、`e2e-draw`（D 延迟 < 100 ms）、`e2e-roundtrip`（D#2 复用不重建）、`e2e-annot`（标注往返，前后像素差仅矩形处）、`e2e-preview`、`shot-draw`、`diag-focus`、`winlist`
+- 9 个 PowerShell e2e 脚本：`e2e-rect`（真实热键+拖拽，断言 (W+1)x(H+1)）、`e2e-draw`（D 延迟 < 100 ms）、`e2e-roundtrip`（D#2 复用不重建）、`e2e-annot`（标注往返，前后像素差仅矩形处）、`e2e-option`（选项系统往返：调色板改色 → 边框像素变蓝）、`e2e-preview`、`shot-draw`、`diag-focus`、`winlist`
 - 已知坑（已解决）：PostMessage 的 WM_MOUSE* 不进 winit 事件流（键可以），e2e 用真实光标注入（SetCursorPos+mouse_event）；eframe 首帧强制显示需 countered_show 抵消
 
-### 5.7 验收命令与已验证输出
+### 5.7 步骤 5：形状工具选项系统（提交 `94d20d1` + 本次 e2e 修复）
+
+- `src/editor/model.rs` — `Style` 扩展：`end_style`（spec 06 §3.1 的 10 项映射表 `END_STYLES` [C]）、`outline_width`/`outline_color`（+0x1a0/+0x1a4，默认白对齐模板 reset）、发丝模式（pen_width 0 ⇒ `effective_width()`=1，spec 06 §10.5）、透明度 0..100 ↔ 0..255 换算（`Round(pos/100*255)`，spec 06 §10.2）；`Dash` 枚举 + `DASH_ORDER`（spec 06 §3.2 显示序 0,1,3,4,2；code→pattern 是 [U] 假设，显式标注）
+- `src/editor/board.rs` — 每工具模板 `templates: [Style; 23]`（spec 06 §1.2，创建形状时克隆）；`apply_option` 应用规则（spec 06 §10.1/§10.3：选中对象 + 模板一次写入，无差异不建 undo 检查点）；`OptionChange` 枚举把面板控件与记录字段解耦
+- `src/editor/host.rs` — 选项面板：线宽/笔色/填充/虚线/端点/透明度/轮廓宽高宽 + 16 色调色板 popup；`FSC_RS_TRACE` 追踪控件与色块矩形供 e2e 点击
+- `src/editor/raster.rs` — 端点 cap 3 种占位形状（平/方/圆，[U] 标注）；轮廓线渲染（outline_width>0 先描外扩轮廓再描主线）
+- 验证：61 单元测试全过；`tests/e2e-option.ps1` 通过（画矩形 → 调色板点蓝 → 断言边框 blue>=100 且 red=0）；e2e-annot 基线无回归（DIFF 1340）
+- 两个 e2e 暴露的 egui 坑（已修）：popup 打开当帧色块无 hover 历史，`Response::clicked()` 丢首击——改用 `pointer.button_released` + `interact_pos` 判定；popup 内控件改动不反映在触发 swatch 的 Response 上——变更检测必须用值比较
+- 真人验证清单（不得自行启动原程序）：虚线 code→pattern 假设、端点 cap 占位几何、阴影偏移副本、端点样式字形
+
+### 5.8 验收命令与已验证输出
 
 ```
 cd C:/Users/VerNe/Desktop/fsc-rs
-cargo test --quiet                          # 52 passed
+cargo test --quiet                          # 61 passed
 cargo run --quiet -- --verify               # loaded 498 known keys, 0 unknown / round-trip OK (9079 bytes)
 cargo run --quiet -- --capture-test <out>   # headless freeze+crop+PNG
 cargo run --quiet -- --pixel-consistency    # 两次冻结像素一致
@@ -144,12 +154,12 @@ bash tests/run-tests.sh                     # 全部通过
 | 2 矩形区域截图 | 完成 | 75–95 ms 达标，e2e-rect 通过 |
 | 3 预览窗口宿主 | 完成 | D 复用不重建 |
 | 4 编辑页核心 | 完成 | 对象模型/光栅化/状态机/撤销/文本，e2e-annot 通过 |
-| 5 形状工具选项系统 | **进行中** | 见下 |
+| 5 形状工具选项系统 | 完成 | 见 §5.7，e2e-option 通过 |
 | 6 标注工具（spec 07） | 未开始 | |
 | 7 窗口截图 + 滚动截图 | 未开始 | shell 里是 `not implemented yet` 占位 |
 | 放大镜（TScreenMagnifier，spec 01 §5） | 未开始 | 可选窗口模式，不在四功能内但属 01 范围 |
 
-### 步骤 5 的范围（下一步，2026-12-10 用户确认）
+### 步骤 5 的范围（已完成，2026-12-10）
 
 按 spec 06 实现形状工具选项系统，让现有 8 种创建工具（线/矩形/椭圆/多边形/文本等）真正可配置：
 
