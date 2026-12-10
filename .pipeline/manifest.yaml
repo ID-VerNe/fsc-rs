@@ -1,7 +1,7 @@
 spec_version: 1.2.2
 level: L1
 adopted_at: 2026-12-10
-adopted_commit: 96160c28a529023dc24e15cf3dad81a99858d90e
+adopted_commit: 9ed8a972b3d8e82e47535ec7dffde29566b340aa
 project_type: desktop-rust
 owner: VerNe
 exemptions:
