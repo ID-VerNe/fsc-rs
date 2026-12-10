@@ -183,7 +183,7 @@ pub enum Dash {
     Dot,
     Dash,
     DashDot,
-    LongDash,
+    DashDotDot,
 }
 
 impl Dash {
@@ -194,15 +194,84 @@ impl Dash {
             Dash::Dot => &[1.0, 2.0],
             Dash::Dash => &[4.0, 3.0],
             Dash::DashDot => &[4.0, 3.0, 1.0, 3.0],
-            Dash::LongDash => &[8.0, 4.0],
+            Dash::DashDotDot => &[4.0, 3.0, 1.0, 3.0, 1.0, 3.0],
+        }
+    }
+
+    /// The original's object record stores a dash *code* 0..4 (`+0x38`,
+    /// spec 06 §1.1). The display order is `0,1,3,4,2` (spec 06 §3.2 [C]).
+    pub fn code(self) -> u8 {
+        match self {
+            Dash::Solid => 0,
+            Dash::Dash => 1,
+            Dash::DashDot => 3,
+            Dash::DashDotDot => 4,
+            Dash::Dot => 2,
+        }
+    }
+
+    /// Inverse of `code`.
+    pub fn from_code(code: u8) -> Dash {
+        match code {
+            0 => Dash::Solid,
+            1 => Dash::Dash,
+            3 => Dash::DashDot,
+            4 => Dash::DashDotDot,
+            _ => Dash::Dot,
         }
     }
 }
 
+/// The 5 dash items in the original's *display* order (spec 06 §3.2:
+/// combo index 0..4 maps to codes 0,1,3,4,2).
+///
+/// code->pattern is a **[U] hypothesis** (the classic Delphi `TPenStyle`
+/// order read as Solid, Dash, DashDot, DashDotDot, Dot); the pattern
+/// *shape* values live in `Dash::pattern`. Listed for human verification,
+/// not presented as fact.
+pub const DASH_ORDER: [Dash; 5] = [
+    Dash::Solid,
+    Dash::Dash,
+    Dash::DashDot,
+    Dash::DashDotDot,
+    Dash::Dot,
+];
+
+/// End-style combo item: the 10 entries of the original's end-style
+/// dropdown. A/B are the object record's `+0x18`/`+0x19` bytes
+/// (spec 06 §3.1, mapping verified [C]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EndStyle {
+    pub a: u8,
+    pub b: u8,
+    /// The `+0x194` special bit: only combo index 9 sets it.
+    pub special: bool,
+}
+
+/// Spec 06 §3.1's verified mapping, in combo order.
+pub const END_STYLES: [EndStyle; 10] = [
+    EndStyle { a: 0, b: 0, special: false }, // 0
+    EndStyle { a: 0, b: 2, special: false }, // 1
+    EndStyle { a: 2, b: 2, special: false }, // 2
+    EndStyle { a: 0, b: 1, special: false }, // 3
+    EndStyle { a: 2, b: 1, special: false }, // 4
+    EndStyle { a: 1, b: 2, special: false }, // 5
+    EndStyle { a: 2, b: 0, special: false }, // 6
+    EndStyle { a: 1, b: 1, special: false }, // 7
+    EndStyle { a: 1, b: 0, special: false }, // 8
+    EndStyle { a: 1, b: 0, special: true },  // 9
+];
+
+/// Only three cap glyph shapes exist (A/B values 0/1/2). The geometry of
+/// each glyph was not established from the artifacts (spec 06 §3.1 [U]);
+/// the renderer uses placeholder geometry (cap 0 flat, 1 square, 2 round)
+/// and this is listed for human verification.
+pub const CAP_GLYPHS: usize = 3;
+
 /// Spec 06's shadow block. The exact render maths is one of the eleven
 /// open questions in spec 06 §14, so this stores the parameters and the
 /// renderer applies a plain offset copy — flagged for the user to confirm.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Shadow {
     pub on: bool,
     pub dx: f32,
@@ -216,18 +285,37 @@ impl Default for Shadow {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Style {
+    /// Pen width in image px. 0 is allowed: it selects hairline mode
+    /// (object record `+0x30 = 5`, spec 06 §10.5 — the original's
+    /// `PenWidthChange` maps width 0 to a 1-px hairline).
     pub pen_width: f32,
+    /// Primary colour (object record `+0x2c`, "Color" swatch).
     pub pen_color: Color32,
+    /// Fill colour (object record `+0x3c`, "Fill" swatch for filled
+    /// shapes, "Outline" swatch for lines). `None` = hollow (brush style
+    /// 1, `+0x40 = 1`).
     pub fill: Option<Color32>,
     pub dash: Dash,
-    /// 0-100 % (spec 05 §2.1).
+    /// 0-100 % transparency (spec 05 §2.1). Object record `+0x14` stores
+    /// the same value as 0..255 (`Round(pos/100*255)`, spec 06 §10.2);
+    /// conversion happens at the boundary.
     pub transparency: u8,
     pub shadow: Shadow,
     /// Style index: "which of N variants" (line style, arrow-head style,
     /// marker style …), interpreted per tool page.
     pub style_index: u32,
+    /// End-style combo index 0..9 (spec 06 §3.1). Only line-family
+    /// objects consume it; the glyph geometry is [U] and rendered with
+    /// placeholder caps.
+    pub end_style: usize,
+    /// Outline width in device px (object record `+0x1a0`, the "Outline"
+    /// spin, 0..10). 0 = no outline.
+    pub outline_width: u8,
+    /// Outline colour (object record `+0x1a4`). The original's template
+    /// reset writes `0x00ffffff` = white, so that is the default here.
+    pub outline_color: Color32,
 }
 
 impl Default for Style {
@@ -240,7 +328,41 @@ impl Default for Style {
             transparency: 0,
             shadow: Shadow::default(),
             style_index: 0,
+            end_style: 0,
+            outline_width: 0,
+            outline_color: Color32::WHITE,
         }
+    }
+}
+
+impl Style {
+    /// Transparency 0..255 for the object record (`+0x14`), spec 06 §10.2.
+    pub fn transparency255(&self) -> u8 {
+        (self.transparency as f32 / 100.0 * 255.0).round() as u8
+    }
+
+    /// Transparency percent from an object record value.
+    pub fn from_transparency255(v: u8) -> u8 {
+        (v as f32 / 255.0 * 100.0).round() as u8
+    }
+
+    /// Does the width select hairline pen mode (spec 06 §10.5)?
+    pub fn hairline(&self) -> bool {
+        self.pen_width <= 0.5
+    }
+
+    /// Effective stroke width: hairline collapses to 1 px.
+    pub fn effective_width(&self) -> f32 {
+        if self.hairline() {
+            1.0
+        } else {
+            self.pen_width.max(1.0)
+        }
+    }
+
+    /// The end-style entry this style selects (spec 06 §3.1 table).
+    pub fn end(&self) -> EndStyle {
+        END_STYLES[self.end_style.min(9)]
     }
 }
 
@@ -427,5 +549,58 @@ mod tests {
         assert_eq!(Kind::TextBox.image_en_kind(), 0x0A);
         assert_eq!(Kind::Text.image_en_kind(), 100);
         assert_eq!(Kind::Number.image_en_kind(), 200);
+    }
+
+    /// Spec 06 §3.1's verified table, index -> (A, B).
+    #[test]
+    fn end_style_table_matches_spec_06_3_1() {
+        let expect: [(u8, u8); 10] = [
+            (0, 0), (0, 2), (2, 2), (0, 1), (2, 1),
+            (1, 2), (2, 0), (1, 1), (1, 0), (1, 0),
+        ];
+        for (i, e) in END_STYLES.iter().enumerate() {
+            assert_eq!((e.a, e.b), expect[i], "combo index {i}");
+        }
+        // Only index 9 carries the special bit.
+        for (i, e) in END_STYLES.iter().enumerate() {
+            assert_eq!(e.special, i == 9, "special bit at index {i}");
+        }
+    }
+
+    /// Spec 06 §3.2: display order is codes 0,1,3,4,2.
+    #[test]
+    fn dash_order_and_code_round_trip() {
+        let expect: [u8; 5] = [0, 1, 3, 4, 2];
+        for (i, d) in DASH_ORDER.iter().enumerate() {
+            assert_eq!(d.code(), expect[i], "display slot {i}");
+        }
+        for d in DASH_ORDER {
+            assert_eq!(Dash::from_code(d.code()), d);
+        }
+    }
+
+    #[test]
+    fn hairline_collapses_width_to_one() {
+        let mut s = Style::default();
+        assert!(!s.hairline());
+        s.pen_width = 0.0;
+        assert!(s.hairline());
+        assert_eq!(s.effective_width(), 1.0);
+        s.pen_width = 6.0;
+        assert_eq!(s.effective_width(), 6.0);
+    }
+
+    #[test]
+    fn transparency_round_trips_through_255() {
+        // Spec 06 §10.2: Round(pos / 100 * 255).
+        let mut s = Style::default();
+        s.transparency = 50;
+        assert_eq!(s.transparency255(), 128); // 127.5 rounds to 128
+        assert_eq!(Style::from_transparency255(128), 50);
+        s.transparency = 0;
+        assert_eq!(s.transparency255(), 0);
+        s.transparency = 100;
+        assert_eq!(s.transparency255(), 255);
+        assert_eq!(Style::from_transparency255(255), 100);
     }
 }

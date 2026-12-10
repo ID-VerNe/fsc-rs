@@ -31,7 +31,8 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
 
-use crate::editor::board::{Board, State, Tool};
+use crate::editor::board::{Board, OptionChange, State, Tool};
+use crate::editor::model::{DASH_ORDER, Dash};
 use crate::editor::raster;
 use crate::image::RgbaImage;
 use egui::{Color32, ColorImage, Rect, TextureOptions, Vec2};
@@ -393,6 +394,53 @@ impl Page {
     }
 }
 
+/// One colour swatch: a small filled rect that toggles a palette popup.
+/// egui 0.38 has no built-in colour picker widget, so this is a swatch
+/// button plus a 16-colour palette popup — the simplest thing that meets
+/// the requirement. (The original opens the Win32 colour dialog.)
+fn color_swatch(ui: &mut egui::Ui, color: &mut Color32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0, 18.0), egui::Sense::click());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 2.0, *color);
+    painter.rect_stroke(rect, 2.0, egui::Stroke::new(1.0, Color32::GRAY), egui::StrokeKind::Middle);
+    // Palette popup anchored to the swatch; clicking a swatch in the
+    // palette closes it (PopupCloseBehavior::Selection closes on any
+    // interaction outside, and we also close explicitly on pick).
+    let popup = egui::Popup::from_toggle_button_response(&resp);
+    popup.show(|ui| {
+        const PALETTE: [Color32; 16] = [
+            Color32::BLACK, Color32::WHITE, Color32::RED, Color32::GREEN,
+            Color32::BLUE, Color32::YELLOW, Color32::CYAN, Color32::MAGENTA,
+            Color32::GRAY, Color32::DARK_GRAY, Color32::LIGHT_RED,
+            Color32::LIGHT_GREEN, Color32::LIGHT_BLUE, Color32::ORANGE,
+            Color32::PURPLE, Color32::BROWN,
+        ];
+        ui.horizontal_wrapped(|ui| {
+            for c in PALETTE {
+                let (r, resp) =
+                    ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
+                ui.painter().rect_filled(r, 2.0, c);
+                ui.painter().rect_stroke(r, 2.0, egui::Stroke::new(1.0, Color32::GRAY), egui::StrokeKind::Middle);
+                if resp.clicked() {
+                    *color = c;
+                    ui.close();
+                }
+            }
+        });
+    });
+    resp
+}
+
+fn dash_label(d: Dash) -> &'static str {
+    match d {
+        Dash::Solid => "Solid",
+        Dash::Dot => "Dot",
+        Dash::Dash => "Dash",
+        Dash::DashDot => "Dash dot",
+        Dash::DashDotDot => "Dash dot dot",
+    }
+}
+
 fn upload(ctx: &egui::Context, name: &'static str, img: &RgbaImage) -> egui::TextureHandle {
     let ci = ColorImage::from_rgba_unmultiplied([img.width, img.height], &img.data);
     ctx.load_texture(name, ci, TextureOptions::LINEAR)
@@ -549,6 +597,109 @@ impl eframe::App for Page {
                 accepted = true;
             }
         });
+        ui.separator();
+
+        // --- option panel (spec 06 §1.4/§10) -----------------------------
+        // The panel edits the current tool's template, or the selected
+        // object's style when exactly one object is selected. Every change
+        // goes through board.apply_option, which writes the selected
+        // objects + the template (spec 06 §10.1).
+        let mut opt_changed = false;
+        let mut style = self.board.option_style();
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("Style");
+            ui.separator();
+
+            // Pen width: 0..60, 0 = hairline (spec 06 §10.5).
+            let mut w = style.pen_width;
+            ui.label("Width");
+            if ui.add(egui::DragValue::new(&mut w).range(0.0..=60.0).speed(0.5)).changed() {
+                opt_changed = true;
+                OptionChange::PenWidth(w).apply(&mut style);
+            }
+
+            // Pen colour (object record +0x2c).
+            ui.label("Color");
+            let mut pc = style.pen_color;
+            if color_swatch(ui, &mut pc).changed() {
+                opt_changed = true;
+                OptionChange::PenColor(pc).apply(&mut style);
+            }
+
+            // Fill colour (+0x3c). Unchecked = hollow (brush style 1).
+            ui.label("Fill");
+            let mut solid = style.fill.is_some();
+            let solid_resp = ui.checkbox(&mut solid, "solid");
+            if solid_resp.changed() {
+                opt_changed = true;
+                let fill = style.fill.unwrap_or(Color32::WHITE);
+                OptionChange::Fill(if solid { Some(fill) } else { None }).apply(&mut style);
+            }
+            if let Some(fill) = style.fill.as_mut() {
+                let mut f = *fill;
+                if color_swatch(ui, &mut f).changed() {
+                    opt_changed = true;
+                    OptionChange::Fill(Some(f)).apply(&mut style);
+                }
+            }
+
+            // Dash: 5 items in the original's display order (spec 06 §3.2;
+            // code->pattern is a [U] hypothesis, see model::DASH_ORDER).
+            ui.label("Dash");
+            let dash_idx = DASH_ORDER.iter().position(|d| *d == style.dash).unwrap_or(0);
+            egui::ComboBox::from_id_salt("dash")
+                .selected_text(dash_label(style.dash))
+                .show_ui(ui, |ui| {
+                    for (i, d) in DASH_ORDER.iter().enumerate() {
+                        if ui.selectable_label(i == dash_idx, dash_label(*d)).clicked() {
+                            opt_changed = true;
+                            OptionChange::Dash(*d).apply(&mut style);
+                        }
+                    }
+                });
+
+            // End style: 10 combo items (spec 06 §3.1 [C]).
+            ui.label("End");
+            let end_idx = style.end_style.min(9);
+            egui::ComboBox::from_id_salt("end_style")
+                .selected_text(format!("{}", end_idx))
+                .show_ui(ui, |ui| {
+                    for i in 0..10 {
+                        if ui.selectable_label(i == end_idx, format!("{i}")).clicked() {
+                            opt_changed = true;
+                            OptionChange::EndStyle(i).apply(&mut style);
+                        }
+                    }
+                });
+
+            // Transparency 0..100 % (spec 06 §10.2).
+            ui.label("Opacity");
+            let mut tr = 100u8.saturating_sub(style.transparency);
+            if ui.add(egui::Slider::new(&mut tr, 0..=100).text("%")).changed() {
+                opt_changed = true;
+                OptionChange::Transparency(100u8.saturating_sub(tr)).apply(&mut style);
+            }
+
+            // Outline width 0..10 (spec 06 §10.5).
+            ui.label("Outline");
+            let mut ow = style.outline_width;
+            if ui.add(egui::DragValue::new(&mut ow).range(0..=10)).changed() {
+                opt_changed = true;
+                OptionChange::OutlineWidth(ow).apply(&mut style);
+            }
+            if style.outline_width > 0 {
+                let mut oc = style.outline_color;
+                if color_swatch(ui, &mut oc).changed() {
+                    opt_changed = true;
+                    OptionChange::OutlineColor(oc).apply(&mut style);
+                }
+            }
+        });
+
+        if opt_changed {
+            self.board.apply_option(&style);
+            self.dirty = true;
+        }
         ui.separator();
 
         // --- canvas ------------------------------------------------------

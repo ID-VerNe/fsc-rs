@@ -271,6 +271,59 @@ impl Canvas {
         }
     }
 
+    /// Draw one end-cap glyph.
+    ///
+    /// The original draws these from ImageEnVect's `TPen` wrapper with the
+    /// glyph geometry produced inside `FUN_0059f3c4/0059f3f0` (spec 06 §3.1),
+    /// which was not decoded: the three cap shapes are **[U]**. Placeholder
+    /// geometry is used here and flagged for human verification:
+    ///
+    /// * cap 0 — nothing (flat end)
+    /// * cap 1 — a square of side `2*width` centred on the endpoint
+    /// * cap 2 — a disc of radius `width` (round end)
+    pub fn stroke_cap(
+        &mut self,
+        kind: u8,
+        x: f32,
+        y: f32,
+        width: f32,
+        c: [u8; 4],
+        a: f32,
+    ) {
+        let w = width.max(1.0);
+        match kind {
+            1 => {
+                let half = w;
+                let xi = x.round() as i64;
+                let yi = y.round() as i64;
+                for dy in -half as i64..=half as i64 {
+                    for dx in -half as i64..=half as i64 {
+                        self.blend(xi + dx, yi + dy, c, a);
+                    }
+                }
+            }
+            2 => {
+                let r = w.max(1.0);
+                let cx = x.round();
+                let cy = y.round();
+                let lo = (cx - r).floor() as i64;
+                let hi = (cx + r).ceil() as i64;
+                let to = (cy - r).floor() as i64;
+                let bo = (cy + r).ceil() as i64;
+                for yy in to..=bo {
+                    for xx in lo..=hi {
+                        let dx = xx as f32 + 0.5 - cx;
+                        let dy = yy as f32 + 0.5 - cy;
+                        if dx * dx + dy * dy <= r * r {
+                            self.blend(xx, yy, c, a);
+                        }
+                    }
+                }
+            }
+            _ => {} // cap 0: flat end, nothing to draw
+        }
+    }
+
     pub fn stroke_arrow(
         &mut self,
         from: (f32, f32),

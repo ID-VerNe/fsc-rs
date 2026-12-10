@@ -16,7 +16,7 @@
 //! vectors at the current zoom and stays crisp. Recorded as a known gap for
 //! the user rather than silently accepted — see spec 05 §6.
 
-use crate::editor::model::{Dash, DrawObject, Geom, Kind, handle_at};
+use crate::editor::model::{Dash, DrawObject, Geom, Kind, Style, handle_at};
 use crate::editor::raster::{self, Canvas};
 use ab_glyph::FontArc;
 use egui::{Color32, Pos2, Rect, Vec2};
@@ -52,6 +52,10 @@ pub enum Tool {
 }
 
 impl Tool {
+    /// Total tool count including Select (id 0). Used to size the
+    /// per-tool template array.
+    pub const COUNT: usize = 23;
+
     /// The 22 persisted tool ids, in `LastDrawTool` order.
     pub const ALL: [Tool; 22] = [
         Tool::SelectImage, Tool::Text, Tool::TextOvalBox, Tool::TextRectBox,
@@ -147,6 +151,40 @@ pub struct TextEdit {
     pub draft: String,
 }
 
+/// One option-panel change, as an edit to the board's style.
+///
+/// The panel edits a `Style` copy and sends the resulting diff here; the
+/// board applies it through `apply_option` (selected objects + template,
+/// spec 06 §10.1). Every variant maps 1:1 to a control on the panel.
+#[derive(Clone, Debug)]
+pub enum OptionChange {
+    PenWidth(f32),
+    PenColor(Color32),
+    /// `None` = hollow (brush style 1).
+    Fill(Option<Color32>),
+    Dash(Dash),
+    EndStyle(usize),
+    Transparency(u8),
+    OutlineWidth(u8),
+    OutlineColor(Color32),
+}
+
+impl OptionChange {
+    /// Apply to a style copy.
+    pub fn apply(&self, s: &mut Style) {
+        match self {
+            OptionChange::PenWidth(w) => s.pen_width = *w,
+            OptionChange::PenColor(c) => s.pen_color = *c,
+            OptionChange::Fill(f) => s.fill = *f,
+            OptionChange::Dash(d) => s.dash = *d,
+            OptionChange::EndStyle(i) => s.end_style = *i,
+            OptionChange::Transparency(t) => s.transparency = *t,
+            OptionChange::OutlineWidth(w) => s.outline_width = *w,
+            OptionChange::OutlineColor(c) => s.outline_color = *c,
+        }
+    }
+}
+
 /// Drag threshold in screen px (spec 05 §3.2: "< 3 px movement is a click").
 pub const DRAG_THRESHOLD: f32 = 3.0;
 /// Handle hit tolerance, screen px.
@@ -160,6 +198,13 @@ pub struct Board {
     /// z-order (spec 05 §2.2).
     pub selected: Vec<usize>,
     pub tool: Tool,
+    /// The "template object" of spec 06 §1.2 (object `-1`): the current
+    /// tool state. Option-panel changes write it, and every new shape
+    /// clones it, so a style set once is inherited by all following
+    /// shapes. One template per tool: switching tools swaps it for that
+    /// tool's own, which is what the original's per-tool template blocks
+    /// in `FUN_007a08d8` do.
+    pub templates: [Style; Tool::COUNT],
     pub state: State,
     /// Zoom percent; 100 = 100 % (spec 05 §6, `ImageEnV+0x3F8`).
     pub zoom: f32,
@@ -210,6 +255,7 @@ impl Board {
             objects: Vec::new(),
             selected: Vec::new(),
             tool: Tool::Select,
+            templates: std::array::from_fn(|_| Style::default()),
             state: State::Idle,
             zoom: 100.0,
             scroll: Vec2::ZERO,
@@ -382,6 +428,65 @@ impl Board {
         out
     }
 
+    // --- template / options (spec 06 §1.2, §10.1) --------------------------
+
+    /// The template style of tool `t`.
+    pub fn template(&self, t: Tool) -> Style {
+        self.templates[t as usize].clone()
+    }
+
+    /// Write `s` as the template of tool `t` (the original writes object
+    /// `-1`; Select gets its own slot so switching away never touches it).
+    pub fn set_template(&mut self, t: Tool, s: &Style) {
+        self.templates[t as usize] = s.clone();
+    }
+
+    /// Spec 06 §10.1 skeleton: an option change is written to the selected
+    /// objects (one undo checkpoint, only when something actually changes)
+    /// **and** to the current tool's template. The live object (`-2`) is the
+    /// in-flight create, which already carries the template's style, so it
+    /// needs no separate write here.
+    pub fn apply_option(&mut self, s: &Style) {
+        if !self.option_dirty(s) {
+            return;
+        }
+        if !self.selected.is_empty() {
+            // One checkpoint only when at least one selected object differs
+            // (spec 06 §10.3: "creates one undo checkpoint only if any differ").
+            self.push_undo(UndoSnapshot::Objects(self.objects.clone()));
+            for i in &self.selected {
+                if let Some(o) = self.objects.get_mut(*i) {
+                    o.style = s.clone();
+                }
+            }
+        }
+        self.set_template(self.tool, s);
+        self.modified = true;
+    }
+
+    /// The style the option panel should show and edit: the single
+    /// selected object's style when there is exactly one, otherwise the
+    /// current tool's template.
+    pub fn option_style(&self) -> Style {
+        if self.selected.len() == 1 {
+            if let Some(o) = self.objects.get(self.selected[0]) {
+                return o.style.clone();
+            }
+        }
+        self.template(self.tool)
+    }
+
+    /// Does an option change actually alter anything? Mirrors the original's
+    /// "no checkpoint when nothing differs" rule (spec 06 §10.1/§10.3).
+    pub fn option_dirty(&self, s: &Style) -> bool {
+        if self.selected.is_empty() {
+            return &self.template(self.tool) != s;
+        }
+        self.selected.iter().any(|i| {
+            self.objects.get(*i).map(|o| &o.style != s).unwrap_or(true)
+        }) || &self.template(self.tool) != s
+    }
+
     // --- mutation ---------------------------------------------------------
 
     pub fn add_object(&mut self, mut o: DrawObject) -> usize {
@@ -456,10 +561,13 @@ impl Board {
 
         // 2. An armed tool creates.
         if let Some(kind) = self.tool.creates() {
-            let o = DrawObject::new(0, kind, Geom::Points {
+            let mut o = DrawObject::new(0, kind, Geom::Points {
                 pts: vec![self.drag_origin_image, self.drag_origin_image],
                 closed: false,
             });
+            // Spec 06 §1.2: a new shape clones the template (object -1),
+            // so option-panel settings are inherited.
+            o.style = self.template(self.tool);
             // Snapshot *before* the mutation: undo must restore the state
             // the user was looking at, not the state after the create.
             self.push_undo(UndoSnapshot::Objects(self.objects.clone()));
@@ -817,12 +925,29 @@ fn paint_object(canvas: &mut Canvas, font: &FontArc, o: &DrawObject) {
             if let Some(fill) = o.style.fill {
                 canvas.fill_rect(li, ti, ri, bi, to_ab(fill), alpha, *round, *oval);
             }
-            if o.style.pen_width > 0.0 {
+            let width = o.style.effective_width();
+            if width > 0.0 {
+                if o.style.outline_width > 0 {
+                    // Outline first, stroke on top (spec 06 §4 / FUN_005a0a38
+                    // order: outer contour then the line itself).
+                    canvas.stroke_rect(
+                        li - o.style.outline_width as i64,
+                        ti - o.style.outline_width as i64,
+                        ri + o.style.outline_width as i64,
+                        bi + o.style.outline_width as i64,
+                        to_ab(o.style.outline_color),
+                        alpha,
+                        o.style.outline_width as f32,
+                        &[],
+                        *round,
+                        *oval,
+                    );
+                }
                 canvas.stroke_rect(
                     li, ti, ri, bi,
                     to_ab(o.style.pen_color),
                     alpha,
-                    o.style.pen_width,
+                    width,
                     o.style.dash.pattern(),
                     *round,
                     *oval,
@@ -868,16 +993,38 @@ fn paint_object(canvas: &mut Canvas, font: &FontArc, o: &DrawObject) {
                     canvas.fill_polygon(&flat, to_ab(fill), alpha);
                 }
             }
+            let width = o.style.effective_width();
+            if o.style.outline_width > 0 {
+                // Outline underlay: same polyline, wider, drawn first.
+                canvas.stroke_polyline(
+                    &flat,
+                    *closed,
+                    to_ab(o.style.outline_color),
+                    alpha,
+                    width + 2.0 * o.style.outline_width as f32,
+                    &[],
+                );
+            }
             canvas.stroke_polyline(
-                &flat, *closed, to_ab(o.style.pen_color), alpha, o.style.pen_width,
+                &flat, *closed, to_ab(o.style.pen_color), alpha, width,
                 o.style.dash.pattern(),
             );
+            // End-style caps (spec 06 §3.1). Only line-family kinds carry
+            // them; closed shapes ignore the combo. Glyph geometry is [U]
+            // (see raster::stroke_cap).
+            if matches!(o.kind, Kind::Line | Kind::Arrow) && !*closed {
+                if let (Some(first), Some(last)) = (pts.first(), pts.last()) {
+                    let e = o.style.end();
+                    canvas.stroke_cap(e.a, first.x, first.y, width, to_ab(o.style.pen_color), alpha);
+                    canvas.stroke_cap(e.b, last.x, last.y, width, to_ab(o.style.pen_color), alpha);
+                }
+            }
             if o.kind == Kind::Arrow {
                 if let (Some(last), Some(prev)) = (pts.last(), pts.get(pts.len().saturating_sub(2)))
                 {
                     canvas.stroke_arrow(
                         (prev.x, prev.y), (last.x, last.y),
-                        to_ab(o.style.pen_color), alpha, o.style.pen_width,
+                        to_ab(o.style.pen_color), alpha, width,
                     );
                 }
             }
@@ -1071,6 +1218,76 @@ mod tests {
         b.fit(100, 100, egui::vec2(500.0, 50.0));
         // Height-limited: 50/100 = 50 %.
         assert!((b.zoom - 50.0).abs() < 0.01, "zoom {}", b.zoom);
+    }
+
+    #[test]
+    fn new_shape_clones_the_tool_template() {
+        let mut b = Board::new();
+        let mut s = Style::default();
+        s.pen_color = egui::Color32::from_rgb(0, 0, 255);
+        s.pen_width = 7.0;
+        b.set_template(Tool::Rectangle1, &s);
+        b.tool = Tool::Rectangle1;
+        b.on_pointer_down(egui::pos2(0.0, 0.0), false);
+        b.on_pointer_drag(egui::pos2(40.0, 40.0));
+        b.on_pointer_up(egui::pos2(40.0, 40.0));
+        assert_eq!(b.objects.len(), 1);
+        assert_eq!(b.objects[0].style.pen_color, s.pen_color);
+        assert_eq!(b.objects[0].style.pen_width, 7.0);
+        // The template survives the clone.
+        assert_eq!(b.template(Tool::Rectangle1).pen_width, 7.0);
+    }
+
+    #[test]
+    fn templates_are_per_tool() {
+        let mut b = Board::new();
+        let mut s = Style::default();
+        s.pen_width = 9.0;
+        b.set_template(Tool::Rectangle2, &s);
+        assert_eq!(b.template(Tool::Rectangle2).pen_width, 9.0);
+        // A different tool keeps the default.
+        assert_eq!(b.template(Tool::Ellipse1).pen_width, 2.0);
+    }
+
+    #[test]
+    fn apply_option_writes_selection_and_template() {
+        let mut b = Board::new();
+        b.objects.push(rect_obj(0.0, 0.0, 10.0, 10.0));
+        b.objects.push(rect_obj(20.0, 20.0, 30.0, 30.0));
+        b.selected = vec![0, 1];
+        b.tool = Tool::Rectangle1;
+        let mut s = Style::default();
+        s.pen_color = egui::Color32::from_rgb(0, 255, 0);
+        b.apply_option(&s);
+        assert_eq!(b.objects[0].style.pen_color, s.pen_color);
+        assert_eq!(b.objects[1].style.pen_color, s.pen_color);
+        assert_eq!(b.template(Tool::Rectangle1).pen_color, s.pen_color);
+        // One undo checkpoint for the whole change.
+        assert_eq!(b.undo.len(), 1);
+    }
+
+    #[test]
+    fn apply_option_without_selection_only_writes_template() {
+        let mut b = Board::new();
+        b.tool = Tool::Ellipse2;
+        let mut s = Style::default();
+        s.transparency = 40;
+        b.apply_option(&s);
+        assert_eq!(b.template(Tool::Ellipse2).transparency, 40);
+        // Nothing to undo: no objects were touched.
+        assert!(b.undo.is_empty());
+    }
+
+    #[test]
+    fn apply_option_skips_checkpoint_when_nothing_differs() {
+        let mut b = Board::new();
+        b.objects.push(rect_obj(0.0, 0.0, 10.0, 10.0));
+        b.selected = vec![0];
+        // Same style as the object already has (template starts default,
+        // which is what rect_obj carries).
+        let same = b.objects[0].style.clone();
+        b.apply_option(&same);
+        assert!(b.undo.is_empty(), "no-op change must not create a checkpoint");
     }
 
     #[test]
