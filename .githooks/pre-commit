@@ -1,0 +1,23 @@
+#!/bin/sh
+# PIPE-CI-004 本地层资产 / 隐私门：与 CI 同名同规则（check-assets.ps1 -Staged）。
+# 双兜底：本地钩子拦提交阶段，CI 再跑 check-assets.ps1 -All 兜底；任一层失效另一层仍拦。
+# 适用边界：本钩子只做资产 / 隐私门，不含 rustfmt、clippy、cargo test。
+# 文档：docs/PRECOMMIT-HOOKS.md。
+
+root="$(git rev-parse --show-toplevel)"
+
+# 无暂存文件时直接放行，避免空提交被误拦。
+staged="$(git diff --cached --name-only)"
+if [ -z "$staged" ]; then
+    exit 0
+fi
+
+pwsh -NoProfile -File "$root/scripts/check-assets.ps1" -Staged
+status=$?
+
+if [ "$status" -ne 0 ]; then
+    echo "pre-commit: 资产 / 隐私门未通过（check-assets.ps1 -Staged 退出码 $status）。"
+    echo "pre-commit: 请按上方 POLICY 行修正；确需绕过本次提交可使用 git commit --no-verify（CI 层仍会兜底）。"
+fi
+
+exit "$status"
