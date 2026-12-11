@@ -3124,6 +3124,21 @@ mod tests {
             let p = PageId::from_tool(t);
             assert!(!p.title().is_empty(), "{t:?} has no page title");
         }
+        // Issue #6 (R1): the PLine tool's page title must name the Arrow it
+        // creates, in both languages, and must not carry the legacy "Polyline"
+        // / "折线" wording.
+        for lang in crate::i18n::Lang::ALL {
+            let pl = PageId::from_tool(Tool::PLine);
+            let title = crate::i18n::tr(lang, pl.title_key());
+            assert!(
+                title.to_lowercase().contains("arrow") || title.contains("箭头"),
+                "PLine page title {title:?} ({lang:?}) must name Arrow"
+            );
+            assert!(
+                !title.to_lowercase().contains("polyline") && !title.contains("折线"),
+                "PLine page title {title:?} must not name Polyline"
+            );
+        }
         assert_eq!(PageId::from_tool(Tool::Rectangle1), PageId::Rect);
         assert_eq!(PageId::from_tool(Tool::Rectangle2), PageId::RectFill);
         assert_eq!(PageId::from_tool(Tool::Ellipse1), PageId::Oval);
