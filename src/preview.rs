@@ -1778,7 +1778,37 @@ unsafe fn make_dib(mem_dc: HDC, w: i32, h: i32) -> (HBITMAP, *mut u8) {
     (hbmp, bits)
 }
 
+/// Catch-all boundary around the window procedure. The callback is
+/// `extern "system"`, so a Rust panic cannot unwind across it: without this
+/// guard the process aborts with `0xc0000409` (BEX64 subcode 7 =
+/// `__fastfail(FAST_FAIL_FATAL_APP_EXIT)`). The global panic hook has already
+/// persisted the record; on panic we force-close the window rather than keep
+/// painting on a poisoned state (issue #53).
+fn wnd_boundary<F>(hwnd: HWND, msg: u32, body: F) -> LRESULT
+where
+    F: FnOnce() -> LRESULT + std::panic::UnwindSafe,
+{
+    match std::panic::catch_unwind(body) {
+        Ok(lr) => lr,
+        Err(_) => {
+            eprintln!("[preview] wnd_proc msg={msg:#x} aborted after panic; closing window");
+            if !hwnd.is_null() {
+                unsafe { DestroyWindow(hwnd) };
+            }
+            0
+        }
+    }
+}
+
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    wnd_boundary(
+        hwnd,
+        msg,
+        std::panic::AssertUnwindSafe(|| unsafe { dispatch(hwnd, msg, wp, lp) }),
+    )
+}
+
+unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
     if tracing() && matches!(msg, 0x0001 | 0x0002 | 0x0003 | 0x000A | 0x0010 | 0x0007) {
         trace(true, format_args!("wnd_proc msg={msg:#06x} hwnd={hwnd:?}"));
@@ -2362,5 +2392,27 @@ mod tests {
             (stride as u32).saturating_mul(h as u32),
             "biSizeImage"
         );
+    }
+
+    /// The boundary passes through the body's result unchanged when no panic
+    /// occurs (issue #53).
+    #[test]
+    fn wnd_boundary_passes_body_result_through_when_healthy() {
+        let body = std::panic::AssertUnwindSafe(|| -> LRESULT { 42 });
+        let lr = wnd_boundary(std::ptr::null_mut(), 0x0001, body);
+        assert_eq!(lr, 42);
+    }
+
+    /// A panic raised inside the window-proc body must be caught at the
+    /// boundary instead of aborting the process (`0xc0000409`); the
+    /// deterministic failure returns `0` and forces the window closed
+    /// (issue #53).
+    #[test]
+    fn wnd_boundary_catches_panic_and_returns_deterministic_failure() {
+        let body = std::panic::AssertUnwindSafe(|| -> LRESULT {
+            panic!("wnd-boundary-test-panic-7");
+        });
+        let lr = wnd_boundary(std::ptr::null_mut(), 0x0002, body);
+        assert_eq!(lr, 0, "boundary returns 0 after a caught panic");
     }
 }
