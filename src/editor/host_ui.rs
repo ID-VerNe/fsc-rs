@@ -187,36 +187,41 @@ impl PageId {
         PageId::Cursor,
     ];
 
-    fn title(self) -> &'static str {
+    /// Resource key for the option-page header; resolved through i18n.
+    fn title_key(self) -> &'static str {
         match self {
-            PageId::Ready => "Ready",
-            PageId::TextBox => "Rectangular Text Box",
-            PageId::TextOval => "Oval Text Box",
-            PageId::TextPlain => "Text",
-            PageId::Step => "Step 1 2 3 ...",
-            PageId::StepABC => "Step A B C ...",
-            PageId::Line => "Line",
-            PageId::Pencil => "Pencil",
-            PageId::LLine => "L - Line",
-            PageId::PLine => "P - Polyline",
-            PageId::FancyLine => "Fancy Line",
-            PageId::Rect => "Rectangle",
-            PageId::RectFill => "Filled Rectangle",
-            PageId::Oval => "Oval",
-            PageId::OvalFill => "Filled Oval",
-            PageId::Polygon => "Filled Polygon",
-            PageId::Image => "Image",
-            PageId::SelectCanvas => "Select Canvas",
-            PageId::Fill => "Fill with Color",
-            PageId::Eraser => "Eraser",
-            PageId::Blur => "Blur",
-            PageId::Highlighter => "Highlighter",
-            PageId::LineHighlighter => "Line Highlighter",
-            PageId::Bracket => "Bracket",
-            PageId::Magnifier => "Magnifier",
-            PageId::Emoji => "Emoji",
-            PageId::Cursor => "Cursor",
+            PageId::Ready => "page.ready",
+            PageId::TextBox => "page.text_box",
+            PageId::TextOval => "page.text_oval",
+            PageId::TextPlain => "page.text_plain",
+            PageId::Step => "page.step",
+            PageId::StepABC => "page.step_abc",
+            PageId::Line => "page.line",
+            PageId::Pencil => "page.pencil",
+            PageId::LLine => "page.lline",
+            PageId::PLine => "page.pline",
+            PageId::FancyLine => "page.fancy_line",
+            PageId::Rect => "page.rect",
+            PageId::RectFill => "page.rect_fill",
+            PageId::Oval => "page.oval",
+            PageId::OvalFill => "page.oval_fill",
+            PageId::Polygon => "page.polygon",
+            PageId::Image => "page.image",
+            PageId::SelectCanvas => "page.select_canvas",
+            PageId::Fill => "page.fill",
+            PageId::Eraser => "page.eraser",
+            PageId::Blur => "page.blur",
+            PageId::Highlighter => "page.highlighter",
+            PageId::LineHighlighter => "page.line_highlighter",
+            PageId::Bracket => "page.bracket",
+            PageId::Magnifier => "page.magnifier",
+            PageId::Emoji => "page.emoji",
+            PageId::Cursor => "page.cursor",
         }
+    }
+
+    fn title(self) -> &'static str {
+        crate::i18n::t(self.title_key())
     }
 
     /// The page a tool arms (spec 06 §1.4's `SetPage` table, restricted
@@ -856,17 +861,17 @@ impl Page {
                 if t.implemented() {
                     format!("{} — {}{}", t.short_name(), t.tooltip(), sc)
                 } else {
-                    format!("{} — requires a selection", t.short_name())
+                    format!("{} — {}", t.short_name(), crate::i18n::t("tool.tip.unimplemented"))
                 }
             }
-            InsertImage => "Insert Image — place an image file on the canvas".into(),
-            ExpandCanvas => "Expand Canvas — add or remove canvas border".into(),
-            Delete => "Delete Object  [Del]".into(),
-            Undo => "Undo  [Ctrl+Z]".into(),
-            Redo => "Redo  [Ctrl+Y]".into(),
-            ZoomIn => "Zoom In  [+]".into(),
-            ActualSize => "Actual Size  [1]".into(),
-            Fit => "Fit image to window".into(),
+            InsertImage => crate::i18n::t("rail.insert_image").into(),
+            ExpandCanvas => crate::i18n::t("rail.expand_canvas").into(),
+            Delete => crate::i18n::t("rail.delete").into(),
+            Undo => crate::i18n::t("rail.undo").into(),
+            Redo => crate::i18n::t("rail.redo").into(),
+            ZoomIn => crate::i18n::t("rail.zoom_in").into(),
+            ActualSize => crate::i18n::t("rail.actual_size").into(),
+            Fit => crate::i18n::t("rail.fit").into(),
         };
         icon_tooltip(ui, &resp, &tip, rect);
         if hovered {
@@ -962,20 +967,20 @@ impl Page {
                 .layout(egui::Layout::top_down(egui::Align::LEFT)),
         );
         col.add_space(18.0);
-        let ok = egui::Button::new(RichText::new("OK").strong().color(Color32::WHITE))
+        let ok = egui::Button::new(RichText::new(crate::i18n::t("draw.ok")).strong().color(Color32::WHITE))
             .fill(ACCENT)
             .corner_radius(2.0);
         let ok_resp = col.add_sized([88.0, 28.0], ok);
-        icon_tooltip(&col, &ok_resp, "Apply and close  [Ctrl+S]", ok_resp.rect);
+        icon_tooltip(&col, &ok_resp, crate::i18n::t("draw.ok_tip"), ok_resp.rect);
         if ok_resp.clicked() {
             request = Some(true);
         }
         col.add_space(4.0);
-        let cancel_resp = col.add_sized([88.0, 24.0], egui::Button::new("Cancel"));
+        let cancel_resp = col.add_sized([88.0, 24.0], egui::Button::new(crate::i18n::t("draw.cancel")));
         icon_tooltip(
             &col,
             &cancel_resp,
-            "Close without applying  [Esc]",
+            crate::i18n::t("draw.cancel_tip"),
             cancel_resp.rect,
         );
         if cancel_resp.clicked() {
@@ -985,7 +990,7 @@ impl Page {
         col.add_space(14.0);
         col.separator();
         col.add_space(6.0);
-        col.label(RichText::new("Image").size(10.0).color(MUTED));
+        col.label(RichText::new(crate::i18n::t("draw.col_image")).size(10.0).color(MUTED));
         let (iw, ih) = self
             .base
             .as_ref()
@@ -993,9 +998,9 @@ impl Page {
             .unwrap_or((0, 0));
         col.label(RichText::new(format!("{iw} x {ih} px")).size(11.0));
         col.add_space(6.0);
-        col.label(RichText::new("Objects").size(10.0).color(MUTED));
+        col.label(RichText::new(crate::i18n::t("draw.col_objects")).size(10.0).color(MUTED));
         col.label(RichText::new(format!("{}", self.board.objects.len())).size(11.0));
-        col.label(RichText::new("Selection").size(10.0).color(MUTED));
+        col.label(RichText::new(crate::i18n::t("draw.col_selection")).size(10.0).color(MUTED));
         col.label(
             RichText::new(if self.board.selected.is_empty() {
                 "—".to_string()
@@ -1007,22 +1012,22 @@ impl Page {
         col.add_space(8.0);
         col.separator();
         col.add_space(4.0);
-        col.label(RichText::new("Insert").size(10.0).color(MUTED));
-        let emoji_resp = col.add_sized([120.0, 22.0], egui::Button::new("Emoji…"));
+        col.label(RichText::new(crate::i18n::t("draw.col_insert")).size(10.0).color(MUTED));
+        let emoji_resp = col.add_sized([120.0, 22.0], egui::Button::new(crate::i18n::t("draw.emoji_btn")));
         icon_tooltip(
             &col,
             &emoji_resp,
-            "Place an emoji on the canvas",
+            crate::i18n::t("draw.emoji_tip"),
             emoji_resp.rect,
         );
         if emoji_resp.clicked() {
             self.emoji_picker = !self.emoji_picker;
         }
-        let cursor_resp = col.add_sized([120.0, 22.0], egui::Button::new("Cursor…"));
+        let cursor_resp = col.add_sized([120.0, 22.0], egui::Button::new(crate::i18n::t("draw.cursor_btn")));
         icon_tooltip(
             &col,
             &cursor_resp,
-            "Place a mouse pointer on the canvas",
+            crate::i18n::t("draw.cursor_tip"),
             cursor_resp.rect,
         );
         if cursor_resp.clicked() {
@@ -1048,7 +1053,7 @@ impl Page {
             p.text(
                 rect.center(),
                 Align2::CENTER_CENTER,
-                "No image loaded.",
+                crate::i18n::t("prev.no_image"),
                 FontId::proportional(12.0),
                 Color32::from_gray(90),
             );
@@ -1284,13 +1289,13 @@ impl Page {
     fn highlighter_page(&mut self, ui: &mut Ui) {
         let mut st = self.board.option_style();
         let before = st.clone();
-        field(ui, "Color");
+        field(ui, crate::i18n::t("fld.color"));
         color_swatch(
             ui,
             &mut st.fill.get_or_insert(Color32::YELLOW),
             "opt highlighter color",
         );
-        field(ui, "Opacity");
+        field(ui, crate::i18n::t("fld.opacity"));
         let mut op = 100u8.saturating_sub(st.transparency);
         if ui
             .add(egui::Slider::new(&mut op, 0..=100).suffix("%"))
@@ -1298,27 +1303,28 @@ impl Page {
         {
             st.transparency = 100u8.saturating_sub(op);
         }
-        field(ui, "Shape");
+        field(ui, crate::i18n::t("fld.shape"));
         let shape = st.style_index & 0x03;
-        for (label, v) in [("Rect", 0u32), ("Round", 1), ("Oval", 2)] {
+        for (label, v) in [("shape.rect", 0u32), ("shape.round", 1), ("shape.oval", 2)] {
+            let label = crate::i18n::t(label);
             if ui.selectable_label(shape == v, label).clicked() {
                 st.style_index = (st.style_index & !0x03) | v;
             }
         }
-        field(ui, "Border");
+        field(ui, crate::i18n::t("fld.border"));
         let mut border = st.style_index & 0x10 != 0;
-        if ui.checkbox(&mut border, "on").changed() {
+        if ui.checkbox(&mut border, crate::i18n::t("opt.on")).changed() {
             st.style_index ^= 0x10;
         }
         let mut indent = st.style_index & 0x20 != 0;
-        if ui.checkbox(&mut indent, "Indent").changed() {
+        if ui.checkbox(&mut indent, crate::i18n::t("opt.indent")).changed() {
             st.style_index ^= 0x20;
         }
         let mut pixel = st.style_index & 0x40 != 0;
-        if ui.checkbox(&mut pixel, "Pixel").changed() {
+        if ui.checkbox(&mut pixel, crate::i18n::t("opt.pixel")).changed() {
             st.style_index ^= 0x40;
         }
-        ui.checkbox(&mut st.shadow.on, "Shadow");
+        ui.checkbox(&mut st.shadow.on, crate::i18n::t("fld.shadow"));
         if st != before {
             self.board.apply_option(&st);
             self.dirty = true;
@@ -1329,15 +1335,15 @@ impl Page {
     fn line_highlighter_page(&mut self, ui: &mut Ui) {
         let mut st = self.board.option_style();
         let before = st.clone();
-        field(ui, "Color");
+        field(ui, crate::i18n::t("fld.color"));
         color_swatch(ui, &mut st.pen_color, "opt line highlighter color");
-        field(ui, "Width");
+        field(ui, crate::i18n::t("fld.width"));
         ui.add(
             egui::DragValue::new(&mut st.pen_width)
                 .range(1.0..=60.0)
                 .speed(0.5),
         );
-        field(ui, "Opacity");
+        field(ui, crate::i18n::t("fld.opacity"));
         let mut op = 100u8.saturating_sub(st.transparency);
         if ui
             .add(egui::Slider::new(&mut op, 0..=100).suffix("%"))
@@ -1345,8 +1351,9 @@ impl Page {
         {
             st.transparency = 100u8.saturating_sub(op);
         }
-        field(ui, "Shape");
-        for (label, bit) in [("Flat", 0u32), ("Round", 1)] {
+        field(ui, crate::i18n::t("fld.shape"));
+        for (label, bit) in [("shape.flat", 0u32), ("shape.round", 1)] {
+            let label = crate::i18n::t(label);
             if ui
                 .selectable_label(st.style_index & 1 == bit, label)
                 .clicked()
@@ -1355,10 +1362,10 @@ impl Page {
             }
         }
         let mut pixel = st.style_index & 0x40 != 0;
-        if ui.checkbox(&mut pixel, "Pixel").changed() {
+        if ui.checkbox(&mut pixel, crate::i18n::t("opt.pixel")).changed() {
             st.style_index ^= 0x40;
         }
-        ui.checkbox(&mut st.shadow.on, "Shadow");
+        ui.checkbox(&mut st.shadow.on, crate::i18n::t("fld.shadow"));
         if st != before {
             self.board.apply_option(&st);
             self.dirty = true;
@@ -1369,25 +1376,27 @@ impl Page {
     fn bracket_page(&mut self, ui: &mut Ui) {
         let mut st = self.board.option_style();
         let before = st.clone();
-        field(ui, "Color");
+        field(ui, crate::i18n::t("fld.color"));
         color_swatch(ui, &mut st.pen_color, "opt bracket color");
-        field(ui, "Width");
+        field(ui, crate::i18n::t("fld.width"));
         ui.add(
             egui::DragValue::new(&mut st.pen_width)
                 .range(0.0..=20.0)
                 .speed(0.5),
         );
-        field(ui, "Shape");
-        let labels = [
-            "Both", "Left", "Right", "Top", "Bottom", "Corners", "Top+Bot", "Frame",
+        field(ui, crate::i18n::t("fld.shape"));
+        let label_keys = [
+            "bracket.both", "bracket.left", "bracket.right", "bracket.top",
+            "bracket.bottom", "bracket.corners", "bracket.topbot", "bracket.frame",
         ];
         egui::ComboBox::from_id_salt("bracket shape")
             .width(96.0)
-            .selected_text(labels[(st.style_index & 7) as usize])
+            .selected_text(crate::i18n::t(label_keys[(st.style_index & 7) as usize]))
             .show_ui(ui, |ui| {
-                for (i, label) in labels.iter().enumerate() {
+                for (i, key) in label_keys.iter().enumerate() {
+                    let label = crate::i18n::t(key);
                     if ui
-                        .selectable_label(st.style_index & 7 == i as u32, *label)
+                        .selectable_label(st.style_index & 7 == i as u32, label)
                         .clicked()
                     {
                         st.style_index = (st.style_index & !7) | i as u32;
@@ -1404,7 +1413,7 @@ impl Page {
     fn magnifier_page(&mut self, ui: &mut Ui) {
         let mut st = self.board.option_style();
         let before = st.clone();
-        field(ui, "Zoom");
+        field(ui, crate::i18n::t("fld.zoom"));
         let zoom = 2.0 + (st.style_index & 0x0F) as f32 * 0.5;
         egui::ComboBox::from_id_salt("magnifier zoom")
             .width(70.0)
@@ -1419,8 +1428,9 @@ impl Page {
                     }
                 }
             });
-        field(ui, "Lens");
-        for (label, oval) in [("Rect", false), ("Oval", true)] {
+        field(ui, crate::i18n::t("fld.lens"));
+        for (label, oval) in [("shape.rect", false), ("shape.oval", true)] {
+            let label = crate::i18n::t(label);
             let on = (st.style_index & 0x10 != 0) == oval;
             if ui.selectable_label(on, label).clicked() {
                 st.style_index = if oval {
@@ -1430,7 +1440,7 @@ impl Page {
                 };
             }
         }
-        field(ui, "Border");
+        field(ui, crate::i18n::t("fld.border"));
         color_swatch(ui, &mut st.pen_color, "opt magnifier border");
         if st != before {
             self.board.apply_option(&st);
@@ -1441,15 +1451,15 @@ impl Page {
     fn emoji_page(&mut self, ui: &mut Ui) {
         let mut st = self.board.option_style();
         let before = st.clone();
-        field(ui, "Color");
+        field(ui, crate::i18n::t("fld.color"));
         color_swatch(ui, &mut st.pen_color, "opt emoji color");
-        field(ui, "Size");
+        field(ui, crate::i18n::t("fld.size"));
         ui.add(
             egui::DragValue::new(&mut st.pen_width)
                 .range(8.0..=256.0)
                 .speed(1.0),
         );
-        field(ui, "Opacity");
+        field(ui, crate::i18n::t("fld.opacity"));
         let mut op = 100u8.saturating_sub(st.transparency);
         if ui
             .add(egui::Slider::new(&mut op, 0..=100).suffix("%"))
@@ -1457,7 +1467,7 @@ impl Page {
         {
             st.transparency = 100u8.saturating_sub(op);
         }
-        ui.checkbox(&mut st.shadow.on, "Shadow");
+        ui.checkbox(&mut st.shadow.on, crate::i18n::t("fld.shadow"));
         if ui.button("Pick emoji…").clicked() {
             self.emoji_picker = !self.emoji_picker;
         }
@@ -1470,15 +1480,15 @@ impl Page {
     fn cursor_page(&mut self, ui: &mut Ui) {
         let mut st = self.board.option_style();
         let before = st.clone();
-        field(ui, "Color");
+        field(ui, crate::i18n::t("fld.color"));
         color_swatch(ui, &mut st.pen_color, "opt cursor color");
-        field(ui, "Size");
+        field(ui, crate::i18n::t("fld.size"));
         ui.add(
             egui::DragValue::new(&mut st.pen_width)
                 .range(8.0..=256.0)
                 .speed(1.0),
         );
-        field(ui, "Opacity");
+        field(ui, crate::i18n::t("fld.opacity"));
         let mut op = 100u8.saturating_sub(st.transparency);
         if ui
             .add(egui::Slider::new(&mut op, 0..=100).suffix("%"))
@@ -1508,7 +1518,7 @@ impl Page {
     ) {
         let mut changed = false;
 
-        field(ui, "Width");
+        field(ui, crate::i18n::t("fld.width"));
         let width_resp = ui.add(
             egui::DragValue::new(&mut st.pen_width)
                 .range(0.0..=60.0)
@@ -1527,7 +1537,7 @@ impl Page {
             changed = true;
         }
 
-        field(ui, "Color");
+        field(ui, crate::i18n::t("fld.color"));
         let pc_prev = st.pen_color;
         let mut pc = pc_prev;
         let sw = color_swatch(ui, &mut pc, "opt pen color");
@@ -1542,7 +1552,7 @@ impl Page {
             changed = true;
         }
 
-        field(ui, "Opacity");
+        field(ui, crate::i18n::t("fld.opacity"));
         let mut tr = 100u8.saturating_sub(st.transparency);
         if ui
             .add(egui::Slider::new(&mut tr, 0..=100).suffix("%"))
@@ -1553,7 +1563,7 @@ impl Page {
         }
 
         if line {
-            field(ui, "Dash");
+            field(ui, crate::i18n::t("fld.dash"));
             egui::ComboBox::from_id_salt("dash")
                 .width(78.0)
                 .selected_text(dash_label(st.dash))
@@ -1565,7 +1575,7 @@ impl Page {
                         }
                     }
                 });
-            field(ui, "End");
+            field(ui, crate::i18n::t("fld.end"));
             egui::ComboBox::from_id_salt("end_style")
                 .width(104.0)
                 .selected_text(end_label(st.end_style))
@@ -1583,9 +1593,9 @@ impl Page {
         }
 
         if with_fill {
-            field(ui, "Fill");
+            field(ui, crate::i18n::t("fld.fill"));
             let mut solid = st.fill.is_some();
-            if ui.checkbox(&mut solid, "solid").changed() {
+            if ui.checkbox(&mut solid, crate::i18n::t("opt.solid")).changed() {
                 st.fill = if solid {
                     Some(st.fill.unwrap_or(Color32::WHITE))
                 } else {
@@ -1604,7 +1614,7 @@ impl Page {
         }
 
         if shape {
-            field(ui, "Outline");
+            field(ui, crate::i18n::t("fld.outline"));
             if ui
                 .add(egui::DragValue::new(&mut st.outline_width).range(0..=10))
                 .changed()
@@ -1619,7 +1629,7 @@ impl Page {
                     changed = true;
                 }
             }
-            if ui.checkbox(&mut st.shadow.on, "Shadow").changed() {
+            if ui.checkbox(&mut st.shadow.on, crate::i18n::t("fld.shadow")).changed() {
                 changed = true;
             }
             if ui
@@ -1655,10 +1665,10 @@ impl Page {
         let mut st = self.board.option_style();
         let style_before = st.clone();
 
-        field(ui, "Color");
+        field(ui, crate::i18n::t("fld.color"));
         color_swatch(ui, &mut ts.color, "opt text color");
 
-        field(ui, "Opacity");
+        field(ui, crate::i18n::t("fld.opacity"));
         let mut op = 100u8.saturating_sub(st.transparency);
         if ui
             .add(egui::Slider::new(&mut op, 0..=100).suffix("%"))
@@ -1668,8 +1678,8 @@ impl Page {
         }
 
         if boxed && !oval {
-            field(ui, "BG");
-            ui.checkbox(&mut ts.bg, "bg");
+            field(ui, crate::i18n::t("fld.bg"));
+            ui.checkbox(&mut ts.bg, crate::i18n::t("fld.bg"));
             if ts.bg {
                 color_swatch(ui, &mut ts.bg_color, "opt text bg color");
             }
@@ -1679,7 +1689,7 @@ impl Page {
             ts.bg = false;
         }
 
-        field(ui, "Outline");
+        field(ui, crate::i18n::t("fld.outline"));
         ui.add(
             egui::DragValue::new(&mut ts.outline_width)
                 .range(0.0..=10.0)
@@ -1689,7 +1699,7 @@ impl Page {
             color_swatch(ui, &mut ts.outline_color, "opt text outline color");
         }
 
-        field(ui, "Font");
+        field(ui, crate::i18n::t("fld.font"));
         let families: Vec<String> = ui.ctx().memory_mut(|m| {
             let slot = m
                 .data
@@ -1715,7 +1725,7 @@ impl Page {
                 }
             });
 
-        field(ui, "Size");
+        field(ui, crate::i18n::t("fld.size"));
         ui.add(
             egui::DragValue::new(&mut ts.size)
                 .range(6.0..=96.0)
@@ -1725,7 +1735,7 @@ impl Page {
         ui.checkbox(&mut ts.italic, RichText::new("I").italics());
         ui.checkbox(&mut ts.underline, RichText::new("U").underline());
 
-        field(ui, "Align");
+        field(ui, crate::i18n::t("fld.align"));
         for (label, a) in [
             ("L", Align::Left),
             ("C", Align::Center),
@@ -1737,7 +1747,7 @@ impl Page {
         }
 
         if boxed && !oval {
-            field(ui, "Round");
+            field(ui, crate::i18n::t("fld.round"));
             ui.add(
                 egui::DragValue::new(&mut ts.round)
                     .range(0.0..=40.0)
@@ -1745,13 +1755,13 @@ impl Page {
             );
         }
 
-        field(ui, "Spacing");
+        field(ui, crate::i18n::t("fld.spacing"));
         ui.add(
             egui::DragValue::new(&mut ts.line_spacing)
                 .range(0.0..=60.0)
                 .speed(0.5),
         );
-        field(ui, "Letter");
+        field(ui, crate::i18n::t("fld.letter"));
         ui.add(
             egui::DragValue::new(&mut ts.letter_spacing)
                 .range(-5.0..=20.0)
@@ -1779,35 +1789,35 @@ impl Page {
             bs.is_letter = true;
         }
         if bs.is_letter {
-            field(ui, "Letter");
+            field(ui, crate::i18n::t("fld.letter"));
             let mut v = bs.letter as u32;
             if ui.add(egui::DragValue::new(&mut v).range(0..=25)).changed() {
                 bs.letter = (b'A' + v as u8) as char;
             }
         } else {
-            field(ui, "Value");
+            field(ui, crate::i18n::t("fld.value"));
             ui.add(egui::DragValue::new(&mut bs.value).range(0..=99));
         }
 
-        field(ui, "Size");
+        field(ui, crate::i18n::t("fld.size"));
         for (label, lvl) in [("S", 0u8), ("M", 1), ("L", 2)] {
             if ui.selectable_label(bs.size_level == lvl, label).clicked() {
                 bs.size_level = lvl;
             }
         }
-        if ui.selectable_label(bs.round, "Round").clicked() {
+        if ui.selectable_label(bs.round, crate::i18n::t("shape.round")).clicked() {
             bs.round = true;
         }
-        if ui.selectable_label(!bs.round, "Square").clicked() {
+        if ui.selectable_label(!bs.round, crate::i18n::t("shape.square")).clicked() {
             bs.round = false;
         }
-        field(ui, "Border");
+        field(ui, crate::i18n::t("fld.border"));
         color_swatch(ui, &mut bs.border, "opt badge border");
-        field(ui, "BG");
+        field(ui, crate::i18n::t("fld.bg"));
         color_swatch(ui, &mut bs.bg, "opt badge bg");
-        field(ui, "Glyph");
+        field(ui, crate::i18n::t("fld.glyph"));
         color_swatch(ui, &mut bs.font, "opt badge glyph");
-        ui.checkbox(&mut bs.shadow.on, "Shadow");
+        ui.checkbox(&mut bs.shadow.on, crate::i18n::t("fld.shadow"));
 
         if bs != before {
             self.board.apply_badge_option(&bs);
@@ -1818,13 +1828,13 @@ impl Page {
     fn image_page(&mut self, ui: &mut Ui) {
         let mut st = self.board.option_style();
         let before = st.clone();
-        field(ui, "BG");
+        field(ui, crate::i18n::t("fld.bg"));
         let mut bg = st.fill.unwrap_or(Color32::WHITE);
         color_swatch(ui, &mut bg, "opt picture bg");
         st.fill = Some(bg);
-        field(ui, "Trans");
+        field(ui, crate::i18n::t("fld.trans"));
         ui.add(egui::DragValue::new(&mut st.transparency).range(0..=100));
-        ui.checkbox(&mut st.shadow.on, "Shadow");
+        ui.checkbox(&mut st.shadow.on, crate::i18n::t("fld.shadow"));
         if st != before {
             self.board.apply_option(&st);
             self.dirty = true;
@@ -1832,9 +1842,9 @@ impl Page {
     }
 
     fn fill_page(&mut self, ui: &mut Ui) {
-        field(ui, "Color");
+        field(ui, crate::i18n::t("fld.color"));
         color_swatch(ui, &mut self.board.fill_color, "opt shadow color");
-        field(ui, "Tolerance");
+        field(ui, crate::i18n::t("fld.tolerance"));
         let mut tol = self.board.fill_tolerance;
         if ui
             .add(egui::DragValue::new(&mut tol).range(0..=255))
@@ -1843,7 +1853,7 @@ impl Page {
             self.board.fill_tolerance = tol;
         }
         if ui
-            .add_enabled(self.board.fill_tolerance != 32, egui::Button::new("Reset"))
+            .add_enabled(self.board.fill_tolerance != 32, egui::Button::new(crate::i18n::t("dlg.reset")))
             .clicked()
         {
             self.board.fill_tolerance = 32;
@@ -1853,17 +1863,17 @@ impl Page {
     fn eraser_page(&mut self, ui: &mut Ui) {
         let mut es = self.board.template(Tool::Eraser);
         let before = es.clone();
-        field(ui, "Size");
+        field(ui, crate::i18n::t("fld.size"));
         ui.add(
             egui::DragValue::new(&mut es.eraser_size)
                 .range(1.0..=60.0)
                 .speed(1.0),
         );
-        field(ui, "Style");
-        if ui.selectable_label(es.eraser_blur, "Blur").clicked() {
+        field(ui, crate::i18n::t("fld.style"));
+        if ui.selectable_label(es.eraser_blur, crate::i18n::t("page.blur")).clicked() {
             es.eraser_blur = true;
         }
-        if ui.selectable_label(!es.eraser_blur, "Pixelate").clicked() {
+        if ui.selectable_label(!es.eraser_blur, crate::i18n::t("opt.pixel")).clicked() {
             es.eraser_blur = false;
         }
         if es != before {
@@ -1875,13 +1885,13 @@ impl Page {
     fn blur_page(&mut self, ui: &mut Ui) {
         let mut bs = self.board.option_blur();
         let before = bs.clone();
-        if ui.selectable_label(bs.blur_style, "Smooth").clicked() {
+        if ui.selectable_label(bs.blur_style, crate::i18n::t("opt.smooth")).clicked() {
             bs.blur_style = true;
         }
-        if ui.selectable_label(!bs.blur_style, "Pixelated").clicked() {
+        if ui.selectable_label(!bs.blur_style, crate::i18n::t("opt.pixelated")).clicked() {
             bs.blur_style = false;
         }
-        field(ui, "Strength");
+        field(ui, crate::i18n::t("fld.strength"));
         let names = ["25%", "50%", "75%", "100%"];
         egui::ComboBox::from_id_salt("blur_strength")
             .width(64.0)
@@ -1896,8 +1906,9 @@ impl Page {
                     }
                 }
             });
-        field(ui, "Shape");
-        for (i, label) in [(0u8, "Rect"), (1, "Round"), (2, "Oval")] {
+        field(ui, crate::i18n::t("fld.shape"));
+        for (i, label) in [(0u8, "shape.rect"), (1, "shape.round"), (2, "shape.oval")] {
+            let label = crate::i18n::t(label);
             if ui.selectable_label(bs.blur_shape == i, label).clicked() {
                 bs.blur_shape = i;
             }
@@ -1934,14 +1945,15 @@ impl Page {
 
     fn select_canvas_page(&mut self, ui: &mut Ui) {
         // Row 1: shape + spotlight parameters (spec 07 §9-§10).
-        field(ui, "Shape");
-        for (shape, label) in [
-            (SelShape::Rectangle, "Rect"),
-            (SelShape::Oval, "Oval"),
-            (SelShape::Freehand, "Free"),
-            (SelShape::Polygon, "Poly"),
-            (SelShape::RoundRect, "Round"),
+        field(ui, crate::i18n::t("fld.shape"));
+        for (shape, key) in [
+            (SelShape::Rectangle, "shape.rect"),
+            (SelShape::Oval, "shape.oval"),
+            (SelShape::Freehand, "shape.free"),
+            (SelShape::Polygon, "shape.poly"),
+            (SelShape::RoundRect, "shape.round"),
         ] {
+            let label = crate::i18n::t(key);
             if ui
                 .selectable_label(self.board.sel_shape == shape, label)
                 .clicked()
@@ -1950,7 +1962,7 @@ impl Page {
             }
         }
         ui.separator();
-        field(ui, "Spot");
+        field(ui, crate::i18n::t("fld.spot"));
         ui.add(
             egui::DragValue::new(&mut self.board.spotlight_dark)
                 .range(0..=100)
@@ -1966,7 +1978,7 @@ impl Page {
                 .range(0..=100)
                 .prefix("e "),
         );
-        ui.checkbox(&mut self.board.spotlight_gray, "Gray");
+        ui.checkbox(&mut self.board.spotlight_gray, crate::i18n::t("opt.gray"));
 
         // Row 2: selection commands.
         let has_sel = self
@@ -1982,7 +1994,7 @@ impl Page {
             .map(|r| r.iter().any(|x| x.shape == SelShape::Polygon))
             .unwrap_or(false);
 
-        let crop = ui.add_enabled(has_sel, egui::Button::new("Crop"));
+        let crop = ui.add_enabled(has_sel, egui::Button::new(crate::i18n::t("tb.crop")));
         if self.trace_io {
             eprintln!(
                 "[draw] btn Crop {:.2} {:.2} {:.2} {:.2}",
@@ -2019,22 +2031,22 @@ impl Page {
                 }
             }
         }
-        if ui.add_enabled(has_sel, egui::Button::new("Copy")).clicked()
+        if ui.add_enabled(has_sel, egui::Button::new(crate::i18n::t("tb.copy"))).clicked()
             && self.board.copy_selection()
         {
-            self.status = "Selection copied".into();
+            self.status = crate::i18n::t("status.copied").into();
         }
-        if ui.add_enabled(has_sel, egui::Button::new("Cut")).clicked() {
+        if ui.add_enabled(has_sel, egui::Button::new(crate::i18n::t("tb.cut"))).clicked() {
             if let Some(b) = self.base.as_ref() {
                 self.board.init_pixel_layer(&b.data, b.width, b.height);
             }
             if self.board.cut_selection() {
                 self.dirty = true;
-                self.status = "Selection cut".into();
+                self.status = crate::i18n::t("status.cut").into();
             }
         }
         if ui
-            .add_enabled(has_sel, egui::Button::new("Delete"))
+            .add_enabled(has_sel, egui::Button::new(crate::i18n::t("menu.delete")))
             .clicked()
         {
             if let Some(b) = self.base.as_ref() {
@@ -2045,7 +2057,7 @@ impl Page {
             }
         }
         let fill_color = self.board.fill_color;
-        if ui.add_enabled(has_sel, egui::Button::new("Fill")).clicked() {
+        if ui.add_enabled(has_sel, egui::Button::new(crate::i18n::t("fld.fill"))).clicked() {
             if let Some(b) = self.base.as_ref() {
                 self.board.init_pixel_layer(&b.data, b.width, b.height);
             }
@@ -2054,7 +2066,7 @@ impl Page {
             }
         }
         if ui
-            .add_enabled(has_sel && !polygon_sel, egui::Button::new("Spot Light"))
+            .add_enabled(has_sel && !polygon_sel, egui::Button::new(crate::i18n::t("btn.spot_light")))
             .clicked()
         {
             if let Some(b) = self.base.as_ref() {
@@ -2065,14 +2077,14 @@ impl Page {
             }
         }
         if ui
-            .add_enabled(has_sel, egui::Button::new("Clear"))
+            .add_enabled(has_sel, egui::Button::new(crate::i18n::t("btn.clear")))
             .clicked()
         {
             self.board.canvas_selection = None;
         }
         let has_clip = crate::editor::clipboard::get_image().is_some();
         if ui
-            .add_enabled(has_clip, egui::Button::new("Paste"))
+            .add_enabled(has_clip, egui::Button::new(crate::i18n::t("tb.paste")))
             .clicked()
         {
             if let Some(img) = crate::editor::clipboard::get_image() {
@@ -2083,23 +2095,23 @@ impl Page {
                 let y = (self.board.pixel_h as i64 - img.height as i64) / 2;
                 if self.board.paste_at(&img, x.max(0), y.max(0)) {
                     self.dirty = true;
-                    self.status = "Pasted".into();
+                    self.status = crate::i18n::t("status.pasted").into();
                 }
             }
         }
         if ui
-            .add_enabled(!self.board.objects.is_empty(), egui::Button::new("Flatten"))
+            .add_enabled(!self.board.objects.is_empty(), egui::Button::new(crate::i18n::t("btn.flatten")))
             .clicked()
         {
             if let (Some(b), Some(font)) = (self.base.as_ref(), self.font.as_ref()) {
                 self.board.init_pixel_layer(&b.data, b.width, b.height);
                 if self.board.flatten_objects(font, None) {
                     self.dirty = true;
-                    self.status = "Objects flattened".into();
+                    self.status = crate::i18n::t("status.flattened").into();
                 }
             }
         }
-        field(ui, "Fill");
+        field(ui, crate::i18n::t("fld.fill"));
         color_swatch(ui, &mut self.board.fill_color, "opt sel fill color");
     }
 
@@ -2107,21 +2119,21 @@ impl Page {
     fn expand_window(&mut self, ui: &mut Ui, canvas: Rect) {
         let mut open = true;
         let pos = canvas.center() - egui::vec2(130.0, 120.0);
-        egui::Window::new("Expand Canvas")
+        egui::Window::new(crate::i18n::t("dlg.expand_canvas"))
             .collapsible(false)
             .resizable(false)
             .open(&mut open)
             .default_pos(pos)
             .show(ui.ctx(), |ui| {
                 ui.horizontal(|ui| {
-                    ui.label("Width");
+                    ui.label(crate::i18n::t("fld.width"));
                     if ui
                         .add(egui::DragValue::new(&mut self.expand.width).range(-4000..=4000))
                         .changed()
                     {
                         self.apply_expand();
                     }
-                    ui.label("Height");
+                    ui.label(crate::i18n::t("dlg.height"));
                     if ui
                         .add(egui::DragValue::new(&mut self.expand.height).range(-4000..=4000))
                         .changed()
@@ -2131,8 +2143,12 @@ impl Page {
                 });
                 let nw = (self.board.pixel_w as i64 + self.expand.width).max(0);
                 let nh = (self.board.pixel_h as i64 + self.expand.height).max(0);
-                ui.label(format!("New Canvas Size: {nw} x {nh}"));
-                ui.label("Anchor");
+                ui.label(
+                    crate::i18n::t("dlg.new_size")
+                        .replace("{w}", &nw.to_string())
+                        .replace("{h}", &nh.to_string()),
+                );
+                ui.label(crate::i18n::t("dlg.anchor"));
                 egui::Grid::new("expand_anchor")
                     .spacing([2.0, 2.0])
                     .show(ui, |ui| {
@@ -2157,7 +2173,7 @@ impl Page {
                         }
                     });
                 ui.horizontal(|ui| {
-                    ui.label("BG");
+                    ui.label(crate::i18n::t("fld.bg"));
                     let before = self.expand.color;
                     color_swatch(ui, &mut self.expand.color, "opt expand bg");
                     if self.expand.color != before {
@@ -2174,28 +2190,28 @@ impl Page {
         let mut open = true;
         let mut st = self.board.option_style();
         let before = st.clone();
-        egui::Window::new("Shadow Options")
+        egui::Window::new(crate::i18n::t("dlg.shadow_options"))
             .collapsible(false)
             .resizable(false)
             .open(&mut open)
             .show(ctx, |ui| {
-                ui.checkbox(&mut st.shadow.on, "Enable shadow");
+                ui.checkbox(&mut st.shadow.on, crate::i18n::t("dlg.enable_shadow"));
                 ui.horizontal(|ui| {
-                    ui.label("Offset X");
+                    ui.label(crate::i18n::t("dlg.offset_x"));
                     ui.add(egui::DragValue::new(&mut st.shadow.dx).range(-100.0..=100.0));
-                    ui.label("Y");
+                    ui.label(crate::i18n::t("dlg.offset_y"));
                     ui.add(egui::DragValue::new(&mut st.shadow.dy).range(-100.0..=100.0));
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Blur");
+                    ui.label(crate::i18n::t("page.blur"));
                     ui.add(egui::DragValue::new(&mut st.shadow.blur).range(0.0..=40.0));
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Opacity");
+                    ui.label(crate::i18n::t("fld.opacity"));
                     ui.add(egui::Slider::new(&mut st.shadow.opacity, 0..=100).suffix("%"));
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Color");
+                    ui.label(crate::i18n::t("fld.color"));
                     let mut c = st.shadow.color;
                     color_swatch(ui, &mut c, "opt shadow settings color");
                     if c != st.shadow.color {
@@ -2233,7 +2249,7 @@ impl Page {
     fn emoji_window(&mut self, ctx: &egui::Context) {
         let mut open = true;
         let mut picked: Option<char> = None;
-        egui::Window::new("Emoji")
+        egui::Window::new(crate::i18n::t("dlg.emoji_picker"))
             .collapsible(false)
             .resizable(false)
             .open(&mut open)
@@ -2276,7 +2292,7 @@ impl Page {
     fn cursor_window(&mut self, ctx: &egui::Context) {
         let mut open = true;
         let mut picked: Option<u8> = None;
-        egui::Window::new("Cursor")
+        egui::Window::new(crate::i18n::t("dlg.cursor_picker"))
             .collapsible(false)
             .resizable(false)
             .open(&mut open)

@@ -72,7 +72,12 @@ pub struct ProgramSettings {
     pub registration_code: Option<String>,
     /// `InstallDate` (Int32)
     pub install_date: Option<i32>,
-    /// `LanguageNo` (Int8)
+    /// `LanguageNo` (Int8). Original product encoding (decompiled
+    /// `TMainPanel.LanguageMenuPopup`, symbol `0x787d88`; verified against
+    /// the live `fsc.db`, which carries `LanguageNo=2` = Simplified):
+    /// `0`/absent = follow system, `1` = English, `2` = Simplified Chinese,
+    /// `3` = Traditional Chinese (this build folds 3 into Simplified until a
+    /// zh-TW table exists). Decoding lives in `crate::i18n::Lang::from_i8`.
     pub language_no: Option<i8>,
     /// `SkinNO` (Int8)
     pub skin_no: Option<i8>,
@@ -3076,6 +3081,12 @@ impl ProgramSettings {
     /// fall back to [`IconSize::Small`] (16 px, baseline look).
     pub fn icon_size(&self) -> IconSize {
         self.icon_size.and_then(IconSize::from_i8).unwrap_or_default()
+    }
+
+    /// Resolved UI language; absent or invalid `LanguageNo` follows the OS
+    /// default UI language (issue #13).
+    pub fn language(&self) -> crate::i18n::Lang {
+        crate::i18n::resolve(self.language_no)
     }
 
     pub fn to_props(&self) -> Props {

@@ -17,7 +17,7 @@ use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconA, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NOTIFYICONDATAA,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuA, CreatePopupMenu, CreateWindowExA, DefWindowProcA, DestroyMenu,
+    AppendMenuW, CreatePopupMenu, CreateWindowExA, DefWindowProcA, DestroyMenu,
     DestroyWindow, DispatchMessageA, GetCursorPos, GetMessageA, GetSystemMetrics, GetWindowRect,
     MessageBoxA, MoveWindow, PostQuitMessage, RegisterClassExA, SetForegroundWindow, ShowWindow,
     TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HMENU, MB_ICONERROR,
@@ -496,6 +496,19 @@ pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(),
                             }
                             continue;
                         }
+                        let lang_idx = (cmd as usize).wrapping_sub(TRAY_LANG_BASE);
+                        if (1..=2).contains(&lang_idx) {
+                            if let Some(lang) = crate::i18n::Lang::from_i8(lang_idx as i8) {
+                                // Switch the running UI immediately; rebuilds
+                                // (menus, egui frames) read the atomic again.
+                                crate::i18n::set_current(lang);
+                                settings_ref.language_no = Some(lang.as_i8());
+                                if let Err(e) = crate::config::save(&db_path, &settings_ref) {
+                                    eprintln!("[settings] language not persisted: {e}");
+                                }
+                            }
+                            continue;
+                        }
                         run_panel_command(cmd, &settings_ref, &editor, panel, &mut vis);
                     }
                 }
@@ -538,34 +551,34 @@ fn tray_menu(owner: HWND, panel: HWND, settings: &ProgramSettings) -> Option<i32
             return None;
         }
         let item = |m: HMENU, flags: u32, id: usize, text: &str| {
-            let label = format!("{text}\0");
-            AppendMenuA(m, flags, id, label.as_ptr());
+            let label = crate::i18n::wide_nul(text);
+            AppendMenuW(m, flags, id, label.as_ptr());
         };
-        let sep = |m: HMENU| AppendMenuA(m, MF_SEPARATOR, 0, std::ptr::null());
+        let sep = |m: HMENU| AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null());
         let sub = |m: HMENU, text: &str, build: &dyn Fn(HMENU)| {
             let child = CreatePopupMenu();
             build(child);
-            let label = format!("{text}\0");
-            AppendMenuA(m, MF_POPUP, child as usize, label.as_ptr());
+            let label = crate::i18n::wide_nul(text);
+            AppendMenuW(m, MF_POPUP, child as usize, label.as_ptr());
         };
 
-        item(menu, MF_STRING, TRAY_MINIMIZE, "Minimize");
+        item(menu, MF_STRING, TRAY_MINIMIZE, crate::i18n::t("tray.minimize"));
         sep(menu);
 
-        item(menu, MF_STRING, crate::main_panel::CMD_ACTIVE_WINDOW as usize, "Capture Active Window");
-        item(menu, MF_STRING, crate::main_panel::CMD_WINDOW_OBJECT as usize, "Capture Window / Object");
-        item(menu, MF_STRING, crate::main_panel::CMD_RECTANGLE as usize, "Capture Rectangular Region");
-        item(menu, MF_GRAYED | MF_STRING, 1401, "Capture Freehand Region");
-        item(menu, MF_STRING, crate::main_panel::CMD_FULL_SCREEN as usize, "Capture Full Screen");
-        item(menu, MF_STRING, crate::main_panel::CMD_SCROLLING as usize, "Capture Scrolling Window");
-        item(menu, MF_GRAYED | MF_STRING, 1402, "Capture Fixed-Size Region");
-        item(menu, MF_STRING, crate::main_panel::CMD_REPEAT as usize, "Repeat Last Capture");
+        item(menu, MF_STRING, crate::main_panel::CMD_ACTIVE_WINDOW as usize, crate::i18n::t("cmd.active_window"));
+        item(menu, MF_STRING, crate::main_panel::CMD_WINDOW_OBJECT as usize, crate::i18n::t("cmd.window_object"));
+        item(menu, MF_STRING, crate::main_panel::CMD_RECTANGLE as usize, crate::i18n::t("cmd.rectangle_region"));
+        item(menu, MF_GRAYED | MF_STRING, 1401, crate::i18n::t("cmd.freehand_region"));
+        item(menu, MF_STRING, crate::main_panel::CMD_FULL_SCREEN as usize, crate::i18n::t("cmd.full_screen"));
+        item(menu, MF_STRING, crate::main_panel::CMD_SCROLLING as usize, crate::i18n::t("cmd.scrolling_window"));
+        item(menu, MF_GRAYED | MF_STRING, 1402, crate::i18n::t("cmd.fixed_region"));
+        item(menu, MF_STRING, crate::main_panel::CMD_REPEAT as usize, crate::i18n::t("cmd.repeat_last"));
         sep(menu);
 
-        sub(menu, "Output", &|m| {
-            item(m, MF_STRING | MF_DISABLED, 0, "Destination:");
+        sub(menu, crate::i18n::t("cmd.output"), &|m| {
+            item(m, MF_STRING | MF_DISABLED, 0, crate::i18n::t("tray.dest_caption"));
             sep(m);
-            for (i, text) in DESTINATIONS.iter().enumerate() {
+            for (i, key) in DESTINATIONS.iter().enumerate() {
                 let id = TRAY_DEST_BASE + i;
                 let mut flags = MF_STRING;
                 if CAPTURE_DEST.load(std::sync::atomic::Ordering::Relaxed) == i as i32 {
@@ -574,35 +587,35 @@ fn tray_menu(owner: HWND, panel: HWND, settings: &ProgramSettings) -> Option<i32
                 if matches!(i, 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11) {
                     flags |= MF_GRAYED;
                 }
-                item(m, flags, id, text);
+                item(m, flags, id, crate::i18n::t(key));
             }
         });
-        sub(menu, "Options", &|m| {
-            sub(m, "Delay before Capture", &|m| {
+        sub(menu, crate::i18n::t("tray.options"), &|m| {
+            sub(m, crate::i18n::t("cmd.delay_before"), &|m| {
                 let cur = DELAY_SECS.load(std::sync::atomic::Ordering::Relaxed);
-                for (i, text) in DELAY_LABELS.iter().enumerate() {
+                for (i, key) in DELAY_LABELS.iter().enumerate() {
                     let mut flags = MF_STRING;
                     if cur == i as i32 {
                         flags |= MF_CHECKED;
                     }
-                    item(m, flags, TRAY_DELAY_BASE + i, text);
+                    item(m, flags, TRAY_DELAY_BASE + i, crate::i18n::t(key));
                 }
                 sep(m);
-                item(m, MF_GRAYED | MF_STRING, 0, "Auto-Reset to 0");
+                item(m, MF_GRAYED | MF_STRING, 0, crate::i18n::t("tray.delay_auto_reset"));
             });
             sep(m);
             item(
                 m,
                 MF_STRING | if INCLUDE_CURSOR.load(std::sync::atomic::Ordering::Relaxed) { MF_CHECKED } else { 0 },
                 TRAY_TOGGLE_BASE,
-                "Include Mouse Pointer",
+                crate::i18n::t("tray.include_pointer"),
             );
-            item(m, MF_GRAYED | MF_STRING, TRAY_TOGGLE_BASE + 1, "Copy to Clipboard");
-            item(m, MF_GRAYED | MF_STRING, TRAY_TOGGLE_BASE + 2, "Auto Caption");
-            item(m, MF_GRAYED | MF_STRING, TRAY_TOGGLE_BASE + 3, "Auto Edge/Watermark");
-            item(m, MF_GRAYED | MF_STRING, TRAY_TOGGLE_BASE + 4, "Preview in Editor");
+            item(m, MF_GRAYED | MF_STRING, TRAY_TOGGLE_BASE + 1, crate::i18n::t("tray.copy_clipboard"));
+            item(m, MF_GRAYED | MF_STRING, TRAY_TOGGLE_BASE + 2, crate::i18n::t("tray.auto_caption"));
+            item(m, MF_GRAYED | MF_STRING, TRAY_TOGGLE_BASE + 3, crate::i18n::t("tray.auto_watermark"));
+            item(m, MF_GRAYED | MF_STRING, TRAY_TOGGLE_BASE + 4, crate::i18n::t("tray.preview_editor"));
             sep(m);
-            sub(m, "Icon Size", &|m| {
+            sub(m, crate::i18n::t("tray.icon_size"), &|m| {
                 for tier in IconSize::ALL {
                     let mut flags = MF_STRING;
                     if settings.icon_size() == tier {
@@ -614,34 +627,43 @@ fn tray_menu(owner: HWND, panel: HWND, settings: &ProgramSettings) -> Option<i32
         });
         sep(menu);
 
-        sub(menu, "Open File in Editor", &|m| {
-            item(m, MF_GRAYED | MF_STRING, 1500, "New");
-            item(m, MF_GRAYED | MF_STRING, 1501, "Open");
-            item(m, MF_GRAYED | MF_STRING, 1502, "Import from Clipboard");
+        sub(menu, crate::i18n::t("cmd.open_file"), &|m| {
+            item(m, MF_GRAYED | MF_STRING, 1500, crate::i18n::t("tray.open_file_new"));
+            item(m, MF_GRAYED | MF_STRING, 1501, crate::i18n::t("tray.open_file_open"));
+            item(m, MF_GRAYED | MF_STRING, 1502, crate::i18n::t("tray.open_file_clipboard"));
         });
-        item(menu, MF_GRAYED | MF_STRING, 1503, "Open Last File Location");
+        item(menu, MF_GRAYED | MF_STRING, 1503, crate::i18n::t("tray.open_last_location"));
         sep(menu);
 
-        item(menu, MF_GRAYED | MF_STRING, 1510, "Auto Screen Capture");
-        item(menu, MF_GRAYED | MF_STRING, 1511, "Screen Recorder");
-        item(menu, MF_GRAYED | MF_STRING, 1512, "Screen Focus");
-        item(menu, MF_STRING, crate::main_panel::CMD_MAGNIFIER as usize, "Screen Magnifier");
-        item(menu, MF_GRAYED | MF_STRING, 1513, "Screen Color Picker");
-        item(menu, MF_GRAYED | MF_STRING, 1514, "Screen Crosshair");
-        item(menu, MF_GRAYED | MF_STRING, 1515, "Screen Ruler");
+        item(menu, MF_GRAYED | MF_STRING, 1510, crate::i18n::t("cmd.interval_capture"));
+        item(menu, MF_GRAYED | MF_STRING, 1511, crate::i18n::t("cmd.recorder"));
+        item(menu, MF_GRAYED | MF_STRING, 1512, crate::i18n::t("cmd.screen_focus"));
+        item(menu, MF_STRING, crate::main_panel::CMD_MAGNIFIER as usize, crate::i18n::t("cmd.magnifier"));
+        item(menu, MF_GRAYED | MF_STRING, 1513, crate::i18n::t("cmd.color_picker"));
+        item(menu, MF_GRAYED | MF_STRING, 1514, crate::i18n::t("cmd.crosshair"));
+        item(menu, MF_GRAYED | MF_STRING, 1515, crate::i18n::t("cmd.ruler"));
         sep(menu);
 
-        item(menu, MF_GRAYED | MF_STRING, 1520, "Acquire Images from Scanner");
-        item(menu, MF_GRAYED | MF_STRING, 1521, "Convert Images into a Single PDF File");
-        item(menu, MF_GRAYED | MF_STRING, 1522, "Combine Images into a Single Image File");
+        item(menu, MF_GRAYED | MF_STRING, 1520, crate::i18n::t("cmd.acquire_scanner"));
+        item(menu, MF_GRAYED | MF_STRING, 1521, crate::i18n::t("cmd.to_pdf"));
+        item(menu, MF_GRAYED | MF_STRING, 1522, crate::i18n::t("cmd.join_images"));
         sep(menu);
 
-        item(menu, MF_GRAYED | MF_STRING, 1530, "Settings");
-        item(menu, MF_STRING, TRAY_RESET_POS, "Reset Capture Panel Position");
-        item(menu, MF_STRING, TRAY_POS_UR, "Upper Right");
-        item(menu, MF_STRING, TRAY_POS_LR, "Lower Right");
+        item(menu, MF_GRAYED | MF_STRING, 1530, crate::i18n::t("cmd.settings"));
+        item(menu, MF_STRING, TRAY_RESET_POS, crate::i18n::t("tray.reset_position"));
+        item(menu, MF_STRING, TRAY_POS_UR, crate::i18n::t("tray.upper_right"));
+        item(menu, MF_STRING, TRAY_POS_LR, crate::i18n::t("tray.lower_right"));
         sep(menu);
-        item(menu, MF_STRING, crate::main_panel::CMD_EXIT as usize, "Exit");
+        sub(menu, crate::i18n::t("tray.language"), &|m| {
+            for lang in crate::i18n::Lang::ALL {
+                let mut flags = MF_STRING;
+                if crate::i18n::current() == lang {
+                    flags |= MF_CHECKED;
+                }
+                item(m, flags, TRAY_LANG_BASE + lang.as_i8() as usize, lang.label());
+            }
+        });
+        item(menu, MF_STRING, crate::main_panel::CMD_EXIT as usize, crate::i18n::t("cmd.exit"));
 
         let mut pt = mem::zeroed();
         GetCursorPos(&mut pt);
@@ -677,33 +699,36 @@ const TRAY_DELAY_BASE: usize = 1612;
 const TRAY_TOGGLE_BASE: usize = 1630;
 /// Icon-size radio commands (issue #14): `TRAY_ICON_BASE + tier.as_i8()`.
 const TRAY_ICON_BASE: usize = 1640;
+/// Language radio commands: `TRAY_LANG_BASE + Lang::as_i8()`.
+const TRAY_LANG_BASE: usize = 1650;
 
+/// Resource keys for the Output destination submenu.
 const DESTINATIONS: [&str; 12] = [
-    "To Editor",
-    "To Draw (Skip Editor)",
-    "To Clipboard",
-    "To File",
-    "To File (Auto Save)",
-    "To Printer",
-    "To Email",
-    "To OneNote",
-    "To Word",
-    "To Excel",
-    "To PowerPoint",
-    "To Web (FTP)",
+    "tray.dest.0",
+    "tray.dest.1",
+    "tray.dest.2",
+    "tray.dest.3",
+    "tray.dest.4",
+    "tray.dest.5",
+    "tray.dest.6",
+    "tray.dest.7",
+    "tray.dest.8",
+    "tray.dest.9",
+    "tray.dest.10",
+    "tray.dest.11",
 ];
 const DELAY_LABELS: [&str; 11] = [
-    "No Delay",
-    "\u{2014}",
-    "1 second",
-    "2 seconds",
-    "3 seconds",
-    "4 seconds",
-    "5 seconds",
-    "6 seconds",
-    "7 seconds",
-    "8 seconds",
-    "9 seconds",
+    "tray.delay.0",
+    "tray.delay.1",
+    "tray.delay.2",
+    "tray.delay.3",
+    "tray.delay.4",
+    "tray.delay.5",
+    "tray.delay.6",
+    "tray.delay.7",
+    "tray.delay.8",
+    "tray.delay.9",
+    "tray.delay.10",
 ];
 
 static CAPTURE_DEST: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(2);
@@ -838,12 +863,17 @@ fn open_file_in_editor(
             apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
         }
         Err(e) => {
-            let text = format!("Could not open {}:\n{e}\0", path.display());
+            let text = crate::i18n::wide_nul(&format!(
+                "{} {}:\n{e}",
+                crate::i18n::t("err.open_file"),
+                path.display()
+            ));
+            let caption = crate::i18n::wide_nul("FastStone Capture");
             unsafe {
-                windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxA(
+                windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
                     std::ptr::null_mut(),
-                    text.as_ptr() as *const u8,
-                    b"FastStone Capture\0".as_ptr() as *const u8,
+                    text.as_ptr(),
+                    caption.as_ptr(),
                     windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONERROR
                         | windows_sys::Win32::UI::WindowsAndMessaging::MB_OK,
                 );

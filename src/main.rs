@@ -2,6 +2,7 @@ mod config;
 mod capture;
 mod dpi;
 mod editor;
+mod i18n;
 mod image;
 mod main_panel;
 mod preview;
@@ -32,6 +33,10 @@ fn main() {
             std::process::exit(1);
         }
     };
+
+    // Resolve the UI language once up front: an explicit `LanguageNo` wins,
+    // otherwise the OS default UI language (issue #13).
+    i18n::set_current(settings.language());
 
     if verify {
         // Config-only verification mode (previous baseline behaviour).

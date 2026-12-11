@@ -21,7 +21,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuA, CreatePopupMenu, CreateWindowExA, DefWindowProcA, DestroyMenu, GetClientRect,
+    AppendMenuW, CreatePopupMenu, CreateWindowExA, DefWindowProcA, DestroyMenu, GetClientRect,
     GetCursorPos, GetWindowLongPtrA, LoadCursorA, PostMessageA, RegisterClassExA,
     SetForegroundWindow, SetWindowLongPtrA, ShowWindow, TrackPopupMenu, CS_HREDRAW, CS_VREDRAW,
     GWLP_USERDATA, HTCLIENT, IDC_ARROW, MF_GRAYED, MF_SEPARATOR, MF_STRING, SW_SHOW, TPM_RETURNCMD,
@@ -109,7 +109,8 @@ pub const CMD_EXIT: i32 = 99;
 pub const CMD_MORE: i32 = 98;
 
 pub struct Item {
-    pub label: &'static str,
+    /// Resource key resolved through `i18n::t` at menu-build time.
+    pub key: &'static str,
     pub cmd: i32,
     pub enabled: bool,
 }
@@ -118,29 +119,29 @@ pub struct Item {
 /// The toolbar shows the common twelve; the rest live in the More menu so
 /// the panel never invents a shorter command set than the original.
 pub const ITEMS: &[Item] = &[
-    Item { label: "Open File in Editor", cmd: CMD_OPEN_FILE, enabled: true },
-    Item { label: "Capture Active Window", cmd: CMD_ACTIVE_WINDOW, enabled: true },
-    Item { label: "Capture Window / Object", cmd: CMD_WINDOW_OBJECT, enabled: true },
-    Item { label: "Capture Rectangular Region", cmd: CMD_RECTANGLE, enabled: true },
-    Item { label: "Capture Freehand Region", cmd: CMD_FREEHAND, enabled: false },
-    Item { label: "Capture Full Screen", cmd: CMD_FULL_SCREEN, enabled: true },
-    Item { label: "Capture Scrolling Window", cmd: CMD_SCROLLING, enabled: true },
-    Item { label: "Capture Fixed-Size Region", cmd: CMD_FIXED_REGION, enabled: false },
-    Item { label: "Auto Screen Capture", cmd: CMD_INTERVAL, enabled: false },
-    Item { label: "Screen Recorder", cmd: CMD_RECORDER, enabled: false },
-    Item { label: "Screen Focus", cmd: CMD_FOCUS, enabled: false },
-    Item { label: "Screen Magnifier", cmd: CMD_MAGNIFIER, enabled: true },
-    Item { label: "Screen Color Picker", cmd: CMD_PICKER, enabled: false },
-    Item { label: "Screen Crosshair", cmd: CMD_CROSSHAIR, enabled: false },
-    Item { label: "Screen Ruler", cmd: CMD_RULER, enabled: false },
-    Item { label: "Repeat Last Capture", cmd: CMD_REPEAT, enabled: true },
-    Item { label: "Acquire Images from Scanner", cmd: CMD_SCAN, enabled: false },
-    Item { label: "Convert Images into a Single PDF File", cmd: CMD_PDF, enabled: false },
-    Item { label: "Combine Images into a Single Image File", cmd: CMD_JOIN, enabled: false },
-    Item { label: "Delay before Capture", cmd: CMD_DELAY, enabled: false },
-    Item { label: "Output", cmd: CMD_OUTPUT, enabled: false },
-    Item { label: "Settings", cmd: CMD_SETTINGS, enabled: false },
-    Item { label: "Exit", cmd: CMD_EXIT, enabled: true },
+    Item { key: "cmd.open_file", cmd: CMD_OPEN_FILE, enabled: true },
+    Item { key: "cmd.active_window", cmd: CMD_ACTIVE_WINDOW, enabled: true },
+    Item { key: "cmd.window_object", cmd: CMD_WINDOW_OBJECT, enabled: true },
+    Item { key: "cmd.rectangle_region", cmd: CMD_RECTANGLE, enabled: true },
+    Item { key: "cmd.freehand_region", cmd: CMD_FREEHAND, enabled: false },
+    Item { key: "cmd.full_screen", cmd: CMD_FULL_SCREEN, enabled: true },
+    Item { key: "cmd.scrolling_window", cmd: CMD_SCROLLING, enabled: true },
+    Item { key: "cmd.fixed_region", cmd: CMD_FIXED_REGION, enabled: false },
+    Item { key: "cmd.interval_capture", cmd: CMD_INTERVAL, enabled: false },
+    Item { key: "cmd.recorder", cmd: CMD_RECORDER, enabled: false },
+    Item { key: "cmd.screen_focus", cmd: CMD_FOCUS, enabled: false },
+    Item { key: "cmd.magnifier", cmd: CMD_MAGNIFIER, enabled: true },
+    Item { key: "cmd.color_picker", cmd: CMD_PICKER, enabled: false },
+    Item { key: "cmd.crosshair", cmd: CMD_CROSSHAIR, enabled: false },
+    Item { key: "cmd.ruler", cmd: CMD_RULER, enabled: false },
+    Item { key: "cmd.repeat_last", cmd: CMD_REPEAT, enabled: true },
+    Item { key: "cmd.acquire_scanner", cmd: CMD_SCAN, enabled: false },
+    Item { key: "cmd.to_pdf", cmd: CMD_PDF, enabled: false },
+    Item { key: "cmd.join_images", cmd: CMD_JOIN, enabled: false },
+    Item { key: "cmd.delay_before", cmd: CMD_DELAY, enabled: false },
+    Item { key: "cmd.output", cmd: CMD_OUTPUT, enabled: false },
+    Item { key: "cmd.settings", cmd: CMD_SETTINGS, enabled: false },
+    Item { key: "cmd.exit", cmd: CMD_EXIT, enabled: true },
 ];
 
 /// One visible icon button. `cmd == 0` is a separator, `CMD_MORE` opens
@@ -464,10 +465,10 @@ fn show_more_menu(hwnd: HWND) {
         }
         for item in ITEMS {
             let flags = if item.enabled { MF_STRING } else { MF_STRING | MF_GRAYED };
-            let label = format!("{}\0", item.label);
-            AppendMenuA(menu, flags, item.cmd as usize, label.as_ptr());
+            let label = crate::i18n::wide_nul(crate::i18n::t(item.key));
+            AppendMenuW(menu, flags, item.cmd as usize, label.as_ptr());
             if item.cmd == CMD_FIXED_REGION || item.cmd == CMD_JOIN {
-                AppendMenuA(menu, MF_SEPARATOR, 0, std::ptr::null());
+                AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
             }
         }
         let mut pt = POINT { x: 0, y: 0 };
