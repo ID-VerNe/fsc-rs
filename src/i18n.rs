@@ -275,6 +275,7 @@ pub const EN: &[(&str, &str)] = &[
     ("err.open_image", "Could not open the image:\n"),
     ("err.clipboard_empty", "There is no image on the clipboard."),
     ("err.clipboard_format", "The clipboard image format is not supported."),
+    ("err.copy_failed", "Could not copy the selection to the clipboard."),
     ("err.no_print_app", "No application is registered to print images."),
     ("err.save", "Could not save the image."),
     // --- Draw OK / Cancel and action column ---
@@ -628,6 +629,7 @@ pub const ZH: &[(&str, &str)] = &[
     ("err.open_image", "无法打开图像：\n"),
     ("err.clipboard_empty", "剪贴板中没有图像。"),
     ("err.clipboard_format", "不支持该剪贴板图像格式。"),
+    ("err.copy_failed", "无法将选区复制到剪贴板。"),
     ("err.no_print_app", "未注册可打印图像的应用程序。"),
     ("err.save", "无法保存图像。"),
     ("draw.ok", "确定"),

@@ -231,6 +231,25 @@ pub struct Preview {
     vis: VisState,
 }
 
+/// Build the 40-byte `BITMAPINFOHEADER` for a CF_DIB. Pure so the header
+/// layout can be unit-tested without a window or the clipboard (issue #52).
+///
+/// `stride` is the row byte count (width × 4). `biSizeImage` is the image
+/// byte count as `u32`; `biHeight` stays positive for the bottom-up row
+/// order CF_DIB readers expect.
+fn dib_header(width: i32, height: i32, stride: usize) -> [u8; 40] {
+    let mut header = [0u8; 40];
+    header[0..4].copy_from_slice(&40u32.to_le_bytes());
+    header[4..8].copy_from_slice(&width.to_le_bytes());
+    header[8..12].copy_from_slice(&height.to_le_bytes());
+    header[12..14].copy_from_slice(&1u16.to_le_bytes());
+    header[14..16].copy_from_slice(&32u16.to_le_bytes());
+    // biCompression = BI_RGB (0), left zeroed.
+    let bi_size_image = (stride as u32).saturating_mul(height as u32);
+    header[20..24].copy_from_slice(&bi_size_image.to_le_bytes());
+    header
+}
+
 impl Preview {
     /// Create the window. Call [`Preview::open`] to load an image, then
     /// [`Preview::run`] to service messages.
@@ -1068,8 +1087,12 @@ impl Preview {
                 1 => self.open_file_tab(),
                 2 | 3 => self.save_png(),
                 4 => self.print_image(),
-                6 => self.copy_selection(false),
-                7 => self.copy_selection(true),
+                6 => {
+                    self.copy_selection(false);
+                }
+                7 => {
+                    self.copy_selection(true);
+                }
                 8 => self.paste_clipboard(),
                 9 => self.delete_selection(),
                 10 => self.crop_selection(),
@@ -1113,8 +1136,12 @@ impl Preview {
             Some(0) => self.save_png(),
             Some(1) => self.print_image(),
             Some(2) => self.open_draw(),
-            Some(3) => self.copy_selection(false),
-            Some(4) => self.copy_selection(true),
+            Some(3) => {
+                self.copy_selection(false);
+            }
+            Some(4) => {
+                self.copy_selection(true);
+            }
             Some(5) => self.paste_clipboard(),
             Some(6) => {
                 self.closed = true;
@@ -1254,9 +1281,15 @@ impl Preview {
     /// Copy the selection (or the whole image) as a CF_DIB. With `cut`,
     /// the selected pixels are then filled with white, like the original's
     /// `BntCutClick`.
-    fn copy_selection(&mut self, cut: bool) {
+    ///
+    /// Returns `true` only when the DIB was actually handed to the clipboard:
+    /// the selection is non-empty, the shared-memory alloc/lock succeeded,
+    /// `OpenClipboard` opened the clipboard, and `SetClipboardData` accepted
+    /// the handle. The caller uses this to decide whether closing the preview
+    /// is safe (issue #52).
+    fn copy_selection(&mut self, cut: bool) -> bool {
         let Some(img) = self.image.as_ref() else {
-            return;
+            return false;
         };
         let (w, h) = (img.width as i32, img.height as i32);
         let sel = self.sel.unwrap_or(SelBox {
@@ -1269,28 +1302,21 @@ impl Preview {
         let (x1, y1) = (sel.r.min(w), sel.b.min(h));
         let (sw, sh) = (x1 - x0, y1 - y0);
         if sw <= 0 || sh <= 0 {
-            return;
+            return false;
         }
         let stride = sw as usize * 4;
+        let header = dib_header(sw, sh, stride);
         let size = 40 + stride * sh as usize;
         unsafe {
             let handle = GlobalAlloc(GMEM_MOVEABLE, size);
             if handle.is_null() {
-                return;
+                return false;
             }
             let base = GlobalLock(handle) as *mut u8;
             if base.is_null() {
-                return;
+                return false;
             }
-            let header = std::slice::from_raw_parts_mut(base, 40);
-            header.fill(0);
-            header[0..4].copy_from_slice(&40u32.to_le_bytes());
-            header[4..8].copy_from_slice(&sw.to_le_bytes());
-            // Positive height = bottom-up rows, required by CF_DIB readers.
-            header[8..12].copy_from_slice(&sh.to_le_bytes());
-            header[12..14].copy_from_slice(&1u16.to_le_bytes());
-            header[14..16].copy_from_slice(&32u16.to_le_bytes());
-            header[20..24].copy_from_slice(&(stride * sh as usize).to_le_bytes());
+            std::slice::from_raw_parts_mut(base, 40).copy_from_slice(&header);
             let pixels = std::slice::from_raw_parts_mut(base.add(40), stride * sh as usize);
             for row in 0..sh as usize {
                 let sy = (y0 as usize) + (sh as usize - 1 - row);
@@ -1305,14 +1331,48 @@ impl Preview {
                 }
             }
             GlobalUnlock(handle);
-            if OpenClipboard(self.hwnd) != 0 {
-                EmptyClipboard();
-                SetClipboardData(8, handle); // CF_DIB
-                CloseClipboard();
+            if OpenClipboard(self.hwnd) == 0 {
+                return false;
+            }
+            EmptyClipboard();
+            let stored = SetClipboardData(8, handle); // CF_DIB
+            CloseClipboard();
+            if stored.is_null() {
+                return false;
             }
         }
         if cut {
             self.delete_selection();
+        }
+        true
+    }
+
+    /// Issue #52: after a Ctrl+C copy, close the preview only when the DIB
+    /// was actually stored. The close reuses the existing `DestroyWindow` /
+    /// `WM_DESTROY` path; no third exit channel is added.
+    fn request_close_after_copy(&mut self, copied: bool) {
+        if !copied {
+            return;
+        }
+        self.closed = true;
+        if !self.hwnd.is_null() {
+            unsafe { DestroyWindow(self.hwnd) };
+        }
+    }
+
+    /// The clipboard write could not be completed (empty selection, clipboard
+    /// busy, or `SetClipboardData` rejected the handle). Show a readable
+    /// status instead of closing the preview.
+    fn notify_copy_failed(&mut self) {
+        unsafe {
+            let msg = wide(crate::i18n::t("err.copy_failed"));
+            let caption = wide("FastStone Editor");
+            MessageBoxW(
+                self.hwnd,
+                msg.as_ptr(),
+                caption.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
         }
     }
 
@@ -1800,7 +1860,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             const VK_TAB_U8: u8 = 0x09;
             let handled = with_live(|p| match vk as u8 {
                 b'C' | b'c' if ctrl => {
-                    p.copy_selection(false);
+                    let copied = p.copy_selection(false);
+                    if !copied {
+                        p.notify_copy_failed();
+                    }
+                    // Issue #52: a stored DIB closes the preview through the
+                    // existing destroy path; a failed copy keeps it open.
+                    p.request_close_after_copy(copied);
                     true
                 }
                 b'X' | b'x' if ctrl => {
@@ -2210,5 +2276,91 @@ mod tests {
         assert_eq!((loaded.width, loaded.height), (8, 4));
 
         let _ = std::fs::remove_file(dir);
+    }
+
+    /// Headless Preview instance for the clipboard/close-decision tests.
+    /// `hwnd` is null, so the destroy call is a no-op; the observable
+    /// contract is the `closed` flag.
+    fn preview_for_test(image: Option<RgbaImage>) -> Preview {
+        Preview {
+            hwnd: std::ptr::null_mut(),
+            image,
+            tabs: Vec::new(),
+            active_tab: 0,
+            sel: None,
+            sel_mode: SelMode::Rect,
+            drag_origin: None,
+            freehand: Vec::new(),
+            hbmp: std::ptr::null_mut(),
+            mem_dc: std::ptr::null_mut(),
+            bits: std::ptr::null_mut(),
+            zoom: 100.0,
+            fit: true,
+            scroll: (0, 0),
+            settings: crate::config::ProgramSettings::default(),
+            draw_requested: false,
+            closed: false,
+            editor: None,
+            last_saved: None,
+            vis: VisState::new(),
+        }
+    }
+
+    /// Issue #52: Ctrl+C closes the preview only after a successful copy. The
+    /// close goes through the existing destroy path; a failed copy must leave
+    /// the window open.
+    #[test]
+    fn ctrl_closes_the_preview_only_on_a_successful_copy() {
+        let mut p = preview_for_test(Some(RgbaImage::new(8, 4)));
+
+        p.request_close_after_copy(true);
+        assert!(p.closed, "a successful copy must close the preview");
+
+        let mut failed = preview_for_test(None);
+        failed.request_close_after_copy(false);
+        assert!(!failed.closed, "a failed copy must not close the preview");
+    }
+
+    /// Issue #52: `copy_selection` reports failure before touching the
+    /// clipboard when there is no image or the selection box is empty.
+    #[test]
+    fn copy_selection_reports_failure_without_an_image_or_an_empty_selection() {
+        let mut no_image = preview_for_test(None);
+        assert!(!no_image.copy_selection(false));
+
+        let mut empty_sel = preview_for_test(Some(RgbaImage::new(8, 4)));
+        empty_sel.sel = Some(SelBox { l: 3, t: 2, r: 3, b: 4 });
+        assert!(!empty_sel.copy_selection(false));
+    }
+
+    /// Issue #52 (crash): the CF_DIB header must be a 40-byte 32bpp bottom-up
+    /// header whose `biSizeImage` is the image byte count as `u32`. The old
+    /// code serialized a `usize` (8 bytes on x86_64) into the 4-byte
+    /// `biSizeImage` field and panicked inside the `extern "system"` window
+    /// callback; this test pins the header layout so that regression cannot
+    /// silently return.
+    #[test]
+    fn dib_header_is_32bpp_bottom_up_with_u32_size_image() {
+        let (w, h, stride) = (8i32, 4i32, 32usize);
+        let header = dib_header(w, h, stride);
+
+        assert_eq!(header.len(), 40);
+        let rd_u32 = |o: usize| u32::from_le_bytes(header[o..o + 4].try_into().unwrap());
+        let rd_i32 = |o: usize| i32::from_le_bytes(header[o..o + 4].try_into().unwrap());
+        let rd_u16 = |o: usize| u16::from_le_bytes(header[o..o + 2].try_into().unwrap());
+
+        assert_eq!(rd_u32(0), 40, "biSize");
+        assert_eq!(rd_i32(4), w, "biWidth");
+        assert!(rd_i32(8) > 0, "biHeight must be positive (bottom-up)");
+        assert_eq!(rd_i32(8), h, "biHeight");
+        assert_eq!(rd_u16(12), 1, "biPlanes");
+        assert_eq!(rd_u16(14), 32, "biBitCount");
+        assert_eq!(rd_u32(16), 0, "biCompression = BI_RGB");
+        let size_image = rd_u32(20);
+        assert_eq!(
+            size_image,
+            (stride as u32).saturating_mul(h as u32),
+            "biSizeImage"
+        );
     }
 }
