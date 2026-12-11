@@ -89,6 +89,15 @@ fn wide(s: &str) -> Vec<u16> {
     crate::i18n::wide_nul(s)
 }
 
+/// Assemble the preview status-strip third line. The preview holds only a
+/// rasterised bitmap, not the Draw page's object list, so the line carries
+/// the substituted dimensions only (issue #71): the hardcoded `1` count and
+/// the `draw.col_objects` label — which had no object list to count — are
+/// dropped.
+fn info_line(dims: &str) -> String {
+    format!("  {dims}")
+}
+
 /// Clamp restored window geometry to the virtual screen (spec 04 §5.2).
 /// A window larger than the screen is shrunk first; then the origin is
 /// clamped by the *window size*, not by a fixed 100 px, so a saved
@@ -842,15 +851,12 @@ impl Preview {
         // Row 3 carries the image dimensions, like the third dock's
         // read-only info panel. The dimension segment reuses the
         // `draw.dimensions` template so the `px` unit follows the active
-        // language (issue #49).
+        // language (issue #49). The preview holds no object list, so no
+        // object count is appended (issue #71).
         let dims = crate::i18n::t("draw.dimensions")
             .replace("{w}", &self.image_width().to_string())
             .replace("{h}", &self.image_height().to_string());
-        let info = format!(
-            "  {dims}     {} {}",
-            1,
-            crate::i18n::t("draw.col_objects")
-        );
+        let info = info_line(&dims);
         let info_w = wide(&info);
         TextOutW(hdc, 8, 72 + 7, info_w.as_ptr(), (info_w.len() - 1) as i32);
 
@@ -2564,5 +2570,25 @@ mod tests {
         });
         let lr = wnd_boundary(std::ptr::null_mut(), 0x0002, body);
         assert_eq!(lr, 0, "boundary returns 0 after a caught panic");
+    }
+
+    /// The info-strip line keeps the substituted dimensions and must not
+    /// carry an object count the preview has no list for: no `draw.col_objects`
+    /// label (EN `Objects` / ZH `对象`) and no bare hardcoded `1` count
+    /// fragment (issue #71).
+    #[test]
+    fn info_line_carries_dimensions_only_without_object_count() {
+        for lang in crate::i18n::Lang::ALL {
+            let dims = crate::i18n::tr(lang, "draw.dimensions")
+                .replace("{w}", "1024")
+                .replace("{h}", "768");
+            let line = info_line(&dims);
+            assert_eq!(line, format!("  {dims}"));
+            assert!(line.contains(&dims));
+            assert!(!line.contains("draw.col_objects"));
+            assert!(!line.contains("Objects"));
+            assert!(!line.contains("对象"));
+            assert!(!line.contains(" 1 "));
+        }
     }
 }
