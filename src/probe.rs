@@ -27,10 +27,9 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExA, DefWindowProcA, DestroyWindow, DispatchMessageA, EnumWindows,
-    GetClassNameW, GetMessageA, GetWindowThreadProcessId, IsWindowVisible, PostMessageA,
-    RegisterClassExA, TranslateMessage, WNDCLASSEXA, WM_CLOSE, WM_HOTKEY, HWND_MESSAGE,
-    WS_POPUP,
+    CreateWindowExA, DefWindowProcA, DestroyWindow, DispatchMessageA, EnumWindows, GetClassNameW,
+    GetMessageA, GetWindowThreadProcessId, IsWindowVisible, PostMessageA, RegisterClassExA,
+    TranslateMessage, HWND_MESSAGE, WM_CLOSE, WM_HOTKEY, WNDCLASSEXA, WS_POPUP,
 };
 
 use crate::config::ProgramSettings;
@@ -142,7 +141,11 @@ fn occupancy_probe(slots: &[Slot]) -> Result<(usize, usize, usize), String> {
         // probe process; the combo is released immediately after the check.
         let probe_id = 0x5000 + s.id;
         let ok = unsafe { RegisterHotKey(hwnd, probe_id, s.mods, s.vk) };
-        let err = if ok == 0 { unsafe { GetLastError() } } else { 0 };
+        let err = if ok == 0 {
+            unsafe { GetLastError() }
+        } else {
+            0
+        };
         let combo = shell::combo_label(s.mods, s.vk);
         match classify_register(ok, err) {
             OccState::Free => {
@@ -194,7 +197,10 @@ fn dispatch_probe(settings: &ProgramSettings, slots: &[Slot], open_overlay: bool
     let mut all_ok = true;
     for s in slots {
         if s.mode == 0 {
-            println!("dispatch slot={} mode=0 handler=skip reason=no-handler", s.id);
+            println!(
+                "dispatch slot={} mode=0 handler=skip reason=no-handler",
+                s.id
+            );
             continue;
         }
         unsafe {
@@ -213,7 +219,10 @@ fn dispatch_probe(settings: &ProgramSettings, slots: &[Slot], open_overlay: bool
                     (true, None) => "not-mapped".to_string(),
                     (false, _) => "not-checked opt-in".to_string(),
                 };
-                println!("dispatch slot={} mode={mode} handler=hit overlay={overlay}", s.id);
+                println!(
+                    "dispatch slot={} mode={mode} handler=hit overlay={overlay}",
+                    s.id
+                );
             }
             None => {
                 all_ok = false;
@@ -401,7 +410,10 @@ mod tests {
     #[test]
     fn parse_mode_defaults_to_all() {
         assert!(matches!(parse_mode(None), ProbeMode::All));
-        assert!(matches!(parse_mode(Some("occupancy")), ProbeMode::Occupancy));
+        assert!(matches!(
+            parse_mode(Some("occupancy")),
+            ProbeMode::Occupancy
+        ));
         assert!(matches!(parse_mode(Some("dispatch")), ProbeMode::Dispatch));
         assert!(matches!(parse_mode(Some("garbage")), ProbeMode::All));
     }
@@ -419,9 +431,15 @@ mod tests {
     #[test]
     fn expected_class_maps_wired_modes() {
         use crate::shell::{MODE_RECTANGLE, MODE_SCROLLING, MODE_WINDOW_OBJECT};
-        assert_eq!(expected_class(MODE_WINDOW_OBJECT), Some("FSCaptureWindowOverlay"));
+        assert_eq!(
+            expected_class(MODE_WINDOW_OBJECT),
+            Some("FSCaptureWindowOverlay")
+        );
         assert_eq!(expected_class(MODE_RECTANGLE), Some("FSCaptureRectOverlay"));
-        assert_eq!(expected_class(MODE_SCROLLING), Some("FSCaptureScrollOverlay"));
+        assert_eq!(
+            expected_class(MODE_SCROLLING),
+            Some("FSCaptureScrollOverlay")
+        );
         assert_eq!(expected_class(0), None);
         assert_eq!(expected_class(crate::shell::MODE_MAGNIFIER), None);
     }

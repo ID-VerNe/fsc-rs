@@ -16,7 +16,7 @@
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, HRGN};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetWindowLongA, GetWindowRect, GWL_EXSTYLE, GWL_STYLE, WindowFromPoint, WS_DLGFRAME,
+    GetWindowLongA, GetWindowRect, WindowFromPoint, GWL_EXSTYLE, GWL_STYLE, WS_DLGFRAME,
     WS_EX_TOOLWINDOW,
 };
 
@@ -27,7 +27,7 @@ type DwumGetAttrFn = unsafe extern "system" fn(HWND, i32, *mut std::ffi::c_void,
 fn dwm_extended_frame_bounds(hwnd: HWND, out: *mut RECT) -> bool {
     unsafe {
         let lib = windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(
-            b"dwmapi\0".as_ptr() as *const u8,
+            b"dwmapi\0".as_ptr() as *const u8
         );
         if lib.is_null() {
             return false;
@@ -41,7 +41,12 @@ fn dwm_extended_frame_bounds(hwnd: HWND, out: *mut RECT) -> bool {
         };
         let f: DwumGetAttrFn = std::mem::transmute(p);
         // DWMWA_EXTENDED_FRAME_BOUNDS = 9
-        f(hwnd, 9, out as *mut std::ffi::c_void, std::mem::size_of::<RECT>() as u32) == 0
+        f(
+            hwnd,
+            9,
+            out as *mut std::ffi::c_void,
+            std::mem::size_of::<RECT>() as u32,
+        ) == 0
     }
 }
 
@@ -125,7 +130,12 @@ impl WindowItem {
     /// Inclusive rect as (l, t, r, b) — the accept path's `-1` on
     /// right/bottom (spec 03 §8.1 step 3).
     pub fn inclusive(&self) -> (i32, i32, i32, i32) {
-        (self.rect.left, self.rect.top, self.rect.right - 1, self.rect.bottom - 1)
+        (
+            self.rect.left,
+            self.rect.top,
+            self.rect.right - 1,
+            self.rect.bottom - 1,
+        )
     }
 }
 

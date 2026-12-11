@@ -22,12 +22,11 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExA, DefWindowProcA, DestroyMenu, GetClientRect,
-    GetCursorPos, GetWindowLongPtrA, GetWindowRect, LoadCursorA, MoveWindow,
-    PostMessageA, RegisterClassExA, SetForegroundWindow, SetWindowLongPtrA, ShowWindow,
-    TrackPopupMenu, CS_HREDRAW, CS_VREDRAW,
-    GWLP_USERDATA, HTCLIENT, IDC_ARROW, MF_GRAYED, MF_SEPARATOR, MF_STRING, SW_SHOW, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WM_LBUTTONUP, WM_NCHITTEST, WM_PAINT, WNDCLASSEXA, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    GetCursorPos, GetWindowLongPtrA, GetWindowRect, LoadCursorA, MoveWindow, PostMessageA,
+    RegisterClassExA, SetForegroundWindow, SetWindowLongPtrA, ShowWindow, TrackPopupMenu,
+    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCLIENT, IDC_ARROW, MF_GRAYED, MF_SEPARATOR, MF_STRING,
+    SW_SHOW, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_LBUTTONUP, WM_NCHITTEST, WM_PAINT, WNDCLASSEXA,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::config::IconSize;
@@ -144,29 +143,121 @@ pub struct Item {
 /// The toolbar shows the common twelve; the rest live in the More menu so
 /// the panel never invents a shorter command set than the original.
 pub const ITEMS: &[Item] = &[
-    Item { key: "cmd.open_file", cmd: CMD_OPEN_FILE, enabled: true },
-    Item { key: "cmd.active_window", cmd: CMD_ACTIVE_WINDOW, enabled: true },
-    Item { key: "cmd.window_object", cmd: CMD_WINDOW_OBJECT, enabled: true },
-    Item { key: "cmd.rectangle_region", cmd: CMD_RECTANGLE, enabled: true },
-    Item { key: "cmd.freehand_region", cmd: CMD_FREEHAND, enabled: false },
-    Item { key: "cmd.full_screen", cmd: CMD_FULL_SCREEN, enabled: true },
-    Item { key: "cmd.scrolling_window", cmd: CMD_SCROLLING, enabled: true },
-    Item { key: "cmd.fixed_region", cmd: CMD_FIXED_REGION, enabled: false },
-    Item { key: "cmd.interval_capture", cmd: CMD_INTERVAL, enabled: false },
-    Item { key: "cmd.recorder", cmd: CMD_RECORDER, enabled: false },
-    Item { key: "cmd.screen_focus", cmd: CMD_FOCUS, enabled: false },
-    Item { key: "cmd.magnifier", cmd: CMD_MAGNIFIER, enabled: true },
-    Item { key: "cmd.color_picker", cmd: CMD_PICKER, enabled: false },
-    Item { key: "cmd.crosshair", cmd: CMD_CROSSHAIR, enabled: false },
-    Item { key: "cmd.ruler", cmd: CMD_RULER, enabled: false },
-    Item { key: "cmd.repeat_last", cmd: CMD_REPEAT, enabled: true },
-    Item { key: "cmd.acquire_scanner", cmd: CMD_SCAN, enabled: false },
-    Item { key: "cmd.to_pdf", cmd: CMD_PDF, enabled: false },
-    Item { key: "cmd.join_images", cmd: CMD_JOIN, enabled: false },
-    Item { key: "cmd.delay_before", cmd: CMD_DELAY, enabled: false },
-    Item { key: "cmd.output", cmd: CMD_OUTPUT, enabled: false },
-    Item { key: "cmd.settings", cmd: CMD_SETTINGS, enabled: false },
-    Item { key: "cmd.exit", cmd: CMD_EXIT, enabled: true },
+    Item {
+        key: "cmd.open_file",
+        cmd: CMD_OPEN_FILE,
+        enabled: true,
+    },
+    Item {
+        key: "cmd.active_window",
+        cmd: CMD_ACTIVE_WINDOW,
+        enabled: true,
+    },
+    Item {
+        key: "cmd.window_object",
+        cmd: CMD_WINDOW_OBJECT,
+        enabled: true,
+    },
+    Item {
+        key: "cmd.rectangle_region",
+        cmd: CMD_RECTANGLE,
+        enabled: true,
+    },
+    Item {
+        key: "cmd.freehand_region",
+        cmd: CMD_FREEHAND,
+        enabled: false,
+    },
+    Item {
+        key: "cmd.full_screen",
+        cmd: CMD_FULL_SCREEN,
+        enabled: true,
+    },
+    Item {
+        key: "cmd.scrolling_window",
+        cmd: CMD_SCROLLING,
+        enabled: true,
+    },
+    Item {
+        key: "cmd.fixed_region",
+        cmd: CMD_FIXED_REGION,
+        enabled: false,
+    },
+    Item {
+        key: "cmd.interval_capture",
+        cmd: CMD_INTERVAL,
+        enabled: false,
+    },
+    Item {
+        key: "cmd.recorder",
+        cmd: CMD_RECORDER,
+        enabled: false,
+    },
+    Item {
+        key: "cmd.screen_focus",
+        cmd: CMD_FOCUS,
+        enabled: false,
+    },
+    Item {
+        key: "cmd.magnifier",
+        cmd: CMD_MAGNIFIER,
+        enabled: true,
+    },
+    Item {
+        key: "cmd.color_picker",
+        cmd: CMD_PICKER,
+        enabled: false,
+    },
+    Item {
+        key: "cmd.crosshair",
+        cmd: CMD_CROSSHAIR,
+        enabled: false,
+    },
+    Item {
+        key: "cmd.ruler",
+        cmd: CMD_RULER,
+        enabled: false,
+    },
+    Item {
+        key: "cmd.repeat_last",
+        cmd: CMD_REPEAT,
+        enabled: true,
+    },
+    Item {
+        key: "cmd.acquire_scanner",
+        cmd: CMD_SCAN,
+        enabled: false,
+    },
+    Item {
+        key: "cmd.to_pdf",
+        cmd: CMD_PDF,
+        enabled: false,
+    },
+    Item {
+        key: "cmd.join_images",
+        cmd: CMD_JOIN,
+        enabled: false,
+    },
+    Item {
+        key: "cmd.delay_before",
+        cmd: CMD_DELAY,
+        enabled: false,
+    },
+    Item {
+        key: "cmd.output",
+        cmd: CMD_OUTPUT,
+        enabled: false,
+    },
+    Item {
+        key: "cmd.settings",
+        cmd: CMD_SETTINGS,
+        enabled: false,
+    },
+    Item {
+        key: "cmd.exit",
+        cmd: CMD_EXIT,
+        enabled: true,
+    },
 ];
 
 /// One visible icon button. `cmd == 0` is a separator, `CMD_MORE` opens
@@ -222,7 +313,9 @@ fn hit(x: i32, y: i32, m: &PanelMetrics) -> Option<i32> {
     }
     toolbar_rects(m)
         .into_iter()
-        .find(|(r, cmd)| enabled(*cmd) && (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y))
+        .find(|(r, cmd)| {
+            enabled(*cmd) && (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y)
+        })
         .map(|(_, cmd)| cmd)
 }
 
@@ -263,9 +356,18 @@ unsafe fn icon(hdc: *mut core::ffi::c_void, cmd: i32, x: i32, y: i32, ink: u32) 
                 POINT { x: x + 1, y: y + 5 },
                 POINT { x: x + 6, y: y + 5 },
                 POINT { x: x + 7, y: y + 3 },
-                POINT { x: x + 14, y: y + 3 },
-                POINT { x: x + 14, y: y + 13 },
-                POINT { x: x + 1, y: y + 13 },
+                POINT {
+                    x: x + 14,
+                    y: y + 3,
+                },
+                POINT {
+                    x: x + 14,
+                    y: y + 13,
+                },
+                POINT {
+                    x: x + 1,
+                    y: y + 13,
+                },
             ];
             Polygon(hdc, p.as_mut_ptr(), p.len() as i32);
             line(hdc, x + 8, y + 12, x + 8, y + 6);
@@ -295,15 +397,36 @@ unsafe fn icon(hdc: *mut core::ffi::c_void, cmd: i32, x: i32, y: i32, ink: u32) 
         }
         CMD_FREEHAND => {
             let mut p = [
-                POINT { x: x + 1, y: y + 11 },
+                POINT {
+                    x: x + 1,
+                    y: y + 11,
+                },
                 POINT { x: x + 4, y: y + 6 },
                 POINT { x: x + 7, y: y + 9 },
-                POINT { x: x + 11, y: y + 3 },
-                POINT { x: x + 14, y: y + 7 },
-                POINT { x: x + 12, y: y + 12 },
-                POINT { x: x + 7, y: y + 14 },
-                POINT { x: x + 3, y: y + 12 },
-                POINT { x: x + 1, y: y + 11 },
+                POINT {
+                    x: x + 11,
+                    y: y + 3,
+                },
+                POINT {
+                    x: x + 14,
+                    y: y + 7,
+                },
+                POINT {
+                    x: x + 12,
+                    y: y + 12,
+                },
+                POINT {
+                    x: x + 7,
+                    y: y + 14,
+                },
+                POINT {
+                    x: x + 3,
+                    y: y + 12,
+                },
+                POINT {
+                    x: x + 1,
+                    y: y + 11,
+                },
             ];
             windows_sys::Win32::Graphics::Gdi::Polyline(hdc, p.as_mut_ptr(), p.len() as i32);
         }
@@ -404,7 +527,12 @@ fn paint(hwnd: HWND, m: &PanelMetrics) {
             DeleteObject(br as *mut _);
         }
         let edge = CreateSolidBrush(rgb(0xA0, 0xA0, 0xA0));
-        let line_rc = RECT { left: 0, top: m.header_h - 1, right: rc.right, bottom: m.header_h };
+        let line_rc = RECT {
+            left: 0,
+            top: m.header_h - 1,
+            right: rc.right,
+            bottom: m.header_h,
+        };
         FillRect(hdc, &line_rc, edge);
         DeleteObject(edge as *mut _);
 
@@ -451,11 +579,20 @@ fn paint(hwnd: HWND, m: &PanelMetrics) {
                 FillRect(hdc, &r, white);
                 DeleteObject(white as *mut _);
                 let b = CreateSolidBrush(rgb(0xE0, 0xE0, 0xE0));
-                let edge = RECT { left: r.left, top: r.bottom - 1, right: r.right, bottom: r.bottom };
+                let edge = RECT {
+                    left: r.left,
+                    top: r.bottom - 1,
+                    right: r.right,
+                    bottom: r.bottom,
+                };
                 FillRect(hdc, &edge, b);
                 DeleteObject(b as *mut _);
             }
-            let color = if on { rgb(0x20, 0x20, 0x20) } else { rgb(0xB0, 0xB0, 0xB0) };
+            let color = if on {
+                rgb(0x20, 0x20, 0x20)
+            } else {
+                rgb(0xB0, 0xB0, 0xB0)
+            };
             icon(
                 hdc,
                 cmd,
@@ -489,7 +626,11 @@ fn show_more_menu(hwnd: HWND) {
             return;
         }
         for item in ITEMS {
-            let flags = if item.enabled { MF_STRING } else { MF_STRING | MF_GRAYED };
+            let flags = if item.enabled {
+                MF_STRING
+            } else {
+                MF_STRING | MF_GRAYED
+            };
             let label = crate::i18n::wide_nul(crate::i18n::t(item.key));
             AppendMenuW(menu, flags, item.cmd as usize, label.as_ptr());
             if item.cmd == CMD_FIXED_REGION || item.cmd == CMD_JOIN {
@@ -659,8 +800,14 @@ mod tests {
             let rs = toolbar_rects(&m);
             for (i, (a, _)) in rs.iter().enumerate() {
                 assert!(a.right > a.left && a.bottom > a.top);
-                assert!(a.bottom <= m.panel_h, "tier {tier:?} button {i} falls off the bottom");
-                assert!(a.right <= m.panel_w, "tier {tier:?} button {i} falls off the right");
+                assert!(
+                    a.bottom <= m.panel_h,
+                    "tier {tier:?} button {i} falls off the bottom"
+                );
+                assert!(
+                    a.right <= m.panel_w,
+                    "tier {tier:?} button {i} falls off the right"
+                );
                 for (j, (b, _)) in rs.iter().enumerate().skip(i + 1) {
                     let overlap = a.left < b.right
                         && b.left < a.right
@@ -723,6 +870,10 @@ mod tests {
         }
         // XL: 12×39 buttons still fit a 1080p-width work area.
         let xl = panel_metrics(IconSize::XL);
-        assert!(xl.panel_w < 900, "XL panel unreasonably wide: {}", xl.panel_w);
+        assert!(
+            xl.panel_w < 900,
+            "XL panel unreasonably wide: {}",
+            xl.panel_w
+        );
     }
 }

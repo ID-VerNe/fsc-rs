@@ -289,7 +289,14 @@ fn structure_fraction(f: &Frame, y: i32, step: i32) -> f32 {
 /// This is the simplified stand-in for the original's two scan-line
 /// probe families + vote (§8.1): one band, structured-row gated, exact
 /// row comparison with a mismatch budget.
-fn match_offset(prev: &Frame, cur: &Frame, y0: i32, y1: i32, max_search: i32, row_step: i32) -> i32 {
+fn match_offset(
+    prev: &Frame,
+    cur: &Frame,
+    y0: i32,
+    y1: i32,
+    max_search: i32,
+    row_step: i32,
+) -> i32 {
     if y1 <= y0 || max_search <= 0 {
         return -1;
     }
@@ -441,7 +448,12 @@ mod tests {
             }
         }
         let cur_bits: &'static [u8] = Box::leak(cur_bits.into_boxed_slice());
-        let cur = Frame { bits: cur_bits, w: 64, h: 100, stride: prev.stride };
+        let cur = Frame {
+            bits: cur_bits,
+            w: 64,
+            h: 100,
+            stride: prev.stride,
+        };
         let d = detect_delta(&prev, &cur, 40);
         assert_eq!(d, 12, "expected a 12 px shift");
     }
@@ -456,9 +468,9 @@ mod tests {
     #[test]
     fn vote_majority_wins() {
         assert_eq!(resolve_vote(&[5, 5, 7], 0), 5); // majority
-        // No majority: closest to the previous delta; ties go to the
-        // larger. prev=8 -> |5-8|=3, |7-8|=1, |9-8|=1 -> 7 and 9 tie,
-        // 9 wins.
+                                                    // No majority: closest to the previous delta; ties go to the
+                                                    // larger. prev=8 -> |5-8|=3, |7-8|=1, |9-8|=1 -> 7 and 9 tie,
+                                                    // 9 wins.
         assert_eq!(resolve_vote(&[5, 7, 9], 8), 9);
         // prev=0 -> |5-0|=5, |7-0|=7, |9-0|=9 -> 5 is closest.
         assert_eq!(resolve_vote(&[5, 7, 9], 0), 5);
@@ -576,7 +588,14 @@ mod tests {
         // H=800 -> margin 400 (<800 tier is 350, <1000 tier is 400);
         // maxD=40 -> copy height 2*40+50 = 130.
         let b = stitch_block(800, 0, 40).expect("block");
-        assert_eq!(b, StitchBlock { dest_y: 400, src_y: 400, height: 130 });
+        assert_eq!(
+            b,
+            StitchBlock {
+                dest_y: 400,
+                src_y: 400,
+                height: 130
+            }
+        );
         // Second frame at d8=40: dest_y = 440.
         let b2 = stitch_block(800, 40, 40).expect("block");
         assert_eq!(b2.dest_y, 440);
@@ -587,7 +606,14 @@ mod tests {
     fn tail_block_geometry() {
         // Frame height 800, margin2 400 -> copy 400 rows from row 400.
         let b = tail_block(800, 1000, 800).expect("tail");
-        assert_eq!(b, StitchBlock { dest_y: 1400, src_y: 400, height: 400 });
+        assert_eq!(
+            b,
+            StitchBlock {
+                dest_y: 1400,
+                src_y: 400,
+                height: 400
+            }
+        );
         // Degenerate: frame shorter than the margin.
         assert!(tail_block(100, 0, 800).is_none());
     }
@@ -598,7 +624,11 @@ mod tests {
         // accumulator 6 rows at the same stride.
         let frame: Vec<u8> = vec![0xA0, 0xA1, 0xA2, 0xB0, 0xB1, 0xB2];
         let mut acc = vec![0u8; 6 * 3];
-        let blk = StitchBlock { dest_y: 1, src_y: 0, height: 2 };
+        let blk = StitchBlock {
+            dest_y: 1,
+            src_y: 0,
+            height: 2,
+        };
         unsafe {
             copy_block(frame.as_ptr(), 3, 2, acc.as_mut_ptr(), 3, 6, blk);
         }
@@ -617,7 +647,11 @@ mod tests {
         // Source clipped: rows -1..1 of a 3-row frame -> only row 0,1.
         // Dest clipped: acc has 4 rows; dest 2..4 -> rows 2,3 written,
         // row 4 dropped. The point is no panic and no overflow.
-        let blk = StitchBlock { dest_y: 2, src_y: -1, height: 3 };
+        let blk = StitchBlock {
+            dest_y: 2,
+            src_y: -1,
+            height: 3,
+        };
         unsafe {
             copy_block(frame.as_ptr(), 9, 3, acc.as_mut_ptr(), 12, 4, blk);
         }

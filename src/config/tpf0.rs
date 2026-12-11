@@ -78,7 +78,10 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn err<T>(&self, kind: ErrorKind) -> R<T> {
-        Err(Error { offset: self.p, kind })
+        Err(Error {
+            offset: self.p,
+            kind,
+        })
     }
     fn take(&mut self, n: usize) -> R<&'a [u8]> {
         if self.p + n > self.b.len() {
@@ -202,7 +205,10 @@ fn read_value(r: &mut Reader, t: u8) -> R<Value> {
         18 => {
             let n = r.u32()? as usize;
             let s = r.take(n * 2)?;
-            Value::WStr(String::from_utf8_lossy(&s.chunks(2).map(|c| c[0]).collect::<Vec<u8>>()).into_owned())
+            Value::WStr(
+                String::from_utf8_lossy(&s.chunks(2).map(|c| c[0]).collect::<Vec<u8>>())
+                    .into_owned(),
+            )
         }
         19 => Value::Int64(r.i64()?),
         20 => {
@@ -467,8 +473,14 @@ mod tests {
                 (b"DelayBeforeCapture".to_vec(), Value::Int8(0)),
                 (b"PreviewInEditor".to_vec(), Value::True),
                 (b"SkinCutomColor".to_vec(), Value::Ident(b"clLime".to_vec())),
-                (b"CaptionFontStyle".to_vec(), Value::Set(vec![b"fsBold".to_vec()])),
-                (b"TemplateListW".to_vec(), encode_string(&"a\r\nb".to_string())),
+                (
+                    b"CaptionFontStyle".to_vec(),
+                    Value::Set(vec![b"fsBold".to_vec()]),
+                ),
+                (
+                    b"TemplateListW".to_vec(),
+                    encode_string(&"a\r\nb".to_string()),
+                ),
             ],
         };
         let bytes = encode(&root);
@@ -487,6 +499,9 @@ mod tests {
         write_props(&mut bytes, &Props::new());
         bytes.push(0);
         bytes.push(0);
-        assert_eq!(parse(&bytes).unwrap_err().kind, ErrorKind::ChildrenNotSupported);
+        assert_eq!(
+            parse(&bytes).unwrap_err().kind,
+            ErrorKind::ChildrenNotSupported
+        );
     }
 }

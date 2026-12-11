@@ -2,7 +2,7 @@
 // Regenerate: node gen-settings.mjs <fsc.db> <settings.rs>
 
 use super::tpf0::{
-    encode_string, as_bool, as_i16, as_i32, as_i8, as_ident, as_set, as_string, Ident, Props, Value,
+    as_bool, as_i16, as_i32, as_i8, as_ident, as_set, as_string, encode_string, Ident, Props, Value,
 };
 
 /// Toolbar / Draw-rail icon tier (issue #14). Persisted as the `IconSize`
@@ -3080,7 +3080,9 @@ impl ProgramSettings {
     /// Resolved toolbar/rail icon tier; absent or persisted-invalid values
     /// fall back to [`IconSize::Small`] (16 px, baseline look).
     pub fn icon_size(&self) -> IconSize {
-        self.icon_size.and_then(IconSize::from_i8).unwrap_or_default()
+        self.icon_size
+            .and_then(IconSize::from_i8)
+            .unwrap_or_default()
     }
 
     /// Resolved UI language; absent or invalid `LanguageNo` follows the OS
@@ -3107,40 +3109,70 @@ impl ProgramSettings {
             p.push((b"SkinNO".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.skin_cutom_color {
-            p.push((b"SkinCutomColor".to_vec(), Value::Ident(v.0.as_bytes().to_vec())));
+            p.push((
+                b"SkinCutomColor".to_vec(),
+                Value::Ident(v.0.as_bytes().to_vec()),
+            ));
         }
         if let Some(v) = &self.start_to_tray {
-            p.push((b"StartToTray".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"StartToTray".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.editor_classic_skin {
-            p.push((b"EditorClassicSkin".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"EditorClassicSkin".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.editor_show_caption {
-            p.push((b"EditorShowCaption".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"EditorShowCaption".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.run_counts {
             p.push((b"RunCounts".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.show_donate_dialog {
-            p.push((b"ShowDonateDialog".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"ShowDonateDialog".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.minimize_at_start_up {
-            p.push((b"MinimizeAtStartUp".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"MinimizeAtStartUp".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.display_mouse_cursor {
-            p.push((b"DisplayMouseCursor".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"DisplayMouseCursor".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.auto_copy_to_clipboard {
-            p.push((b"AutoCopyToClipboard".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"AutoCopyToClipboard".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.preview_in_editor {
-            p.push((b"PreviewInEditor".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"PreviewInEditor".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.delay_before_scroll {
             p.push((b"DelayBeforeScroll".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.audio_notification {
-            p.push((b"AudioNotification".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"AudioNotification".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.delay_before_capture {
             p.push((b"DelayBeforeCapture".to_vec(), Value::Int8(*v)));
@@ -3149,70 +3181,133 @@ impl ProgramSettings {
             p.push((b"DefaultDelay".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.delay_auto_clear {
-            p.push((b"DelayAutoClear".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"DelayAutoClear".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.show_count_down {
-            p.push((b"ShowCountDown".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"ShowCountDown".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.mouse_wheel_zoom {
-            p.push((b"MouseWheelZoom".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"MouseWheelZoom".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.auto_close_editor {
-            p.push((b"AutoCloseEditor".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"AutoCloseEditor".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.remind_save {
-            p.push((b"RemindSave".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"RemindSave".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.not_remind_when_close_tab {
-            p.push((b"NotRemindWhenCloseTab".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"NotRemindWhenCloseTab".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.dbl_click_close_tab {
-            p.push((b"DblClickCloseTab".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"DblClickCloseTab".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.confirm_overwrite {
-            p.push((b"ConfirmOverwrite".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"ConfirmOverwrite".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.show_capture_buttons {
-            p.push((b"ShowCaptureButtons".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"ShowCaptureButtons".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.show_full_path {
-            p.push((b"ShowFullPath".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"ShowFullPath".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.allow_sel_drag_drop {
-            p.push((b"AllowSelDragDrop".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"AllowSelDragDrop".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.alt_drag_mode {
-            p.push((b"AltDragMode".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"AltDragMode".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.dim_selection {
-            p.push((b"DimSelection".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"DimSelection".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.show_handles {
-            p.push((b"ShowHandles".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"ShowHandles".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.handles_color {
-            p.push((b"HandlesColor".to_vec(), Value::Ident(v.0.as_bytes().to_vec())));
+            p.push((
+                b"HandlesColor".to_vec(),
+                Value::Ident(v.0.as_bytes().to_vec()),
+            ));
         }
         if let Some(v) = &self.handles_bk_color {
-            p.push((b"HandlesBKColor".to_vec(), Value::Ident(v.0.as_bytes().to_vec())));
+            p.push((
+                b"HandlesBKColor".to_vec(),
+                Value::Ident(v.0.as_bytes().to_vec()),
+            ));
         }
         if let Some(v) = &self.handles8 {
-            p.push((b"Handles8".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"Handles8".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.highlight_tab_bar {
-            p.push((b"HighlightTabBar".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"HighlightTabBar".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.tab_bar_color {
             p.push((b"TabBarColor".to_vec(), Value::Int32(*v)));
         }
         if let Some(v) = &self.min_when_open_folder {
-            p.push((b"MinWhenOpenFolder".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"MinWhenOpenFolder".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.keep_recent_files {
-            p.push((b"KeepRecentFiles".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"KeepRecentFiles".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.remember_draw_tool {
-            p.push((b"RememberDrawTool".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"RememberDrawTool".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.default_draw_tool {
             p.push((b"DefaultDrawTool".to_vec(), Value::Int8(*v)));
@@ -3227,13 +3322,22 @@ impl ProgramSettings {
             p.push((b"EditorBackgroundColor".to_vec(), Value::Int32(*v)));
         }
         if let Some(v) = &self.editor_chess_board {
-            p.push((b"EditorChessBoard".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"EditorChessBoard".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.close_button_only {
-            p.push((b"CloseButtonOnly".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"CloseButtonOnly".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.support_workspace {
-            p.push((b"SupportWorkspace".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"SupportWorkspace".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.workspace_count {
             p.push((b"WorkspaceCount".to_vec(), Value::Int8(*v)));
@@ -3245,52 +3349,97 @@ impl ProgramSettings {
             p.push((b"WorkspaceNo".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.workspace_keep_last {
-            p.push((b"WorkspaceKeepLast".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"WorkspaceKeepLast".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.workspace_open_by_loca {
-            p.push((b"WorkspaceOpenByLoca".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"WorkspaceOpenByLoca".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.workspace_right_drag {
-            p.push((b"WorkspaceRightDrag".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"WorkspaceRightDrag".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.workspace_open_on_move {
-            p.push((b"WorkspaceOpenOnMove".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"WorkspaceOpenOnMove".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.workspace_use_df1 {
-            p.push((b"WorkspaceUseDf1".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"WorkspaceUseDf1".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.workspace_use_df2 {
-            p.push((b"WorkspaceUseDf2".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"WorkspaceUseDf2".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.workspace_use_df3 {
-            p.push((b"WorkspaceUseDf3".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"WorkspaceUseDf3".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.workspace_use_df4 {
-            p.push((b"WorkspaceUseDf4".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"WorkspaceUseDf4".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.workspace_use_df5 {
-            p.push((b"WorkspaceUseDf5".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"WorkspaceUseDf5".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.workspace_use_df6 {
-            p.push((b"WorkspaceUseDf6".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"WorkspaceUseDf6".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.workspace_use_df7 {
-            p.push((b"WorkspaceUseDf7".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"WorkspaceUseDf7".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.workspace_use_df8 {
-            p.push((b"WorkspaceUseDf8".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"WorkspaceUseDf8".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.workspace_use_df9 {
-            p.push((b"WorkspaceUseDf9".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"WorkspaceUseDf9".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.workspace_use_df0 {
-            p.push((b"WorkspaceUseDf0".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"WorkspaceUseDf0".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.workspace_path1 {
             p.push((b"WorkspacePath1".to_vec(), encode_string(v)));
         }
         if let Some(v) = &self.auto_print {
-            p.push((b"AutoPrint".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"AutoPrint".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.auto_orientation {
             p.push((b"AutoOrientation".to_vec(), Value::Int8(*v)));
@@ -3326,7 +3475,10 @@ impl ProgramSettings {
             p.push((b"lastScreenHeight".to_vec(), Value::Int16(*v)));
         }
         if let Some(v) = &self.maximized {
-            p.push((b"Maximized".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"Maximized".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.draw_x {
             p.push((b"DrawX".to_vec(), Value::Int16(*v)));
@@ -3344,7 +3496,10 @@ impl ProgramSettings {
             p.push((b"DrawScreenWH".to_vec(), Value::Int32(*v)));
         }
         if let Some(v) = &self.draw_maximized {
-            p.push((b"DrawMaximized".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"DrawMaximized".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.last_save_as_path_w {
             p.push((b"lastSaveAsPathW".to_vec(), encode_string(v)));
@@ -3359,7 +3514,10 @@ impl ProgramSettings {
             p.push((b"JPEGSubsampling".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.png16_m {
-            p.push((b"PNG16M".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"PNG16M".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.png_compression {
             p.push((b"PNGCompression".to_vec(), Value::Int8(*v)));
@@ -3389,7 +3547,10 @@ impl ProgramSettings {
             p.push((b"GIFEmailQuality".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.png_email16_m {
-            p.push((b"PNGEmail16M".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"PNGEmail16M".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.capture_destination {
             p.push((b"CaptureDestination".to_vec(), Value::Int8(*v)));
@@ -3539,43 +3700,76 @@ impl ProgramSettings {
             p.push((b"Print_Orientation".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.print_aspect_ratio {
-            p.push((b"Print_AspectRatio".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"Print_AspectRatio".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.print_dividedby_screen_size {
             p.push((b"Print_DividedbyScreenSize".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.print_current_page_only {
-            p.push((b"Print_CurrentPageOnly".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"Print_CurrentPageOnly".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.print_selected_images {
-            p.push((b"Print_SelectedImages".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"Print_SelectedImages".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.print_file_name {
-            p.push((b"Print_FileName".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"Print_FileName".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.print_user_name {
-            p.push((b"Print_UserName".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"Print_UserName".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.print_page_number {
-            p.push((b"Print_PageNumber".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"Print_PageNumber".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.print_page_date {
-            p.push((b"Print_PageDate".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"Print_PageDate".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.print_page_time {
-            p.push((b"Print_PageTime".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"Print_PageTime".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.print_header_align {
             p.push((b"Print_HeaderAlign".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.print_header_bold {
-            p.push((b"Print_HeaderBold".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"Print_HeaderBold".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.show_minize_tip {
-            p.push((b"ShowMinizeTip".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"ShowMinizeTip".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.tip_win_maximized {
-            p.push((b"TipWinMaximized".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"TipWinMaximized".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.tip_win_view_y {
             p.push((b"TipWinViewY".to_vec(), Value::Int8(*v)));
@@ -3590,16 +3784,25 @@ impl ProgramSettings {
             p.push((b"AutoSerial".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.auto_reset_on_new_day {
-            p.push((b"AutoResetOnNewDay".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"AutoResetOnNewDay".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.auto_save {
-            p.push((b"AutoSave".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"AutoSave".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.auto_output_format {
             p.push((b"AutoOutputFormat".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.auto_output_open {
-            p.push((b"AutoOutputOpen".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"AutoOutputOpen".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.auto_jpeg_quality {
             p.push((b"AutoJPEGQuality".to_vec(), Value::Int8(*v)));
@@ -3611,67 +3814,130 @@ impl ProgramSettings {
             p.push((b"AutoGIFColor".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.auto_png16_m {
-            p.push((b"AutoPNG16M".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"AutoPNG16M".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.auto_tiff16_m {
-            p.push((b"AutoTIFF16M".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"AutoTIFF16M".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.auto_bmp16_m {
-            p.push((b"AutoBMP16M".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"AutoBMP16M".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.auto_to_ex_e {
-            p.push((b"AutoToExE".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"AutoToExE".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.auto_to_clipboard {
-            p.push((b"AutoToClipboard".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"AutoToClipboard".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.show_magnifier {
-            p.push((b"ShowMagnifier".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"ShowMagnifier".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.include_file_open {
-            p.push((b"IncludeFileOpen".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"IncludeFileOpen".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.include2_file_open {
-            p.push((b"Include2FileOpen".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"Include2FileOpen".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.include_fixed {
-            p.push((b"IncludeFixed".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"IncludeFixed".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.include_recorder {
-            p.push((b"IncludeRecorder".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"IncludeRecorder".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.include_interval {
-            p.push((b"IncludeInterval".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"IncludeInterval".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.include_focus {
-            p.push((b"IncludeFocus".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"IncludeFocus".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.include_magnifier {
-            p.push((b"IncludeMagnifier".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"IncludeMagnifier".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.include_picker {
-            p.push((b"IncludePicker".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"IncludePicker".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.include_ruler {
-            p.push((b"IncludeRuler".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"IncludeRuler".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.include_crosshair {
-            p.push((b"IncludeCrosshair".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"IncludeCrosshair".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.include_repeat_last {
-            p.push((b"IncludeRepeatLast".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"IncludeRepeatLast".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.include_scanner {
-            p.push((b"IncludeScanner".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"IncludeScanner".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.include_pdf {
-            p.push((b"IncludePDF".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"IncludePDF".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.include_join {
-            p.push((b"IncludeJoin".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"IncludeJoin".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.include_delay {
-            p.push((b"IncludeDelay".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"IncludeDelay".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.fixed_size_w {
             p.push((b"FixedSizeW".to_vec(), Value::Int16(*v)));
@@ -3680,7 +3946,10 @@ impl ProgramSettings {
             p.push((b"FixedSizeH".to_vec(), Value::Int16(*v)));
         }
         if let Some(v) = &self.focus_tip {
-            p.push((b"FocusTip".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"FocusTip".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.focus_size {
             p.push((b"FocusSize".to_vec(), Value::Int16(*v)));
@@ -3698,37 +3967,67 @@ impl ProgramSettings {
             p.push((b"MagnifierRatio".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.smooth_magnifier {
-            p.push((b"SmoothMagnifier".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"SmoothMagnifier".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.magnifier_cross_hair {
-            p.push((b"MagnifierCrossHair".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"MagnifierCrossHair".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.magnifier_hair_type {
             p.push((b"MagnifierHairType".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.magnifier_hair_thin {
-            p.push((b"MagnifierHairThin".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"MagnifierHairThin".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.magnifier_pixel_move {
-            p.push((b"MagnifierPixelMove".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"MagnifierPixelMove".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.magnifier_half_height {
-            p.push((b"MagnifierHalfHeight".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"MagnifierHalfHeight".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.magnifier_border {
-            p.push((b"MagnifierBorder".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"MagnifierBorder".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.negative_magnifier {
-            p.push((b"NegativeMagnifier".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"NegativeMagnifier".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.select_mag_area {
-            p.push((b"SelectMagArea".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"SelectMagArea".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.show_print_setup {
-            p.push((b"ShowPrintSetup".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"ShowPrintSetup".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.use_screen_dpi {
-            p.push((b"UseScreenDPI".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"UseScreenDPI".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.dpi {
             p.push((b"DPI".to_vec(), Value::Int8(*v)));
@@ -3749,7 +4048,10 @@ impl ProgramSettings {
             p.push((b"LastGamma".to_vec(), Value::Int16(*v)));
         }
         if let Some(v) = &self.bcg_keep_settings {
-            p.push((b"BCGKeepSettings".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"BCGKeepSettings".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.last_hue {
             p.push((b"LastHue".to_vec(), Value::Int8(*v)));
@@ -3761,7 +4063,10 @@ impl ProgramSettings {
             p.push((b"LastLightness".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.hsl_keep_settings {
-            p.push((b"HSLKeepSettings".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"HSLKeepSettings".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.last_red {
             p.push((b"LastRed".to_vec(), Value::Int8(*v)));
@@ -3773,13 +4078,22 @@ impl ProgramSettings {
             p.push((b"LastBlue".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.rgb_keep_settings {
-            p.push((b"RGBKeepSettings".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"RGBKeepSettings".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.drop_to_full_screen_viewer {
-            p.push((b"DropToFullScreenViewer".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"DropToFullScreenViewer".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.capture_multi_screens {
-            p.push((b"CaptureMultiScreens".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"CaptureMultiScreens".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.last_selection_w {
             p.push((b"LastSelectionW".to_vec(), Value::Int8(*v)));
@@ -3797,16 +4111,28 @@ impl ProgramSettings {
             p.push((b"ExpandCanvasPos".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.expand_canvas_color {
-            p.push((b"ExpandCanvasColor".to_vec(), Value::Ident(v.0.as_bytes().to_vec())));
+            p.push((
+                b"ExpandCanvasColor".to_vec(),
+                Value::Ident(v.0.as_bytes().to_vec()),
+            ));
         }
         if let Some(v) = &self.expand_canvas_use_edge_effects {
-            p.push((b"ExpandCanvasUseEdgeEffects".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"ExpandCanvasUseEdgeEffects".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.use_effects {
-            p.push((b"UseEffects".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"UseEffects".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.use_drop_shadow {
-            p.push((b"UseDropShadow".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"UseDropShadow".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.drop_shadow_size {
             p.push((b"DropShadowSize".to_vec(), Value::Int8(*v)));
@@ -3818,16 +4144,25 @@ impl ProgramSettings {
             p.push((b"DropShadowDark".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.use_frame {
-            p.push((b"UseFrame".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"UseFrame".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.frame_width {
             p.push((b"FrameWidth".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.frame_color {
-            p.push((b"FrameColor".to_vec(), Value::Ident(v.0.as_bytes().to_vec())));
+            p.push((
+                b"FrameColor".to_vec(),
+                Value::Ident(v.0.as_bytes().to_vec()),
+            ));
         }
         if let Some(v) = &self.use_torn_edge {
-            p.push((b"UseTornEdge".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"UseTornEdge".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.torn_edge_size {
             p.push((b"TornEdgeSize".to_vec(), Value::Int8(*v)));
@@ -3836,7 +4171,10 @@ impl ProgramSettings {
             p.push((b"TornEdgeBorder".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.use_fade_edge {
-            p.push((b"UseFadeEdge".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"UseFadeEdge".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.fade_edge_size {
             p.push((b"FadeEdgeSize".to_vec(), Value::Int8(*v)));
@@ -3845,7 +4183,10 @@ impl ProgramSettings {
             p.push((b"FadeEdgeBorder".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.use_watermark {
-            p.push((b"UseWatermark".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"UseWatermark".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.watermark_pos {
             p.push((b"WatermarkPos".to_vec(), Value::Int8(*v)));
@@ -3863,25 +4204,46 @@ impl ProgramSettings {
             p.push((b"WatermarkTrans".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.water_shadow {
-            p.push((b"WaterShadow".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"WaterShadow".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.use_caption {
-            p.push((b"UseCaption".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"UseCaption".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.not_ask_for_input {
-            p.push((b"NotAskForInput".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"NotAskForInput".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.caption_date_time {
-            p.push((b"CaptionDateTime".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"CaptionDateTime".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.caption_computer_name {
-            p.push((b"CaptionComputerName".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"CaptionComputerName".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.caption_username {
-            p.push((b"CaptionUsername".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"CaptionUsername".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.caption_border_color {
-            p.push((b"CaptionBorderColor".to_vec(), Value::Ident(v.0.as_bytes().to_vec())));
+            p.push((
+                b"CaptionBorderColor".to_vec(),
+                Value::Ident(v.0.as_bytes().to_vec()),
+            ));
         }
         if let Some(v) = &self.caption_border_size {
             p.push((b"CaptionBorderSize".to_vec(), Value::Int8(*v)));
@@ -3890,10 +4252,16 @@ impl ProgramSettings {
             p.push((b"CaptionSp".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.caption_bottom {
-            p.push((b"CaptionBottom".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"CaptionBottom".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.caption_bk_color {
-            p.push((b"CaptionBKColor".to_vec(), Value::Ident(v.0.as_bytes().to_vec())));
+            p.push((
+                b"CaptionBKColor".to_vec(),
+                Value::Ident(v.0.as_bytes().to_vec()),
+            ));
         }
         if let Some(v) = &self.caption_font_name {
             p.push((b"CaptionFontName".to_vec(), encode_string(v)));
@@ -3902,16 +4270,25 @@ impl ProgramSettings {
             p.push((b"CaptionFontSize".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.caption_font_style {
-            p.push((b"CaptionFontStyle".to_vec(), Value::Set(v.iter().map(|s| s.as_bytes().to_vec()).collect())));
+            p.push((
+                b"CaptionFontStyle".to_vec(),
+                Value::Set(v.iter().map(|s| s.as_bytes().to_vec()).collect()),
+            ));
         }
         if let Some(v) = &self.caption_font_color {
-            p.push((b"CaptionFontColor".to_vec(), Value::Ident(v.0.as_bytes().to_vec())));
+            p.push((
+                b"CaptionFontColor".to_vec(),
+                Value::Ident(v.0.as_bytes().to_vec()),
+            ));
         }
         if let Some(v) = &self.caption_align {
             p.push((b"CaptionAlign".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.caption_keep_it {
-            p.push((b"CaptionKeepIt".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"CaptionKeepIt".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.ex_programs_string_text {
             p.push((b"ExProgramsStringText".to_vec(), encode_string(v)));
@@ -3929,10 +4306,16 @@ impl ProgramSettings {
             p.push((b"MSOffice".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.convert_to256 {
-            p.push((b"ConvertTo256".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"ConvertTo256".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.ruler_top_most {
-            p.push((b"RulerTopMost".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"RulerTopMost".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.ruler_color {
             p.push((b"RulerColor".to_vec(), Value::Int32(*v)));
@@ -3941,7 +4324,10 @@ impl ProgramSettings {
             p.push((b"RulerOpacity".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.ruler_hori {
-            p.push((b"RulerHori".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"RulerHori".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.ruler_x {
             p.push((b"RulerX".to_vec(), Value::Int8(*v)));
@@ -3962,10 +4348,16 @@ impl ProgramSettings {
             p.push((b"RulerUnit".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.ruler_magnifier {
-            p.push((b"RulerMagnifier".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"RulerMagnifier".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.ruler_auto_copy {
-            p.push((b"RulerAutoCopy".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"RulerAutoCopy".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.ruler_ppi {
             p.push((b"RulerPPI".to_vec(), Value::Int16(*v)));
@@ -3974,37 +4366,64 @@ impl ProgramSettings {
             p.push((b"RulerScreenSize".to_vec(), Value::Int16(*v)));
         }
         if let Some(v) = &self.tips_on_windows {
-            p.push((b"TipsOnWindows".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"TipsOnWindows".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.tips_on_rectangle {
-            p.push((b"TipsOnRectangle".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"TipsOnRectangle".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.tips_on_freehand {
-            p.push((b"TipsOnFreehand".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"TipsOnFreehand".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.tips_on_crosshair {
-            p.push((b"TipsOnCrosshair".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"TipsOnCrosshair".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.ftp_port {
             p.push((b"FTPPort".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.ftp_passive {
-            p.push((b"FTPPassive".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"FTPPassive".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.ftp_save_copy {
-            p.push((b"FTPSaveCopy".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"FTPSaveCopy".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.ftp_copy_url {
-            p.push((b"FTPCopyURL".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"FTPCopyURL".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.ftp_open_url {
-            p.push((b"FTPOpenURL".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"FTPOpenURL".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.picker_dest {
             p.push((b"PickerDest".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.rgbps {
-            p.push((b"RGBPS".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"RGBPS".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.rgb_prefix {
             p.push((b"RGBPrefix".to_vec(), encode_string(v)));
@@ -4013,22 +4432,37 @@ impl ProgramSettings {
             p.push((b"RGBSuffix".to_vec(), encode_string(v)));
         }
         if let Some(v) = &self.dec_ps {
-            p.push((b"DecPS".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"DecPS".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.dec_order {
-            p.push((b"DecOrder".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"DecOrder".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.hex_ps {
-            p.push((b"HexPS".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"HexPS".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.hex_prefix {
             p.push((b"HexPrefix".to_vec(), encode_string(v)));
         }
         if let Some(v) = &self.hex_order {
-            p.push((b"HexOrder".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"HexOrder".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.auto_gray {
-            p.push((b"AutoGray".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"AutoGray".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.auto_pdf_page_size {
             p.push((b"AutoPDF_PageSize".to_vec(), Value::Int8(*v)));
@@ -4037,10 +4471,16 @@ impl ProgramSettings {
             p.push((b"AutoPDF_Quality".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.auto_pdf_gray {
-            p.push((b"AutoPDF_Gray".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"AutoPDF_Gray".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.auto_pdf_page_centered {
-            p.push((b"AutoPDF_PageCentered".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"AutoPDF_PageCentered".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.auto_pdf_top {
             p.push((b"AutoPDF_Top".to_vec(), Value::Int16(*v)));
@@ -4055,16 +4495,28 @@ impl ProgramSettings {
             p.push((b"AutoPDF_Right".to_vec(), Value::Int16(*v)));
         }
         if let Some(v) = &self.auto_pdf_landscape {
-            p.push((b"AutoPDF_Landscape".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"AutoPDF_Landscape".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.auto_pdf_show_page_n {
-            p.push((b"AutoPDF_ShowPageN".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"AutoPDF_ShowPageN".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.auto_pdf_show_date {
-            p.push((b"AutoPDF_ShowDate".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"AutoPDF_ShowDate".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.auto_pdf_show_time {
-            p.push((b"AutoPDF_ShowTime".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"AutoPDF_ShowTime".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.pdf_andrew_page_size {
             p.push((b"PDF_Andrew_PageSize".to_vec(), Value::Int8(*v)));
@@ -4073,10 +4525,16 @@ impl ProgramSettings {
             p.push((b"PDF_Andrew_Quality".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.pdf_andrew_gray {
-            p.push((b"PDF_Andrew_Gray".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"PDF_Andrew_Gray".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.pdf_andrew_page_centered {
-            p.push((b"PDF_Andrew_PageCentered".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"PDF_Andrew_PageCentered".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.pdf_andrew_top {
             p.push((b"PDF_Andrew_Top".to_vec(), Value::Int16(*v)));
@@ -4091,16 +4549,28 @@ impl ProgramSettings {
             p.push((b"PDF_Andrew_Right".to_vec(), Value::Int16(*v)));
         }
         if let Some(v) = &self.pdf_andrew_landscape {
-            p.push((b"PDF_Andrew_Landscape".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"PDF_Andrew_Landscape".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.pdf_andrew_show_page_n {
-            p.push((b"PDF_Andrew_ShowPageN".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"PDF_Andrew_ShowPageN".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.pdf_andrew_show_date {
-            p.push((b"PDF_Andrew_ShowDate".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"PDF_Andrew_ShowDate".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.pdf_andrew_show_time {
-            p.push((b"PDF_Andrew_ShowTime".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"PDF_Andrew_ShowTime".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.scanner_id {
             p.push((b"ScannerID".to_vec(), Value::Int8(*v)));
@@ -4124,7 +4594,10 @@ impl ProgramSettings {
             p.push((b"ScanPDFQ".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.scan_m_page {
-            p.push((b"ScanMPage".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"ScanMPage".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.scan_fn {
             p.push((b"ScanFN".to_vec(), encode_string(v)));
@@ -4133,7 +4606,10 @@ impl ProgramSettings {
             p.push((b"ScanFNW".to_vec(), encode_string(v)));
         }
         if let Some(v) = &self.scan_add_counter {
-            p.push((b"ScanAddCounter".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"ScanAddCounter".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.scan_start {
             p.push((b"ScanStart".to_vec(), Value::Int8(*v)));
@@ -4145,19 +4621,31 @@ impl ProgramSettings {
             p.push((b"ScanNum".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.scan_skip {
-            p.push((b"ScanSkip".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"ScanSkip".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.scan_remember {
-            p.push((b"ScanRemember".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"ScanRemember".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.scan_order {
-            p.push((b"ScanOrder".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"ScanOrder".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.scan_zoom_mode {
             p.push((b"ScanZoomMode".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.scan_open_folder {
-            p.push((b"ScanOpenFolder".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"ScanOpenFolder".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.scan_width {
             p.push((b"ScanWidth".to_vec(), Value::Int8(*v)));
@@ -4166,25 +4654,40 @@ impl ProgramSettings {
             p.push((b"ScanHeight".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.scan_win_max {
-            p.push((b"ScanWinMax".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"ScanWinMax".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.scan_auto_deskew {
-            p.push((b"ScanAutoDeskew".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"ScanAutoDeskew".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.scan_auto_contrast {
-            p.push((b"ScanAutoContrast".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"ScanAutoContrast".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.scan_contrast {
             p.push((b"ScanContrast".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.scan_auto_gamma {
-            p.push((b"ScanAutoGamma".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"ScanAutoGamma".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.scan_gamma {
             p.push((b"ScanGamma".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.scan_pan_mode {
-            p.push((b"ScanPanMode".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"ScanPanMode".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.last_sharp_fun {
             p.push((b"LastSharpFun".to_vec(), Value::Int8(*v)));
@@ -4196,19 +4699,28 @@ impl ProgramSettings {
             p.push((b"LastUnSharpAmt".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.sb_keep_settings {
-            p.push((b"SBKeepSettings".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"SBKeepSettings".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.last_oilify_amount {
             p.push((b"LastOilifyAmount".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.oil_keep_settings {
-            p.push((b"OilKeepSettings".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"OilKeepSettings".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.last_edge_amount {
             p.push((b"LastEdgeAmount".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.edge_keep_settings {
-            p.push((b"EdgeKeepSettings".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"EdgeKeepSettings".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.last_fill_light {
             p.push((b"LastFillLight".to_vec(), Value::Int8(*v)));
@@ -4223,7 +4735,10 @@ impl ProgramSettings {
             p.push((b"LastFLSat".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.fl_keep_settings {
-            p.push((b"FLKeepSettings".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"FLKeepSettings".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.last_zoom_size {
             p.push((b"LastZoomSize".to_vec(), Value::Int8(*v)));
@@ -4244,13 +4759,22 @@ impl ProgramSettings {
             p.push((b"ReflectBK".to_vec(), Value::Ident(v.0.as_bytes().to_vec())));
         }
         if let Some(v) = &self.reflect_sd {
-            p.push((b"ReflectSD".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"ReflectSD".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.auto_display_message {
-            p.push((b"AutoDisplayMessage".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"AutoDisplayMessage".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.auto_display_saving {
-            p.push((b"AutoDisplaySaving".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"AutoDisplaySaving".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.recent_file_w1 {
             p.push((b"RecentFileW1".to_vec(), encode_string(v)));
@@ -4283,37 +4807,67 @@ impl ProgramSettings {
             p.push((b"LastestFileNameW".to_vec(), encode_string(v)));
         }
         if let Some(v) = &self.support_to_draw {
-            p.push((b"SupportToDraw".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"SupportToDraw".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.rotate_bk_color {
-            p.push((b"RotateBKColor".to_vec(), Value::Ident(v.0.as_bytes().to_vec())));
+            p.push((
+                b"RotateBKColor".to_vec(),
+                Value::Ident(v.0.as_bytes().to_vec()),
+            ));
         }
         if let Some(v) = &self.rotate_crop {
-            p.push((b"RotateCrop".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"RotateCrop".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.rotate_aspect {
-            p.push((b"RotateAspect".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"RotateAspect".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.custome_colors {
             p.push((b"CustomeColors".to_vec(), encode_string(v)));
         }
         if let Some(v) = &self.auto_hide {
-            p.push((b"AutoHide".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"AutoHide".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.bigger_buttons {
-            p.push((b"BiggerButtons".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"BiggerButtons".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.bigger_buttons2 {
-            p.push((b"BiggerButtons2".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"BiggerButtons2".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.magnifier_helper {
-            p.push((b"MagnifierHelper".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"MagnifierHelper".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.always_thin_lines {
-            p.push((b"AlwaysThinLines".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"AlwaysThinLines".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.hide_fsc_when_record {
-            p.push((b"HideFSCWhenRecord".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"HideFSCWhenRecord".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.ah_width {
             p.push((b"AHWidth".to_vec(), Value::Int8(*v)));
@@ -4325,13 +4879,22 @@ impl ProgramSettings {
             p.push((b"AHColor".to_vec(), Value::Int32(*v)));
         }
         if let Some(v) = &self.ah_match_width {
-            p.push((b"AHMatchWidth".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"AHMatchWidth".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.ah_shadow {
-            p.push((b"AHShadow".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"AHShadow".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.ah_delay {
-            p.push((b"AHDelay".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"AHDelay".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.ch_color {
             p.push((b"CHColor".to_vec(), Value::Ident(v.0.as_bytes().to_vec())));
@@ -4343,37 +4906,67 @@ impl ProgramSettings {
             p.push((b"CHSize".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.ch_thin {
-            p.push((b"CHThin".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"CHThin".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.ch_style {
             p.push((b"CHStyle".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.ch_mouse {
-            p.push((b"CHMouse".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"CHMouse".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.ch_smooth {
-            p.push((b"CHSmooth".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"CHSmooth".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.ch_magnify_mouse {
-            p.push((b"CHMagnifyMouse".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"CHMagnifyMouse".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.ch_hotkey_pause {
-            p.push((b"CHHotkeyPause".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"CHHotkeyPause".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.join_direction {
-            p.push((b"JoinDirection".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"JoinDirection".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.join_shadow {
-            p.push((b"JoinShadow".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"JoinShadow".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.join_sn {
-            p.push((b"JoinSN".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"JoinSN".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.join_fn {
-            p.push((b"JoinFN".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"JoinFN".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.join_resize {
-            p.push((b"JoinResize".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"JoinResize".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.join_size {
             p.push((b"JoinSize".to_vec(), Value::Int16(*v)));
@@ -4382,7 +4975,10 @@ impl ProgramSettings {
             p.push((b"JoinDistance".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.join_use_title {
-            p.push((b"JoinUseTitle".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"JoinUseTitle".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.join_font_name {
             p.push((b"JoinFontName".to_vec(), encode_string(v)));
@@ -4391,16 +4987,28 @@ impl ProgramSettings {
             p.push((b"JoinFontSize".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.join_font_style {
-            p.push((b"JoinFontStyle".to_vec(), Value::Set(v.iter().map(|s| s.as_bytes().to_vec()).collect())));
+            p.push((
+                b"JoinFontStyle".to_vec(),
+                Value::Set(v.iter().map(|s| s.as_bytes().to_vec()).collect()),
+            ));
         }
         if let Some(v) = &self.join_font_color {
-            p.push((b"JoinFontColor".to_vec(), Value::Ident(v.0.as_bytes().to_vec())));
+            p.push((
+                b"JoinFontColor".to_vec(),
+                Value::Ident(v.0.as_bytes().to_vec()),
+            ));
         }
         if let Some(v) = &self.pdf_shadow {
-            p.push((b"PDFShadow".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"PDFShadow".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.pdf_use_title {
-            p.push((b"PDFUseTitle".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"PDFUseTitle".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.pdf_font_name {
             p.push((b"PDFFontName".to_vec(), encode_string(v)));
@@ -4409,10 +5017,16 @@ impl ProgramSettings {
             p.push((b"PDFFontSize".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.pdf_font_style {
-            p.push((b"PDFFontStyle".to_vec(), Value::Set(v.iter().map(|s| s.as_bytes().to_vec()).collect())));
+            p.push((
+                b"PDFFontStyle".to_vec(),
+                Value::Set(v.iter().map(|s| s.as_bytes().to_vec()).collect()),
+            ));
         }
         if let Some(v) = &self.pdf_font_color {
-            p.push((b"PDFFontColor".to_vec(), Value::Ident(v.0.as_bytes().to_vec())));
+            p.push((
+                b"PDFFontColor".to_vec(),
+                Value::Ident(v.0.as_bytes().to_vec()),
+            ));
         }
         if let Some(v) = &self.spotlight_edge {
             p.push((b"SpotlightEdge".to_vec(), Value::Int8(*v)));
@@ -4424,19 +5038,31 @@ impl ProgramSettings {
             p.push((b"SpotlightBlur".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.spotlight_gray {
-            p.push((b"SpotlightGray".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"SpotlightGray".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.spotlight_preview {
-            p.push((b"SpotlightPreview".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"SpotlightPreview".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.make_transp_tolerance {
             p.push((b"MakeTranspTolerance".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.make_transp_anti_ali {
-            p.push((b"MakeTranspAntiAli".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"MakeTranspAntiAli".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.make_transp_preview {
-            p.push((b"MakeTranspPreview".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"MakeTranspPreview".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.new_image_unit {
             p.push((b"NewImageUnit".to_vec(), Value::Int8(*v)));
@@ -4457,16 +5083,28 @@ impl ProgramSettings {
             p.push((b"NewImageDPI".to_vec(), Value::Int16(*v)));
         }
         if let Some(v) = &self.new_image_color {
-            p.push((b"NewImageColor".to_vec(), Value::Ident(v.0.as_bytes().to_vec())));
+            p.push((
+                b"NewImageColor".to_vec(),
+                Value::Ident(v.0.as_bytes().to_vec()),
+            ));
         }
         if let Some(v) = &self.not_show_hotkey_conflict {
-            p.push((b"NotShowHotkeyConflict".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"NotShowHotkeyConflict".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.recreate_desktop_shortcut {
-            p.push((b"RecreateDesktopShortcut".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"RecreateDesktopShortcut".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.lock_toolbar2 {
-            p.push((b"LockToolbar2".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"LockToolbar2".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.toolbar2_top {
             p.push((b"Toolbar2Top".to_vec(), Value::Int8(*v)));
@@ -4481,7 +5119,10 @@ impl ProgramSettings {
             p.push((b"Toolbar2MonitorH".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.blur_smooth {
-            p.push((b"BlurSmooth".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"BlurSmooth".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.blur_amount {
             p.push((b"BlurAmount".to_vec(), Value::Int8(*v)));
@@ -4493,73 +5134,136 @@ impl ProgramSettings {
             p.push((b"IntervalTime".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.interval_schedule {
-            p.push((b"IntervalSchedule".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"IntervalSchedule".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.interval_auto_quit {
-            p.push((b"IntervalAutoQuit".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"IntervalAutoQuit".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.interval_subfolder {
-            p.push((b"IntervalSubfolder".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"IntervalSubfolder".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.interval_one_time {
-            p.push((b"IntervalOneTime".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"IntervalOneTime".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.interval0 {
-            p.push((b"Interval0".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"Interval0".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.interval1 {
-            p.push((b"Interval1".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"Interval1".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.interval2 {
-            p.push((b"Interval2".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"Interval2".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.interval3 {
-            p.push((b"Interval3".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"Interval3".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.interval4 {
-            p.push((b"Interval4".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"Interval4".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.interval5 {
-            p.push((b"Interval5".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"Interval5".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.interval6 {
-            p.push((b"Interval6".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"Interval6".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.interval_auto_serial {
             p.push((b"IntervalAutoSerial".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.interval_auto_reset {
-            p.push((b"IntervalAutoReset".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"IntervalAutoReset".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.interval_red_borders {
-            p.push((b"IntervalRedBorders".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"IntervalRedBorders".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.interval_control_bar {
-            p.push((b"IntervalControlBar".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"IntervalControlBar".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.interval_show_icon {
-            p.push((b"IntervalShowIcon".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"IntervalShowIcon".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.interval_open_folder {
-            p.push((b"IntervalOpenFolder".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"IntervalOpenFolder".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.interval_prevent_off {
-            p.push((b"IntervalPreventOff".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"IntervalPreventOff".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.interval_capture_mouse {
-            p.push((b"IntervalCaptureMouse".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"IntervalCaptureMouse".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.interval_use_time_stamp {
-            p.push((b"IntervalUseTimeStamp".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"IntervalUseTimeStamp".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.interval_time_stamp_size {
             p.push((b"IntervalTimeStampSize".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.interval_time_stamp_color {
-            p.push((b"IntervalTimeStampColor".to_vec(), Value::Ident(v.0.as_bytes().to_vec())));
+            p.push((
+                b"IntervalTimeStampColor".to_vec(),
+                Value::Ident(v.0.as_bytes().to_vec()),
+            ));
         }
         if let Some(v) = &self.interval_time_stamp_shadow {
-            p.push((b"IntervalTimeStampShadow".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"IntervalTimeStampShadow".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.interval_time_stamp_pattern {
             p.push((b"IntervalTimeStampPattern".to_vec(), Value::Int8(*v)));
@@ -4580,10 +5284,16 @@ impl ProgramSettings {
             p.push((b"CloneHardness".to_vec(), Value::Int8(*v)));
         }
         if let Some(v) = &self.open_dialog_preview {
-            p.push((b"OpenDialogPreview".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"OpenDialogPreview".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         if let Some(v) = &self.save_dialog_alt_peek {
-            p.push((b"SaveDialogAltPeek".to_vec(), if *v { Value::True } else { Value::False }));
+            p.push((
+                b"SaveDialogAltPeek".to_vec(),
+                if *v { Value::True } else { Value::False },
+            ));
         }
         p.extend(self.extra.iter().cloned());
         p

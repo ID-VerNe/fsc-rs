@@ -25,22 +25,22 @@ use std::mem;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontA, CreatePen, CreateSolidBrush,
-    DeleteDC, DeleteObject, FrameRgn, GetDC, ReleaseDC, SelectObject, SRCCOPY,
-    BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DEFAULT_CHARSET, PS_SOLID, BI_RGB,
-};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    mouse_event, RegisterHotKey, UnregisterHotKey,
-    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, VK_CONTROL, VK_ESCAPE, VK_SPACE,
+    DeleteDC, DeleteObject, FrameRgn, GetDC, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, DEFAULT_CHARSET, DIB_RGB_COLORS, PS_SOLID, SRCCOPY,
 };
 use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    mouse_event, RegisterHotKey, UnregisterHotKey, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    VK_CONTROL, VK_ESCAPE, VK_SPACE,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExA, DefWindowProcA, DestroyWindow, DispatchMessageA, GetForegroundWindow,
-    GetMessageA, GetCursorPos, GetWindowThreadProcessId, LoadCursorA, PeekMessageA,
+    CreateWindowExA, DefWindowProcA, DestroyWindow, DispatchMessageA, GetCursorPos,
+    GetForegroundWindow, GetMessageA, GetWindowThreadProcessId, LoadCursorA, PeekMessageA,
     RegisterClassExA, SetCursor, SetCursorPos, SetForegroundWindow, ShowWindow, TranslateMessage,
-    WindowFromPoint, WNDCLASSEXA, WS_EX_TOPMOST, WS_POPUP, WM_CLOSE, WM_DESTROY, WM_KEYDOWN,
-    WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_HOTKEY,
-    HTTRANSPARENT, SW_HIDE, SW_SHOW,
+    WindowFromPoint, HTTRANSPARENT, SW_HIDE, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN,
+    WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WNDCLASSEXA,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::capture::freeze::{DesktopRect, FrozenDesktop};
@@ -64,14 +64,8 @@ const PANEL_COLOR: u32 = 0x9B6733;
 /// enough to build fast).
 const GRID_TILE: i32 = 32;
 
-const AUTO_LINES: [&str; 2] = [
-    "Auto Scroll Mode",
-    "Left click mouse",
-];
-const CUSTOM_LINES: [&str; 2] = [
-    "Custom Scroll Mode",
-    "Hold down CTRL key",
-];
+const AUTO_LINES: [&str; 2] = ["Auto Scroll Mode", "Left click mouse"];
+const CUSTOM_LINES: [&str; 2] = ["Custom Scroll Mode", "Hold down CTRL key"];
 const CUSTOM_STEPS: [&str; 2] = [
     "1. Select the scrollable region",
     "2. Click on the down arrow on the scroll bar",
@@ -181,7 +175,14 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
         };
         let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
         let hdc_ref = GetDC(std::ptr::null_mut());
-        let hbmp = CreateDIBSection(hdc_ref, &mut bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+        let hbmp = CreateDIBSection(
+            hdc_ref,
+            &mut bmi,
+            DIB_RGB_COLORS,
+            &mut bits,
+            std::ptr::null_mut(),
+            0,
+        );
         if !hdc_ref.is_null() {
             ReleaseDC(std::ptr::null_mut(), hdc_ref);
         }
@@ -210,7 +211,19 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
 
         let dpi = screen_dpi();
         let tips_font = CreateFontA(
-            -scale(11, dpi), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, 0, 0,
+            -scale(11, dpi),
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            0,
+            0,
+            0,
+            0,
             b"Tahoma\0".as_ptr() as *const u8,
         );
 
@@ -282,7 +295,8 @@ unsafe fn destroy_resources(ov: &mut Overlay) {
 fn create_and_run() -> bool {
     unsafe {
         let class_name = b"FSCaptureScrollOverlay\0";
-        let hinstance = windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(std::ptr::null());
+        let hinstance =
+            windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(std::ptr::null());
 
         let wc = WNDCLASSEXA {
             cbSize: mem::size_of::<WNDCLASSEXA>() as u32,
@@ -329,7 +343,10 @@ fn create_and_run() -> bool {
         // every point and hover would never highlight anything.
         with(|o| build_grid(o)).expect("overlay missing");
 
-        let cross = LoadCursorA(std::ptr::null_mut(), windows_sys::Win32::UI::WindowsAndMessaging::OCR_CROSS as *const u8);
+        let cross = LoadCursorA(
+            std::ptr::null_mut(),
+            windows_sys::Win32::UI::WindowsAndMessaging::OCR_CROSS as *const u8,
+        );
         if !cross.is_null() {
             SetCursor(cross);
         }
@@ -577,7 +594,17 @@ unsafe fn repaint_band(ov: &mut Overlay) {
         let ex1 = (x1 + 1).min(ov.desktop.width - 1);
         let ey1 = (y1 + 1).min(ov.desktop.height - 1);
         if ex1 >= ex0 && ey1 >= ey0 {
-            BitBlt(dc, ex0, ey0, ex1 - ex0 + 1, ey1 - ey0 + 1, ov.work_dc, ex0, ey0, SRCCOPY);
+            BitBlt(
+                dc,
+                ex0,
+                ey0,
+                ex1 - ex0 + 1,
+                ey1 - ey0 + 1,
+                ov.work_dc,
+                ex0,
+                ey0,
+                SRCCOPY,
+            );
         }
     }
     // The hint panel may sit under the band; redraw it too.
@@ -596,7 +623,11 @@ fn hint_lines(ov: &Overlay) -> Option<&'static [&'static str]> {
     }
 }
 
-unsafe fn draw_hint_panel(ov: &Overlay, dc: windows_sys::Win32::Graphics::Gdi::HDC, lines: &[&'static str]) {
+unsafe fn draw_hint_panel(
+    ov: &Overlay,
+    dc: windows_sys::Win32::Graphics::Gdi::HDC,
+    lines: &[&'static str],
+) {
     let (sx, sy) = ov.cursor;
     let mon = monitor_at(sx, sy);
     if mon.index < 0 {
@@ -605,15 +636,28 @@ unsafe fn draw_hint_panel(ov: &Overlay, dc: windows_sys::Win32::Graphics::Gdi::H
     let off = scale(50, ov.dpi);
     let mid_x = (mon.left + mon.right) / 2;
     let mid_y = (mon.top + mon.bottom) / 2;
-    let mut lx = if sx < mid_x { mon.right - PANEL_W - off } else { mon.left + off };
-    let mut ly = if sy < mid_y { mon.bottom - PANEL_H - off } else { mon.top + off };
+    let mut lx = if sx < mid_x {
+        mon.right - PANEL_W - off
+    } else {
+        mon.left + off
+    };
+    let mut ly = if sy < mid_y {
+        mon.bottom - PANEL_H - off
+    } else {
+        mon.top + off
+    };
     lx = lx.clamp(mon.left, mon.right - PANEL_W);
     ly = ly.clamp(mon.top, mon.bottom - PANEL_H);
     let px = lx - ov.desktop.left;
     let py = ly - ov.desktop.top;
 
     let brush = CreateSolidBrush(PANEL_COLOR);
-    let rc = RECT { left: px, top: py, right: px + PANEL_W, bottom: py + PANEL_H };
+    let rc = RECT {
+        left: px,
+        top: py,
+        right: px + PANEL_W,
+        bottom: py + PANEL_H,
+    };
     windows_sys::Win32::Graphics::Gdi::FillRect(dc, &rc, brush);
     DeleteObject(brush as _);
 
@@ -639,16 +683,14 @@ unsafe fn draw_hint_panel(ov: &Overlay, dc: windows_sys::Win32::Graphics::Gdi::H
 // --- stop hotkeys (spec 02 §5.4) --------------------------------------------
 
 unsafe fn register_stop_hotkeys(ov: &mut Overlay) {
-    let esc_atom = windows_sys::Win32::System::DataExchange::GlobalAddAtomA(ATOM_ESC.as_ptr() as *const u8);
-    if esc_atom != 0
-        && RegisterHotKey(ov.hwnd, esc_atom as i32, 0, VK_ESCAPE as u32) != 0
-    {
+    let esc_atom =
+        windows_sys::Win32::System::DataExchange::GlobalAddAtomA(ATOM_ESC.as_ptr() as *const u8);
+    if esc_atom != 0 && RegisterHotKey(ov.hwnd, esc_atom as i32, 0, VK_ESCAPE as u32) != 0 {
         ov.atom_esc = esc_atom;
     }
-    let space_atom = windows_sys::Win32::System::DataExchange::GlobalAddAtomA(ATOM_SPACE.as_ptr() as *const u8);
-    if space_atom != 0
-        && RegisterHotKey(ov.hwnd, space_atom as i32, 0, VK_SPACE as u32) != 0
-    {
+    let space_atom =
+        windows_sys::Win32::System::DataExchange::GlobalAddAtomA(ATOM_SPACE.as_ptr() as *const u8);
+    if space_atom != 0 && RegisterHotKey(ov.hwnd, space_atom as i32, 0, VK_SPACE as u32) != 0 {
         ov.atom_space = space_atom;
     }
 }
@@ -722,12 +764,16 @@ unsafe fn handle_left_up(ov: &mut Overlay, sx: i32, sy: i32) {
             if now.wrapping_sub(ov.region_tick) <= 299 {
                 return;
             }
-            let (ax, ay) = eng::clamp_arrow(sx, sy, (
-                ov.desktop.left,
-                ov.desktop.top,
-                ov.desktop.left + ov.desktop.width - 1,
-                ov.desktop.top + ov.desktop.height - 1,
-            ));
+            let (ax, ay) = eng::clamp_arrow(
+                sx,
+                sy,
+                (
+                    ov.desktop.left,
+                    ov.desktop.top,
+                    ov.desktop.left + ov.desktop.width - 1,
+                    ov.desktop.top + ov.desktop.height - 1,
+                ),
+            );
             start_loop(ov, ov.region, (ax, ay));
         }
     }
@@ -794,7 +840,12 @@ unsafe fn start_loop(ov: &mut Overlay, region: (i32, i32, i32, i32), arrow: (i32
     // Spec 02 §5.3: hide, clip, register hotkeys, hide the cursor.
     ShowWindow(ov.hwnd, SW_HIDE);
     let (cx, cy, cx2, cy2) = eng::clip_rect(arrow.0, arrow.1);
-    let clip = RECT { left: cx, top: cy, right: cx2, bottom: cy2 };
+    let clip = RECT {
+        left: cx,
+        top: cy,
+        right: cx2,
+        bottom: cy2,
+    };
     windows_sys::Win32::UI::WindowsAndMessaging::ClipCursor(&clip);
     register_stop_hotkeys(ov);
     // Hide the system cursor for the whole run: drive the ShowCursor
@@ -896,7 +947,12 @@ unsafe extern "system" fn tip_proc(
     match msg {
         WM_PAINT => {
             let dc = GetDC(hwnd);
-            let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            let mut rc = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
             windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
             let brush = CreateSolidBrush(0x009B6733);
             windows_sys::Win32::Graphics::Gdi::FillRect(dc, &rc, brush);
@@ -933,9 +989,20 @@ unsafe extern "system" fn tip_proc(
 unsafe fn click_batch(arrow: (i32, i32), count: u32, mode: u32) {
     SetCursorPos(arrow.0, arrow.1);
     let (cx, cy, cx2, cy2) = eng::clip_rect(arrow.0, arrow.1);
-    let clip = RECT { left: cx, top: cy, right: cx2, bottom: cy2 };
+    let clip = RECT {
+        left: cx,
+        top: cy,
+        right: cx2,
+        bottom: cy2,
+    };
     windows_sys::Win32::UI::WindowsAndMessaging::ClipCursor(&clip);
-    let gap: u32 = if mode >= 2 { 10 } else if count < 6 { 50 } else { 25 };
+    let gap: u32 = if mode >= 2 {
+        10
+    } else if count < 6 {
+        50
+    } else {
+        25
+    };
     if count < 2 {
         mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
         std::thread::sleep(std::time::Duration::from_millis(gap as u64));
@@ -955,7 +1022,13 @@ unsafe fn click_batch(arrow: (i32, i32), count: u32, mode: u32) {
     windows_sys::Win32::UI::WindowsAndMessaging::ClipCursor(&clip);
     // Settle by mode (spec 02 §6 tail).
     let settle = match mode {
-        0 => if count == 1 { 100 } else { 200 },
+        0 => {
+            if count == 1 {
+                100
+            } else {
+                200
+            }
+        }
         1 => 50,
         _ => 25,
     };
@@ -1030,8 +1103,18 @@ unsafe fn run_loop(ov: &mut Overlay) {
 
         // Delta detection (spec 02 §8, simplified).
         let search = (max_d.max(0) * 2 + 64).max(64);
-        let prev_frame = Frame { bits: &prev, w, h, stride: frame_stride };
-        let cur_frame = Frame { bits: &cur, w, h, stride: frame_stride };
+        let prev_frame = Frame {
+            bits: &prev,
+            w,
+            h,
+            stride: frame_stride,
+        };
+        let cur_frame = Frame {
+            bits: &cur,
+            w,
+            h,
+            stride: frame_stride,
+        };
         let delta = eng::detect_delta(&prev_frame, &cur_frame, search);
 
         // Stall accounting (spec 02 §9.2).
@@ -1050,8 +1133,12 @@ unsafe fn run_loop(ov: &mut Overlay) {
             acc_h = new_h;
             if let Some(blk) = eng::stitch_block(h, d8, max_d) {
                 eng::copy_block(
-                    cur.as_ptr(), frame_stride, h,
-                    acc.as_mut_ptr(), acc_stride, acc_h,
+                    cur.as_ptr(),
+                    frame_stride,
+                    h,
+                    acc.as_mut_ptr(),
+                    acc_stride,
+                    acc_h,
                     blk,
                 );
             }
@@ -1069,7 +1156,10 @@ unsafe fn run_loop(ov: &mut Overlay) {
             windows_sys::Win32::UI::WindowsAndMessaging::SetWindowPos(
                 ov.tip_hwnd,
                 windows_sys::Win32::UI::WindowsAndMessaging::HWND_TOPMOST,
-                0, 0, 0, 0,
+                0,
+                0,
+                0,
+                0,
                 0x0001 | 0x0002 | 0x0010, // NOMOVE | NOZORDER | NOACTIVATE
             );
         }
@@ -1081,7 +1171,14 @@ unsafe fn run_loop(ov: &mut Overlay) {
 
         // Keep the message queue drained so the global hotkeys land.
         let mut msg = mem::zeroed();
-        while windows_sys::Win32::UI::WindowsAndMessaging::PeekMessageA(&mut msg, std::ptr::null_mut(), 0, 0, 0) != 0 {
+        while windows_sys::Win32::UI::WindowsAndMessaging::PeekMessageA(
+            &mut msg,
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+        ) != 0
+        {
             TranslateMessage(&msg);
             DispatchMessageA(&msg);
         }
@@ -1092,8 +1189,12 @@ unsafe fn run_loop(ov: &mut Overlay) {
     if ov.stop_requested {
         if let Some(blk) = eng::tail_block(h, d8, h) {
             eng::copy_block(
-                cur.as_ptr(), frame_stride, h,
-                acc.as_mut_ptr(), acc_stride, acc_h,
+                cur.as_ptr(),
+                frame_stride,
+                h,
+                acc.as_mut_ptr(),
+                acc_stride,
+                acc_h,
                 blk,
             );
         }
@@ -1147,7 +1248,14 @@ unsafe fn grab_region_into(
     };
     let mut tmp_bits: *mut std::ffi::c_void = std::ptr::null_mut();
     let hdc_ref = GetDC(std::ptr::null_mut());
-    let hbmp = CreateDIBSection(hdc_ref, &mut bmi, DIB_RGB_COLORS, &mut tmp_bits, std::ptr::null_mut(), 0);
+    let hbmp = CreateDIBSection(
+        hdc_ref,
+        &mut bmi,
+        DIB_RGB_COLORS,
+        &mut tmp_bits,
+        std::ptr::null_mut(),
+        0,
+    );
     if !hdc_ref.is_null() {
         ReleaseDC(std::ptr::null_mut(), hdc_ref);
     }

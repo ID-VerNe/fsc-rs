@@ -16,12 +16,19 @@ jobs:
       - name: checkout
         uses: actions/checkout@v4
 
+      # 格式门禁（#38 落地）：全仓 rustfmt 基线已提交，`cargo fmt --check` 必须无差异；
+      # 放在 clippy 之前，先卡格式再跑 lint。
+      - name: rustfmt --check
+        shell: pwsh
+        run: cargo fmt --all -- --check
+
       # lint：warn 级，不加 `-D warnings`。
-      # 基线 master=edcf0c5 存在既有 clippy 告警；其中 `#[cfg(test)]` 测试代码里有
-      # 13 条 correctness 组（deny-by-default）命中（erasing_op，src/editor/board.rs
-      # 测试模块）。本 PR 不动 src（见「非目标」），故用 `--cap-lints warn` 把这些
-      # 既有 deny 命中降为告警，避免把历史债务挡在 CI 外；测试代码 clippy 债务与
-      # 全仓 rustfmt 基线分别由 follow-up issue 跟踪（见 PR「影响面」段）。
+      # #38 已清零 `#[cfg(test)]` 测试代码里 13 条 correctness 组（deny-by-default）
+      # erasing_op 命中（src/editor/board.rs 测试模块）；当前残留 134 条去重后的
+      # warn 级历史告警（cargo 汇总 256：example 1 / bin 122 / test 133，test 含
+      # 112 条重复），全部归 follow-up issue #75 分批清理。`--cap-lints warn` 保留
+      # 仅作为未来 deny 命中不直接炸 CI 的兜底；待 #75 清零后再评估去掉 cap 并挂
+      # `-D warnings`。
       - name: clippy (warn-level)
         env:
           RUSTFLAGS: --cap-lints warn

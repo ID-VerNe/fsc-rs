@@ -18,8 +18,12 @@ unsafe extern "system" {
 #[link(name = "gdi32")]
 unsafe extern "system" {
     fn CreateCompatibleDC(dc: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
-    fn CreateCompatibleBitmap(dc: *mut core::ffi::c_void, w: i32, h: i32) -> *mut core::ffi::c_void;
-    fn SelectObject(dc: *mut core::ffi::c_void, o: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    fn CreateCompatibleBitmap(dc: *mut core::ffi::c_void, w: i32, h: i32)
+        -> *mut core::ffi::c_void;
+    fn SelectObject(
+        dc: *mut core::ffi::c_void,
+        o: *mut core::ffi::c_void,
+    ) -> *mut core::ffi::c_void;
     fn DeleteObject(o: *mut core::ffi::c_void) -> i32;
     fn DeleteDC(dc: *mut core::ffi::c_void) -> i32;
     fn GetDIBits(
@@ -150,7 +154,15 @@ fn main() {
         let stride = ((w * 4 + 3) & !3) as usize;
         let hz = h as usize;
         let mut buf = vec![0u8; stride * hz];
-        let got = GetDIBits(mdc, bmp, 0, h as u32, buf.as_mut_ptr() as *mut _, &mut bmi, 0);
+        let got = GetDIBits(
+            mdc,
+            bmp,
+            0,
+            h as u32,
+            buf.as_mut_ptr() as *mut _,
+            &mut bmi,
+            0,
+        );
         if got != h as u32 {
             eprintln!("GetDIBits returned {} of {}", got, h);
             std::process::exit(2);

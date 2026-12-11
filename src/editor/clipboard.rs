@@ -13,9 +13,7 @@ use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     SetClipboardData,
 };
-use windows_sys::Win32::System::Memory::{
-    GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
-};
+use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 
 /// CF_DIB: device-independent bitmap (BITMAPINFOHEADER + pixels).
 const CF_DIB: u32 = 8;
@@ -172,7 +170,11 @@ unsafe fn get_image_inner() -> Option<ClipImage> {
         }
     }
     GlobalUnlock(h as HANDLE);
-    Some(ClipImage { width, height, rgba })
+    Some(ClipImage {
+        width,
+        height,
+        rgba,
+    })
 }
 
 fn false_to_none() -> Option<ClipImage> {

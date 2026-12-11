@@ -9,13 +9,13 @@ use windows_sys::Win32::Foundation::{COLORREF, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, CreateSolidBrush, DeleteDC, DeleteObject,
     EnumDisplayMonitors, FillRect, GetDC, GetMonitorInfoA, GetWindowDC, ReleaseDC, SelectObject,
-    SRCCOPY, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, MONITORINFO,
-    RGBQUAD, BI_RGB,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, MONITORINFO,
+    RGBQUAD, SRCCOPY,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DrawIconEx, GetCursorInfo, GetDesktopWindow, GetIconInfo, GetSystemMetrics,
-    CURSORINFO, DI_NORMAL, SM_CMONITORS, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    DrawIconEx, GetCursorInfo, GetDesktopWindow, GetIconInfo, GetSystemMetrics, CURSORINFO,
+    DI_NORMAL, SM_CMONITORS, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN,
 };
 
 /// Virtual-desktop metrics in physical pixels.
@@ -64,18 +64,33 @@ pub fn subtract_rect(a: Rect0, b: Rect0) -> Vec<Rect0> {
     let mut out = Vec::with_capacity(4);
     // Strip above b.
     if b.t > a.t {
-        out.push(Rect0 { l: a.l, t: a.t, r: a.r, b: b.t - 1 });
+        out.push(Rect0 {
+            l: a.l,
+            t: a.t,
+            r: a.r,
+            b: b.t - 1,
+        });
     }
     // Strip below b.
     if b.b < a.b {
-        out.push(Rect0 { l: a.l, t: b.b + 1, r: a.r, b: a.b });
+        out.push(Rect0 {
+            l: a.l,
+            t: b.b + 1,
+            r: a.r,
+            b: a.b,
+        });
     }
     // Left of b, within b's vertical span.
     if b.l > a.l {
         let t = a.t.max(b.t);
         let btm = a.b.min(b.b);
         if t <= btm {
-            out.push(Rect0 { l: a.l, t, r: b.l - 1, b: btm });
+            out.push(Rect0 {
+                l: a.l,
+                t,
+                r: b.l - 1,
+                b: btm,
+            });
         }
     }
     // Right of b, within b's vertical span.
@@ -83,7 +98,12 @@ pub fn subtract_rect(a: Rect0, b: Rect0) -> Vec<Rect0> {
         let t = a.t.max(b.t);
         let btm = a.b.min(b.b);
         if t <= btm {
-            out.push(Rect0 { l: b.r + 1, t, r: a.r, b: btm });
+            out.push(Rect0 {
+                l: b.r + 1,
+                t,
+                r: a.r,
+                b: btm,
+            });
         }
     }
     out.retain(|r| r.l <= r.r && r.t <= r.b);
@@ -132,7 +152,14 @@ impl FrozenDesktop {
             if hdc_ref.is_null() {
                 return None;
             }
-            let hbmp = CreateDIBSection(hdc_ref, &mut bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+            let hbmp = CreateDIBSection(
+                hdc_ref,
+                &mut bmi,
+                DIB_RGB_COLORS,
+                &mut bits,
+                std::ptr::null_mut(),
+                0,
+            );
             ReleaseDC(std::ptr::null_mut(), hdc_ref);
             if hbmp.is_null() || bits.is_null() {
                 if !hbmp.is_null() {
@@ -290,14 +317,7 @@ impl FrozenDesktop {
                                         return false;
                                     }
                                     let ok = BitBlt(
-                                        mem_dc,
-                                        m.dst_x,
-                                        m.dst_y,
-                                        m.w,
-                                        m.h,
-                                        hdc,
-                                        m.src_x,
-                                        m.src_y,
+                                        mem_dc, m.dst_x, m.dst_y, m.w, m.h, hdc, m.src_x, m.src_y,
                                         rop,
                                     ) != 0;
                                     ReleaseDC(std::ptr::null_mut(), hdc);
@@ -449,8 +469,18 @@ mod tests {
     /// Subtracting a rect from a bigger rect yields the surrounding strip.
     #[test]
     fn subtract_middle_leaves_four_strips() {
-        let a = Rect0 { l: 0, t: 0, r: 9, b: 9 };
-        let b = Rect0 { l: 3, t: 3, r: 6, b: 6 };
+        let a = Rect0 {
+            l: 0,
+            t: 0,
+            r: 9,
+            b: 9,
+        };
+        let b = Rect0 {
+            l: 3,
+            t: 3,
+            r: 6,
+            b: 6,
+        };
         let out = subtract_rect(a, b);
         let area: i32 = out.iter().map(|r| (r.r - r.l + 1) * (r.b - r.t + 1)).sum();
         assert_eq!(area, 100 - 16);
@@ -464,18 +494,45 @@ mod tests {
     /// Disjoint rects: the original comes back untouched.
     #[test]
     fn subtract_disjoint_is_identity() {
-        let a = Rect0 { l: 0, t: 0, r: 9, b: 9 };
-        let b = Rect0 { l: 20, t: 20, r: 29, b: 29 };
+        let a = Rect0 {
+            l: 0,
+            t: 0,
+            r: 9,
+            b: 9,
+        };
+        let b = Rect0 {
+            l: 20,
+            t: 20,
+            r: 29,
+            b: 29,
+        };
         assert_eq!(subtract_rect(a, b), vec![a]);
     }
 
     /// Containment: nothing is left.
     #[test]
     fn subtract_contained_is_empty() {
-        let a = Rect0 { l: 0, t: 0, r: 9, b: 9 };
-        let b = Rect0 { l: 2, t: 2, r: 4, b: 4 };
-        assert!(subtract_rect(a, b).iter().all(|r| (r.r - r.l + 1) * (r.b - r.t + 1) > 0));
-        let a2 = Rect0 { l: 2, t: 2, r: 4, b: 4 };
+        let a = Rect0 {
+            l: 0,
+            t: 0,
+            r: 9,
+            b: 9,
+        };
+        let b = Rect0 {
+            l: 2,
+            t: 2,
+            r: 4,
+            b: 4,
+        };
+        assert!(subtract_rect(a, b)
+            .iter()
+            .all(|r| (r.r - r.l + 1) * (r.b - r.t + 1) > 0));
+        let a2 = Rect0 {
+            l: 2,
+            t: 2,
+            r: 4,
+            b: 4,
+        };
         assert!(subtract_rect(a2, a).is_empty());
     }
 
@@ -483,11 +540,31 @@ mod tests {
     /// screen leave two 2560x160 gaps under the short side monitors.
     #[test]
     fn desktop_layout_gaps() {
-        let vs = Rect0 { l: 0, t: 0, r: 7679, b: 1599 };
+        let vs = Rect0 {
+            l: 0,
+            t: 0,
+            r: 7679,
+            b: 1599,
+        };
         let mons = [
-            Rect0 { l: 0, t: 0, r: 2559, b: 1439 },
-            Rect0 { l: 2560, t: 0, r: 5119, b: 1599 },
-            Rect0 { l: 5120, t: 0, r: 7679, b: 1439 },
+            Rect0 {
+                l: 0,
+                t: 0,
+                r: 2559,
+                b: 1439,
+            },
+            Rect0 {
+                l: 2560,
+                t: 0,
+                r: 5119,
+                b: 1599,
+            },
+            Rect0 {
+                l: 5120,
+                t: 0,
+                r: 7679,
+                b: 1439,
+            },
         ];
         let mut remaining = vec![vs];
         for m in mons {
@@ -501,7 +578,10 @@ mod tests {
             .iter()
             .map(|r| (r.r - r.l + 1) as i64 * (r.b - r.t + 1) as i64)
             .sum();
-        assert_eq!(area, 7680 * 1600 - (2560 * 1440 + 2560 * 1600 + 2560 * 1440));
+        assert_eq!(
+            area,
+            7680 * 1600 - (2560 * 1440 + 2560 * 1600 + 2560 * 1440)
+        );
         assert_eq!(area, 2560 * 160 * 2);
     }
 

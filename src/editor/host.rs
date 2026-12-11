@@ -1066,8 +1066,8 @@ impl eframe::App for Page {
 #[cfg(test)]
 mod tests {
     use super::{end_label, end_label_for};
-    use super::{Cmd, EditorHandle, Result};
     use super::{resolve_save_target, SaveTarget, SaveThenClose};
+    use super::{Cmd, EditorHandle, Result};
     use crate::i18n::Lang;
     use std::path::PathBuf;
 
@@ -1104,10 +1104,18 @@ mod tests {
             "Block / Flat *",
         ];
         for (i, &expected) in zh.iter().enumerate() {
-            assert_eq!(end_label_for(Lang::ZhCn, i), expected, "ZhCn END_STYLES index {i}");
+            assert_eq!(
+                end_label_for(Lang::ZhCn, i),
+                expected,
+                "ZhCn END_STYLES index {i}"
+            );
         }
         for (i, &expected) in en.iter().enumerate() {
-            assert_eq!(end_label_for(Lang::EnUs, i), expected, "EnUs END_STYLES index {i}");
+            assert_eq!(
+                end_label_for(Lang::EnUs, i),
+                expected,
+                "EnUs END_STYLES index {i}"
+            );
         }
         // Out-of-range clamps to the last entry instead of panicking.
         assert_eq!(end_label_for(Lang::ZhCn, 99), end_label_for(Lang::ZhCn, 9));
@@ -1198,9 +1206,9 @@ mod tests {
 
     #[test]
     fn set_icon_size_command_reaches_the_page_channel() {
+        use crate::config::IconSize;
         use std::sync::mpsc;
         use std::sync::{Arc, Mutex};
-        use crate::config::IconSize;
 
         let (tx, rx) = mpsc::channel();
         let (out_tx, out_rx) = mpsc::channel();
@@ -1212,7 +1220,9 @@ mod tests {
         // `set_icon_size` pushes the tier over the inbound channel; the page
         // applies it on the next frame (issue #22 live refresh).
         handle.set_icon_size(IconSize::XL);
-        let cmd = rx.try_recv().expect("SetIconSize command must reach the page");
+        let cmd = rx
+            .try_recv()
+            .expect("SetIconSize command must reach the page");
         match cmd {
             Cmd::SetIconSize { tier } => assert_eq!(tier, IconSize::XL),
             _ => panic!("expected SetIconSize command"),

@@ -2019,7 +2019,11 @@ impl Board {
         // event; do not reset the active drag/resize/create state.
         if matches!(
             self.state,
-            State::Creating | State::Dragging | State::Resizing | State::RubberBand | State::SelDraw
+            State::Creating
+                | State::Dragging
+                | State::Resizing
+                | State::RubberBand
+                | State::SelDraw
         ) {
             return;
         }
@@ -2486,7 +2490,10 @@ impl Board {
         self.push_undo(UndoSnapshot::Objects(self.objects.clone()));
         let arrow = matches!(
             key,
-            egui::Key::ArrowLeft | egui::Key::ArrowRight | egui::Key::ArrowUp | egui::Key::ArrowDown
+            egui::Key::ArrowLeft
+                | egui::Key::ArrowRight
+                | egui::Key::ArrowUp
+                | egui::Key::ArrowDown
         );
         if shift && arrow {
             let idx = self.selected.clone();
@@ -3823,8 +3830,7 @@ mod tests {
         for &zoom in &zooms {
             for &scroll in &scrolls {
                 for &ppp in &ppps {
-                    let (off, img_rel) =
-                        Board::image_layout(image_size, zoom, view, scroll);
+                    let (off, img_rel) = Board::image_layout(image_size, zoom, view, scroll);
                     let mut b = Board::new();
                     b.zoom = zoom;
                     b.scroll = scroll;
@@ -4163,13 +4169,13 @@ mod tests {
         use crate::editor::model::HANDLES;
         // (moved min.x, moved max.x, moved min.y, moved max.y) per handle id.
         let expected: [(bool, bool, bool, bool); 8] = [
-            (true, false, true, false), // 0 top-left
+            (true, false, true, false),  // 0 top-left
             (false, false, true, false), // 1 top
-            (false, true, true, false), // 2 top-right
+            (false, true, true, false),  // 2 top-right
             (false, true, false, false), // 3 right
-            (false, true, false, true), // 4 bottom-right
+            (false, true, false, true),  // 4 bottom-right
             (false, false, false, true), // 5 bottom
-            (true, false, false, true), // 6 bottom-left
+            (true, false, false, true),  // 6 bottom-left
             (true, false, false, false), // 7 left
         ];
         let dx = 10.0;
@@ -4180,10 +4186,7 @@ mod tests {
             b.selected = vec![0];
             let r = b.selection_rect().unwrap();
             let (fx, fy) = HANDLES[id];
-            let center = egui::pos2(
-                r.min.x + fx * r.width(),
-                r.min.y + fy * r.height(),
-            );
+            let center = egui::pos2(r.min.x + fx * r.width(), r.min.y + fy * r.height());
             b.on_pointer_down(center, false);
             assert_eq!(b.state, State::Resizing, "handle {id} must grab on press");
             let drag = egui::pos2(center.x + dx, center.y + dy);
@@ -4240,7 +4243,12 @@ mod tests {
         let mut b = Board::new();
         b.objects.push(rect_obj(0.0, 0.0, 10.0, 10.0));
         b.selected = vec![0];
-        b.on_nav_key(egui::Key::ArrowRight, false, false, egui::vec2(100.0, 100.0));
+        b.on_nav_key(
+            egui::Key::ArrowRight,
+            false,
+            false,
+            egui::vec2(100.0, 100.0),
+        );
         let r = b.objects[0].geom.bounding();
         assert!((r.min.x - 1.0).abs() < 0.01);
         b.on_nav_key(egui::Key::ArrowDown, true, false, egui::vec2(100.0, 100.0));
@@ -4337,14 +4345,20 @@ mod tests {
         b.objects[0].style.shadow.opacity = 100;
         b.objects[0].style.fill = Some(egui::Color32::WHITE);
         let base = vec![255u8; 20 * 20 * 4];
-        let Some(font) = raster::default_font() else { return };
+        let Some(font) = raster::default_font() else {
+            return;
+        };
         let flat = b.flatten(&base, 20, 20, &font);
         // A blurred shadow must reach outside the hard 6..14 box while the
         // inner pixel stays the object's own colour (transparent).
         let outside = (18 * 20 + 18) * 4;
         assert_ne!(&flat[outside..outside + 3], &[255, 255, 255]);
         let inside = (10 * 20 + 10) * 4;
-        assert_eq!(&flat[inside..inside + 3], &[255, 255, 255], "shadow must stay behind the object");
+        assert_eq!(
+            &flat[inside..inside + 3],
+            &[255, 255, 255],
+            "shadow must stay behind the object"
+        );
     }
 
     #[test]
@@ -4517,7 +4531,11 @@ mod tests {
         let before = labels.len();
         labels.sort_unstable();
         labels.dedup();
-        assert_eq!(labels.len(), before, "every Tool::ALL label must stay unique");
+        assert_eq!(
+            labels.len(),
+            before,
+            "every Tool::ALL label must stay unique"
+        );
 
         // Wrong-shape nouns that must never appear next to a tool creating a
         // different kind (checked for both EN and ZH text).
@@ -5320,8 +5338,8 @@ mod tests {
         let pixels = b.pixels.as_ref().unwrap();
         // Inside stays lit.
         assert_eq!(pixels[(5 * 12 + 5) * 4], 120);
-        // Outside is darkened to black.
-        assert_eq!(pixels[(0 * 12 + 0) * 4], 0);
+        // Outside is darkened to black. 角点 (row 0, col 0) 的 R 通道即字节 0。
+        assert_eq!(pixels[0], 0);
         assert_eq!(pixels[(11 * 12 + 11) * 4], 0);
     }
 
@@ -5330,7 +5348,8 @@ mod tests {
         let mut b = grey_board();
         // Give it some colour to desaturate.
         let pixels = b.pixels.as_mut().unwrap();
-        let i = (0 * 12 + 0) * 4;
+        // 角点 (row 0, col 0) 的 R 通道即字节 0。
+        let i = 0;
         pixels[i] = 255; // pure red corner
         b.canvas_selection = Some(vec![SelRegion::new_rect(egui::Rect::from_two_pos(
             egui::pos2(3.0, 3.0),
@@ -5340,8 +5359,8 @@ mod tests {
         b.spotlight_gray = true;
         assert!(b.spotlight());
         let pixels = b.pixels.as_ref().unwrap();
-        // Red 255 greyscales to ~76 (0.299 * 255), not 255.
-        let v = pixels[(0 * 12 + 0) * 4];
+        // Red 255 greyscales to ~76 (0.299 * 255), not 255. 角点 R 通道即字节 0。
+        let v = pixels[0];
         assert!(v < 200, "red must desaturate, got {}", v);
     }
 
@@ -5471,7 +5490,7 @@ mod tests {
         // The lasso covers the square-ish region.
         let mask = b.selection_mask();
         assert!(mask[4 * 12 + 4]);
-        assert!(!mask[0 * 12 + 0]);
+        assert!(!mask[0]); // 角点 (row 0, col 0)
     }
 
     #[test]
@@ -5535,7 +5554,7 @@ mod tests {
         let pixels = b.pixels.as_ref().unwrap();
         // Inside is transparent, outside keeps its grey.
         assert_eq!(pixels[(5 * 12 + 5) * 4 + 3], 0);
-        assert_eq!(pixels[(0 * 12 + 0) * 4 + 3], 255);
+        assert_eq!(pixels[3], 255); // 角点 (row 0, col 0) 的 A 通道即字节 3
     }
 
     #[test]
@@ -5547,8 +5566,8 @@ mod tests {
         let pixels = b.pixels.as_ref().unwrap();
         let i = (5 * 12 + 5) * 4;
         assert_eq!(&pixels[i..i + 3], &[255, 0, 0]);
-        // Outside untouched.
-        let j = (0 * 12 + 0) * 4;
+        // Outside untouched. 角点 R 通道即字节 0。
+        let j = 0;
         assert_eq!(pixels[j], 120);
     }
 
@@ -5602,8 +5621,8 @@ mod tests {
         // Pasted red at (2, 2)..(5, 5).
         let i = (3 * 12 + 3) * 4;
         assert_eq!(&pixels[i..i + 3], &[255, 0, 0]);
-        // Outside untouched.
-        let j = (0 * 12 + 0) * 4;
+        // Outside untouched. 角点 R 通道即字节 0。
+        let j = 0;
         assert_eq!(pixels[j], 120);
     }
 
