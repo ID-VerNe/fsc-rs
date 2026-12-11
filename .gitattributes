@@ -1,0 +1,2 @@
+# Git 钩子由 Git for Windows 的 sh 执行，必须保持 LF 行尾，避免 CRLF 导致解释器报错。
+.githooks/** text eol=lf
