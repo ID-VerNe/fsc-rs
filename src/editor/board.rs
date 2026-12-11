@@ -719,7 +719,7 @@ impl Board {
     pub fn to_image(&self, p: Pos2) -> Pos2 {
         let z = self.zoom / 100.0;
         Pos2::new(
-            (p.x - self.origin.x) / z + self.scroll.x,
+            (p.x - self.origin.x) / z,
             (p.y - self.origin.y) / z + self.scroll.y,
         )
     }
