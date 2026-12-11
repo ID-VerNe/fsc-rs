@@ -43,7 +43,7 @@ cargo build --release
 - 若已有 `fsc-rs` 实例在运行，它自己持有的组合也会读成 `occupied`；测「干净会话占用」前先退出所有 `fsc-rs` 实例。
 - 1409 只说明「被占用」，占用方可能是其它应用，也可能是本进程的残留注册；探针无法进一步区分。
 
-## 本次实测结论（2026-12-11，n=2 轮一致，release，commit 见对应 PR）
+## 本次实测结论（2026-12-11，n=4 轮一致，release；变基到 master `569f2a3` 前后各两轮，commit 见对应 PR）
 
 - 占位：5/5 slot `free`，0 occupied，0 error；探针进程退出后无残留热键 / 窗口（枚举仅见 PowerToys FancyZones 的不可见 overlay，与本程序无关）。
 - 派发（向探针窗口直投 `WM_HOTKEY`）：slot 2 / 3 / 6 `handler=hit`，对应 overlay 类名 `FSCaptureWindowOverlay` / `FSCaptureRectOverlay` / `FSCaptureScrollOverlay` 均 `present`；slot 5 / 10 无 handler，跳过。
