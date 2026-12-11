@@ -529,9 +529,15 @@ impl Page {
         let view = rect.size();
         // Shared layout: the renderer and the hit-test path derive the image
         // placement from this one helper so their origins agree (issue #10).
+        // The helper returns a rect relative to the canvas rect's top-left;
+        // the Painter has no translate transform and takes absolute screen
+        // points (`egui-0.38.0/src/painter.rs:17`, `:212`), so add `rect.min`
+        // exactly once here. The selection outline below and the Board's
+        // recorded origin derive the same `rect.min + off` basis.
         let image_size = egui::vec2(base.width as f32, base.height as f32);
-        let (off, img_rect) =
+        let (off, img_rect_rel) =
             Board::image_layout(image_size, self.board.zoom, view, self.board.scroll);
+        let img_rect = Rect::from_min_size(rect.min + off, img_rect_rel.size());
         if self.trace_io {
             eprintln!(
                 "[draw] img {:.2} {:.2} {:.2} {:.2} zoom={:.2}",

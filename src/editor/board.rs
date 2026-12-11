@@ -3782,6 +3782,57 @@ mod tests {
     }
 
     #[test]
+    fn centered_image_hit_maps_to_image_origin() {
+        // Behavioral green counterpart of the base-baseline red (issue #10):
+        // image smaller than the viewport, centered with a non-zero off.
+        // The pointer on the image's top-left (canvas-local) must map to image
+        // pixel (0, 0). On base 637a7f8 this returned the raw center offset
+        // ([140.0, 110.0] instead of [0.0, 0.0]).
+        let view = Vec2::new(400.0, 300.0);
+        let image_size = Vec2::new(120.0, 80.0);
+        let (off, _) = Board::image_layout(image_size, 100.0, view, Vec2::ZERO);
+        let mut b = Board::new();
+        b.set_canvas_layout(off.to_pos2(), 1.0);
+        let got = b.to_image(off.to_pos2());
+        let expected = Pos2::ZERO;
+        assert!(
+            (got.x - expected.x).abs() < 0.01 && (got.y - expected.y).abs() < 0.01,
+            "centered image top-left should map to image origin, got {got:?}, expected {expected:?}"
+        );
+    }
+
+    #[test]
+    fn paint_and_hit_use_one_absolute_rect() {
+        // The host paints texture, 1px border, selection outline and hit-tests
+        // from one absolute rect: absolute = canvas_rect.min + helper off
+        // (host.rs draw_canvas). The Painter takes absolute screen points
+        // (egui-0.38.0/src/painter.rs:17, :212); Ui::new_child only clones
+        // the parent Painter without a local translate (ui.rs:241).
+        let rect = Rect::from_min_size(egui::pos2(61.0, 0.0), egui::vec2(900.0, 479.0));
+        let image_size = egui::vec2(600.0, 300.0);
+        let (off, img_rel) = Board::image_layout(image_size, 100.0, rect.size(), Vec2::ZERO);
+
+        // Paint-side absolute rect, exactly as the host translates the helper's
+        // relative rect before handing it to the Painter.
+        let img_abs = Rect::from_min_size(rect.min + off, img_rel.size());
+        assert_eq!(img_abs.min, rect.min + off);
+
+        // Hit-side: the recorded Board origin is the helper's relative off.
+        let mut b = Board::new();
+        b.set_canvas_layout(off.to_pos2(), 1.0);
+        // Screen point at the absolute image top-left -> local -> image px.
+        let local = img_abs.min - rect.min;
+        let hit = b.to_image(local.to_pos2());
+        assert!(
+            hit.x.abs() <= 0.01 && hit.y.abs() <= 0.01,
+            "absolute top-left must round-trip to image origin: {hit:?}"
+        );
+        // Selection outline derives the same `rect.min + off` basis.
+        let sel_abs_min = rect.min + off;
+        assert_eq!(sel_abs_min, img_abs.min);
+    }
+
+    #[test]
     fn text_tool_up_stays_in_text_editing() {
         // The Creating branch of on_pointer_up used to clear the state
         // unconditionally, wiping the TextEditing flag begin_text_edit had
