@@ -1011,7 +1011,11 @@ impl Page {
             .as_ref()
             .map(|b| (b.width, b.height))
             .unwrap_or((0, 0));
-        col.label(RichText::new(format!("{iw} x {ih} px")).size(11.0));
+        col.label(RichText::new(
+            crate::i18n::t("draw.dimensions")
+                .replace("{w}", &iw.to_string())
+                .replace("{h}", &ih.to_string()),
+        ).size(11.0));
         col.add_space(6.0);
         col.label(RichText::new(crate::i18n::t("draw.col_objects")).size(10.0).color(MUTED));
         col.label(RichText::new(format!("{}", self.board.objects.len())).size(11.0));
@@ -1020,7 +1024,8 @@ impl Page {
             RichText::new(if self.board.selected.is_empty() {
                 "—".to_string()
             } else {
-                format!("{} object(s)", self.board.selected.len())
+                crate::i18n::t("draw.object_count")
+                    .replace("{n}", &self.board.selected.len().to_string())
             })
             .size(11.0),
         );
@@ -1483,7 +1488,7 @@ impl Page {
             st.transparency = 100u8.saturating_sub(op);
         }
         ui.checkbox(&mut st.shadow.on, crate::i18n::t("fld.shadow"));
-        if ui.button("Pick emoji…").clicked() {
+        if ui.button(crate::i18n::t("draw.pick_emoji")).clicked() {
             self.emoji_picker = !self.emoji_picker;
         }
         if st != before {
@@ -1511,7 +1516,7 @@ impl Page {
         {
             st.transparency = 100u8.saturating_sub(op);
         }
-        if ui.button("Pick cursor…").clicked() {
+        if ui.button(crate::i18n::t("draw.pick_cursor")).clicked() {
             self.cursor_picker = !self.cursor_picker;
         }
         if st != before {
@@ -1648,7 +1653,7 @@ impl Page {
                 changed = true;
             }
             let shadow_btn = ui.small_button("…");
-            widget_tooltip(ui, &shadow_btn, "Shadow Options", shadow_btn.rect);
+            widget_tooltip(ui, &shadow_btn, crate::i18n::t("dlg.shadow_options"), shadow_btn.rect);
             if shadow_btn.clicked() {
                 self.show_shadow = true;
             }
@@ -1723,7 +1728,7 @@ impl Page {
             slot.clone()
         });
         let preview = if ts.font.is_empty() {
-            "(default)".to_string()
+            crate::i18n::t("opt.default_font").to_string()
         } else {
             ts.font.clone()
         };
@@ -2177,7 +2182,7 @@ impl Page {
                                 widget_tooltip(
                                     ui,
                                     &anchor_btn,
-                                    &format!("anchor {idx}"),
+                                    &crate::i18n::t("dlg.anchor_tip").replace("{idx}", &idx.to_string()),
                                     anchor_btn.rect,
                                 );
                                 if anchor_btn.clicked() {
@@ -2234,7 +2239,7 @@ impl Page {
                         st.shadow.color = c;
                     }
                 });
-                if ui.button("Reset").clicked() {
+                if ui.button(crate::i18n::t("dlg.reset")).clicked() {
                     st.shadow = model::Shadow::default();
                     st.shadow.on = true;
                 }
@@ -2271,7 +2276,7 @@ impl Page {
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.label(
-                    RichText::new("Click an emoji to place it at the image centre.")
+                    RichText::new(crate::i18n::t("dlg.emoji_hint"))
                         .size(10.0)
                         .color(MUTED),
                 );
@@ -2314,14 +2319,15 @@ impl Page {
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.label(
-                    RichText::new("Click a pointer to place it at the image centre.")
+                    RichText::new(crate::i18n::t("dlg.cursor_hint"))
                         .size(10.0)
                         .color(MUTED),
                 );
                 egui::Grid::new("cursor_grid")
                     .spacing([4.0, 4.0])
                     .show(ui, |ui| {
-                        for (i, name) in CURSOR_NAMES.iter().enumerate() {
+                        for (i, key) in CURSOR_KEYS.iter().enumerate() {
+                            let name = crate::i18n::t(key);
                             if ui
                                 .add_sized(
                                     [92.0, 22.0],
@@ -2358,27 +2364,28 @@ const EMOJI: &[char] = &[
     '✅', '❌', '⚠', '❓', '❗', '➡', '⬅', '⬆', '⬇', '🎯', '📌', '🔍', '🎉',
 ];
 
-/// DFM `CursorPopupMenu` order (tags 1..19).
-const CURSOR_NAMES: &[&str] = &[
-    "Arrow",
-    "Hand",
-    "Text",
-    "Cross",
-    "Busy",
-    "WE",
-    "NS",
-    "SW",
-    "SE",
-    "All",
-    "Error",
-    "Question",
-    "Information",
-    "OK",
-    "Cancel",
-    "Tip",
-    "Smile",
-    "Left Click",
-    "Right Click",
+/// DFM `CursorPopupMenu` order (tags 1..19); labels resolve through the
+/// `cursor.*` i18n keys so both languages render the localised pointer names.
+const CURSOR_KEYS: [&str; 19] = [
+    "cursor.0",
+    "cursor.1",
+    "cursor.2",
+    "cursor.3",
+    "cursor.4",
+    "cursor.5",
+    "cursor.6",
+    "cursor.7",
+    "cursor.8",
+    "cursor.9",
+    "cursor.10",
+    "cursor.11",
+    "cursor.12",
+    "cursor.13",
+    "cursor.14",
+    "cursor.15",
+    "cursor.16",
+    "cursor.17",
+    "cursor.18",
 ];
 
 /// Small grey field caption, the DFM's 8-pt labels.
@@ -2937,7 +2944,7 @@ mod tests {
     #[test]
     fn emoji_palette_matches_the_dfm_count() {
         assert_eq!(EMOJI.len(), 61);
-        assert_eq!(CURSOR_NAMES.len(), 19);
+        assert_eq!(CURSOR_KEYS.len(), 19);
     }
 
     #[test]

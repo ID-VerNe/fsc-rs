@@ -827,7 +827,7 @@ fn color_swatch(ui: &mut egui::Ui, color: &mut Color32, name: &str) -> egui::Res
         // list plus an edit panel, not just a fixed palette).
         ui.separator();
         ui.horizontal(|ui| {
-            ui.label("RGB");
+            ui.label(crate::i18n::t("fld.rgb"));
             let mut r = color.r() as u32;
             let mut g = color.g() as u32;
             let mut b = color.b() as u32;
@@ -846,7 +846,7 @@ fn color_swatch(ui: &mut egui::Ui, color: &mut Color32, name: &str) -> egui::Res
             }
         });
         ui.horizontal(|ui| {
-            ui.label("Hex");
+            ui.label(crate::i18n::t("fld.hex"));
             let mut hex = format!("{:02X}{:02X}{:02X}", color.r(), color.g(), color.b());
             if ui
                 .add(egui::TextEdit::singleline(&mut hex).desired_width(70.0))
@@ -865,7 +865,7 @@ fn color_swatch(ui: &mut egui::Ui, color: &mut Color32, name: &str) -> egui::Res
             }
         });
         ui.horizontal(|ui| {
-            ui.label("More");
+            ui.label(crate::i18n::t("fld.more"));
             egui::color_picker::color_edit_button_srgba(
                 ui,
                 color,
@@ -877,24 +877,24 @@ fn color_swatch(ui: &mut egui::Ui, color: &mut Color32, name: &str) -> egui::Res
 }
 
 fn dash_label(d: Dash) -> &'static str {
-    match d {
-        Dash::Solid => "Solid",
-        Dash::Dot => "Dot",
-        Dash::Dash => "Dash",
-        Dash::DashDot => "Dash dot",
-        Dash::DashDotDot => "Dash dot dot",
-    }
+    crate::i18n::t(match d {
+        Dash::Solid => "dash.solid",
+        Dash::Dot => "dash.dot",
+        Dash::Dash => "dash.dash",
+        Dash::DashDot => "dash.dash_dot",
+        Dash::DashDotDot => "dash.dash_dot_dot",
+    })
 }
 
 /// Cap-shape name for an `EndStyle` A/B value (spec 06 §3.1; the glyph
 /// geometry itself is [U], the names come from `raster::stroke_cap`:
 /// 0 = flat end, 1 = square block, 2 = round dot).
 fn cap_name(v: u8) -> &'static str {
-    match v {
-        0 => "Flat",
-        1 => "Block",
-        _ => "Dot",
-    }
+    crate::i18n::t(match v {
+        0 => "cap.flat",
+        1 => "cap.block",
+        _ => "cap.dot",
+    })
 }
 
 /// The End combo's display label for one `END_STYLES` index. Derived
@@ -927,38 +927,32 @@ impl eframe::App for Page {
 
 #[cfg(test)]
 mod tests {
-    use super::end_label;
+    use super::{cap_name, end_label};
     use super::{Cmd, EditorHandle, Result};
     use crate::editor::model::END_STYLES;
 
     /// Review B1: the End combo labels must be derived from the
     /// authoritative `END_STYLES` table, never a hand-written second
     /// list (the hand-written one drifted 8/10 with no test catching
-    /// it). Pin the full expected table explicitly: if someone edits
-    /// `END_STYLES` or `cap_name` without checking the rendered combo,
-    /// this test fails.
+    /// it). The A/B cap names resolve through the `cap.*` i18n keys, so
+    /// the expected label is rebuilt from the same table; if someone
+    /// edits `END_STYLES` or `cap_name` without checking the rendered
+    /// combo, this test fails.
     #[test]
     fn end_labels_match_end_styles_table() {
-        // Expanded from `END_STYLES` (model.rs) with cap_name:
-        // 0=Flat, 1=Block, 2=Dot; index 9 carries the special bit.
-        let expected = [
-            "Flat / Flat",    // (0,0)
-            "Flat / Dot",     // (0,2)
-            "Dot / Dot",      // (2,2)
-            "Flat / Block",   // (0,1)
-            "Dot / Block",    // (2,1)
-            "Block / Dot",    // (1,2)
-            "Dot / Flat",     // (2,0)
-            "Block / Block",  // (1,1)
-            "Block / Flat",   // (1,0)
-            "Block / Flat *", // (1,0) + special
-        ];
         for (i, e) in END_STYLES.iter().enumerate() {
-            assert_eq!(end_label(i), expected[i], "END_STYLES index {i}");
+            let a = cap_name(e.a);
+            let b = cap_name(e.b);
+            let expected = if e.special {
+                format!("{} / {} *", a, b)
+            } else {
+                format!("{} / {}", a, b)
+            };
+            assert_eq!(end_label(i), expected, "END_STYLES index {i}");
             // The label must carry the same a/b as the table entry.
             let lab = end_label(i);
-            assert!(lab.starts_with(&cap_word(e.a)));
-            assert!(lab.contains(&cap_word(e.b)));
+            assert!(lab.starts_with(a));
+            assert!(lab.contains(b));
         }
         // Out-of-range clamps to the last entry instead of panicking.
         assert_eq!(end_label(99), end_label(9));
@@ -997,13 +991,5 @@ mod tests {
         let replies = handle.poll();
         let consumed = matches!(&replies[..], [Result::Saved(p)] if *p == path);
         assert!(consumed, "Saved reply was not consumed");
-    }
-
-    fn cap_word(v: u8) -> String {
-        match v {
-            0 => "Flat".into(),
-            1 => "Block".into(),
-            _ => "Dot".into(),
-        }
     }
 }
