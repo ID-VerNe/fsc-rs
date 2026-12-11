@@ -395,6 +395,8 @@ pub const EN: &[(&str, &str)] = &[
     ("status.cut", "Selection cut"),
     ("status.pasted", "Pasted"),
     ("status.flattened", "Objects flattened"),
+    ("status.saved_to", "Saved to {path}"),
+    ("status.save_cancelled", "Save cancelled"),
     // --- Dialogs ---
     ("dlg.expand_canvas", "Expand Canvas"),
     ("dlg.height", "Height"),
@@ -743,6 +745,8 @@ pub const ZH: &[(&str, &str)] = &[
     ("status.cut", "已剪切选中内容"),
     ("status.pasted", "已粘贴"),
     ("status.flattened", "已合并对象"),
+    ("status.saved_to", "已保存到 {path}"),
+    ("status.save_cancelled", "保存已取消"),
     ("dlg.expand_canvas", "扩展画布"),
     ("dlg.height", "高度"),
     ("dlg.new_size", "新画布尺寸：{w} × {h}"),
@@ -934,7 +938,7 @@ mod tests {
     fn filled_templates_have_no_residual_placeholder() {
         // Every token the tables use today; fill each so a missed token shows
         // up as a residual `{...}` instead of shipping to the UI.
-        const FILL: [(&str, &str); 11] = [
+        const FILL: [(&str, &str); 12] = [
             ("{n}", "1"),
             ("{w}", "1"),
             ("{h}", "1"),
@@ -946,6 +950,7 @@ mod tests {
             ("{suggest}", "x"),
             ("{code}", "1"),
             ("{err}", "x"),
+            ("{path}", "x"),
         ];
         for table in [EN, ZH] {
             for (key, value) in table {

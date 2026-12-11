@@ -1138,6 +1138,16 @@ impl Page {
             self.cursor_picker = !self.cursor_picker;
         }
 
+        // One-shot status strip (issue #48): the save result — the written
+        // path, or a cancelled save — is echoed here instead of staying a
+        // write-only string. Existing copy/cut/paste/flatten messages share
+        // the same strip.
+        if !self.status.is_empty() {
+            col.add_space(8.0);
+            col.separator();
+            col.label(RichText::new(&self.status).size(10.0).color(MUTED));
+        }
+
         // DFM keeps zoom controls in the left rail (`BntZoomIn` at 3,457,
         // `BntFit` at 3,487); the action column only carries OK/Cancel and
         // the read-only summary, so it ends above the full-width PagesPanel.

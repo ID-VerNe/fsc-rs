@@ -210,6 +210,50 @@ impl SaveThenClose {
         }
         pending
     }
+
+    /// Drop the armed gesture without saving. A cancelled save-as dialog must
+    /// not leave a pending close behind (issue #48).
+    fn disarm(&mut self) {
+        self.armed = false;
+        self.pending_close = false;
+    }
+}
+
+/// Where a Draw-page save writes, decided without touching a dialog or the
+/// filesystem (issue #48). The decision is split from the Win32 dialog so
+/// every branch stays headless-testable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveTarget {
+    /// Write directly to this path: an explicit `FSC_RS_OUT` override, or a
+    /// path the user picked in the save-as dialog.
+    Direct(PathBuf),
+    /// The user cancelled the dialog: write nothing, keep the page open.
+    Cancelled,
+}
+
+/// Normalise an `FSC_RS_OUT` value: a present but empty or whitespace-only
+/// variable is treated as unset, so a blank override can never collapse into
+/// an empty/temp path.
+fn env_override(env: Option<&str>) -> Option<PathBuf> {
+    env.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Resolve the save target from the explicit environment override and the
+/// path the user picked in the save-as dialog.
+///
+/// Priority: a non-empty `FSC_RS_OUT` wins over the dialog pick (harness /
+/// e2e override); otherwise the picked path wins; no pick means cancel.
+/// There is no silent temp-dir fallback in the editor save path (issue #48).
+pub fn resolve_save_target(env: Option<&str>, dialog_pick: Option<PathBuf>) -> SaveTarget {
+    match env_override(env) {
+        Some(path) => SaveTarget::Direct(path),
+        None => match dialog_pick {
+            Some(path) => SaveTarget::Direct(path),
+            None => SaveTarget::Cancelled,
+        },
+    }
 }
 
 struct Page {
@@ -454,31 +498,45 @@ impl Page {
         };
         match img.save_png(&path) {
             Ok(_) => {
-                self.status = format!("saved {}", path.display());
+                self.status = crate::i18n::t("status.saved_to")
+                    .replace("{path}", &path.display().to_string());
                 let _ = self.tx.send(Result::Saved(path.clone()));
                 Some(path)
             }
             Err(_) => {
-                self.status = format!("could not write {}", path.display());
+                self.status = crate::i18n::t("err.save").into();
                 None
             }
         }
     }
 
-    /// Ask the host to save the current board to the default path. The page
-    /// services the `Save` command on its next frame and reports `Saved` back.
-    pub fn request_save(&self) {
-        self.handle.save(Self::default_save_path());
-    }
-
-    /// Default save path: `FSC_RS_OUT` when set, otherwise a per-process temp
-    /// PNG. The interactive save-as dialog is a later issue.
-    pub fn default_save_path() -> PathBuf {
-        std::env::var("FSC_RS_OUT")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| {
-                std::env::temp_dir().join(format!("fsc-rs-saved-{}.png", std::process::id()))
-            })
+    /// Ask the host to save the current board. A non-empty `FSC_RS_OUT`
+    /// writes straight to that path (harness / e2e override); otherwise the
+    /// save-as dialog opens, matching the preview side. A cancelled dialog
+    /// writes nothing and keeps the page open (issue #48). The page services
+    /// the `Save` command on its next frame and reports `Saved` back.
+    fn request_save(&mut self) {
+        let env = std::env::var_os("FSC_RS_OUT").and_then(|s| s.into_string().ok());
+        // The env override bypasses the dialog; without it the native
+        // save-as dialog picks the destination (parity with `preview.rs`).
+        let pick = if env_override(env.as_deref()).is_some() {
+            None
+        } else {
+            crate::editor::filedialog::save_image(
+                "Screenshot.png",
+                self.last_image_dir.as_deref(),
+                std::ptr::null_mut(),
+            )
+        };
+        match resolve_save_target(env.as_deref(), pick) {
+            SaveTarget::Direct(path) => self.handle.save(path),
+            SaveTarget::Cancelled => {
+                // The user backed out of the dialog: do not arm-close behind
+                // them, and say so in the status strip.
+                self.save_then_close.disarm();
+                self.status = crate::i18n::t("status.save_cancelled").into();
+            }
+        }
     }
 
     fn flatten_current(&self) -> Option<(Vec<u8>, u32, u32)> {
@@ -999,8 +1057,9 @@ impl eframe::App for Page {
 mod tests {
     use super::{end_label, end_label_for};
     use super::{Cmd, EditorHandle, Result};
-    use super::SaveThenClose;
+    use super::{resolve_save_target, SaveTarget, SaveThenClose};
     use crate::i18n::Lang;
+    use std::path::PathBuf;
 
     /// Issue #50 项4: End combo labels are pinned against a hand-written
     /// snapshot per language. The previous expectation was rebuilt from the
@@ -1079,6 +1138,52 @@ mod tests {
         let replies = handle.poll();
         let consumed = matches!(&replies[..], [Result::Saved(p)] if *p == path);
         assert!(consumed, "Saved reply was not consumed");
+    }
+
+    /// Issue #48: the env override wins over a dialog pick — the harness /
+    /// e2e path must always write to `FSC_RS_OUT`, never to the picked path.
+    #[test]
+    fn resolve_save_target_env_override_wins_over_dialog_pick() {
+        let env = Some("C:/out/shot.png");
+        let pick = Some(PathBuf::from("D:/picked.png"));
+        assert_eq!(
+            resolve_save_target(env, pick),
+            SaveTarget::Direct(PathBuf::from("C:/out/shot.png"))
+        );
+    }
+
+    /// Issue #48: with no env override, a picked dialog path is the target.
+    #[test]
+    fn resolve_save_target_uses_picked_path_without_env() {
+        let pick = PathBuf::from("D:/picked.png");
+        assert_eq!(
+            resolve_save_target(None, Some(pick.clone())),
+            SaveTarget::Direct(pick)
+        );
+    }
+
+    /// Issue #48: cancelling the dialog (no env, no pick) resolves to
+    /// `Cancelled` — no silent temp-dir write.
+    #[test]
+    fn resolve_save_target_cancels_when_pick_is_none() {
+        assert_eq!(resolve_save_target(None, None), SaveTarget::Cancelled);
+    }
+
+    /// Issue #48: an empty / whitespace-only `FSC_RS_OUT` is treated as
+    /// unset; it must not produce an empty direct path, and a pick still
+    /// lands on the picked path.
+    #[test]
+    fn resolve_save_target_treats_empty_env_as_unset() {
+        assert_eq!(resolve_save_target(Some(""), None), SaveTarget::Cancelled);
+        assert_eq!(
+            resolve_save_target(Some("   "), None),
+            SaveTarget::Cancelled
+        );
+        let pick = PathBuf::from("D:/picked.png");
+        assert_eq!(
+            resolve_save_target(Some(""), Some(pick.clone())),
+            SaveTarget::Direct(pick)
+        );
     }
 
     #[test]
