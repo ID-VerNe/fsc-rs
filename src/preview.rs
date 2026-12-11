@@ -222,6 +222,9 @@ pub struct Preview {
     /// The Draw page, when one was spawned. `None` in the config-only test
     /// paths, where `D` degrades to a logged no-op instead of panicking.
     editor: Option<EditorHandle>,
+    /// Path of the last PNG the Draw page saved, recorded when a `Saved`
+    /// result is consumed. `None` until the first in-page save completes.
+    last_saved: Option<std::path::PathBuf>,
     /// Draw round-trip visibility state (rule 3/4/5). The shell owns the
     /// panel / capture lifecycle; this instance tracks the preview ↔ Draw
     /// handoff on this thread.
@@ -333,6 +336,7 @@ impl Preview {
                 draw_requested: false,
                 closed: false,
                 editor,
+                last_saved: None,
                 vis: VisState::new(),
             })
         }
@@ -1585,9 +1589,27 @@ impl Preview {
                     apply_actions(&actions, self.hwnd, &self.editor);
                 }
                 DrawResult::Saved(path) => {
-                    println!("[preview] draw saved {}", path.display());
+                    self.consume_saved(path);
                 }
             }
+        }
+    }
+
+    /// Consume a `Saved` result from the Draw page: reload the saved pixels
+    /// back into the preview copy and record the path. The write itself
+    /// already happened in the page's save service; this side only picks up
+    /// the result and reports it.
+    fn consume_saved(&mut self, path: std::path::PathBuf) {
+        match RgbaImage::load_image(&path) {
+            Ok(img) => {
+                println!("[preview] draw saved {}", path.display());
+                self.reload_image(img);
+                self.last_saved = Some(path);
+            }
+            Err(err) => eprintln!(
+                "[preview] saved result at {} could not be read: {err}",
+                path.display()
+            ),
         }
     }
 
@@ -1931,6 +1953,11 @@ fn apply_actions(actions: &[Action], hwnd: HWND, editor: &Option<EditorHandle>) 
                 Action::Show(Role::Panel)
                 | Action::Hide(Role::Panel)
                 | Action::Foreground(Role::Panel) => {}
+                Action::Restore(_) => {
+                    // Resolved to Show/Hide by `VisState::resolve` before this
+                    // layer runs; an unresolved restore here is a wiring bug.
+                    eprintln!("[preview] unresolved Restore action reached the execution layer; skipping");
+                }
             }
         }
     }
@@ -2028,6 +2055,7 @@ mod tests {
             draw_requested: false,
             closed: false,
             editor: None,
+            last_saved: None,
             vis: VisState::new(),
         };
         // Without a real window GetClientRect fails, so exercise the maths
@@ -2134,5 +2162,47 @@ mod tests {
     fn mat_colour_is_the_documented_value() {
         // 0xC8C8C8 from fsc.db (spec 04 section 5.2).
         assert_eq!(MAT_COLOR, 0x00C8C8C8);
+    }
+
+    /// Issue #21 项3: a `Saved` result from the Draw page must be consumed on
+    /// the host side: the saved pixels reload into the preview copy and the
+    /// path is recorded, instead of the branch only logging.
+    #[test]
+    fn saved_result_is_consumed_and_recorded() {
+        let dir = std::env::temp_dir().join(format!("fsc-rs-test-{}.png", std::process::id()));
+        RgbaImage::new(8, 4)
+            .save_png(&dir)
+            .expect("save the test png");
+
+        let mut p = Preview {
+            hwnd: std::ptr::null_mut(),
+            image: None,
+            tabs: Vec::new(),
+            active_tab: 0,
+            sel: None,
+            sel_mode: SelMode::Rect,
+            drag_origin: None,
+            freehand: Vec::new(),
+            hbmp: std::ptr::null_mut(),
+            mem_dc: std::ptr::null_mut(),
+            bits: std::ptr::null_mut(),
+            zoom: 100.0,
+            fit: true,
+            scroll: (0, 0),
+            settings: crate::config::ProgramSettings::default(),
+            draw_requested: false,
+            closed: false,
+            editor: None,
+            last_saved: None,
+            vis: VisState::new(),
+        };
+
+        assert!(p.last_saved.is_none());
+        p.consume_saved(dir.clone());
+        assert_eq!(p.last_saved, Some(dir.clone()));
+        let loaded = p.image.expect("image reloaded from the saved file");
+        assert_eq!((loaded.width, loaded.height), (8, 4));
+
+        let _ = std::fs::remove_file(dir);
     }
 }

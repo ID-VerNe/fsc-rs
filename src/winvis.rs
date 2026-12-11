@@ -51,6 +51,10 @@ pub enum Action {
     Show(Role),
     Hide(Role),
     Foreground(Role),
+    /// Restore the role's window to the visibility recorded in the snapshot
+    /// captured at `CaptureStart`. Only `CaptureCancelled` emits this; rules
+    /// 4/5 return the preview with a plain `Show`, not a snapshot restore.
+    Restore(Role),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,6 +122,40 @@ impl VisState {
         }
     }
 
+    fn restore(&mut self, role: Role, vis: Vis, out: &mut Vec<Action>) {
+        out.push(Action::Restore(role));
+        match role {
+            Role::Panel => self.panel = vis,
+            Role::Preview => self.preview = vis,
+            Role::Draw => self.draw = vis,
+        }
+    }
+
+    fn visibility(&self, role: Role) -> Vis {
+        match role {
+            Role::Panel => self.panel,
+            Role::Preview => self.preview,
+            Role::Draw => self.draw,
+        }
+    }
+
+    /// Expand snapshot-restore actions (`Restore(role)`) into the concrete
+    /// Show/Hide recorded for that role. The execution layer only consumes
+    /// Show/Hide/Foreground; `Restore` stays in `plan()`'s output so a caller
+    /// can tell "restore the pre-entry snapshot" apart from a plain show.
+    pub fn resolve(&self, actions: &[Action]) -> Vec<Action> {
+        actions
+            .iter()
+            .map(|a| match a {
+                Action::Restore(role) => match self.visibility(*role) {
+                    Vis::Shown => Action::Show(*role),
+                    Vis::Hidden => Action::Hide(*role),
+                },
+                other => *other,
+            })
+            .collect()
+    }
+
     fn on_capture_start(&mut self) -> Vec<Action> {
         if self.stage == Stage::Capturing {
             return Vec::new();
@@ -151,9 +189,9 @@ impl VisState {
             return Vec::new();
         };
         let mut out = Vec::new();
-        self.set(Role::Panel, panel, &mut out);
-        self.set(Role::Preview, preview, &mut out);
-        self.set(Role::Draw, draw, &mut out);
+        self.restore(Role::Panel, panel, &mut out);
+        self.restore(Role::Preview, preview, &mut out);
+        self.restore(Role::Draw, draw, &mut out);
         self.stage = Stage::Idle;
         out
     }
@@ -266,10 +304,74 @@ mod tests {
         let _ = s.plan(WinEvent::CaptureStart);
         assert_eq!(s.panel, Vis::Hidden);
         let out = s.plan(WinEvent::CaptureCancelled);
-        assert!(has(&out, Action::Show(Role::Panel)));
+        // The raw decision restores via `Restore`; `resolve` turns it into the
+        // concrete Show/Hide recorded in the snapshot.
+        assert!(has(&out, Action::Restore(Role::Panel)));
+        let resolved = s.resolve(&out);
+        assert!(has(&resolved, Action::Show(Role::Panel)));
+        assert!(has(&resolved, Action::Hide(Role::Preview)));
         assert_eq!(s.panel, Vis::Shown);
         assert_eq!(s.preview, Vis::Hidden);
         assert_eq!(s.draw, Vis::Hidden);
+    }
+
+    /// Issue #21 项2: the cancel path restores the snapshot with a `Restore`
+    /// action, not a plain `Show`; a plain show would force the preview back
+    /// visible even when its pre-entry snapshot was hidden.
+    #[test]
+    fn cancelled_emits_restore_not_a_plain_show() {
+        let mut s = VisState::new(); // preview Hidden on entry
+        let _ = s.plan(WinEvent::CaptureStart);
+        let out = s.plan(WinEvent::CaptureCancelled);
+        assert!(has(&out, Action::Restore(Role::Panel)));
+        assert!(has(&out, Action::Restore(Role::Preview)));
+        assert!(has(&out, Action::Restore(Role::Draw)));
+        assert!(
+            !has(&out, Action::Show(Role::Preview)),
+            "cancel must not force a plain show on the preview: {out:?}"
+        );
+    }
+
+    /// Rules 4/5 return the preview with a plain `Show`, not a snapshot restore.
+    #[test]
+    fn draw_round_trip_uses_show_not_restore() {
+        let mut s = VisState::new();
+        let _ = s.plan(WinEvent::CaptureStart);
+        let _ = s.plan(WinEvent::CaptureAccepted);
+        let _ = s.plan(WinEvent::DrawRequested);
+        let accepted = s.plan(WinEvent::DrawAccepted);
+        assert!(has(&accepted, Action::Show(Role::Preview)));
+        assert!(!has(&accepted, Action::Restore(Role::Preview)));
+
+        let mut s = VisState::new();
+        let _ = s.plan(WinEvent::CaptureStart);
+        let _ = s.plan(WinEvent::CaptureAccepted);
+        let _ = s.plan(WinEvent::DrawRequested);
+        let cancelled = s.plan(WinEvent::DrawCancelled);
+        assert!(has(&cancelled, Action::Show(Role::Preview)));
+        assert!(!has(&cancelled, Action::Restore(Role::Preview)));
+    }
+
+    /// `Restore` resolves to the concrete visibility recorded in the snapshot,
+    /// for both a Shown and a Hidden entry state.
+    #[test]
+    fn restore_resolves_to_snapshot_visibility() {
+        // Entry: panel Shown, preview Shown, draw Hidden.
+        let mut s = VisState::new();
+        s.preview = Vis::Shown;
+        let _ = s.plan(WinEvent::CaptureStart);
+        let out = s.plan(WinEvent::CaptureCancelled);
+        let resolved = s.resolve(&out);
+        assert!(has(&resolved, Action::Show(Role::Panel)));
+        assert!(has(&resolved, Action::Show(Role::Preview)));
+        assert!(has(&resolved, Action::Hide(Role::Draw)));
+
+        // Entry: preview Hidden (the default).
+        let mut s = VisState::new();
+        let _ = s.plan(WinEvent::CaptureStart);
+        let out = s.plan(WinEvent::CaptureCancelled);
+        let resolved = s.resolve(&out);
+        assert!(has(&resolved, Action::Hide(Role::Preview)));
     }
 
     /// Rule 2: capture accepted shows the preview and brings it forward; the

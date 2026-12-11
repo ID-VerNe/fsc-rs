@@ -130,10 +130,13 @@ pub fn spawn(theme: Theme, icon: IconSize) -> Option<EditorHandle> {
         tx,
         out: std::sync::Arc::new(std::sync::Mutex::new(out_rx)),
     };
+    // A clone goes to the page thread so an in-page save (Ctrl+S) can issue
+    // the same `Save` command the shell side sends through `EditorHandle::save`.
+    let page_handle = handle.clone();
     std::thread::Builder::new()
         .name("draw-page".into())
         .stack_size(8 * 1024 * 1024)
-        .spawn(move || run(rx, out_tx, theme, icon))
+        .spawn(move || run(rx, out_tx, page_handle, theme, icon))
         .ok()?;
     Some(handle)
 }
@@ -160,6 +163,9 @@ pub fn is_spawned() -> bool {
 struct Page {
     rx: Receiver<Cmd>,
     tx: Sender<Result>,
+    /// Handle clone the page uses to ask the host to save. The out receiver
+    /// inside it is never locked on this side.
+    handle: EditorHandle,
     board: Board,
     /// The grab before annotations. Kept so an undo can re-rasterise without
     /// asking the caller for a copy.
@@ -247,7 +253,7 @@ impl Default for ExpandState {
     }
 }
 
-fn run(rx: Receiver<Cmd>, tx: Sender<Result>, theme: Theme, icon: IconSize) {
+fn run(rx: Receiver<Cmd>, tx: Sender<Result>, handle: EditorHandle, theme: Theme, icon: IconSize) {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             // TTextBoard.Caption (dfm/TTEXTBOARD.json): "Draw".
@@ -279,6 +285,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Result>, theme: Theme, icon: IconSize) {
             let page = Page {
                 rx,
                 tx,
+                handle,
                 board: Board::new(),
                 base: None,
                 base_tex: None,
@@ -365,26 +372,53 @@ impl Page {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 Cmd::Save { path } => {
-                    if let Some((pixels, w, h)) = self.flatten_current() {
-                        let saved = match RgbaImage::from_raw(w as usize, h as usize, pixels) {
-                            Some(img) => img.save_png(&path).is_ok(),
-                            None => {
-                                self.status = "flatten produced a bad buffer".into();
-                                false
-                            }
-                        };
-                        self.status = if saved {
-                            format!("saved {}", path.display())
-                        } else {
-                            format!("could not write {}", path.display())
-                        };
-                        if saved {
-                            let _ = self.tx.send(Result::Saved(path));
-                        }
-                    }
+                    self.service_save(path);
                 }
             }
         }
+    }
+
+    /// Flatten the current board and write it to `path`. Reports `Result::Saved`
+    /// back through the out channel on success; returns the written path.
+    fn service_save(&mut self, path: PathBuf) -> Option<PathBuf> {
+        let Some((pixels, w, h)) = self.flatten_current() else {
+            self.status = "nothing to save".into();
+            return None;
+        };
+        let img = match RgbaImage::from_raw(w as usize, h as usize, pixels) {
+            Some(img) => img,
+            None => {
+                self.status = "flatten produced a bad buffer".into();
+                return None;
+            }
+        };
+        match img.save_png(&path) {
+            Ok(_) => {
+                self.status = format!("saved {}", path.display());
+                let _ = self.tx.send(Result::Saved(path.clone()));
+                Some(path)
+            }
+            Err(_) => {
+                self.status = format!("could not write {}", path.display());
+                None
+            }
+        }
+    }
+
+    /// Ask the host to save the current board to the default path. The page
+    /// services the `Save` command on its next frame and reports `Saved` back.
+    pub fn request_save(&self) {
+        self.handle.save(Self::default_save_path());
+    }
+
+    /// Default save path: `FSC_RS_OUT` when set, otherwise a per-process temp
+    /// PNG. The interactive save-as dialog is a later issue.
+    pub fn default_save_path() -> PathBuf {
+        std::env::var("FSC_RS_OUT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| {
+                std::env::temp_dir().join(format!("fsc-rs-saved-{}.png", std::process::id()))
+            })
     }
 
     fn flatten_current(&self) -> Option<(Vec<u8>, u32, u32)> {
@@ -894,6 +928,7 @@ impl eframe::App for Page {
 #[cfg(test)]
 mod tests {
     use super::end_label;
+    use super::{Cmd, EditorHandle, Result};
     use crate::editor::model::END_STYLES;
 
     /// Review B1: the End combo labels must be derived from the
@@ -927,6 +962,41 @@ mod tests {
         }
         // Out-of-range clamps to the last entry instead of panicking.
         assert_eq!(end_label(99), end_label(9));
+    }
+
+    /// Issue #21 项3: the save chain round-trips through the channel —
+    /// `save` issues `Cmd::Save` inbound, and the page's `Result::Saved`
+    /// reply is consumed by `poll()` on the host side. This is the channel
+    /// plumbing behind the in-page Ctrl+S trigger and the preview consumer.
+    #[test]
+    fn save_command_round_trips_and_saved_result_is_pollable() {
+        use std::sync::mpsc;
+        use std::sync::{Arc, Mutex};
+
+        let (tx, rx) = mpsc::channel();
+        let (out_tx, out_rx) = mpsc::channel();
+        let handle = EditorHandle {
+            tx,
+            out: Arc::new(Mutex::new(out_rx)),
+        };
+
+        // `save` issues the `Cmd::Save` command on the inbound channel.
+        let path = std::env::temp_dir().join("fsc-rs-rt.png");
+        handle.save(path.clone());
+        let cmd = rx.try_recv().expect("Save command must reach the page");
+        match cmd {
+            Cmd::Save { path: p } => assert_eq!(p, path),
+            _ => panic!("expected Save command"),
+        }
+
+        // The page services the save and replies `Result::Saved`; the host
+        // poll must pick that reply up instead of leaving it unconsumed.
+        out_tx
+            .send(Result::Saved(path.clone()))
+            .expect("reply send");
+        let replies = handle.poll();
+        let consumed = matches!(&replies[..], [Result::Saved(p)] if *p == path);
+        assert!(consumed, "Saved reply was not consumed");
     }
 
     fn cap_word(v: u8) -> String {

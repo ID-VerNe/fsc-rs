@@ -697,7 +697,7 @@ impl Page {
                     }
                     egui::Key::S if ctrl => {
                         if !editing {
-                            *accepted = true;
+                            self.request_save();
                         }
                     }
                     egui::Key::Escape => {
