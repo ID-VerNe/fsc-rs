@@ -952,30 +952,34 @@ fn dash_label(d: Dash) -> &'static str {
     })
 }
 
-/// Cap-shape name for an `EndStyle` A/B value (spec 06 §3.1; the glyph
+/// Cap-shape i18n key for an `EndStyle` A/B value (spec 06 §3.1; the glyph
 /// geometry itself is [U], the names come from `raster::stroke_cap`:
 /// 0 = flat end, 1 = square block, 2 = round dot).
-fn cap_name(v: u8) -> &'static str {
-    crate::i18n::t(match v {
+fn cap_key(v: u8) -> &'static str {
+    match v {
         0 => "cap.flat",
         1 => "cap.block",
         _ => "cap.dot",
-    })
+    }
 }
 
-/// The End combo's display label for one `END_STYLES` index. Derived
-/// from the authoritative table (`model::END_STYLES`) instead of a
-/// hand-written second list: a hand-written table drifted 8/10 in the
-/// issue #2 re-verification and no test caught it. Index 9 carries the
-/// `+0x194` special bit, which the renderer does not consume, so it
-/// shares index 8's label.
-fn end_label(i: usize) -> String {
+/// The End combo's display label for one `END_STYLES` index, resolved for an
+/// explicit language. Index 9 carries the `+0x194` special bit, which the
+/// renderer does not consume, so it shares index 8's label plus `*`.
+fn end_label_for(lang: crate::i18n::Lang, i: usize) -> String {
     let e = model::END_STYLES[i.min(9)];
+    let a = crate::i18n::tr(lang, cap_key(e.a));
+    let b = crate::i18n::tr(lang, cap_key(e.b));
     if e.special {
-        format!("{} / {} *", cap_name(e.a), cap_name(e.b))
+        format!("{a} / {b} *")
     } else {
-        format!("{} / {}", cap_name(e.a), cap_name(e.b))
+        format!("{a} / {b}")
     }
+}
+
+/// Current-process-language wrapper around [`end_label_for`].
+fn end_label(i: usize) -> String {
+    end_label_for(crate::i18n::current(), i)
 }
 
 fn upload(ctx: &egui::Context, name: &'static str, img: &RgbaImage) -> egui::TextureHandle {
@@ -993,36 +997,53 @@ impl eframe::App for Page {
 
 #[cfg(test)]
 mod tests {
-    use super::{cap_name, end_label};
+    use super::{end_label, end_label_for};
     use super::{Cmd, EditorHandle, Result};
     use super::SaveThenClose;
-    use crate::editor::model::END_STYLES;
+    use crate::i18n::Lang;
 
-    /// Review B1: the End combo labels must be derived from the
-    /// authoritative `END_STYLES` table, never a hand-written second
-    /// list (the hand-written one drifted 8/10 with no test catching
-    /// it). The A/B cap names resolve through the `cap.*` i18n keys, so
-    /// the expected label is rebuilt from the same table; if someone
-    /// edits `END_STYLES` or `cap_name` without checking the rendered
-    /// combo, this test fails.
+    /// Issue #50 项4: End combo labels are pinned against a hand-written
+    /// snapshot per language. The previous expectation was rebuilt from the
+    /// same `END_STYLES` table under test — a self-aligned check that cannot
+    /// catch a mapping drift. Any change to the cap A/B mapping, the `cap.*`
+    /// translations, or the special-bit marker must surface as a snapshot
+    /// diff here instead of passing silently.
     #[test]
-    fn end_labels_match_end_styles_table() {
-        for (i, e) in END_STYLES.iter().enumerate() {
-            let a = cap_name(e.a);
-            let b = cap_name(e.b);
-            let expected = if e.special {
-                format!("{} / {} *", a, b)
-            } else {
-                format!("{} / {}", a, b)
-            };
-            assert_eq!(end_label(i), expected, "END_STYLES index {i}");
-            // The label must carry the same a/b as the table entry.
-            let lab = end_label(i);
-            assert!(lab.starts_with(a));
-            assert!(lab.contains(b));
+    fn end_labels_pinned_snapshot() {
+        let zh: [&str; 10] = [
+            "平直 / 平直",
+            "平直 / 圆点",
+            "圆点 / 圆点",
+            "平直 / 方块",
+            "圆点 / 方块",
+            "方块 / 圆点",
+            "圆点 / 平直",
+            "方块 / 方块",
+            "方块 / 平直",
+            "方块 / 平直 *",
+        ];
+        let en: [&str; 10] = [
+            "Flat / Flat",
+            "Flat / Dot",
+            "Dot / Dot",
+            "Flat / Block",
+            "Dot / Block",
+            "Block / Dot",
+            "Dot / Flat",
+            "Block / Block",
+            "Block / Flat",
+            "Block / Flat *",
+        ];
+        for (i, &expected) in zh.iter().enumerate() {
+            assert_eq!(end_label_for(Lang::ZhCn, i), expected, "ZhCn END_STYLES index {i}");
+        }
+        for (i, &expected) in en.iter().enumerate() {
+            assert_eq!(end_label_for(Lang::EnUs, i), expected, "EnUs END_STYLES index {i}");
         }
         // Out-of-range clamps to the last entry instead of panicking.
-        assert_eq!(end_label(99), end_label(9));
+        assert_eq!(end_label_for(Lang::ZhCn, 99), end_label_for(Lang::ZhCn, 9));
+        // The current-language wrapper stays consistent with the ZhCn default.
+        assert_eq!(end_label(0), end_label_for(Lang::ZhCn, 0));
     }
 
     /// Issue #21 项3: the save chain round-trips through the channel —
