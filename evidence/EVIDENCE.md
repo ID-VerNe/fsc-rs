@@ -6,6 +6,7 @@
 | issue | 标题 | 类型 | 状态 | commit | run | 测试计数 | 台账文件 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | 6 | 对齐 Polyline/PLine 工具文案与实际产出对象 | fix | st/verify-pending · needs-live-verify | 0a43d4c | 48868337518 | 269 passed / 0 failed（本地 `cargo test --all-targets --offline`，含 master 其他已合入 PR 携带用例；rebase 到 master `ec37034`）；CI head 269 passed / 0 failed | evidence/EVIDENCE.d/6.md |
+| 9 | fix(editor): Draw 页收尾：DFM 按钮几何、就绪流 stderr 与死代码清理 | fix | st/verify-pending · needs-live-verify | f5a2ebd（代码提交；文档/台账随 PR 分支提交） | 48884966887 | 本地 `cargo test --offline` 271 passed / 0 failed（master 270 + 本 PR 净 +1）；CI PR merge-ref 271 passed / 0 failed | evidence/EVIDENCE.d/9.md |
 | 10 | bug(editor): 全屏/最大化后 Draw 画布坐标偏移，鼠标位置与绘制落点不一致 | bug | st/verify-pending · needs-live-verify | 335aab1 | 48806000322 | 253 → 255 passed / 0 failed | evidence/EVIDENCE.d/10.md |
 | 11 | bug(editor): Draw 图标 tooltip 出现在图标下方并被鼠标遮挡 | bug | st/verify-pending · needs-live-verify | 851c408 | — | 220 passed / 0 failed | evidence/EVIDENCE.d/11.md |
 | 12 | bug(editor): 无法重新选中已有图形，9 点缩放手柄无实际作用 | bug | st/verify-pending · needs-live-verify | 5bd4fb9 | — | 246 → 249 passed / 0 failed | evidence/EVIDENCE.d/12.md |
