@@ -21,3 +21,7 @@
 规则正文见 PIPELINE.md，本块不放条文。
 <!-- pipeline:end -->
 
+## 提交约定
+
+- 证据/杂务类 PR 正文使用 `docs/evidence-pr-template.md` 的七段固定标题（PIPE-PR-002）。
+- commit type 与 PR 标题 type 必须一致（PIPE-IMPL-001、PIPE-PR-010）；本机校验：`pwsh -File scripts/check-pr-format.ps1 -BodyFile <f> -Title "<t>"`。
