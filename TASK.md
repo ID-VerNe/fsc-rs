@@ -98,7 +98,7 @@
 ### 5.7 步骤 5：形状工具选项系统（提交 `94d20d1` + 本次 e2e 修复）
 
 - `src/editor/model.rs` — `Style` 扩展：`end_style`（spec 06 §3.1 的 10 项映射表 `END_STYLES` [C]）、`outline_width`/`outline_color`（+0x1a0/+0x1a4，默认白对齐模板 reset）、发丝模式（pen_width 0 ⇒ `effective_width()`=1，spec 06 §10.5）、透明度 0..100 ↔ 0..255 换算（`Round(pos/100*255)`，spec 06 §10.2）；`Dash` 枚举 + `DASH_ORDER`（spec 06 §3.2 显示序 0,1,3,4,2；code→pattern 是 [U] 假设，显式标注）
-- `src/editor/board.rs` — 每工具模板 `templates: [Style; 23]`（spec 06 §1.2，创建形状时克隆）；`apply_option` 应用规则（spec 06 §10.1/§10.3：选中对象 + 模板一次写入，无差异不建 undo 检查点）；`OptionChange` 枚举把面板控件与记录字段解耦
+- `src/editor/board.rs` — 每工具模板 `templates: [Style; 23]`（spec 06 §1.2，创建形状时克隆）；`apply_option` 应用规则（spec 06 §10.1/§10.3：选中对象 + 模板一次写入，无差异不建 undo 检查点）；面板控件经 `apply_option`/`apply_badge_option`/`apply_text_option` 直接映射到记录字段，无中间解耦枚举
 - `src/editor/host.rs` — 选项面板：线宽/笔色/填充/虚线/端点/透明度/轮廓宽高宽 + 16 色调色板 popup；`FSC_RS_TRACE` 追踪控件与色块矩形供 e2e 点击
 - `src/editor/raster.rs` — 端点 cap 3 种占位形状（平/方/圆，[U] 标注）；轮廓线渲染（outline_width>0 先描外扩轮廓再描主线）
 - 验证：61 单元测试全过；`tests/e2e-option.ps1` 通过（画矩形 → 调色板点蓝 → 断言边框 blue>=100 且 red=0）；e2e-annot 基线无回归（DIFF 1340）
@@ -229,11 +229,11 @@ powershell -NoProfile -File tests/e2e-crop.ps1      # PASS: preview == (200,150)
 
 按 spec 07 §13.5 实现 `FontNameList` 等价物（文本样式面板「Font」下拉）：
 
-1. **面板控件**（`editor/host.rs`）：不可编辑 ComboBox（原版 KeyPress 吞字符 = 下拉列表非可编辑）；选择即应用，走与其他文本选项相同的 dispatcher 路径（`TextOption::Font` → `apply_text_option` → 选中对象 + 模板，对应原版 kind 1 语义）；字体族列表缓存在 egui memory（每进程枚举一次，等价于原版 DropDown 前刷新——安装集静态时不可区分）
+1. **面板控件**（`editor/host.rs`）：不可编辑 ComboBox（原版 KeyPress 吞字符 = 下拉列表非可编辑）；选择即应用，走与其他文本选项相同的路径（`apply_text_option(TextSpec)` → 选中对象 + 模板，对应原版 kind 1 语义）；字体族列表缓存在 egui memory（每进程枚举一次，等价于原版 DropDown 前刷新——安装集静态时不可区分）
 2. **族枚举**（`raster::font_families`）：屏幕 DC 上 `EnumFontFamiliesExA`（零 LOGFONT + DEFAULT_CHARSET）；过滤 GDI 位图字体（tmHeight<=0：System/Terminal 等）与 `@` 开头的竖排变体；排序去重。**坑**：`CreateDCA` 全空参数在当前 Windows 返回 NULL（gle 6），必须用 `GetDC(null)`——独立探针实测确认
 3. **族名解析**（`raster::font_by_name`）：`%SystemRoot%\Fonts` 下按文件名形式尝试（小写/去空格 stem/.ttf/.ttc/.otf），再目录扫描兜底（文件名与族名不一致的字体，如 Microsoft YaHei → msyh.ttc）；解析失败回退默认 Tahoma face
 4. **渲染接线**：`Board::paint` 与 `flatten_objects` 按对象自己的 `TextSpec::font` 解析 face（thread_local 缓存，字体文件进程生命周期内不变），未安装则回退默认 face；Number 徽章仍用默认 face（徽章字形不随文本字体变化）
-5. **验证**：147 单元测试通过（新增 4 个：族枚举排序+Tahoma 在列、Tahoma 可解析/垃圾名拒绝、TextOption::Font 往返、未知族回退）
+5. **验证**：147 单元测试通过（字体相关：族枚举排序+Tahoma 在列、Tahoma 可解析/垃圾名拒绝、未知族回退；原 `TextOption::Font` 往返测试已随 #9 死代码清理删除，不再计入）
 
 未决点（真人验证）：下拉列表实际观感（宽度 160、选中项高亮）；解析失败的族回退 Tahoma 是否符合预期（原版 FontNameList 允许任意已安装族名，这里只加载能拿到文件的）。
 

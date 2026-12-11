@@ -16,7 +16,7 @@
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, HRGN};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetWindowLongA, GetWindowRect, GWL_EXSTYLE, GWL_STYLE, IsZoomed, WindowFromPoint, WS_DLGFRAME,
+    GetWindowLongA, GetWindowRect, GWL_EXSTYLE, GWL_STYLE, WindowFromPoint, WS_DLGFRAME,
     WS_EX_TOOLWINDOW,
 };
 
@@ -119,7 +119,6 @@ pub struct WindowItem {
     pub kind: ShapeKind,
     /// DWM bounds were used (spec 03 §3.2 `+0x34`).
     pub dwm: bool,
-    pub zoomed: bool,
 }
 
 impl WindowItem {
@@ -193,7 +192,6 @@ pub fn pick(pt: POINT) -> Option<WindowItem> {
             region,
             kind,
             dwm,
-            zoomed: IsZoomed(hwnd) != 0,
         })
     }
 }
@@ -230,7 +228,6 @@ pub fn item_for(hwnd: HWND) -> Option<WindowItem> {
             region,
             kind,
             dwm,
-            zoomed: IsZoomed(hwnd) != 0,
         })
     }
 }
@@ -244,7 +241,7 @@ mod tests {
     #[test]
     fn pick_desktop_produces_item() {
         crate::dpi::declare_per_monitor_v2();
-        let (pt) = unsafe {
+        let pt = unsafe {
             let desk = windows_sys::Win32::UI::WindowsAndMessaging::GetDesktopWindow();
             let mut r: RECT = std::mem::zeroed();
             GetWindowRect(desk, &mut r);

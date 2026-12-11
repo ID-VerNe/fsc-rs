@@ -45,6 +45,19 @@ const PAGE_GAP: f32 = 3.0;
 /// `PagesPanel` ends at y=562, leaving 10 px to the 572-px client edge.
 const PAGES_BOTTOM_MARGIN: f32 = 10.0;
 
+/// DFM action-column buttons (`TTextBoard`): `BntOK` 73×30 @ (997,38),
+/// `BntCancel` 73×25 @ (997,73). The action column left edge is x=977, so
+/// the inner left inset is 20 px; OK top is 38 and the OK→Cancel gap is 5.
+/// `BntSaveAs`/`BntToClipboard`/`BntEditor` are tracked under issue #9
+/// NIT-6 (missing original-program evidence).
+pub(super) const ACTION_BTN_W: f32 = 73.0;
+pub(super) const OK_H: f32 = 30.0;
+pub(super) const CANCEL_H: f32 = 25.0;
+const ACTION_INSET_X: f32 = 20.0;
+const ACTION_INSET_Y: f32 = 6.0;
+const OK_TOP: f32 = 38.0;
+const OK_CANCEL_GAP: f32 = 5.0;
+
 const BORDER: Color32 = Color32::from_rgb(0xC0, 0xC0, 0xC0);
 const PANEL_BG: Color32 = Color32::from_rgb(0xF0, 0xF0, 0xF0);
 const RAIL_BG: Color32 = Color32::from_rgb(0xE8, 0xE8, 0xE8);
@@ -1061,22 +1074,26 @@ impl Page {
         );
 
         let mut request = None;
+        let inner = Rect::from_min_max(
+            egui::pos2(rect.min.x + ACTION_INSET_X, rect.min.y + ACTION_INSET_Y),
+            egui::pos2(rect.max.x - 8.0, rect.max.y - ACTION_INSET_Y),
+        );
         let mut col = ui.new_child(
             egui::UiBuilder::new()
-                .max_rect(rect.shrink2(egui::vec2(8.0, 6.0)))
+                .max_rect(inner)
                 .layout(egui::Layout::top_down(egui::Align::LEFT)),
         );
-        col.add_space(18.0);
+        col.add_space(OK_TOP - ACTION_INSET_Y);
         let ok = egui::Button::new(RichText::new(crate::i18n::t("draw.ok")).strong().color(Color32::WHITE))
             .fill(ACCENT)
             .corner_radius(2.0);
-        let ok_resp = col.add_sized([88.0, 28.0], ok);
+        let ok_resp = col.add_sized([ACTION_BTN_W, OK_H], ok);
         widget_tooltip(&col, &ok_resp, crate::i18n::t("draw.ok_tip"), ok_resp.rect);
         if ok_resp.clicked() {
             request = Some(true);
         }
-        col.add_space(4.0);
-        let cancel_resp = col.add_sized([88.0, 24.0], egui::Button::new(crate::i18n::t("draw.cancel")));
+        col.add_space(OK_CANCEL_GAP);
+        let cancel_resp = col.add_sized([ACTION_BTN_W, CANCEL_H], egui::Button::new(crate::i18n::t("draw.cancel")));
         widget_tooltip(
             &col,
             &cancel_resp,
@@ -3038,6 +3055,23 @@ mod tests {
         assert_eq!(page.top(), 482.0, "3 px gap below the canvas");
         assert_eq!(page.bottom(), 562.0, "10 px bottom margin");
         assert_eq!(action.bottom(), canvas.bottom(), "action column ends at 479");
+    }
+
+    #[test]
+    fn action_column_buttons_match_the_dfm_rectangles() {
+        // Issue #9 NIT-1: DFM `BntOK` 73×30 @ (997,38), `BntCancel`
+        // 73×25 @ (997,73). The action column left edge is x=977, so the
+        // inner left inset is 20 px; OK top 38, OK→Cancel gap 5.
+        let vp = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1182.0, 572.0));
+        let (_rail, action, _page, _canvas) = panel_layout(vp, IconSize::Small);
+        assert_eq!(ACTION_BTN_W, 73.0);
+        assert_eq!(OK_H, 30.0);
+        assert_eq!(CANCEL_H, 25.0);
+        assert_eq!(action.left() + ACTION_INSET_X, 997.0, "button left edge aligns to DFM x=997");
+        // DFM absolute stacks: OK 38..68, Cancel 73..98.
+        assert_eq!(OK_TOP + OK_H, 68.0);
+        assert_eq!(OK_TOP + OK_H + OK_CANCEL_GAP, 73.0);
+        assert_eq!(OK_TOP + OK_H + OK_CANCEL_GAP + CANCEL_H, 98.0);
     }
 
     #[test]

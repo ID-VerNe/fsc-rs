@@ -392,12 +392,6 @@ pub const END_STYLES: [EndStyle; 10] = [
     }, // 9
 ];
 
-/// Only three cap glyph shapes exist (A/B values 0/1/2). The geometry of
-/// each glyph was not established from the artifacts (spec 06 §3.1 [U]);
-/// the renderer uses placeholder geometry (cap 0 flat, 1 square, 2 round)
-/// and this is listed for human verification.
-pub const CAP_GLYPHS: usize = 3;
-
 /// Spec 06's shadow block. The exact render maths is one of the eleven
 /// open questions in spec 06 §14, so this stores the parameters and the
 /// renderer applies a plain offset copy — flagged for the user to confirm.
@@ -724,32 +718,6 @@ pub fn dist_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     }
     let t = ((p - a).dot(ab) / len2).clamp(0.0, 1.0);
     (p - (a + ab * t)).length()
-}
-
-/// One undo entry (spec 05 §5.2).
-///
-/// Vector mutations snapshot the whole object list — small, and it makes
-/// undo/redo trivially correct. Pixel operations snapshot the base bitmap,
-/// which is what the spec asks for ("bitmap snapshots for pixel ops").
-#[derive(Clone)]
-pub enum UndoEntry {
-    Objects(Vec<DrawObject>),
-    Pixels(Vec<u8>),
-    /// Text editing is one entry per *session*, not per keystroke.
-    TextSession {
-        before: Box<DrawObject>,
-        after: Box<DrawObject>,
-    },
-}
-
-impl std::fmt::Debug for UndoEntry {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            UndoEntry::Objects(v) => write!(f, "Objects({})", v.len()),
-            UndoEntry::Pixels(_) => write!(f, "Pixels"),
-            UndoEntry::TextSession { .. } => write!(f, "TextSession"),
-        }
-    }
 }
 
 #[cfg(test)]

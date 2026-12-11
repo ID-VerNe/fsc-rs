@@ -251,6 +251,15 @@ fn mode_label(mode: i32) -> &'static str {
     crate::i18n::t(mode_key(mode))
 }
 
+/// Startup readiness marker matched by the e2e harnesses on stderr
+/// (issue #9, NIT-4): every `e2e-*.ps1` startup loop greps `skeleton
+/// running` out of the stderr log, so the marker stays on the stderr
+/// channel. The format lives in one place so the harness regex and the
+/// trace line cannot drift apart.
+fn readiness_marker(slots: usize) -> String {
+    format!("skeleton running, {slots} hotkey slot(s):")
+}
+
 /// i18n key for the suggested alternative combo of a mode.
 fn suggest_key(mode: i32) -> &'static str {
     match mode {
@@ -518,12 +527,15 @@ pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(),
     }
 
     let trace = std::env::var_os("FSC_RS_TRACE").is_some();
-    println!("skeleton running, {} hotkey slot(s):", slots.len());
+    // Readiness marker and slot table go to stderr: the e2e harnesses match
+    // `skeleton running` in the stderr log (issue #9, NIT-4); stdout used to
+    // leave every startup loop waiting the full 15 s deadline.
+    eprintln!("{}", readiness_marker(slots.len()));
     for s in &slots {
         // Internal trace stays English by design (see i18n.rs module docs).
         let mode = crate::i18n::tr(crate::i18n::Lang::EnUs, mode_key(s.mode));
         if s.registered {
-            println!(
+            eprintln!(
                 "  slot {:2}  combo={:<22} mode={}({}) registered=true",
                 s.id,
                 combo_label(s.mods, s.vk),
@@ -547,7 +559,7 @@ pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(),
             );
         }
     }
-    println!("press Ctrl+C to exit");
+    eprintln!("press Ctrl+C to exit");
 
     // Message loop: hotkeys and tray callbacks both arrive here.
     let mut msg = unsafe { mem::zeroed() };
@@ -1404,6 +1416,17 @@ mod tests {
         for s in [4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15] {
             assert_eq!(mode_for_slot(s), 0, "slot {s} must map to no handler");
         }
+    }
+
+    #[test]
+    fn readiness_marker_matches_the_e2e_stderr_regex() {
+        // Issue #9 NIT-4: every e2e startup loop greps `skeleton running` out
+        // of the stderr log. The marker string must keep that substring and
+        // report the slot count; the call site logs it via `eprintln!`.
+        let marker = readiness_marker(3);
+        assert!(marker.contains("skeleton running"), "marker: {marker}");
+        assert!(marker.contains("3"), "marker: {marker}");
+        assert_eq!(marker, "skeleton running, 3 hotkey slot(s):");
     }
 
     #[test]
