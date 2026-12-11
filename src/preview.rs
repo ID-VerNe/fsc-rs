@@ -34,18 +34,19 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, AppendMenuA, BringWindowToTop, CreatePopupMenu, CreateWindowExA,
-    DestroyMenu, DestroyWindow, DispatchMessageA, GetClientRect, GetCursorPos, GetForegroundWindow,
-    GetMessageA, GetSystemMetrics, GetWindowThreadProcessId, IsWindowVisible, LoadCursorA,
+    AdjustWindowRectEx, AppendMenuA, CreatePopupMenu, CreateWindowExA,
+    DestroyMenu, DestroyWindow, DispatchMessageA, GetClientRect, GetCursorPos,
+    GetMessageA, GetSystemMetrics, IsWindowVisible, LoadCursorA,
     MessageBoxA, PostMessageW, RegisterClassExA, SetForegroundWindow, SetTimer, ShowWindow, TrackPopupMenu,
     TranslateMessage, UnregisterClassA, CS_HREDRAW, CS_VREDRAW, IDC_ARROW, MB_ICONERROR, MB_OK,
     MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SM_CXVIRTUALSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SW_SHOW, TPM_RETURNCMD, TPM_RIGHTBUTTON, WS_EX_ACCEPTFILES,
+    SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOW, TPM_RETURNCMD, TPM_RIGHTBUTTON, WS_EX_ACCEPTFILES,
     WS_OVERLAPPEDWINDOW,
 };
 
 use crate::editor::host::{EditorHandle, Result as DrawResult};
+use crate::winvis::{force_foreground, Action, Role, VisState, WinEvent};
 
 /// Poll interval for the Draw page's replies, in ms. The page reports OK /
 /// Cancel over a channel and this thread is blocked in `GetMessageA`, so
@@ -223,6 +224,10 @@ pub struct Preview {
     /// The Draw page, when one was spawned. `None` in the config-only test
     /// paths, where `D` degrades to a logged no-op instead of panicking.
     editor: Option<EditorHandle>,
+    /// Draw round-trip visibility state (rule 3/4/5). The shell owns the
+    /// panel / capture lifecycle; this instance tracks the preview ↔ Draw
+    /// handoff on this thread.
+    vis: VisState,
 }
 
 impl Preview {
@@ -330,6 +335,7 @@ impl Preview {
                 draw_requested: false,
                 closed: false,
                 editor,
+                vis: VisState::new(),
             })
         }
     }
@@ -1510,6 +1516,11 @@ impl Preview {
             return;
         };
         editor.open(image);
+        // Rule 3: the Draw page comes forward and the preview steps aside.
+        // The preview keeps its image and HWND; it is restored by `poll_draw`
+        // when the page reports Accepted / Cancelled.
+        let actions = self.vis.plan(WinEvent::DrawRequested);
+        apply_actions(&actions, self.hwnd, &self.editor);
         // Arm (or re-arm) the poll timer unconditionally. `SetTimer` with a
         // live id just resets it, and the tick is a mutex lock plus an empty
         // `try_recv` - but gating this on "the page may still owe us a reply"
@@ -1544,9 +1555,17 @@ impl Preview {
                         }
                         None => eprintln!("[preview] draw returned a bad buffer"),
                     }
+                    // Rule 4: the Draw page hides itself; the preview comes
+                    // back showing the updated image, in the foreground.
+                    let actions = self.vis.plan(WinEvent::DrawAccepted);
+                    apply_actions(&actions, self.hwnd, &self.editor);
                 }
                 DrawResult::Cancelled => {
                     println!("[preview] draw cancelled; keeping the original");
+                    // Rule 5: the page hides itself; the preview returns with
+                    // the original pixels untouched, in the foreground.
+                    let actions = self.vis.plan(WinEvent::DrawCancelled);
+                    apply_actions(&actions, self.hwnd, &self.editor);
                 }
                 DrawResult::Saved(path) => {
                     println!("[preview] draw saved {}", path.display());
@@ -1614,39 +1633,6 @@ fn report_last_error(what: &str) {
     unsafe {
         let code = windows_sys::Win32::Foundation::GetLastError();
         eprintln!("[preview] {what} failed, GetLastError={code}");
-    }
-}
-
-/// Bring `hwnd` to the foreground even though we are not the foreground
-/// process.
-///
-/// A bare `SetForegroundWindow` is refused whenever the calling process did
-/// not receive the last input event. That is *always* true here: the preview
-/// only appears after a global hotkey, and the user was typing in some other
-/// application when they pressed it. Left unfocused, the preview swallows
-/// nothing — and `D`, which the spec routes through this window, does nothing
-/// either, so the whole edit loop looks broken.
-///
-/// The documented workaround is to attach our input queue to the foreground
-/// thread's for the duration of the call; Windows then treats the two as one
-/// process for the focus decision. Detach immediately afterwards so the
-/// foreground thread's input state is untouched.
-unsafe fn force_foreground(hwnd: HWND) {
-    // AttachThreadInput lives in System::Threading, not
-    // WindowsAndMessaging, in windows-sys.
-    use windows_sys::Win32::System::Threading::AttachThreadInput;
-    let fg = GetForegroundWindow();
-    if fg.is_null() || fg == hwnd {
-        SetForegroundWindow(hwnd);
-        return;
-    }
-    let fg_thread = GetWindowThreadProcessId(fg, std::ptr::null_mut());
-    let my_thread = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
-    let attached = fg_thread != my_thread && AttachThreadInput(my_thread, fg_thread, TRUE) != 0;
-    SetForegroundWindow(hwnd);
-    BringWindowToTop(hwnd);
-    if attached {
-        AttachThreadInput(my_thread, fg_thread, FALSE);
     }
 }
 
@@ -1899,14 +1885,56 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 /// Returns the preview (for the caller to read `draw_requested` and the
 /// saved path) — **not** a live window: the caller owns it afterwards and
 /// must not call `run` twice.
-///
-/// `editor` is the Draw page handle from
-/// [`crate::editor::host::spawn_once`]; `None` disables `D`.
+/// Translate the state machine's action set into Win32 / channel calls on
+/// the preview thread. Panel actions are no-ops here: the panel is owned by
+/// the shell message loop.
+fn apply_actions(actions: &[Action], hwnd: HWND, editor: &Option<EditorHandle>) {
+    for action in actions {
+        unsafe {
+            match *action {
+                Action::Show(Role::Preview) => {
+                    if IsWindowVisible(hwnd) == FALSE {
+                        ShowWindow(hwnd, SW_SHOW);
+                    }
+                }
+                Action::Hide(Role::Preview) => {
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+                Action::Foreground(Role::Preview) => force_foreground(hwnd),
+                Action::Show(Role::Draw) | Action::Foreground(Role::Draw) => {
+                    if let Some(e) = editor {
+                        e.raise();
+                    }
+                }
+                Action::Hide(Role::Draw) => {
+                    if let Some(e) = editor {
+                        e.close();
+                    }
+                }
+                Action::Show(Role::Panel)
+                | Action::Hide(Role::Panel)
+                | Action::Foreground(Role::Panel) => {}
+            }
+        }
+    }
+}
+
 /// True while a preview message loop is live on this thread. The shell uses
 /// this to reuse the window: a new capture becomes a new tab, not a new
 /// top-level window (spec 04 §11 Tabs).
 pub fn is_open() -> bool {
     !OPEN_PREVIEW.load(Ordering::Acquire).is_null()
+}
+
+/// HWND of the live preview, if one is open. The shell uses this to hide the
+/// preview around a capture without owning the preview thread.
+pub fn hwnd() -> Option<HWND> {
+    let ptr = OPEN_PREVIEW.load(Ordering::Acquire);
+    if ptr.is_null() {
+        None
+    } else {
+        Some(unsafe { (*ptr).hwnd })
+    }
 }
 
 /// Add a capture to the live preview as a new tab. Returns false when no
@@ -1983,6 +2011,7 @@ mod tests {
             draw_requested: false,
             closed: false,
             editor: None,
+            vis: VisState::new(),
         };
         // Without a real window GetClientRect fails, so exercise the maths
         // through a fake rect by checking the pure part: zoom selection.

@@ -6,6 +6,7 @@ mod image;
 mod main_panel;
 mod preview;
 mod shell;
+mod winvis;
 
 use std::path::PathBuf;
 
