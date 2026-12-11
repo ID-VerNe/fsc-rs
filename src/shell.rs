@@ -28,6 +28,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::ProgramSettings;
 use crate::editor::host::EditorHandle;
+use crate::winvis::{Action, Role, VisState, WinEvent};
+use crate::winvis::force_foreground;
 
 /// Capture-mode ids (spec 04 §1.4: slot number == mode id for 1..13,15).
 pub const MODE_WINDOW_OBJECT: i32 = 2;
@@ -288,6 +290,10 @@ pub fn run(settings: ProgramSettings) -> Result<(), String> {
     // Message loop: hotkeys and tray callbacks both arrive here.
     let mut msg = unsafe { mem::zeroed() };
     let settings_ref = settings;
+    // Capture → preview → Draw visibility state machine. The shell owns the
+    // panel HWND; the preview HWND and the Draw page are reached through their
+    // existing handles.
+    let mut vis = VisState::new();
     loop {
         let r = unsafe { GetMessageA(&mut msg, std::ptr::null_mut(), 0, 0) };
         if r <= 0 {
@@ -301,7 +307,7 @@ pub fn run(settings: ProgramSettings) -> Result<(), String> {
                 let id = msg.wParam as i32;
                 if let Some(s) = slots.iter().find(|s| s.id == id) {
                     if s.registered {
-                        dispatch_mode(s.mode, &settings_ref, &editor);
+                        dispatch_mode(s.mode, &settings_ref, &editor, panel, &mut vis);
                     }
                 }
             }
@@ -320,7 +326,7 @@ pub fn run(settings: ProgramSettings) -> Result<(), String> {
                         if cmd == crate::main_panel::CMD_EXIT {
                             break;
                         }
-                        run_panel_command(cmd, &settings_ref, &editor);
+                        run_panel_command(cmd, &settings_ref, &editor, panel, &mut vis);
                     }
                 }
             }
@@ -332,7 +338,7 @@ pub fn run(settings: ProgramSettings) -> Result<(), String> {
                 if !panel.is_null() {
                     unsafe { ShowWindow(panel, SW_HIDE) };
                 }
-                run_panel_command(cmd, &settings_ref, &editor);
+                run_panel_command(cmd, &settings_ref, &editor, panel, &mut vis);
                 if !panel.is_null() {
                     unsafe { ShowWindow(panel, SW_SHOW) };
                 }
@@ -593,23 +599,29 @@ fn move_panel(panel: HWND, x: i32, y: i32) {
     }
 }
 
-fn run_panel_command(cmd: i32, settings: &ProgramSettings, editor: &Option<EditorHandle>) {
+fn run_panel_command(
+    cmd: i32,
+    settings: &ProgramSettings,
+    editor: &Option<EditorHandle>,
+    panel: HWND,
+    vis: &mut VisState,
+) {
     use crate::main_panel::{
         CMD_ACTIVE_WINDOW, CMD_FULL_SCREEN, CMD_MAGNIFIER, CMD_OPEN_FILE, CMD_RECTANGLE, CMD_REPEAT,
         CMD_SCROLLING, CMD_WINDOW_OBJECT,
     };
     match cmd {
-        CMD_OPEN_FILE => open_file_in_editor(settings, editor),
-        CMD_WINDOW_OBJECT => dispatch_mode(MODE_WINDOW_OBJECT, settings, editor),
-        CMD_RECTANGLE => dispatch_mode(MODE_RECTANGLE, settings, editor),
-        CMD_SCROLLING => dispatch_mode(MODE_SCROLLING, settings, editor),
-        CMD_MAGNIFIER => dispatch_mode(MODE_MAGNIFIER, settings, editor),
-        CMD_ACTIVE_WINDOW => capture_active_window(settings, editor),
-        CMD_FULL_SCREEN => dispatch_mode(MODE_FULL_SCREEN, settings, editor),
+        CMD_OPEN_FILE => open_file_in_editor(settings, editor, panel, vis),
+        CMD_WINDOW_OBJECT => dispatch_mode(MODE_WINDOW_OBJECT, settings, editor, panel, vis),
+        CMD_RECTANGLE => dispatch_mode(MODE_RECTANGLE, settings, editor, panel, vis),
+        CMD_SCROLLING => dispatch_mode(MODE_SCROLLING, settings, editor, panel, vis),
+        CMD_MAGNIFIER => dispatch_mode(MODE_MAGNIFIER, settings, editor, panel, vis),
+        CMD_ACTIVE_WINDOW => capture_active_window(settings, editor, panel, vis),
+        CMD_FULL_SCREEN => dispatch_mode(MODE_FULL_SCREEN, settings, editor, panel, vis),
         CMD_REPEAT => {
             let mode = LAST_MODE.load(std::sync::atomic::Ordering::Relaxed);
             if mode != 0 {
-                dispatch_mode(mode, settings, editor);
+                dispatch_mode(mode, settings, editor, panel, vis);
             }
         }
         _ => {}
@@ -622,7 +634,12 @@ static LAST_MODE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::n
 /// `BntOpenFile` / `TRAY` Open: choose a PNG and show it in the same
 /// preview window a capture uses (spec 04 §7: open/save/copy all operate on
 /// the editor's image). A decode error is visible, not silent.
-fn open_file_in_editor(settings: &ProgramSettings, editor: &Option<EditorHandle>) {
+fn open_file_in_editor(
+    settings: &ProgramSettings,
+    editor: &Option<EditorHandle>,
+    panel: HWND,
+    vis: &mut VisState,
+) {
     let Some(path) = crate::editor::filedialog::open_image(None, std::ptr::null_mut()) else {
         return;
     };
@@ -634,6 +651,9 @@ fn open_file_in_editor(settings: &ProgramSettings, editor: &Option<EditorHandle>
                 img,
                 editor.clone(),
             ));
+            // The preview loop has ended: restore the panel and make sure no
+            // orphan Draw page stays on screen.
+            apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
         }
         Err(e) => {
             let text = format!("Could not open {}:\n{e}\0", path.display());
@@ -650,14 +670,23 @@ fn open_file_in_editor(settings: &ProgramSettings, editor: &Option<EditorHandle>
     }
 }
 
-fn capture_active_window(settings: &ProgramSettings, editor: &Option<EditorHandle>) {
-    // The panel hid itself in the caller; let focus return to the window the
-    // user was working in before asking the OS who is foreground.
+fn capture_active_window(
+    settings: &ProgramSettings,
+    editor: &Option<EditorHandle>,
+    panel: HWND,
+    vis: &mut VisState,
+) {
+    // Rule 1: step the panel, preview and Draw aside before the overlay asks
+    // the OS who is foreground.
+    apply_actions(&vis.plan(WinEvent::CaptureStart), panel, editor);
+    // Let focus return to the window the user was working in before asking
+    // the OS who is foreground.
     std::thread::sleep(std::time::Duration::from_millis(120));
     unsafe {
         let hwnd = windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
         if hwnd.is_null() {
             eprintln!("[active] no foreground window");
+            apply_actions(&vis.plan(WinEvent::CaptureCancelled), panel, editor);
             return;
         }
         let mut rc = windows_sys::Win32::Foundation::RECT::default();
@@ -672,9 +701,12 @@ fn capture_active_window(settings: &ProgramSettings, editor: &Option<EditorHandl
                     "[capture] active window {}x{} at ({},{})",
                     r.width, r.height, r.left, r.top
                 );
-                open_preview(settings, &r, editor);
+                open_preview(settings, &r, editor, panel, vis);
             }
-            None => eprintln!("[active] capture failed"),
+            None => {
+                eprintln!("[active] capture failed");
+                apply_actions(&vis.plan(WinEvent::CaptureCancelled), panel, editor);
+            }
         }
     }
 }
@@ -688,22 +720,33 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     }
 }
 
-fn dispatch_mode(mode: i32, settings: &ProgramSettings, editor: &Option<EditorHandle>) {
+fn dispatch_mode(
+    mode: i32,
+    settings: &ProgramSettings,
+    editor: &Option<EditorHandle>,
+    panel: HWND,
+    vis: &mut VisState,
+) {
     if matches!(mode, MODE_MAGNIFIER | MODE_WINDOW_OBJECT | MODE_RECTANGLE | MODE_SCROLLING | MODE_ACTIVE_WINDOW | MODE_FULL_SCREEN) {
         LAST_MODE.store(mode, std::sync::atomic::Ordering::Relaxed);
     }
     match mode {
         MODE_RECTANGLE => {
             println!("[hotkey] rectangle capture (mode 3)");
+            apply_actions(&vis.plan(WinEvent::CaptureStart), panel, editor);
             match crate::capture::run(settings) {
                 Some(r) => {
                     println!(
                         "[capture] accepted {}x{} at ({},{})",
                         r.width, r.height, r.left, r.top
                     );
-                    open_preview(settings, &r, editor);
+                    vis.plan(WinEvent::CaptureAccepted);
+                    open_preview(settings, &r, editor, panel, vis);
                 }
-                None => println!("[capture] cancelled"),
+                None => {
+                    println!("[capture] cancelled");
+                    apply_actions(&vis.plan(WinEvent::CaptureCancelled), panel, editor);
+                }
             }
         }
         MODE_WINDOW_OBJECT => {
@@ -711,28 +754,38 @@ fn dispatch_mode(mode: i32, settings: &ProgramSettings, editor: &Option<EditorHa
             if std::env::var_os("FSC_RS_TRACE").is_some() {
                 crate::capture::probe_environment();
             }
+            apply_actions(&vis.plan(WinEvent::CaptureStart), panel, editor);
             match crate::capture::run_window(settings) {
                 Some(r) => {
                     println!(
                         "[capture] accepted {}x{} at ({},{})",
                         r.width, r.height, r.left, r.top
                     );
-                    open_preview(settings, &r, editor);
+                    vis.plan(WinEvent::CaptureAccepted);
+                    open_preview(settings, &r, editor, panel, vis);
                 }
-                None => println!("[capture] cancelled"),
+                None => {
+                    println!("[capture] cancelled");
+                    apply_actions(&vis.plan(WinEvent::CaptureCancelled), panel, editor);
+                }
             }
         }
         MODE_SCROLLING => {
             println!("[hotkey] scrolling capture (mode 6)");
+            apply_actions(&vis.plan(WinEvent::CaptureStart), panel, editor);
             match crate::capture::run_scrolling(settings) {
                 Some(r) => {
                     println!(
                         "[capture] accepted {}x{} at ({},{})",
                         r.width, r.height, r.left, r.top
                     );
-                    open_preview(settings, &r, editor);
+                    vis.plan(WinEvent::CaptureAccepted);
+                    open_preview(settings, &r, editor, panel, vis);
                 }
-                None => println!("[capture] cancelled"),
+                None => {
+                    println!("[capture] cancelled");
+                    apply_actions(&vis.plan(WinEvent::CaptureCancelled), panel, editor);
+                }
             }
         }
         MODE_MAGNIFIER => {
@@ -741,17 +794,79 @@ fn dispatch_mode(mode: i32, settings: &ProgramSettings, editor: &Option<EditorHa
         }
         MODE_FULL_SCREEN => {
             println!("[hotkey] full screen (mode 5)");
+            apply_actions(&vis.plan(WinEvent::CaptureStart), panel, editor);
             match crate::capture::run_full_screen(settings) {
-                Some(r) => open_preview(settings, &r, editor),
-                None => eprintln!("[fullscreen] capture failed"),
+                Some(r) => {
+                    vis.plan(WinEvent::CaptureAccepted);
+                    open_preview(settings, &r, editor, panel, vis);
+                }
+                None => {
+                    eprintln!("[fullscreen] capture failed");
+                    apply_actions(&vis.plan(WinEvent::CaptureCancelled), panel, editor);
+                }
             }
         }
         MODE_ACTIVE_WINDOW => {
             println!("[hotkey] active window (mode 20)");
-            capture_active_window(settings, editor);
+            capture_active_window(settings, editor, panel, vis);
         }
         0 => println!("[hotkey] slot registered but no handler wired yet"),
         m => println!("[hotkey] mode {m} -- not implemented"),
+    }
+}
+
+/// Translate the state machine's action set into Win32 / channel calls.
+///
+/// The panel HWND is owned here; the preview HWND and the Draw page are
+/// reached through their existing handles. Missing handles are skipped rather
+/// than panicked, matching the existing null-HWND guards elsewhere.
+fn apply_actions(actions: &[Action], panel: HWND, editor: &Option<EditorHandle>) {
+    let preview_hwnd = crate::preview::hwnd();
+    for action in actions {
+        unsafe {
+            match *action {
+                Action::Show(Role::Panel) => {
+                    if !panel.is_null() {
+                        ShowWindow(panel, SW_SHOW);
+                    }
+                }
+                Action::Hide(Role::Panel) => {
+                    if !panel.is_null() {
+                        ShowWindow(panel, SW_HIDE);
+                    }
+                }
+                Action::Foreground(Role::Panel) => {
+                    if !panel.is_null() {
+                        force_foreground(panel);
+                    }
+                }
+                Action::Show(Role::Preview) => {
+                    if let Some(h) = preview_hwnd {
+                        ShowWindow(h, SW_SHOW);
+                    }
+                }
+                Action::Hide(Role::Preview) => {
+                    if let Some(h) = preview_hwnd {
+                        ShowWindow(h, SW_HIDE);
+                    }
+                }
+                Action::Foreground(Role::Preview) => {
+                    if let Some(h) = preview_hwnd {
+                        force_foreground(h);
+                    }
+                }
+                Action::Show(Role::Draw) | Action::Foreground(Role::Draw) => {
+                    if let Some(e) = editor {
+                        e.raise();
+                    }
+                }
+                Action::Hide(Role::Draw) => {
+                    if let Some(e) = editor {
+                        e.close();
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -765,6 +880,8 @@ fn open_preview(
     settings: &ProgramSettings,
     r: &crate::capture::overlay::CaptureResult,
     editor: &Option<EditorHandle>,
+    panel: HWND,
+    vis: &mut VisState,
 ) {
     let image = bgr_to_rgba(r);
     // Always leave a PNG behind for the harness, exactly as before: the
@@ -792,6 +909,9 @@ fn open_preview(
         }
         None => eprintln!("[preview] no preview returned (reused tab or creation failed)"),
     }
+    // Rule 6: the preview loop has ended. Restore the panel and make sure no
+    // orphan Draw page stays on screen.
+    apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
 }
 
 /// DIB BGR -> RGBA.

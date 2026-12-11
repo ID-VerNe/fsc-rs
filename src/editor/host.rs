@@ -54,6 +54,10 @@ pub enum Cmd {
     Open { image: RgbaImage, t: Instant },
     /// Hide the page, keeping the window and its tree alive for the next `D`.
     Close,
+    /// Bring the page forward: show it (if hidden) and take focus. Used by
+    /// the preview's `D` path so the Draw page does not end up stacked
+    /// behind the preview.
+    Raise,
     /// Flatten and write a PNG (harness path; the interactive save will grow
     /// a real dialog).
     Save { path: PathBuf },
@@ -92,6 +96,10 @@ impl EditorHandle {
     }
     pub fn close(&self) {
         let _ = self.tx.send(Cmd::Close);
+    }
+    /// Show + focus the page without swapping its image.
+    pub fn raise(&self) {
+        let _ = self.tx.send(Cmd::Raise);
     }
     pub fn save(&self, path: PathBuf) {
         let _ = self.tx.send(Cmd::Save { path });
@@ -346,6 +354,11 @@ impl Page {
                 Cmd::Close => {
                     self.visible = false;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                }
+                Cmd::Raise => {
+                    self.visible = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 Cmd::Save { path } => {
                     if let Some((pixels, w, h)) = self.flatten_current() {
