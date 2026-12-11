@@ -2398,30 +2398,43 @@ fn field(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).size(10.0).color(MUTED));
 }
 
+/// F-key + Ctrl bindings (DFM Hint suffixes). A physical slot maps to at
+/// most one tool; the uniqueness/coverage tests below guard this table.
+const SHORTCUT_BINDINGS: [(egui::Key, bool, Tool); 23] = [
+    (egui::Key::F1, false, Tool::Select),
+    (egui::Key::F2, false, Tool::SelectImage),
+    (egui::Key::F3, false, Tool::TextRectBox),
+    (egui::Key::F3, true, Tool::TextOvalBox),
+    (egui::Key::F4, false, Tool::Text),
+    (egui::Key::F5, false, Tool::Number),
+    (egui::Key::F6, false, Tool::Line),
+    (egui::Key::F6, true, Tool::Line2),
+    (egui::Key::F7, false, Tool::Polyline),
+    (egui::Key::F7, true, Tool::Eraser),
+    (egui::Key::F8, false, Tool::PLine),
+    (egui::Key::F8, true, Tool::Polygon),
+    (egui::Key::F9, false, Tool::Rectangle1),
+    (egui::Key::F9, true, Tool::Rectangle2),
+    (egui::Key::F10, false, Tool::Ellipse1),
+    (egui::Key::F10, true, Tool::Ellipse2),
+    (egui::Key::F11, false, Tool::LMarker),
+    (egui::Key::F12, false, Tool::Marker),
+    // Issue #54: the five previously unbound tools. Slots below are the Ctrl
+    // halves of F-keys whose plain half and paired Ctrl half were both free;
+    // Ctrl+F5 is intentionally left spare.
+    (egui::Key::F1, true, Tool::LLine),
+    (egui::Key::F2, true, Tool::FloodFill),
+    (egui::Key::F4, true, Tool::Blur),
+    (egui::Key::F11, true, Tool::Bracket),
+    (egui::Key::F12, true, Tool::Magnifier),
+];
+
 /// Map an F-key + Ctrl to a tool (DFM Hint suffixes).
 fn shortcut_tool(key: egui::Key, ctrl: bool) -> Option<Tool> {
-    let t = match (key, ctrl) {
-        (egui::Key::F1, false) => Tool::Select,
-        (egui::Key::F2, false) => Tool::SelectImage,
-        (egui::Key::F3, false) => Tool::TextRectBox,
-        (egui::Key::F3, true) => Tool::TextOvalBox,
-        (egui::Key::F4, false) => Tool::Text,
-        (egui::Key::F5, false) => Tool::Number,
-        (egui::Key::F6, false) => Tool::Line,
-        (egui::Key::F6, true) => Tool::Line2,
-        (egui::Key::F7, false) => Tool::Polyline,
-        (egui::Key::F7, true) => Tool::Eraser,
-        (egui::Key::F8, false) => Tool::PLine,
-        (egui::Key::F8, true) => Tool::Polygon,
-        (egui::Key::F9, false) => Tool::Rectangle1,
-        (egui::Key::F9, true) => Tool::Rectangle2,
-        (egui::Key::F10, false) => Tool::Ellipse1,
-        (egui::Key::F10, true) => Tool::Ellipse2,
-        (egui::Key::F11, false) => Tool::LMarker,
-        (egui::Key::F12, false) => Tool::Marker,
-        _ => return None,
-    };
-    Some(t)
+    SHORTCUT_BINDINGS
+        .iter()
+        .find(|(k, c, _)| *k == key && *c == ctrl)
+        .map(|(_, _, t)| *t)
 }
 
 // ----------------------------------------------------------------------
@@ -3187,5 +3200,45 @@ mod tests {
             assert!(tip.top() >= screen.top() - 1e-3);
             assert!(tip.bottom() <= screen.bottom() + 1e-3);
         }
+    }
+
+    /// Every F-key × Ctrl slot that `shortcut_tool` binds.
+    fn shortcut_bindings() -> &'static [(egui::Key, bool, Tool)] {
+        &SHORTCUT_BINDINGS
+    }
+
+    #[test]
+    fn shortcut_combinations_are_unique() {
+        // Issue #54: no physical key may carry two tool bindings, so a
+        // repeated (key, ctrl) pair would silently shadow the first arm.
+        let bindings = shortcut_bindings();
+        let mut pairs: Vec<(egui::Key, bool)> =
+            bindings.iter().map(|(key, ctrl, _)| (*key, *ctrl)).collect();
+        let before = pairs.len();
+        pairs.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+        pairs.dedup();
+        assert_eq!(
+            pairs.len(),
+            before,
+            "duplicate (key, ctrl) shortcut combination detected"
+        );
+    }
+
+    #[test]
+    fn every_tool_is_reachable_from_a_shortcut() {
+        // Issue #54: all 22 persisted tools plus Select (id 0) must map to a
+        // bound slot; adding a tool without a shortcut arm fails here.
+        let bindings = shortcut_bindings();
+        for tool in Tool::ALL {
+            assert!(
+                bindings.iter().any(|(_, _, bound)| *bound == tool),
+                "{tool:?} has no shortcut binding"
+            );
+        }
+        assert_eq!(
+            shortcut_tool(egui::Key::F1, false),
+            Some(Tool::Select),
+            "Select (id 0) must stay on plain F1"
+        );
     }
 }
