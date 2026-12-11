@@ -53,6 +53,82 @@ const ACCENT: Color32 = Color32::from_rgb(0x00, 0x78, 0xD7);
 const HOVER: Color32 = Color32::from_rgb(0xE5, 0xF1, 0xFB);
 const PRESSED: Color32 = Color32::from_rgb(0xCC, 0xE4, 0xF7);
 
+/// One candidate face in the CJK fallback chain: its egui font name and the
+/// runtime-only path under `C:\Windows\Fonts`. Font binaries are never
+/// copied into the repo (issue #13).
+struct CjkFace {
+    name: &'static str,
+    path: &'static str,
+}
+
+/// Ordered CJK faces tried at startup. A missing or unparseable file is
+/// skipped; egui's built-in faces remain as the final fallback.
+const CJK_FACES: &[CjkFace] = &[
+    CjkFace {
+        name: "msyh",
+        path: r"C:\Windows\Fonts\msyh.ttc",
+    },
+    CjkFace {
+        name: "simhei",
+        path: r"C:\Windows\Fonts\simhei.ttf",
+    },
+    CjkFace {
+        name: "simsun",
+        path: r"C:\Windows\Fonts\simsun.ttc",
+    },
+];
+
+/// Read a system font and gate it on parseability.
+///
+/// epaint panics when a face fails to parse (`Family::new`), so an
+/// unreadable file must be dropped here instead of reaching `FontDefinitions`.
+/// A `.ttc` is a collection; face 0 is the regular weight.
+fn load_system_font(path: &str) -> Option<Vec<u8>> {
+    let bytes = std::fs::read(path).ok()?;
+    let _ = ab_glyph::FontRef::try_from_slice(&bytes).ok()?;
+    Some(bytes)
+}
+
+/// Append the successfully parsed CJK faces to both families' fallback
+/// chains. Kept pure so the "all faces missing" path can be unit-tested
+/// without an egui `Context`.
+fn attach_cjk_fallback(fonts: &mut egui::FontDefinitions, cjk_names: &[String]) {
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        if let Some(list) = fonts.families.get_mut(&family) {
+            list.extend(cjk_names.iter().cloned());
+        }
+    }
+}
+
+/// Build the Draw-page font definitions: Tahoma as the Latin primary, then
+/// the loaded CJK system faces as fallback. Extracted from `install_theme`
+/// so the assembled fallback chain can be unit-tested without an egui
+/// `Context` (issue #13).
+fn build_font_definitions() -> egui::FontDefinitions {
+    let mut fonts = egui::FontDefinitions::default();
+    if let Some(bytes) = load_system_font(r"C:\Windows\Fonts\tahoma.ttf") {
+        fonts.font_data.insert(
+            "tahoma".to_owned(),
+            egui::FontData::from_owned(bytes).into(),
+        );
+        if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+            list.insert(0, "tahoma".to_owned());
+        }
+    }
+
+    let mut cjk_names: Vec<String> = Vec::new();
+    for face in CJK_FACES {
+        if let Some(bytes) = load_system_font(face.path) {
+            fonts
+                .font_data
+                .insert(face.name.to_owned(), egui::FontData::from_owned(bytes).into());
+            cjk_names.push(face.name.to_owned());
+        }
+    }
+    attach_cjk_fallback(&mut fonts, &cjk_names);
+    fonts
+}
+
 /// Absolute `TTextBoard` split. At 1182×572 this is exactly
 /// `ImageEnV` 61,0 916×479 and `PagesPanel` 61,482 1119×80; the 3-px gap and
 /// the 10-px bottom margin are DFM geometry, not slack. Below the declared
@@ -624,18 +700,11 @@ impl Page {
             .into();
         });
 
-        // Tahoma is present on every supported Windows; failure just
-        // keeps egui's built-in face.
-        let mut fonts = egui::FontDefinitions::default();
-        if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\tahoma.ttf") {
-            fonts.font_data.insert(
-                "tahoma".to_owned(),
-                egui::FontData::from_owned(bytes).into(),
-            );
-            if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-                list.insert(0, "tahoma".to_owned());
-            }
-        }
+        // Tahoma stays the Latin primary; CJK falls back through the Windows
+        // system fonts in `CJK_FACES`. Missing/unparseable faces are skipped,
+        // and if every CJK face is absent egui's built-in faces remain
+        // (issue #13).
+        let fonts = build_font_definitions();
         ctx.set_fonts(fonts);
     }
 
@@ -3269,5 +3338,114 @@ mod tests {
             Some(Tool::Select),
             "Select (id 0) must stay on plain F1"
         );
+    }
+
+    #[test]
+    fn cjk_probe_chars_have_nonempty_outlines_in_system_fonts() {
+        use ab_glyph::{point, Font, FontRef, PxScale};
+
+        // Draw-page labels exercised by the zh-CN UI: 中 (U+4E2D),
+        // 绘 (U+7ED8), 对 (U+5BF9).
+        const CJK_PROBE: [char; 3] = ['中', '绘', '对'];
+        let scale = PxScale::from(16.0);
+        let mut loaded = 0;
+        for face in CJK_FACES {
+            let Some(bytes) = load_system_font(face.path) else {
+                continue;
+            };
+            let font = FontRef::try_from_slice(&bytes).expect("parse gate already passed");
+            for ch in CJK_PROBE {
+                let id = font.glyph_id(ch);
+                assert_ne!(id.0, 0, "{} missing (notdef) in {}", ch, face.name);
+                let glyph = id.with_scale_and_position(scale, point(0.0, 0.0));
+                let Some(outline) = font.outline_glyph(glyph) else {
+                    panic!("{} has an empty outline in {}", ch, face.name);
+                };
+                let bounds = outline.px_bounds();
+                assert!(
+                    bounds.width() > 0.0 && bounds.height() > 0.0,
+                    "{} outline bounds are empty in {}",
+                    ch,
+                    face.name
+                );
+            }
+            loaded += 1;
+        }
+        // This dev machine ships the standard Windows CJK fonts; guard against
+        // a silent skip on the Windows CI runner.
+        assert!(loaded > 0, "no system CJK font was readable");
+    }
+
+    #[test]
+    fn missing_cjk_faces_leave_builtin_chain_intact() {
+        // Simulate every CJK file absent: the loader yields no names, so no
+        // CJK face is appended and no missing `font_data` entry is referenced.
+        let mut fonts = egui::FontDefinitions::default();
+        attach_cjk_fallback(&mut fonts, &[]);
+        for family in [
+            egui::FontFamily::Proportional,
+            egui::FontFamily::Monospace,
+        ] {
+            let chain = fonts.families.get(&family).expect("family bound");
+            assert!(!chain.is_empty(), "builtin chain must survive");
+            assert!(
+                chain
+                    .iter()
+                    .all(|n| n != "msyh" && n != "simhei" && n != "simsun"),
+                "missing faces must not be referenced: {chain:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn loaded_cjk_faces_appended_in_order_to_both_families() {
+        let mut fonts = egui::FontDefinitions::default();
+        let names: Vec<String> = CJK_FACES.iter().map(|f| f.name.to_owned()).collect();
+        for n in &names {
+            fonts
+                .font_data
+                .insert(n.clone(), egui::FontData::from_owned(Vec::new()).into());
+        }
+        attach_cjk_fallback(&mut fonts, &names);
+        for family in [
+            egui::FontFamily::Proportional,
+            egui::FontFamily::Monospace,
+        ] {
+            let chain = fonts.families.get(&family).expect("family bound");
+            let tail: Vec<&String> = chain.iter().rev().take(names.len()).rev().collect();
+            assert_eq!(tail, names.iter().collect::<Vec<_>>(), "CJK faces must keep their priority order");
+        }
+    }
+
+    #[test]
+    fn cjk_faces_are_in_the_built_fallback_chain() {
+        let fonts = build_font_definitions();
+        for family in [
+            egui::FontFamily::Proportional,
+            egui::FontFamily::Monospace,
+        ] {
+            let chain = fonts.families.get(&family).expect("family bound");
+            // On this machine at least one CJK face loaded and sits after the
+            // Latin primary in fallback order.
+            let cjk_in_chain: Vec<&String> = chain
+                .iter()
+                .filter(|n| CJK_FACES.iter().any(|f| f.name == n.as_str()))
+                .collect();
+            assert!(
+                !cjk_in_chain.is_empty(),
+                "no CJK face in {family:?} chain: {chain:?}"
+            );
+            // Proportional keeps Tahoma as its Latin primary.
+            if family == egui::FontFamily::Proportional {
+                assert_eq!(chain.first(), Some(&"tahoma".to_owned()));
+            }
+            // Every chain entry resolves to a loaded `font_data` face.
+            for name in chain {
+                assert!(
+                    fonts.font_data.contains_key(name),
+                    "chain references missing face {name}"
+                );
+            }
+        }
     }
 }
