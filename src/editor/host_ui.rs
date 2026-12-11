@@ -948,12 +948,26 @@ impl Page {
         let shift = ctx.input(|i| i.modifiers.shift);
         let ctrl = ctx.input(|i| i.modifiers.ctrl);
 
+        // Single source for both painting and hit-testing: the shared layout
+        // places the image once, and the Board records the same origin so the
+        // paint rect and the hit rect never drift apart (issue #10).
+        let image_size = self
+            .base
+            .as_ref()
+            .map(|b| egui::vec2(b.width as f32, b.height as f32))
+            .unwrap_or_default();
+        let (off, _) = Board::image_layout(image_size, self.board.zoom, rect.size(), self.board.scroll);
+        self.board.set_canvas_layout(off.to_pos2(), ctx.pixels_per_point());
+
         let mut canvas_ui = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(rect)
                 .layout(egui::Layout::top_down(egui::Align::LEFT)),
         );
-        let (_c_rect, c_resp) = canvas_ui.allocate_exact_size(rect.size(), Sense::drag());
+        // This allocated rect is the one rect the interaction handler and
+        // the renderer both use; do not recompute a second origin from the
+        // layout `rect`.
+        let (canvas_rect, c_resp) = canvas_ui.allocate_exact_size(rect.size(), Sense::drag());
 
         if self.board.tool == Tool::SelectImage
             && self.board.canvas_selection.is_some()
@@ -968,7 +982,9 @@ impl Page {
         }
 
         if let Some(p) = c_resp.interact_pointer_pos() {
-            let local = (p - rect.min).to_pos2();
+            // One screen→local conversion at the entry, against the same
+            // allocated rect the renderer paints into.
+            let local = (p - canvas_rect.min).to_pos2();
             if c_resp.drag_started() {
                 if self.trace_io {
                     eprintln!(
@@ -1021,7 +1037,7 @@ impl Page {
         if self.dirty {
             self.retexture(ctx);
         }
-        self.draw_canvas(&mut canvas_ui, ctx, rect);
+        self.draw_canvas(&mut canvas_ui, ctx, canvas_rect);
     }
 
     // ------------------------------------------------------------------

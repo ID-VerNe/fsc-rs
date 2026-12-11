@@ -523,39 +523,15 @@ impl Page {
             painter.rect_filled(rect, 0.0, self.theme.mat);
         }
 
-        let z = self.board.zoom / 100.0;
         let Some(base) = self.base.as_ref() else {
             return;
         };
-        let iw = base.width as f32 * z;
-        let ih = base.height as f32 * z;
         let view = rect.size();
-        // Scroll is free-form (arrow keys, wheel) and never clamped; a
-        // stale scroll can slide the image entirely off the viewport and
-        // show nothing but mat. Keep at least 1 px of the image visible,
-        // and when the image fits the viewport, centre it instead of
-        // leaving a mat strip on one side (clamping only when drawing,
-        // never mutating `scroll`).
-        let max_off_x = (iw - view.x).max(0.0);
-        let max_off_y = (ih - view.y).max(0.0);
-        let off = if iw <= view.x {
-            Vec2::new((view.x - iw) / 2.0, -self.board.scroll.y * z)
-        } else {
-            Vec2::new(
-                (-self.board.scroll.x * z).clamp(-max_off_x + 1.0, max_off_x - 1.0),
-                -self.board.scroll.y * z,
-            )
-        };
-        let off = Vec2::new(
-            off.x,
-            if ih <= view.y {
-                (view.y - ih) / 2.0
-            } else {
-                off.y.clamp(-max_off_y + 1.0, max_off_y - 1.0)
-            },
-        );
-        let min = rect.min.to_vec2() + off;
-        let img_rect = Rect::from_two_pos(min.to_pos2(), (min + Vec2::new(iw, ih)).to_pos2());
+        // Shared layout: the renderer and the hit-test path derive the image
+        // placement from this one helper so their origins agree (issue #10).
+        let image_size = egui::vec2(base.width as f32, base.height as f32);
+        let (off, img_rect) =
+            Board::image_layout(image_size, self.board.zoom, view, self.board.scroll);
         if self.trace_io {
             eprintln!(
                 "[draw] img {:.2} {:.2} {:.2} {:.2} zoom={:.2}",
