@@ -2530,12 +2530,13 @@ impl Board {
     ///
     /// With no selection these scroll: one step for arrows, a page for
     /// PageUp/PageDown, and to the top-left / bottom-right corner for
-    /// Home/End. With a selection, arrows move it 1 px and Shift+arrows
-    /// resize it through the bottom-right handle.
+    /// Home/End. With a selection, plain arrows move it 1 image px,
+    /// Ctrl+arrows move it 10 image px, and Shift+arrows resize it
+    /// through the bottom-right handle.
     ///
     /// `viewport` is the canvas size in widget px; it only matters for
     /// Home/End, which need to know how far "the bottom-right" is.
-    pub fn on_nav_key(&mut self, key: egui::Key, shift: bool, viewport: Vec2) {
+    pub fn on_nav_key(&mut self, key: egui::Key, shift: bool, ctrl: bool, viewport: Vec2) {
         let z = self.zoom / 100.0;
         let d = match key {
             egui::Key::ArrowLeft => Vec2::new(-1.0, 0.0),
@@ -2561,21 +2562,21 @@ impl Board {
             return;
         }
         self.push_undo(UndoSnapshot::Objects(self.objects.clone()));
-        if shift
-            && matches!(
-                key,
-                egui::Key::ArrowLeft
-                    | egui::Key::ArrowRight
-                    | egui::Key::ArrowUp
-                    | egui::Key::ArrowDown
-            )
-        {
+        let arrow = matches!(
+            key,
+            egui::Key::ArrowLeft | egui::Key::ArrowRight | egui::Key::ArrowUp | egui::Key::ArrowDown
+        );
+        if shift && arrow {
             let idx = self.selected.clone();
             for i in idx {
                 if let Some(o) = self.objects.get_mut(i) {
                     o.geom.resize(4, d);
                 }
             }
+        } else if ctrl && arrow {
+            // 10 image px per press (zoom-independent); one undo checkpoint
+            // per keypress, including key auto-repeat.
+            self.move_selection(d * 10.0);
         } else {
             self.move_selection(d);
         }
@@ -4123,10 +4124,10 @@ mod tests {
         let mut b = Board::new();
         b.objects.push(rect_obj(0.0, 0.0, 10.0, 10.0));
         b.selected = vec![0];
-        b.on_nav_key(egui::Key::ArrowRight, false, egui::vec2(100.0, 100.0));
+        b.on_nav_key(egui::Key::ArrowRight, false, false, egui::vec2(100.0, 100.0));
         let r = b.objects[0].geom.bounding();
         assert!((r.min.x - 1.0).abs() < 0.01);
-        b.on_nav_key(egui::Key::ArrowDown, true, egui::vec2(100.0, 100.0));
+        b.on_nav_key(egui::Key::ArrowDown, true, false, egui::vec2(100.0, 100.0));
         let r = b.objects[0].geom.bounding();
         assert!(
             (r.height() - 11.0).abs() < 0.01,
@@ -4136,14 +4137,63 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_arrow_nudges_10px_and_undo_checkpoints() {
+        let mut b = Board::new();
+        b.objects.push(rect_obj(0.0, 0.0, 10.0, 10.0));
+        b.selected = vec![0];
+
+        // Ctrl+Right moves 10 image px (independent of zoom).
+        b.zoom = 200.0;
+        b.on_nav_key(egui::Key::ArrowRight, false, true, egui::vec2(100.0, 100.0));
+        let r = b.objects[0].geom.bounding();
+        assert!(
+            (r.min.x - 10.0).abs() < 0.01 && (r.max.x - 20.0).abs() < 0.01,
+            "ctrl+right: {:?}",
+            r
+        );
+
+        // Ctrl+Down moves another 10 image px.
+        b.on_nav_key(egui::Key::ArrowDown, false, true, egui::vec2(100.0, 100.0));
+        let r = b.objects[0].geom.bounding();
+        assert!(
+            (r.min.y - 10.0).abs() < 0.01 && (r.max.y - 20.0).abs() < 0.01,
+            "ctrl+down: {:?}",
+            r
+        );
+
+        // One undo checkpoint per keypress: undo once reverts only the down move.
+        b.undo_step();
+        let r = b.objects[0].geom.bounding();
+        assert!((r.min.x - 10.0).abs() < 0.01, "x after undo: {:?}", r);
+        assert!((r.min.y - 0.0).abs() < 0.01, "y after undo: {:?}", r);
+
+        // Undo again returns to the original bbox.
+        b.undo_step();
+        let r = b.objects[0].geom.bounding();
+        assert!(
+            (r.min.x - 0.0).abs() < 0.01 && (r.min.y - 0.0).abs() < 0.01,
+            "original: {:?}",
+            r
+        );
+
+        // Ctrl+Left and Ctrl+Up also cover 10 image px from the original bbox.
+        b.on_nav_key(egui::Key::ArrowLeft, false, true, egui::vec2(100.0, 100.0));
+        let r = b.objects[0].geom.bounding();
+        assert!((r.min.x + 10.0).abs() < 0.01, "ctrl+left: {:?}", r);
+        b.on_nav_key(egui::Key::ArrowUp, false, true, egui::vec2(100.0, 100.0));
+        let r = b.objects[0].geom.bounding();
+        assert!((r.min.y + 10.0).abs() < 0.01, "ctrl+up: {:?}", r);
+    }
+
+    #[test]
     fn arrow_without_selection_scrolls() {
         let mut b = Board::new();
-        b.on_nav_key(egui::Key::ArrowDown, false, egui::vec2(100.0, 100.0));
+        b.on_nav_key(egui::Key::ArrowDown, false, false, egui::vec2(100.0, 100.0));
         assert_eq!(b.scroll.y, 1.0);
         // A page is a viewport height in image px: 100 widget px at 100 %.
-        b.on_nav_key(egui::Key::PageDown, false, egui::vec2(100.0, 100.0));
+        b.on_nav_key(egui::Key::PageDown, false, false, egui::vec2(100.0, 100.0));
         assert_eq!(b.scroll.y, 101.0);
-        b.on_nav_key(egui::Key::Home, false, egui::vec2(100.0, 100.0));
+        b.on_nav_key(egui::Key::Home, false, false, egui::vec2(100.0, 100.0));
         assert_eq!(b.scroll, egui::vec2(0.0, 0.0));
     }
 

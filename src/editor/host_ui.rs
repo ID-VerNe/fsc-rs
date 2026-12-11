@@ -742,7 +742,7 @@ impl Page {
                         // With a selection these nudge / resize it; with none
                         // they scroll the view (Board `on_nav_key` branches).
                         if !editing {
-                            self.board.on_nav_key(*k, shift, canvas_view);
+                            self.board.on_nav_key(*k, shift, ctrl, canvas_view);
                         }
                     }
                     k => {
