@@ -3025,9 +3025,9 @@ mod tests {
 
         let mut galley_size = egui::vec2(0.0, 0.0);
         let output = ctx.run_pass(egui::RawInput::default(), |ctx| {
-            let mut ui = egui::Ui::new(
+            let ui = egui::Ui::new(
                 ctx.clone(),
-                egui::Id::new("tooltip-galley-test"),
+                egui::Id::unique("tooltip-galley-test"),
                 egui::UiBuilder::new(),
             );
             let font_id = ui
