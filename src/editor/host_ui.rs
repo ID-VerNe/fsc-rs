@@ -26,8 +26,6 @@ use crate::editor::board::Tool;
 use crate::editor::model::{Align, Kind, SelShape, DASH_ORDER};
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
 
-pub(super) const RAIL_W: f32 = 60.0;
-
 /// Rail button edge for a tier. Capped so all 17 rows still fit the minimum
 /// 560 px viewport (issue #14); the rail glyphs themselves are not redrawn.
 pub(super) fn rail_button(icon: IconSize) -> f32 {
@@ -59,8 +57,8 @@ const PRESSED: Color32 = Color32::from_rgb(0xCC, 0xE4, 0xF7);
 /// `ImageEnV` 61,0 916×479 and `PagesPanel` 61,482 1119×80; the 3-px gap and
 /// the 10-px bottom margin are DFM geometry, not slack. Below the declared
 /// minimum viewport the ratios clamp, but the bottom strip keeps its order.
-fn panel_layout(vp: Rect) -> (Rect, Rect, Rect, Rect) {
-    let rail_w = RAIL_W.min((vp.width() * 0.16).max(44.0));
+fn panel_layout(vp: Rect, tier: IconSize) -> (Rect, Rect, Rect, Rect) {
+    let rail_w = rail_width(tier).min((vp.width() * 0.16).max(44.0));
     let action_w = ACTION_W.min((vp.width() * 0.28).max(150.0));
     let pages_h = PAGES_H.min((vp.height() * 0.24).max(60.0));
     let canvas_bottom = (vp.max.y - pages_h - PAGES_BOTTOM_MARGIN - PAGE_GAP).max(120.0);
@@ -79,6 +77,16 @@ fn panel_layout(vp: Rect) -> (Rect, Rect, Rect, Rect) {
         egui::pos2(vp.max.x - action_w, canvas_bottom),
     );
     (rail, action, page, canvas)
+}
+
+/// Canvas viewport size for a tier. The rail side must follow the single
+/// `rail_width` derivation (issue #22), not a fixed 60 px constant.
+pub(super) fn canvas_view_size(vp: Rect, tier: IconSize) -> Vec2 {
+    let rail_w = rail_width(tier);
+    Vec2::new(
+        (vp.width() - rail_w - ACTION_W).max(60.0),
+        (vp.height() - PAGES_H).max(60.0),
+    )
 }
 const INK: Color32 = Color32::from_rgb(0x20, 0x20, 0x20);
 const MUTED: Color32 = Color32::from_rgb(0x66, 0x66, 0x66);
@@ -499,7 +507,7 @@ impl Page {
         }
 
         let vp = ctx.viewport_rect();
-        let (rail_rect, action_rect, page_rect, canvas_rect) = panel_layout(vp);
+        let (rail_rect, action_rect, page_rect, canvas_rect) = panel_layout(vp, self.icon_size);
 
         // Panels first: an option change must be visible in this frame's
         // canvas texture, not one frame later.
@@ -685,10 +693,7 @@ impl Page {
 
         let canvas_view = {
             let vp = ctx.viewport_rect();
-            Vec2::new(
-                (vp.width() - RAIL_W - ACTION_W).max(60.0),
-                (vp.height() - PAGES_H).max(60.0),
-            )
+            canvas_view_size(vp, self.icon_size)
         };
 
         for ev in &events {
@@ -2900,7 +2905,7 @@ mod tests {
     #[test]
     fn panel_layout_matches_the_dfm_rectangles() {
         let vp = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1182.0, 572.0));
-        let (rail, action, page, canvas) = panel_layout(vp);
+        let (rail, action, page, canvas) = panel_layout(vp, IconSize::Small);
         assert_eq!(rail.width(), 60.0);
         assert_eq!(canvas.left(), 61.0);
         assert_eq!(canvas.right(), 977.0, "ImageEnV right edge");
@@ -2915,8 +2920,48 @@ mod tests {
 
     #[test]
     fn rail_width_small_matches_dfm() {
-        assert_eq!(rail_width(IconSize::Small), RAIL_W);
+        // Small reproduces the DFM 60 px rail; the derived width is the
+        // single source for the rail background and canvas split.
+        assert_eq!(rail_width(IconSize::Small), 60.0);
         assert_eq!(rail_button(IconSize::Small), 26.0);
+    }
+
+    #[test]
+    fn panel_layout_and_canvas_view_share_the_rail_width_source() {
+        // Issue #22: rail background, canvas split and canvas viewport width
+        // must all derive from the one `rail_width(tier)` value, not a fixed
+        // 60 px constant.
+        let vp = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1182.0, 572.0));
+        for tier in IconSize::ALL {
+            let (rail, _action, _page, _canvas) = panel_layout(vp, tier);
+            assert_eq!(
+                rail.width(),
+                rail_width(tier),
+                "rail background must follow rail_width({tier:?})"
+            );
+            let view = canvas_view_size(vp, tier);
+            assert_eq!(
+                view.x,
+                vp.width() - rail_width(tier) - ACTION_W,
+                "canvas view width must subtract rail_width({tier:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn xl_rail_button_right_edge_stays_inside_the_rail() {
+        // Issue #22 geometry defect: XL right column right edge was
+        // min.x + 61 against a 60 px rail background. The derived rail
+        // width must cover the right-column button with its 3 px margin.
+        for tier in IconSize::ALL {
+            let btn = rail_button(tier);
+            let right_edge = rail_width(tier) - 3.0;
+            assert!(
+                right_edge >= btn,
+                "tier {tier:?} button right edge {right_edge} overflows rail {:.1}",
+                rail_width(tier)
+            );
+        }
     }
 
     #[test]

@@ -22,8 +22,9 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExA, DefWindowProcA, DestroyMenu, GetClientRect,
-    GetCursorPos, GetWindowLongPtrA, LoadCursorA, PostMessageA, RegisterClassExA,
-    SetForegroundWindow, SetWindowLongPtrA, ShowWindow, TrackPopupMenu, CS_HREDRAW, CS_VREDRAW,
+    GetCursorPos, GetWindowLongPtrA, GetWindowRect, LoadCursorA, MoveWindow,
+    PostMessageA, RegisterClassExA, SetForegroundWindow, SetWindowLongPtrA, ShowWindow,
+    TrackPopupMenu, CS_HREDRAW, CS_VREDRAW,
     GWLP_USERDATA, HTCLIENT, IDC_ARROW, MF_GRAYED, MF_SEPARATOR, MF_STRING, SW_SHOW, TPM_RETURNCMD,
     TPM_RIGHTBUTTON, WM_LBUTTONUP, WM_NCHITTEST, WM_PAINT, WNDCLASSEXA, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
@@ -77,9 +78,33 @@ pub const fn panel_metrics(icon: IconSize) -> PanelMetrics {
 static ACTIVE_ICON: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 fn active_metrics() -> PanelMetrics {
-    let tier = IconSize::from_i8(ACTIVE_ICON.load(std::sync::atomic::Ordering::Relaxed) as i8)
-        .unwrap_or_default();
+    let tier = active_tier();
     panel_metrics(tier)
+}
+
+/// Tier the visible panel currently follows. Reads the shared slot without
+/// touching Win32, so the active tier can be asserted in tests.
+pub fn active_tier() -> IconSize {
+    IconSize::from_i8(ACTIVE_ICON.load(std::sync::atomic::Ordering::Relaxed) as i8)
+        .unwrap_or_default()
+}
+
+/// Re-apply a tier to the already-created panel: refresh the shared slot,
+/// then resize/repaint the existing window so the new button size and panel
+/// dimensions take effect without a restart (issue #22). A null HWND only
+/// updates the slot, which keeps the call usable in headless tests.
+pub fn apply_tier(hwnd: HWND, tier: IconSize) {
+    ACTIVE_ICON.store(tier.as_i8() as i32, std::sync::atomic::Ordering::Relaxed);
+    if hwnd.is_null() {
+        return;
+    }
+    let m = panel_metrics(tier);
+    unsafe {
+        let mut rc = RECT::default();
+        GetWindowRect(hwnd, &mut rc);
+        // fRepaint=1 queues the repaint so the new metrics show this frame.
+        MoveWindow(hwnd, rc.left, rc.top, m.panel_w, m.panel_h, 1);
+    }
 }
 
 pub const CMD_WINDOW_OBJECT: i32 = 2;
@@ -615,6 +640,15 @@ mod tests {
         assert_eq!(m.left, 5);
         assert_eq!(m.toolbar_top, 26);
         assert_eq!(m.header_h, 24);
+    }
+
+    #[test]
+    fn apply_tier_updates_shared_slot_without_a_window() {
+        // Issue #22: a tier change refreshes the shared slot even when the
+        // panel HWND is null (headless test path); active_metrics then read
+        // the new tier on the next paint.
+        apply_tier(std::ptr::null_mut(), IconSize::Large);
+        assert_eq!(active_tier(), IconSize::Large);
     }
 
     #[test]

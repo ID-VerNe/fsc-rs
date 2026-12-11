@@ -14,7 +14,7 @@ use std::mem;
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
 use windows_sys::Win32::UI::Shell::{
-    Shell_NotifyIconA, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NOTIFYICONDATAA,
+    Shell_NotifyIconA, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_MODIFY, NOTIFYICONDATAA,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExA, DefWindowProcA, DestroyMenu,
@@ -311,6 +311,57 @@ const WM_USER_FSC_TRAY: u32 = 0x8001;
 /// Panel button / tray command: wParam = mode, lParam = panel HWND.
 pub const WM_USER_FSC_PANEL: u32 = 0x8002;
 
+/// Tray-notification backend, injected so the tier-change path can be
+/// asserted without a real notification icon (issue #22 验收③).
+pub trait TrayIconSink: 'static {
+    /// Re-set the notification icon for the chosen tier (NIM_MODIFY/NIF_ICON).
+    fn set_tier(&self, tier: IconSize);
+}
+
+/// Win32 backend: updates the existing tray icon in place. The tier selects
+/// the icon once per-tier assets exist; the placeholder build reloads the
+/// app icon and the requested tier crosses the trait boundary for tests.
+struct WinTraySink {
+    hwnd: HWND,
+}
+
+impl TrayIconSink for WinTraySink {
+    fn set_tier(&self, tier: IconSize) {
+        let _ = tier;
+        let hicon = unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::LoadIconA(
+                std::ptr::null_mut(),
+                windows_sys::Win32::UI::WindowsAndMessaging::IDI_APPLICATION as *const u8,
+            )
+        };
+        let mut nid: NOTIFYICONDATAA = unsafe { mem::zeroed() };
+        nid.cbSize = mem::size_of::<NOTIFYICONDATAA>() as u32;
+        nid.hWnd = self.hwnd;
+        nid.uID = 1;
+        nid.uFlags = NIF_ICON;
+        nid.hIcon = hicon;
+        unsafe {
+            Shell_NotifyIconA(NIM_MODIFY, &nid);
+        }
+    }
+}
+
+/// Apply a tier change across the panel, Draw page and tray in one place.
+/// Split out from the message loop so each refresh side can be asserted in
+/// a headless test (issue #22 验收③).
+fn apply_icon_size_change(
+    panel: HWND,
+    editor: &Option<EditorHandle>,
+    sink: &dyn TrayIconSink,
+    tier: IconSize,
+) {
+    crate::main_panel::apply_tier(panel, tier);
+    if let Some(editor) = editor {
+        editor.set_icon_size(tier);
+    }
+    sink.set_tier(tier);
+}
+
 pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(), String> {
     // Spawn the Draw page *before* anything else. Its first egui frame costs
     // 205-260 ms on this machine (see src/editor/host.rs), and that cost has
@@ -367,6 +418,7 @@ pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(),
     if hwnd.is_null() {
         return Err("CreateWindowExA failed".into());
     }
+    let sink = WinTraySink { hwnd };
 
     // --- Register the 15 hotkey slots from settings -----------------------
     let mut slots: Vec<Slot> = Vec::new();
@@ -502,13 +554,14 @@ pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(),
                             .iter()
                             .find(|t| TRAY_ICON_BASE + t.as_i8() as usize == cmd as usize)
                         {
-                            // Persist the tier to fsc.db; the open panel/rail
-                            // re-read it on the next launch (live re-layout of
-                            // an already-open window is deferred, see PR impact).
+                            // Persist the tier to fsc.db, then refresh the open
+                            // panel, Draw page and tray in place (issue #22): no
+                            // restart required.
                             settings_ref.icon_size = Some(tier.as_i8());
                             if let Err(e) = crate::config::save(&db_path, &settings_ref) {
                                 eprintln!("[settings] icon size not persisted: {e}");
                             }
+                            apply_icon_size_change(panel, &editor, &sink, *tier);
                             continue;
                         }
                         let lang_idx = (cmd as usize).wrapping_sub(TRAY_LANG_BASE);
@@ -1252,6 +1305,30 @@ mod tests {
             registered,
             last_error,
         }
+    }
+
+    /// Test sink: records every tier it was asked to apply, so the
+    /// tier-change path can be asserted without a real notification icon
+    /// (issue #22 验收③).
+    struct RecordingSink {
+        calls: std::sync::Mutex<Vec<IconSize>>,
+    }
+
+    impl TrayIconSink for RecordingSink {
+        fn set_tier(&self, tier: IconSize) {
+            self.calls.lock().expect("recording sink lock").push(tier);
+        }
+    }
+
+    #[test]
+    fn icon_size_change_refreshes_panel_slot_and_tray_sink() {
+        let sink = RecordingSink {
+            calls: std::sync::Mutex::new(Vec::new()),
+        };
+        apply_icon_size_change(std::ptr::null_mut(), &None, &sink, IconSize::XL);
+        let calls = sink.calls.lock().expect("recording sink lock").clone();
+        assert_eq!(calls, vec![IconSize::XL]);
+        assert_eq!(crate::main_panel::active_tier(), IconSize::XL);
     }
 
     #[test]
