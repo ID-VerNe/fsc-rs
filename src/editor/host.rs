@@ -41,7 +41,7 @@ use egui::{Color32, ColorImage, Rect, TextureOptions, Vec2};
 #[path = "host_ui.rs"]
 mod host_ui;
 pub use host_ui::Theme;
-use host_ui::{ACTION_W, PAGES_H, RAIL_W};
+use host_ui::{rail_width, ACTION_W, PAGES_H};
 
 /// What the shell asks the page to do.
 pub enum Cmd {
@@ -62,6 +62,9 @@ pub enum Cmd {
     /// Flatten and write a PNG (harness path; the interactive save will grow
     /// a real dialog).
     Save { path: PathBuf },
+    /// Refresh the toolbar/rail icon tier on the already-spawned page
+    /// (issue #22): tier changes apply at runtime, no restart required.
+    SetIconSize { tier: IconSize },
 }
 
 /// What the page reports back.
@@ -104,6 +107,10 @@ impl EditorHandle {
     }
     pub fn save(&self, path: PathBuf) {
         let _ = self.tx.send(Cmd::Save { path });
+    }
+    /// Push a new icon tier to the page; it takes effect on the next frame.
+    pub fn set_icon_size(&self, tier: IconSize) {
+        let _ = self.tx.send(Cmd::SetIconSize { tier });
     }
     /// Drain whatever the page has reported. Non-blocking.
     pub fn poll(&self) -> Vec<Result> {
@@ -343,7 +350,7 @@ impl Page {
                     if let Some(b) = self.base.as_ref() {
                         let vp = ctx.viewport_rect();
                         let view = Vec2::new(
-                            (vp.width() - RAIL_W - ACTION_W).max(120.0),
+                            (vp.width() - rail_width(self.icon_size) - ACTION_W).max(120.0),
                             (vp.height() - PAGES_H).max(120.0),
                         );
                         self.board.zoom_to(100.0);
@@ -373,6 +380,9 @@ impl Page {
                 }
                 Cmd::Save { path } => {
                     self.service_save(path);
+                }
+                Cmd::SetIconSize { tier } => {
+                    self.icon_size = tier;
                 }
             }
         }
@@ -991,5 +1001,29 @@ mod tests {
         let replies = handle.poll();
         let consumed = matches!(&replies[..], [Result::Saved(p)] if *p == path);
         assert!(consumed, "Saved reply was not consumed");
+    }
+
+    #[test]
+    fn set_icon_size_command_reaches_the_page_channel() {
+        use std::sync::mpsc;
+        use std::sync::{Arc, Mutex};
+        use crate::config::IconSize;
+
+        let (tx, rx) = mpsc::channel();
+        let (out_tx, out_rx) = mpsc::channel();
+        let handle = EditorHandle {
+            tx,
+            out: Arc::new(Mutex::new(out_rx)),
+        };
+
+        // `set_icon_size` pushes the tier over the inbound channel; the page
+        // applies it on the next frame (issue #22 live refresh).
+        handle.set_icon_size(IconSize::XL);
+        let cmd = rx.try_recv().expect("SetIconSize command must reach the page");
+        match cmd {
+            Cmd::SetIconSize { tier } => assert_eq!(tier, IconSize::XL),
+            _ => panic!("expected SetIconSize command"),
+        }
+        let _ = out_tx;
     }
 }
