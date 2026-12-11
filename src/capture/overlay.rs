@@ -171,7 +171,13 @@ impl Overlay {
 pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
     let t0 = std::time::Instant::now();
     let include_cursor = settings.display_mouse_cursor.unwrap_or(false);
-    let frozen = FrozenDesktop::grab(include_cursor)?;
+    let frozen = match FrozenDesktop::grab(include_cursor) {
+        Some(f) => f,
+        None => {
+            crate::capture::note_capture_failure("freeze desktop snapshot failed");
+            return None;
+        }
+    };
     let t_freeze = t0.elapsed();
 
     let desktop = frozen.rect;
@@ -208,6 +214,7 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
             if !master_hbmp.is_null() {
                 DeleteObject(master_hbmp as _);
             }
+            crate::capture::note_capture_failure("create master DIB section failed");
             return None;
         }
         let master_bits = bits as *mut u8;
@@ -224,6 +231,7 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
         let master_dc = CreateCompatibleDC(std::ptr::null_mut());
         if master_dc.is_null() {
             DeleteObject(master_hbmp as _);
+            crate::capture::note_capture_failure("create master compatible DC failed");
             return None;
         }
         SelectObject(master_dc, master_hbmp as _);
@@ -250,6 +258,7 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
             if !work_hbmp.is_null() {
                 DeleteObject(work_hbmp as _);
             }
+            crate::capture::note_capture_failure("create work DIB section failed");
             return None;
         }
         // Work DIB: a second copy of the master that we XOR-draw onto.
@@ -268,6 +277,7 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
             }
             DeleteObject(master_hbmp as _);
             DeleteDC(master_dc);
+            crate::capture::note_capture_failure("create work DIB section failed");
             return None;
         }
         let work_bits = bits as *mut u8;
@@ -283,6 +293,7 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
             DeleteObject(work_hbmp as _);
             DeleteObject(master_hbmp as _);
             DeleteDC(master_dc);
+            crate::capture::note_capture_failure("create work compatible DC failed");
             return None;
         }
         SelectObject(work_dc, work_hbmp as _);
@@ -443,6 +454,7 @@ fn create_and_run_overlay(t_start: std::time::Instant) -> bool {
             hIconSm: std::ptr::null_mut(),
         };
         if RegisterClassExA(&wc) == 0 {
+            crate::capture::note_capture_failure("register rectangle overlay window class failed");
             return false;
         }
 
@@ -462,6 +474,7 @@ fn create_and_run_overlay(t_start: std::time::Instant) -> bool {
             std::ptr::null(),
         );
         if hwnd.is_null() {
+            crate::capture::note_capture_failure("create rectangle overlay window failed");
             return false;
         }
         with_overlay(|o| o.hwnd = hwnd).expect("overlay missing");

@@ -15,6 +15,31 @@ pub mod magnifier;
 
 use crate::config::ProgramSettings;
 
+// Per-thread capture failure channel.
+//
+// The overlay entry points return `Option<CaptureResult>`: `None` means
+// either the user cancelled (Esc / right-click) or overlay creation /
+// foreground failed. The overlay records the *creation/foreground*
+// failure here before returning `None`; the shell reads it back to show
+// a visible error instead of silently treating the failure as a cancel.
+// `take` clears the value, so the next capture starts clean.
+thread_local! {
+    static CAPTURE_FAILURE: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Record why the current capture could not start (overlay create /
+/// foreground / freeze failure). Cancels must not call this.
+pub fn note_capture_failure(msg: impl Into<String>) {
+    CAPTURE_FAILURE.with(|c| *c.borrow_mut() = Some(msg.into()));
+}
+
+/// Take the recorded capture failure, if any. Returns `None` when the last
+/// `None` result was a user cancel rather than a startup failure.
+pub fn take_capture_failure() -> Option<String> {
+    CAPTURE_FAILURE.with(|c| c.borrow_mut().take())
+}
+
 /// Entry point called by the shell when hotkey slot 3 fires.
 /// Returns Some(cropped 24-bit RGB pixels) on accept, None on cancel.
 pub fn run(settings: &ProgramSettings) -> Option<overlay::CaptureResult> {
@@ -26,7 +51,13 @@ pub fn run(settings: &ProgramSettings) -> Option<overlay::CaptureResult> {
 /// this also gives the floating panel a one-click command that works without
 /// cursor injection.
 pub fn run_full_screen(_settings: &ProgramSettings) -> Option<overlay::CaptureResult> {
-    let frozen = freeze::FrozenDesktop::grab(false)?;
+    let frozen = match freeze::FrozenDesktop::grab(false) {
+        Some(f) => f,
+        None => {
+            note_capture_failure("freeze desktop snapshot failed");
+            return None;
+        }
+    };
     let d = frozen.rect;
     if d.width <= 0 || d.height <= 0 {
         return None;
