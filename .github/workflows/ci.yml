@@ -1,0 +1,38 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+# PIPE-CI-001: 门禁至少包含 lint（clippy）与测试两类步骤。
+# job 名固定为 `build`，供分支保护 required check 引用（PIPE-CI-003）。
+jobs:
+  build:
+    name: build
+    runs-on: windows-latest
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      # lint：warn 级，不加 `-D warnings`。
+      # 基线 master=edcf0c5 存在既有 clippy 告警；其中 `#[cfg(test)]` 测试代码里有
+      # 13 条 correctness 组（deny-by-default）命中（erasing_op，src/editor/board.rs
+      # 测试模块）。本 PR 不动 src（见「非目标」），故用 `--cap-lints warn` 把这些
+      # 既有 deny 命中降为告警，避免把历史债务挡在 CI 外；测试代码 clippy 债务与
+      # 全仓 rustfmt 基线分别由 follow-up issue 跟踪（见 PR「影响面」段）。
+      - name: clippy (warn-level)
+        env:
+          RUSTFLAGS: --cap-lints warn
+        shell: pwsh
+        run: cargo clippy --all-targets
+
+      # 测试：硬门禁（PIPE-PR-006 / PIPE-CI-001）。
+      - name: test
+        shell: pwsh
+        run: cargo test --all-targets
+
+      # 资产 / 隐私门（PIPE-CI-005）：拒绝二进制/签名/日志/截图、超大文件与隐私模式命中。
+      - name: assets / privacy gate
+        shell: pwsh
+        run: pwsh -NoProfile -File scripts/check-assets.ps1 -All
