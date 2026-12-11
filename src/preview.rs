@@ -771,11 +771,14 @@ impl Preview {
             left += w + 6;
         }
         // Row 3 carries the image dimensions, like the third dock's
-        // read-only info panel.
+        // read-only info panel. The dimension segment reuses the
+        // `draw.dimensions` template so the `px` unit follows the active
+        // language (issue #49).
+        let dims = crate::i18n::t("draw.dimensions")
+            .replace("{w}", &self.image_width().to_string())
+            .replace("{h}", &self.image_height().to_string());
         let info = format!(
-            "  {} x {} px     {} {}",
-            self.image_width(),
-            self.image_height(),
+            "  {dims}     {} {}",
             1,
             crate::i18n::t("draw.col_objects")
         );

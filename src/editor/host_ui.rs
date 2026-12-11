@@ -517,8 +517,9 @@ fn tooltip_rect(anchor: Pos2, align: egui::RectAlign, size: Vec2) -> Rect {
 
 /// Show a hover tooltip for a widget, placed above it (flipping below near the
 /// top edge) and clamped inside the window. `widget_rect` is the widget's
-/// screen rect used for placement.
-fn widget_tooltip(ui: &Ui, resp: &egui::Response, text: &str, widget_rect: Rect) {
+/// screen rect used for placement. Shared with the host's colour swatch so
+/// every hover tooltip uses the same placement strategy (issue #49).
+pub(super) fn widget_tooltip(ui: &Ui, resp: &egui::Response, text: &str, widget_rect: Rect) {
     let ctx = ui.ctx();
     let screen = ctx.viewport_rect();
 
@@ -3308,6 +3309,40 @@ mod tests {
             assert!(tip.top() >= screen.top() - 1e-3);
             assert!(tip.bottom() <= screen.bottom() + 1e-3);
         }
+    }
+
+    #[test]
+    fn swatch_tooltip_uses_the_same_placement_strategy_as_other_widgets() {
+        // The colour swatch (32×24, `host.rs::color_swatch`) routes its RGB
+        // hover tip through `widget_tooltip` -> `tooltip_placement`. Pin the
+        // swatch-sized rect to the same above / edge-flip / horizontal-clamp
+        // contract as the rail icons, so a bespoke swatch placement cannot
+        // slip back in (issue #49, follow-up to #26).
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1182.0, 572.0));
+
+        // Room above: tooltip sits above the swatch, clear of the hotspot.
+        let swatch = Rect::from_min_size(egui::pos2(200.0, 200.0), egui::vec2(32.0, 24.0));
+        let (anchor, align) = tooltip_placement(swatch, screen, 120.0, 24.0);
+        assert_eq!(align, egui::RectAlign::TOP);
+        let tip = tooltip_rect(anchor, align, egui::vec2(120.0, 24.0));
+        assert!(tip.bottom() <= swatch.top() - TIP_GAP + 1e-3);
+        let hotspot = Rect::from_center_size(swatch.center(), egui::vec2(4.0, 4.0));
+        assert!(!tip.intersects(hotspot));
+
+        // Flush to the top edge: flips below and stays on screen.
+        let top = Rect::from_min_size(egui::pos2(200.0, 0.0), egui::vec2(32.0, 24.0));
+        let (anchor, align) = tooltip_placement(top, screen, 120.0, 24.0);
+        assert_eq!(align, egui::RectAlign::BOTTOM);
+        let tip = tooltip_rect(anchor, align, egui::vec2(120.0, 24.0));
+        assert!(tip.top() >= top.bottom() + TIP_GAP - 1e-3);
+        assert!(tip.bottom() <= screen.bottom() + 1e-3);
+
+        // Near the left edge: horizontal clamp keeps the tip on screen.
+        let left = Rect::from_min_size(egui::pos2(0.0, 200.0), egui::vec2(32.0, 24.0));
+        let (anchor, align) = tooltip_placement(left, screen, 120.0, 24.0);
+        let tip = tooltip_rect(anchor, align, egui::vec2(120.0, 24.0));
+        assert!(tip.left() >= screen.left() - 1e-3);
+        assert!(tip.right() <= screen.right() + 1e-3);
     }
 
     /// Every F-key × Ctrl slot that `shortcut_tool` binds.

@@ -377,8 +377,13 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Result>, handle: EditorHandle, theme: Theme
     };
     // A failure here used to be silent, which presented as "D does nothing"
     // with no clue why. Say it out loud.
+    // The eframe `app_name` also seeds the viewport `app_id` (storage
+    // identifier); the visible title already comes from `with_title` above.
+    // This product does not persist eframe storage (no `App::save` /
+    // `persistence_path`), so localizing the name carries no stored-state
+    // tradeoff (issue #49).
     let result = eframe::run_native(
-        "Draw",
+        crate::i18n::t("tb.draw"),
         options,
         Box::new(move |_cc| {
             let page = Page {
@@ -898,7 +903,18 @@ fn color_swatch(ui: &mut egui::Ui, color: &mut Color32, name: &str) -> egui::Res
         egui::Stroke::new(1.0, Color32::GRAY),
         egui::StrokeKind::Middle,
     );
-    let resp = resp.on_hover_text(format!("RGB({}, {}, {})", color.r(), color.g(), color.b()));
+    // The RGB value as a hover tooltip, so the swatch carries its own
+    // colour identity instead of relying on memory. Placement goes through
+    // the shared `widget_tooltip` strategy (above, edge-flip, horizontal
+    // clamp), same as every other widget (issue #49, follow-up to #26).
+    let tip = format!(
+        "{}({}, {}, {})",
+        crate::i18n::t("fld.rgb"),
+        color.r(),
+        color.g(),
+        color.b()
+    );
+    host_ui::widget_tooltip(ui, &resp, &tip, rect);
     // Palette popup anchored to the swatch; clicking a swatch in the
     // palette closes it (PopupCloseBehavior::Selection closes on any
     // interaction outside, and we also close explicitly on pick).
