@@ -26,7 +26,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_POPUP,
 };
 
-use crate::config::ProgramSettings;
+use crate::config::{IconSize, ProgramSettings};
 use crate::editor::host::EditorHandle;
 use crate::winvis::{Action, Role, VisState, WinEvent};
 use crate::winvis::force_foreground;
@@ -167,7 +167,7 @@ const WM_USER_FSC_TRAY: u32 = 0x8001;
 /// Panel button / tray command: wParam = mode, lParam = panel HWND.
 pub const WM_USER_FSC_PANEL: u32 = 0x8002;
 
-pub fn run(settings: ProgramSettings) -> Result<(), String> {
+pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(), String> {
     // Spawn the Draw page *before* anything else. Its first egui frame costs
     // 205-260 ms on this machine (see src/editor/host.rs), and that cost has
     // to land somewhere: either here, while the user is still reaching for
@@ -175,7 +175,7 @@ pub fn run(settings: ProgramSettings) -> Result<(), String> {
     // by 2.5x. Starting it first is the entire reason the architecture is
     // shaped this way.
     let theme = crate::editor::host::Theme::from_settings(&settings);
-    let editor = crate::editor::host::spawn_once(theme);
+    let editor = crate::editor::host::spawn_once(theme, settings.icon_size());
     match &editor {
         Some(_) => println!("[draw] page spawned, window built hidden"),
         None => eprintln!("[draw] page thread failed to start; D will not work"),
@@ -271,7 +271,7 @@ pub fn run(settings: ProgramSettings) -> Result<(), String> {
     }
 
     add_tray(hwnd);
-    let panel = crate::main_panel::create(hwnd);
+    let panel = crate::main_panel::create(hwnd, settings.icon_size());
     if panel.is_null() {
         eprintln!("[panel] creation failed; tray and hotkeys remain usable");
     }
@@ -289,7 +289,7 @@ pub fn run(settings: ProgramSettings) -> Result<(), String> {
 
     // Message loop: hotkeys and tray callbacks both arrive here.
     let mut msg = unsafe { mem::zeroed() };
-    let settings_ref = settings;
+    let mut settings_ref = settings;
     // Capture → preview → Draw visibility state machine. The shell owns the
     // panel HWND; the preview HWND and the Draw page are reached through their
     // existing handles.
@@ -325,6 +325,19 @@ pub fn run(settings: ProgramSettings) -> Result<(), String> {
                     if let Some(cmd) = tray_menu(hwnd, panel, &settings_ref) {
                         if cmd == crate::main_panel::CMD_EXIT {
                             break;
+                        }
+                        if let Some(tier) = IconSize::ALL
+                            .iter()
+                            .find(|t| TRAY_ICON_BASE + t.as_i8() as usize == cmd as usize)
+                        {
+                            // Persist the tier to fsc.db; the open panel/rail
+                            // re-read it on the next launch (live re-layout of
+                            // an already-open window is deferred, see PR impact).
+                            settings_ref.icon_size = Some(tier.as_i8());
+                            if let Err(e) = crate::config::save(&db_path, &settings_ref) {
+                                eprintln!("[settings] icon size not persisted: {e}");
+                            }
+                            continue;
                         }
                         run_panel_command(cmd, &settings_ref, &editor, panel, &mut vis);
                     }
@@ -431,6 +444,16 @@ fn tray_menu(owner: HWND, panel: HWND, settings: &ProgramSettings) -> Option<i32
             item(m, MF_GRAYED | MF_STRING, TRAY_TOGGLE_BASE + 2, "Auto Caption");
             item(m, MF_GRAYED | MF_STRING, TRAY_TOGGLE_BASE + 3, "Auto Edge/Watermark");
             item(m, MF_GRAYED | MF_STRING, TRAY_TOGGLE_BASE + 4, "Preview in Editor");
+            sep(m);
+            sub(m, "Icon Size", &|m| {
+                for tier in IconSize::ALL {
+                    let mut flags = MF_STRING;
+                    if settings.icon_size() == tier {
+                        flags |= MF_CHECKED;
+                    }
+                    item(m, flags, TRAY_ICON_BASE + tier.as_i8() as usize, tier.label());
+                }
+            });
         });
         sep(menu);
 
@@ -495,6 +518,8 @@ const TRAY_POS_LR: usize = 1533;
 const TRAY_DEST_BASE: usize = 1600;
 const TRAY_DELAY_BASE: usize = 1612;
 const TRAY_TOGGLE_BASE: usize = 1630;
+/// Icon-size radio commands (issue #14): `TRAY_ICON_BASE + tier.as_i8()`.
+const TRAY_ICON_BASE: usize = 1640;
 
 const DESTINATIONS: [&str; 12] = [
     "To Editor",

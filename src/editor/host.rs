@@ -31,6 +31,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
 
+use crate::config::IconSize;
 use crate::editor::board::{self, Board, State};
 use crate::editor::model::{self, Dash, Geom, SelShape};
 use crate::editor::raster;
@@ -122,7 +123,7 @@ impl EditorHandle {
 /// egui/winit needs a thread running its own message loop. On Windows that
 /// thread need not be the process main thread, so the page can live beside
 /// the Win32 preview instead of replacing it.
-pub fn spawn(theme: Theme) -> Option<EditorHandle> {
+pub fn spawn(theme: Theme, icon: IconSize) -> Option<EditorHandle> {
     let (tx, rx) = mpsc::channel();
     let (out_tx, out_rx) = mpsc::channel();
     let handle = EditorHandle {
@@ -132,7 +133,7 @@ pub fn spawn(theme: Theme) -> Option<EditorHandle> {
     std::thread::Builder::new()
         .name("draw-page".into())
         .stack_size(8 * 1024 * 1024)
-        .spawn(move || run(rx, out_tx, theme))
+        .spawn(move || run(rx, out_tx, theme, icon))
         .ok()?;
     Some(handle)
 }
@@ -146,8 +147,8 @@ pub fn spawn(theme: Theme) -> Option<EditorHandle> {
 /// paid on the first call and never again.
 static PAGE: std::sync::OnceLock<Option<EditorHandle>> = std::sync::OnceLock::new();
 
-pub fn spawn_once(theme: Theme) -> Option<EditorHandle> {
-    PAGE.get_or_init(|| spawn(theme)).clone()
+pub fn spawn_once(theme: Theme, icon: IconSize) -> Option<EditorHandle> {
+    PAGE.get_or_init(|| spawn(theme, icon)).clone()
 }
 
 /// True once the page thread has been started. Useful for tests that want to
@@ -209,6 +210,8 @@ struct Page {
     /// Draw-page colours from `EditorBackgroundColor` / `EditorChessBoard`
     /// (spec 04 §5.2), captured when the page is spawned.
     theme: Theme,
+    /// Toolbar/rail icon tier (issue #14), captured when the page is spawned.
+    icon_size: IconSize,
     /// Set once the light Windows visuals + Tahoma font have been installed.
     themed: bool,
     /// Canvas rect size from the last frame, used by the rail's Fit button.
@@ -244,7 +247,7 @@ impl Default for ExpandState {
     }
 }
 
-fn run(rx: Receiver<Cmd>, tx: Sender<Result>, theme: Theme) {
+fn run(rx: Receiver<Cmd>, tx: Sender<Result>, theme: Theme, icon: IconSize) {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             // TTextBoard.Caption (dfm/TTEXTBOARD.json): "Draw".
@@ -294,6 +297,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Result>, theme: Theme) {
                 trace_io: std::env::var_os("FSC_RS_TRACE").is_some(),
                 status: String::new(),
                 theme,
+                icon_size: icon,
                 themed: false,
                 canvas_size: Vec2::new(900.0, 480.0),
                 emoji_picker: false,

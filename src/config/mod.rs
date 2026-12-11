@@ -1,7 +1,7 @@
 pub mod settings;
 pub mod tpf0;
 
-pub use settings::ProgramSettings;
+pub use settings::{IconSize, ProgramSettings};
 pub use tpf0::Root;
 
 use std::path::Path;

@@ -29,19 +29,58 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOPMOST, WS_POPUP,
 };
 
+use crate::config::IconSize;
 use crate::shell::WM_USER_FSC_PANEL;
 
-pub const PANEL_W: i32 = 309;
-/// Title row + one icon row. The DFM's design-time height is 192 because it
-/// also lays out the drop-down submenus; the visible capture panel in the
-/// shipped screenshots is a single 309×75 row, which is what this draws.
-pub const PANEL_H: i32 = 60;
-const HEADER_H: i32 = 24;
-const TOOLBAR_TOP: i32 = 26;
-const BTN: i32 = 23;
-const BTN_GAP: i32 = 2;
-const BTN_LEFT: i32 = 5;
-const ICON: i32 = 16;
+/// Pure panel geometry derived from the icon tier (issue #14). Kept free of
+/// Win32 handles so the layout can be unit-tested without a window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PanelMetrics {
+    pub panel_w: i32,
+    pub panel_h: i32,
+    pub header_h: i32,
+    pub toolbar_top: i32,
+    pub btn: i32,
+    pub gap: i32,
+    pub left: i32,
+    pub icon: i32,
+}
+
+/// Derive every panel dimension from the icon tier. The `Small` tier
+/// reproduces the baseline 309×60 panel, 23 px buttons and 16 px icons
+/// exactly (PIPE-FLAG-001: default must not change the baseline look).
+pub const fn panel_metrics(icon: IconSize) -> PanelMetrics {
+    let icon = icon.pixels();
+    let btn = icon + 7;
+    let gap = 2;
+    let left = 5;
+    let header_h = 24;
+    let toolbar_top = 26;
+    // 12 visible buttons in one row; side/bottom margins match the baseline.
+    let panel_w = left + TOOLBAR.len() as i32 * btn + (TOOLBAR.len() as i32 - 1) * gap + 6;
+    let panel_h = toolbar_top + btn + 11;
+    PanelMetrics {
+        panel_w,
+        panel_h,
+        header_h,
+        toolbar_top,
+        btn,
+        gap,
+        left,
+        icon,
+    }
+}
+
+/// Tier the visible panel was created with. The panel is a single
+/// process-wide instance, so one slot is enough; `wnd_proc` rebuilds the
+/// layout from it without threading state through Win32 messages.
+static ACTIVE_ICON: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+fn active_metrics() -> PanelMetrics {
+    let tier = IconSize::from_i8(ACTIVE_ICON.load(std::sync::atomic::Ordering::Relaxed) as i8)
+        .unwrap_or_default();
+    panel_metrics(tier)
+}
 
 pub const CMD_WINDOW_OBJECT: i32 = 2;
 pub const CMD_RECTANGLE: i32 = 3;
@@ -125,18 +164,18 @@ fn rgb(r: u8, g: u8, b: u8) -> u32 {
     r as u32 | ((g as u32) << 8) | ((b as u32) << 16)
 }
 
-fn toolbar_rects() -> Vec<(RECT, i32)> {
+fn toolbar_rects(m: &PanelMetrics) -> Vec<(RECT, i32)> {
     TOOLBAR
         .iter()
         .enumerate()
         .map(|(i, cmd)| {
-            let left = BTN_LEFT + i as i32 * (BTN + BTN_GAP);
+            let left = m.left + i as i32 * (m.btn + m.gap);
             (
                 RECT {
                     left,
-                    top: TOOLBAR_TOP,
-                    right: left + BTN,
-                    bottom: TOOLBAR_TOP + BTN,
+                    top: m.toolbar_top,
+                    right: left + m.btn,
+                    bottom: m.toolbar_top + m.btn,
                 },
                 *cmd,
             )
@@ -151,23 +190,23 @@ fn enabled(cmd: i32) -> bool {
     }
 }
 
-fn hit(x: i32, y: i32) -> Option<i32> {
-    if y < HEADER_H {
+fn hit(x: i32, y: i32, m: &PanelMetrics) -> Option<i32> {
+    if y < m.header_h {
         return None;
     }
-    toolbar_rects()
+    toolbar_rects(m)
         .into_iter()
         .find(|(r, cmd)| enabled(*cmd) && (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y))
         .map(|(_, cmd)| cmd)
 }
 
-fn title_hit(x: i32, y: i32) -> Option<i32> {
-    if y >= HEADER_H {
+fn title_hit(x: i32, y: i32, m: &PanelMetrics) -> Option<i32> {
+    if y >= m.header_h {
         return None;
     }
-    if x >= PANEL_W - 22 {
+    if x >= m.panel_w - 22 {
         Some(CMD_EXIT)
-    } else if x >= PANEL_W - 44 {
+    } else if x >= m.panel_w - 44 {
         // Minimise is panel-local, not a capture command.
         Some(CMD_MORE + 1)
     } else {
@@ -314,7 +353,7 @@ unsafe fn icon(hdc: *mut core::ffi::c_void, cmd: i32, x: i32, y: i32, ink: u32) 
     DeleteObject(pen as *mut _);
 }
 
-fn paint(hwnd: HWND) {
+fn paint(hwnd: HWND, m: &PanelMetrics) {
     unsafe {
         let mut rc = RECT::default();
         GetClientRect(hwnd, &mut rc);
@@ -339,7 +378,7 @@ fn paint(hwnd: HWND) {
             DeleteObject(br as *mut _);
         }
         let edge = CreateSolidBrush(rgb(0xA0, 0xA0, 0xA0));
-        let line_rc = RECT { left: 0, top: HEADER_H - 1, right: rc.right, bottom: HEADER_H };
+        let line_rc = RECT { left: 0, top: m.header_h - 1, right: rc.right, bottom: m.header_h };
         FillRect(hdc, &line_rc, edge);
         DeleteObject(edge as *mut _);
 
@@ -373,13 +412,13 @@ fn paint(hwnd: HWND) {
         // Minimise and close glyphs.
         let ink = CreatePen(PS_SOLID, 1, rgb(0x30, 0x30, 0x30));
         let oldp = SelectObject(hdc, ink as *mut _);
-        line(hdc, PANEL_W - 36, 12, PANEL_W - 28, 12);
-        line(hdc, PANEL_W - 17, 9, PANEL_W - 10, 16);
-        line(hdc, PANEL_W - 10, 9, PANEL_W - 17, 16);
+        line(hdc, m.panel_w - 36, 12, m.panel_w - 28, 12);
+        line(hdc, m.panel_w - 17, 9, m.panel_w - 10, 16);
+        line(hdc, m.panel_w - 10, 9, m.panel_w - 17, 16);
         SelectObject(hdc, oldp);
         DeleteObject(ink as *mut _);
 
-        for (i, (r, cmd)) in toolbar_rects().into_iter().enumerate() {
+        for (i, (r, cmd)) in toolbar_rects(m).into_iter().enumerate() {
             let on = enabled(cmd);
             if on {
                 let white = CreateSolidBrush(rgb(0xFF, 0xFF, 0xFF));
@@ -391,13 +430,24 @@ fn paint(hwnd: HWND) {
                 DeleteObject(b as *mut _);
             }
             let color = if on { rgb(0x20, 0x20, 0x20) } else { rgb(0xB0, 0xB0, 0xB0) };
-            icon(hdc, cmd, r.left + (BTN - ICON) / 2, r.top + (BTN - ICON) / 2, color);
+            icon(
+                hdc,
+                cmd,
+                r.left + (m.btn - m.icon) / 2,
+                r.top + (m.btn - m.icon) / 2,
+                color,
+            );
 
             // Group separators after Open, Fixed and Picker.
             if matches!(i, 0 | 7 | 9) {
                 let sep = CreateSolidBrush(rgb(0xC0, 0xC0, 0xC0));
-                let x = r.right + (BTN_GAP / 2);
-                let sr = RECT { left: x, top: TOOLBAR_TOP + 2, right: x + 1, bottom: TOOLBAR_TOP + BTN - 2 };
+                let x = r.right + (m.gap / 2);
+                let sr = RECT {
+                    left: x,
+                    top: m.toolbar_top + 2,
+                    right: x + 1,
+                    bottom: m.toolbar_top + m.btn - 2,
+                };
                 FillRect(hdc, &sr, sep);
                 DeleteObject(sep as *mut _);
             }
@@ -447,14 +497,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_PAINT => {
             let mut ps = mem::zeroed();
             BeginPaint(hwnd, &mut ps);
-            paint(hwnd);
+            paint(hwnd, &active_metrics());
             EndPaint(hwnd, &ps);
             0
         }
         WM_LBUTTONUP => {
             let x = (lp & 0xFFFF) as i16 as i32;
             let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
-            if let Some(cmd) = title_hit(x, y) {
+            let m = active_metrics();
+            if let Some(cmd) = title_hit(x, y, &m) {
                 if cmd == CMD_EXIT {
                     let parent = GetWindowLongPtrA(hwnd, GWLP_USERDATA) as HWND;
                     if !parent.is_null() {
@@ -465,7 +516,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 }
                 return 0;
             }
-            if let Some(cmd) = hit(x, y) {
+            if let Some(cmd) = hit(x, y, &m) {
                 if cmd == CMD_MORE {
                     show_more_menu(hwnd);
                 } else {
@@ -484,7 +535,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut wr);
             let cx = x - wr.left;
             let cy = y - wr.top;
-            if cy < HEADER_H && cx < PANEL_W - 44 {
+            let m = active_metrics();
+            if cy < m.header_h && cx < m.panel_w - 44 {
                 windows_sys::Win32::UI::WindowsAndMessaging::HTCAPTION as LRESULT
             } else {
                 HTCLIENT as LRESULT
@@ -495,7 +547,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 }
 
 /// Create the panel and show it at the upper-right of the primary work area.
-pub fn create(parent: HWND) -> HWND {
+pub fn create(parent: HWND, icon: IconSize) -> HWND {
+    let m = panel_metrics(icon);
+    ACTIVE_ICON.store(icon.as_i8() as i32, std::sync::atomic::Ordering::Relaxed);
     let class = b"FSCaptureMainPanel\0";
     let hinst = unsafe { GetModuleHandleA(std::ptr::null()) };
     let wc = WNDCLASSEXA {
@@ -516,7 +570,7 @@ pub fn create(parent: HWND) -> HWND {
         RegisterClassExA(&wc);
     }
     let sw = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics(0) };
-    let x = (sw - PANEL_W - 24).max(0);
+    let x = (sw - m.panel_w - 24).max(0);
     let hwnd = unsafe {
         CreateWindowExA(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
@@ -525,8 +579,8 @@ pub fn create(parent: HWND) -> HWND {
             WS_POPUP,
             x,
             24,
-            PANEL_W,
-            PANEL_H,
+            m.panel_w,
+            m.panel_h,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             hinst,
@@ -548,28 +602,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn default_tier_matches_baseline_geometry() {
+        // PIPE-FLAG-001: the Small tier must reproduce the baseline numbers
+        // exactly (309×60 panel, 23 px buttons, 16 px icons).
+        let m = panel_metrics(IconSize::Small);
+        assert_eq!(m.panel_w, 309);
+        assert_eq!(m.panel_h, 60);
+        assert_eq!(m.btn, 23);
+        assert_eq!(m.icon, 16);
+        assert_eq!(m.gap, 2);
+        assert_eq!(m.left, 5);
+        assert_eq!(m.toolbar_top, 26);
+        assert_eq!(m.header_h, 24);
+    }
+
+    #[test]
     fn toolbar_is_one_row_and_every_slot_is_distinct() {
         assert_eq!(TOOLBAR.len(), 12);
-        let rs = toolbar_rects();
-        for (i, (a, _)) in rs.iter().enumerate() {
-            assert!(a.right > a.left && a.bottom > a.top);
-            assert!(a.bottom <= PANEL_H, "button {i} falls outside the panel");
-            for (j, (b, _)) in rs.iter().enumerate().skip(i + 1) {
-                let overlap = a.left < b.right
-                    && b.left < a.right
-                    && a.top < b.bottom
-                    && b.top < a.bottom;
-                assert!(!overlap, "buttons {i} and {j} overlap");
+        for tier in IconSize::ALL {
+            let m = panel_metrics(tier);
+            let rs = toolbar_rects(&m);
+            for (i, (a, _)) in rs.iter().enumerate() {
+                assert!(a.right > a.left && a.bottom > a.top);
+                assert!(a.bottom <= m.panel_h, "tier {tier:?} button {i} falls off the bottom");
+                assert!(a.right <= m.panel_w, "tier {tier:?} button {i} falls off the right");
+                for (j, (b, _)) in rs.iter().enumerate().skip(i + 1) {
+                    let overlap = a.left < b.right
+                        && b.left < a.right
+                        && a.top < b.bottom
+                        && b.top < a.bottom;
+                    assert!(!overlap, "tier {tier:?} buttons {i} and {j} overlap");
+                }
             }
         }
     }
 
     #[test]
     fn toolbar_covers_the_dfm_capture_modes_and_opens_overflow() {
-        for (r, cmd) in toolbar_rects() {
-            let x = (r.left + r.right) / 2;
-            let y = (r.top + r.bottom) / 2;
-            assert_eq!(hit(x, y), enabled(cmd).then_some(cmd));
+        for tier in IconSize::ALL {
+            let m = panel_metrics(tier);
+            for (r, cmd) in toolbar_rects(&m) {
+                let x = (r.left + r.right) / 2;
+                let y = (r.top + r.bottom) / 2;
+                assert_eq!(hit(x, y, &m), enabled(cmd).then_some(cmd));
+            }
         }
         assert!(TOOLBAR.contains(&CMD_ACTIVE_WINDOW));
         assert!(TOOLBAR.contains(&CMD_WINDOW_OBJECT));
@@ -583,9 +659,35 @@ mod tests {
 
     #[test]
     fn title_buttons_are_not_draggable() {
-        assert_eq!(title_hit(PANEL_W - 10, 10), Some(CMD_EXIT));
-        assert_eq!(title_hit(PANEL_W - 30, 10), Some(CMD_MORE + 1));
-        assert_eq!(title_hit(20, 10), None);
-        assert_eq!(hit(20, 10), None, "title row is not a toolbar slot");
+        let m = panel_metrics(IconSize::Small);
+        assert_eq!(title_hit(m.panel_w - 10, 10, &m), Some(CMD_EXIT));
+        assert_eq!(title_hit(m.panel_w - 30, 10, &m), Some(CMD_MORE + 1));
+        assert_eq!(title_hit(20, 10, &m), None);
+        assert_eq!(hit(20, 10, &m), None, "title row is not a toolbar slot");
+    }
+
+    #[test]
+    fn panel_grows_monotonically_and_icons_stay_inside_buttons() {
+        let mut prev_w = 0;
+        let mut prev_h = 0;
+        for tier in IconSize::ALL {
+            let m = panel_metrics(tier);
+            assert!(m.panel_w >= prev_w, "panel width shrinks at {tier:?}");
+            assert!(m.panel_h >= prev_h, "panel height shrinks at {tier:?}");
+            prev_w = m.panel_w;
+            prev_h = m.panel_h;
+            // The icon box must sit centred inside its button with no overflow.
+            assert!(m.icon <= m.btn, "icon {tier:?} wider than its button");
+            let pad = (m.btn - m.icon) / 2;
+            assert!(pad >= 0);
+            for (r, _) in toolbar_rects(&m) {
+                assert!(r.left + pad >= r.left);
+                assert!(r.left + pad + m.icon <= r.right);
+                assert!(r.top + pad + m.icon <= r.bottom);
+            }
+        }
+        // XL: 12×39 buttons still fit a 1080p-width work area.
+        let xl = panel_metrics(IconSize::XL);
+        assert!(xl.panel_w < 900, "XL panel unreasonably wide: {}", xl.panel_w);
     }
 }
