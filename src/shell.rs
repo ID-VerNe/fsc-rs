@@ -50,15 +50,15 @@ pub const MODE_FULL_SCREEN: i32 = 5;
 /// One hotkey slot. RegisterHotKey id = slot index (the original uses
 /// GlobalAddAtom ids, an implementation detail unobservable to us).
 #[derive(Clone)]
-struct Slot {
-    id: i32,
-    mods: u32,
-    vk: u32,
-    mode: i32,
-    registered: bool,
+pub(crate) struct Slot {
+    pub(crate) id: i32,
+    pub(crate) mods: u32,
+    pub(crate) vk: u32,
+    pub(crate) mode: i32,
+    pub(crate) registered: bool,
     /// `GetLastError()` captured right after `RegisterHotKey`; 0 when the
     /// call succeeded. Recorded so a conflict report can name the OS error.
-    last_error: u32,
+    pub(crate) last_error: u32,
 }
 
 /// Read (HotkeyCtrlN, HotkeyCodeN) from settings. Delphi Int8 widened to
@@ -107,6 +107,36 @@ fn ctrl_code(s: &ProgramSettings, n: usize) -> Option<(u32, u32)> {
         return None;
     }
     Some((ctrl as u32, code as u32))
+}
+
+/// Decode the configured hotkey slots into the shell/probe slot table.
+///
+/// The shell loop then calls `RegisterHotKey` per slot and updates
+/// `registered` / `last_error`; the probe keeps the table read-only
+/// (`registered=true`) and never touches the OS hotkey table (issue #30).
+pub(crate) fn decode_slots(settings: &ProgramSettings) -> Vec<Slot> {
+    let mut slots: Vec<Slot> = Vec::new();
+    for slot in 1..=15usize {
+        let Some((ctrl, code)) = ctrl_code(settings, slot) else {
+            continue;
+        };
+        let mods = mods_to_win32(ctrl);
+        slots.push(Slot {
+            id: slot as i32,
+            mods,
+            vk: code,
+            mode: mode_for_slot(slot),
+            registered: true,
+            last_error: 0,
+        });
+    }
+    slots
+}
+
+/// Resolve a `WM_HOTKEY` wParam to its slot. Shared by the shell loop and the
+/// `--hotkey-probe` dispatch check so the routing rule lives in one place.
+pub(crate) fn resolve_hotkey<'a>(slots: &'a [Slot], id: i32) -> Option<&'a Slot> {
+    slots.iter().find(|s| s.id == id)
 }
 
 /// Spec 04 §1.3: bit0=Alt, bit1=Ctrl, bit2=Shift, bit3=Win.
@@ -200,7 +230,7 @@ fn vk_label(vk: u32) -> String {
 }
 
 /// Full combo label, e.g. `Alt+Shift+A` / `Ctrl+Alt+Shift+A`.
-fn combo_label(mods: u32, vk: u32) -> String {
+pub(crate) fn combo_label(mods: u32, vk: u32) -> String {
     format!("{}+{}", mods_label(mods), vk_label(vk))
 }
 
@@ -421,30 +451,18 @@ pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(),
     let sink = WinTraySink { hwnd };
 
     // --- Register the 15 hotkey slots from settings -----------------------
-    let mut slots: Vec<Slot> = Vec::new();
-    for slot in 1..=15usize {
-        let (ctrl, code) = match ctrl_code(&settings, slot) {
-            Some(pair) => pair,
-            None => continue,
-        };
-        let mods = mods_to_win32(ctrl);
+    let mut slots = decode_slots(&settings);
+    for s in slots.iter_mut() {
         let ok = unsafe {
             windows_sys::Win32::UI::Input::KeyboardAndMouse::RegisterHotKey(
                 hwnd,
-                slot as i32,
-                mods,
-                code,
+                s.id,
+                s.mods,
+                s.vk,
             )
         };
-        let last_error = if ok == 0 { unsafe { GetLastError() } } else { 0 };
-        slots.push(Slot {
-            id: slot as i32,
-            mods,
-            vk: code,
-            mode: mode_for_slot(slot),
-            registered: ok != 0,
-            last_error,
-        });
+        s.registered = ok != 0;
+        s.last_error = if ok == 0 { unsafe { GetLastError() } } else { 0 };
     }
 
     // Conflict visibility: build the report, always log it to stderr.
@@ -519,7 +537,7 @@ pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(),
                 // vector position (the vector only holds assigned slots).
                 let id = msg.wParam as i32;
                 let trace = std::env::var_os("FSC_RS_TRACE").is_some();
-                let matched = slots.iter().find(|s| s.id == id);
+                let matched = resolve_hotkey(&slots, id);
                 if trace {
                     match matched {
                         Some(s) => eprintln!(
@@ -1072,7 +1090,7 @@ fn handle_capture_result(
     }
 }
 
-fn dispatch_mode(
+pub(crate) fn dispatch_mode(
     mode: i32,
     settings: &ProgramSettings,
     editor: &Option<EditorHandle>,

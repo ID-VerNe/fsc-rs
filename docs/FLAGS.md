@@ -5,5 +5,6 @@
 | flag | owner | issue | due | default | status |
 |---|---|---|---|---|---|
 | `icon_size` | `VerNe` | `#14` | `2027-02-09` | `Small (16)` | `active` |
+| `--hotkey-probe` | `VerNe` | `#30` | `2027-03-11` | `off` | `active` |
 
 > 行为说明（issue #22）：`icon_size` 选档后**即时生效**——主面板、Draw 左轨按钮与画布可用宽、托盘图标当帧跟随，无需重启；档位仍持久化到 fsc.db，下次启动回填。默认 `Small (16)` 与基线观感等价。

@@ -6,6 +6,7 @@ mod i18n;
 mod image;
 mod main_panel;
 mod preview;
+mod probe;
 mod shell;
 mod winvis;
 
@@ -37,6 +38,22 @@ fn main() {
     // Resolve the UI language once up front: an explicit `LanguageNo` wins,
     // otherwise the OS default UI language (issue #13).
     i18n::set_current(settings.language());
+
+    // Headless hotkey diagnostic (issue #30): occupancy probe + dispatch-link
+    // check. Short-lived; does not register the application's real hotkeys.
+    // Overlay open check is opt-out via `FSC_RS_PROBE_OPEN=0` or `--no-open-overlay`.
+    if let Some(pos) = args.iter().position(|a| a == "--hotkey-probe") {
+        let mode_arg = args
+            .get(pos + 1)
+            .map(|s| s.as_str())
+            .filter(|s| !s.starts_with("--"));
+        let mode = probe::parse_mode(mode_arg);
+        let open_overlay = std::env::var_os("FSC_RS_PROBE_OPEN")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+            && !args.iter().any(|a| a == "--no-open-overlay");
+        std::process::exit(probe::run(&settings, mode, open_overlay));
+    }
 
     if verify {
         // Config-only verification mode (previous baseline behaviour).
