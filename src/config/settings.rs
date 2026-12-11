@@ -72,7 +72,12 @@ pub struct ProgramSettings {
     pub registration_code: Option<String>,
     /// `InstallDate` (Int32)
     pub install_date: Option<i32>,
-    /// `LanguageNo` (Int8)
+    /// `LanguageNo` (Int8). Original product encoding (decompiled
+    /// `TMainPanel.LanguageMenuPopup`, symbol `0x787d88`; verified against
+    /// the live `fsc.db`, which carries `LanguageNo=2` = Simplified):
+    /// `0`/absent = follow system, `1` = English, `2` = Simplified Chinese,
+    /// `3` = Traditional Chinese (this build folds 3 into Simplified until a
+    /// zh-TW table exists). Decoding lives in `crate::i18n::Lang::from_i8`.
     pub language_no: Option<i8>,
     /// `SkinNO` (Int8)
     pub skin_no: Option<i8>,

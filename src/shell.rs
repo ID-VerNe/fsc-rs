@@ -17,7 +17,7 @@ use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconA, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NOTIFYICONDATAA,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuA, CreatePopupMenu, CreateWindowExA, DefWindowProcA, DestroyMenu,
+    AppendMenuW, CreatePopupMenu, CreateWindowExA, DefWindowProcA, DestroyMenu,
     DestroyWindow, DispatchMessageA, GetCursorPos, GetMessageA, GetSystemMetrics, GetWindowRect,
     MessageBoxA, MoveWindow, PostQuitMessage, RegisterClassExA, SetForegroundWindow, ShowWindow,
     TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HMENU, MB_ICONERROR,
@@ -497,7 +497,7 @@ pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(),
                             continue;
                         }
                         let lang_idx = (cmd as usize).wrapping_sub(TRAY_LANG_BASE);
-                        if (0..=1).contains(&lang_idx) {
+                        if (1..=2).contains(&lang_idx) {
                             if let Some(lang) = crate::i18n::Lang::from_i8(lang_idx as i8) {
                                 // Switch the running UI immediately; rebuilds
                                 // (menus, egui frames) read the atomic again.
@@ -551,15 +551,15 @@ fn tray_menu(owner: HWND, panel: HWND, settings: &ProgramSettings) -> Option<i32
             return None;
         }
         let item = |m: HMENU, flags: u32, id: usize, text: &str| {
-            let label = format!("{text}\0");
-            AppendMenuA(m, flags, id, label.as_ptr());
+            let label = crate::i18n::wide_nul(text);
+            AppendMenuW(m, flags, id, label.as_ptr());
         };
-        let sep = |m: HMENU| AppendMenuA(m, MF_SEPARATOR, 0, std::ptr::null());
+        let sep = |m: HMENU| AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null());
         let sub = |m: HMENU, text: &str, build: &dyn Fn(HMENU)| {
             let child = CreatePopupMenu();
             build(child);
-            let label = format!("{text}\0");
-            AppendMenuA(m, MF_POPUP, child as usize, label.as_ptr());
+            let label = crate::i18n::wide_nul(text);
+            AppendMenuW(m, MF_POPUP, child as usize, label.as_ptr());
         };
 
         item(menu, MF_STRING, TRAY_MINIMIZE, crate::i18n::t("tray.minimize"));
@@ -863,16 +863,17 @@ fn open_file_in_editor(
             apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
         }
         Err(e) => {
-            let text = format!(
-                "{} {}:\n{e}\0",
+            let text = crate::i18n::wide_nul(&format!(
+                "{} {}:\n{e}",
                 crate::i18n::t("err.open_file"),
                 path.display()
-            );
+            ));
+            let caption = crate::i18n::wide_nul("FastStone Capture");
             unsafe {
-                windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxA(
+                windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
                     std::ptr::null_mut(),
-                    text.as_ptr() as *const u8,
-                    b"FastStone Capture\0".as_ptr() as *const u8,
+                    text.as_ptr(),
+                    caption.as_ptr(),
                     windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONERROR
                         | windows_sys::Win32::UI::WindowsAndMessaging::MB_OK,
                 );

@@ -45,11 +45,11 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_MENU};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExA, DefWindowProcA, DestroyWindow, DispatchMessageA, GetMessageA,
-    GetSystemMetrics, PostQuitMessage, RegisterClassExA, SetWindowsHookExA, ShowWindow,
+    CallNextHookEx, CreateWindowExW, DefWindowProcA, DestroyWindow, DispatchMessageA, GetMessageA,
+    GetSystemMetrics, PostQuitMessage, RegisterClassExW, SetWindowsHookExA, ShowWindow,
     TranslateMessage, UnhookWindowsHookEx, HC_ACTION, KBDLLHOOKSTRUCT, MSLLHOOKSTRUCT,
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WH_KEYBOARD_LL,
-    WH_MOUSE_LL, WM_DESTROY, WNDCLASSEXA, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WH_MOUSE_LL, WM_DESTROY, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -165,11 +165,11 @@ pub fn run(settings: &ProgramSettings) {
     };
     let dpi = crate::capture::tips::screen_dpi();
 
-    let class_name = b"FSCaptureMagnifier\0";
+    let class_name_wide = crate::i18n::wide_nul("FSCaptureMagnifier");
     let hinstance =
         unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(std::ptr::null()) };
-    let wc = WNDCLASSEXA {
-        cbSize: mem::size_of::<WNDCLASSEXA>() as u32,
+    let wc = WNDCLASSEXW {
+        cbSize: mem::size_of::<WNDCLASSEXW>() as u32,
         style: 0,
         lpfnWndProc: Some(wnd_proc),
         cbClsExtra: 0,
@@ -179,22 +179,23 @@ pub fn run(settings: &ProgramSettings) {
         hCursor: std::ptr::null_mut(),
         hbrBackground: std::ptr::null_mut(),
         lpszMenuName: std::ptr::null(),
-        lpszClassName: class_name.as_ptr() as *const u8,
+        lpszClassName: class_name_wide.as_ptr(),
         hIconSm: std::ptr::null_mut(),
     };
-    if unsafe { RegisterClassExA(&wc) } == 0 {
-        eprintln!("[magnifier] RegisterClassExA failed");
+    if unsafe { RegisterClassExW(&wc) } == 0 {
+        eprintln!("[magnifier] RegisterClassExW failed");
         return;
     }
 
     // Tool window over the whole virtual desktop, never activated, fully
     // click-through: WS_EX_TRANSPARENT makes hit-testing skip it, so the
     // low-level hook is the only input path.
+    let title = crate::i18n::wide_nul(crate::i18n::t("cmd.magnifier"));
     let hwnd = unsafe {
-        CreateWindowExA(
+        CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
-            class_name.as_ptr() as *const u8,
-            format!("{}\0", crate::i18n::t("cmd.magnifier")).as_ptr(),
+            class_name_wide.as_ptr(),
+            title.as_ptr(),
             WS_POPUP,
             desktop.left,
             desktop.top,
@@ -207,7 +208,7 @@ pub fn run(settings: &ProgramSettings) {
         )
     };
     if hwnd.is_null() {
-        eprintln!("[magnifier] CreateWindowExA failed");
+        eprintln!("[magnifier] CreateWindowExW failed");
         return;
     }
 

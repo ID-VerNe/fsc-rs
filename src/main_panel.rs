@@ -21,7 +21,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuA, CreatePopupMenu, CreateWindowExA, DefWindowProcA, DestroyMenu, GetClientRect,
+    AppendMenuW, CreatePopupMenu, CreateWindowExA, DefWindowProcA, DestroyMenu, GetClientRect,
     GetCursorPos, GetWindowLongPtrA, LoadCursorA, PostMessageA, RegisterClassExA,
     SetForegroundWindow, SetWindowLongPtrA, ShowWindow, TrackPopupMenu, CS_HREDRAW, CS_VREDRAW,
     GWLP_USERDATA, HTCLIENT, IDC_ARROW, MF_GRAYED, MF_SEPARATOR, MF_STRING, SW_SHOW, TPM_RETURNCMD,
@@ -465,10 +465,10 @@ fn show_more_menu(hwnd: HWND) {
         }
         for item in ITEMS {
             let flags = if item.enabled { MF_STRING } else { MF_STRING | MF_GRAYED };
-            let label = format!("{}\0", crate::i18n::t(item.key));
-            AppendMenuA(menu, flags, item.cmd as usize, label.as_ptr());
+            let label = crate::i18n::wide_nul(crate::i18n::t(item.key));
+            AppendMenuW(menu, flags, item.cmd as usize, label.as_ptr());
             if item.cmd == CMD_FIXED_REGION || item.cmd == CMD_JOIN {
-                AppendMenuA(menu, MF_SEPARATOR, 0, std::ptr::null());
+                AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
             }
         }
         let mut pt = POINT { x: 0, y: 0 };

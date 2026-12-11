@@ -11,6 +11,19 @@
 
 use std::sync::atomic::{AtomicI8, Ordering};
 
+/// Encode a Rust `&str` (UTF-8) into a NUL-terminated UTF-16 `Vec<u16>` for
+/// W-series Win32 entry points (`AppendMenuW`, `TextOutW`, `MessageBoxW`,
+/// `CreateWindowExW`, …). The returned `Vec` must be kept alive for the
+/// duration of the FFI call; the trailing `0` satisfies the API's NUL
+/// requirement without an explicit `format!("…\0")` on the bytes side.
+pub fn wide_nul(s: &str) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    std::ffi::OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
 /// Supported UI languages. Persisted as the existing `LanguageNo` Int8 key
 /// (issue #13 reuses the field; it was parsed and written but never consumed).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -22,20 +35,33 @@ pub enum Lang {
 impl Lang {
     pub const ALL: [Lang; 2] = [Lang::ZhCn, Lang::EnUs];
 
-    /// Decode from the persisted Int8; unknown values return `None` so the
-    /// caller falls back to auto-detection instead of materialising garbage.
+    /// Decode from the persisted Int8. Encoding follows the original product
+    /// (decompiled `TMainPanel.LanguageMenuPopup`, symbol `0x787d88`: code 2
+    /// loads `Languages\FSC02.fslang` = 简体, code 3 loads `FSC03.fslang` =
+    /// 繁体; the English item is checked for values `<2`). A live `fsc.db`
+    /// was inspected and carries `LanguageNo=2` (Simplified).
+    ///
+    /// | value | original meaning | decoded here |
+    /// |---|---|---|
+    /// | 0 | follow system | `None` → system detection |
+    /// | 1 | English | [`Lang::EnUs`] |
+    /// | 2 | Simplified Chinese | [`Lang::ZhCn`] |
+    /// | 3 | Traditional Chinese | folded into [`Lang::ZhCn`] this round (no zh-TW table yet; see PR residual list) |
+    ///
+    /// Unknown values return `None` so the caller falls back to
+    /// auto-detection instead of materialising garbage.
     pub fn from_i8(v: i8) -> Option<Self> {
         Some(match v {
-            1 => Self::ZhCn,
-            2 => Self::EnUs,
+            1 => Self::EnUs,
+            2 | 3 => Self::ZhCn,
             _ => return None,
         })
     }
 
     pub const fn as_i8(self) -> i8 {
         match self {
-            Self::ZhCn => 1,
-            Self::EnUs => 2,
+            Self::EnUs => 1,
+            Self::ZhCn => 2,
         }
     }
 
@@ -762,6 +788,20 @@ mod tests {
     }
 
     #[test]
+    fn legacy_language_no_two_resolves_to_simplified() {
+        // Compatibility regression: the original product stores 2 for
+        // Simplified Chinese (live fsc.db carries LanguageNo=2; decompiled
+        // TMainPanel.LanguageMenuPopup @ 0x787d88 loads FSC02.fslang = zh-CN).
+        // A legacy config with 2 must keep Chinese, not fall back to English.
+        assert_eq!(Lang::from_i8(2), Some(Lang::ZhCn));
+        assert_eq!(Lang::from_i8(1), Some(Lang::EnUs));
+        // 3 = Traditional in the original; folded into ZhCn until a zh-TW
+        // table exists (documented residual in the PR).
+        assert_eq!(Lang::from_i8(3), Some(Lang::ZhCn));
+        assert_eq!(Lang::from_i8(0), None);
+    }
+
+    #[test]
     fn lcid_branch_marks_chinese_otherwise_english() {
         // 0x0804 zh-CN, 0x0404 zh-TW, 0x0C04 zh-HK -> Chinese.
         for lcid in [0x0804u16, 0x0404, 0x0C04, 0x1004] {
@@ -776,9 +816,11 @@ mod tests {
     #[test]
     fn resolve_prefers_explicit_choice_over_system() {
         let system = Lang::EnUs;
-        assert_eq!(resolve_with(Some(1), system), Lang::ZhCn);
-        assert_eq!(resolve_with(Some(2), system), Lang::EnUs);
+        assert_eq!(resolve_with(Some(1), system), Lang::EnUs);
+        assert_eq!(resolve_with(Some(2), system), Lang::ZhCn);
+        assert_eq!(resolve_with(Some(3), system), Lang::ZhCn);
         assert_eq!(resolve_with(None, system), system);
+        assert_eq!(resolve_with(Some(0), system), system);
         assert_eq!(resolve_with(Some(99), system), system);
     }
 }

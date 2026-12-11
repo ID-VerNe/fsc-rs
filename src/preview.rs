@@ -21,7 +21,7 @@ use windows_sys::Win32::Foundation::{COLORREF, FALSE, HWND, LPARAM, LRESULT, REC
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject,
     Ellipse, FillRect, GetObjectA, GetStockObject, LineTo, MoveToEx, Polyline, Rectangle, ReleaseDC,
-    RoundRect, SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt, TextOutA,
+    RoundRect, SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt, TextOutW,
     BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DEFAULT_GUI_FONT, DIB_RGB_COLORS, HALFTONE,
     HBITMAP, HDC, NULL_BRUSH, PS_DOT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
@@ -34,10 +34,10 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, AppendMenuA, CreatePopupMenu, CreateWindowExA,
+    AdjustWindowRectEx, AppendMenuW, CreatePopupMenu, CreateWindowExA,
     DestroyMenu, DestroyWindow, DispatchMessageA, GetClientRect, GetCursorPos,
     GetMessageA, GetSystemMetrics, IsWindowVisible, LoadCursorA,
-    MessageBoxA, PostMessageW, RegisterClassExA, SetForegroundWindow, SetTimer, ShowWindow, TrackPopupMenu,
+    MessageBoxW, PostMessageW, RegisterClassExA, SetForegroundWindow, SetTimer, ShowWindow, TrackPopupMenu,
     TranslateMessage, UnregisterClassA, CS_HREDRAW, CS_VREDRAW, IDC_ARROW, MB_ICONERROR, MB_OK,
     MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SM_CXVIRTUALSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
@@ -80,11 +80,7 @@ fn trace(on: bool, msg: std::fmt::Arguments<'_>) {
 }
 
 fn wide(s: &str) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt;
-    std::ffi::OsStr::new(s)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
+    crate::i18n::wide_nul(s)
 }
 
 /// Clamp restored window geometry to the virtual screen (spec 04 §5.2).
@@ -747,8 +743,8 @@ impl Preview {
             let brush = CreateSolidBrush(TOOLBAR_EDGE);
             windows_sys::Win32::Graphics::Gdi::FrameRect(hdc, &r, brush);
             DeleteObject(brush as *mut _);
-            let text = crate::i18n::t(label).as_bytes();
-            TextOutA(hdc, left + 7, top + 7, text.as_ptr(), text.len() as i32);
+            let text = wide(crate::i18n::t(label));
+            TextOutW(hdc, left + 7, top + 7, text.as_ptr(), (text.len() - 1) as i32);
             left += w + 6;
         }
         // Row 3 carries the image dimensions, like the third dock's
@@ -760,8 +756,8 @@ impl Preview {
             1,
             crate::i18n::t("draw.col_objects")
         );
-        let bytes = info.as_bytes();
-        TextOutA(hdc, 8, 72 + 7, bytes.as_ptr(), bytes.len() as i32);
+        let info_w = wide(&info);
+        TextOutW(hdc, 8, 72 + 7, info_w.as_ptr(), (info_w.len() - 1) as i32);
 
         // Tab strip (TIMGFRAME.PageControl1): every open capture has a
         // tab, an explicit close box, and a `+` for another file.
@@ -809,8 +805,8 @@ impl Preview {
                 FillRect(hdc, &ar, accent);
                 DeleteObject(accent as *mut _);
             }
-            let name = tab.name.as_bytes();
-            TextOutA(hdc, tr.left + 6, tab_top + 5, name.as_ptr(), name.len() as i32);
+            let name = wide(&tab.name);
+            TextOutW(hdc, tr.left + 6, tab_top + 5, name.as_ptr(), (name.len() - 1) as i32);
             // Close box.
             MoveToEx(hdc, tr.right - 13, tab_top + 6, std::ptr::null_mut());
             LineTo(hdc, tr.right - 7, tab_top + 12);
@@ -831,7 +827,8 @@ impl Preview {
         let brush = CreateSolidBrush(TOOLBAR_EDGE);
         windows_sys::Win32::Graphics::Gdi::FrameRect(hdc, &plus, brush);
         DeleteObject(brush as *mut _);
-        TextOutA(hdc, plus.left + 6, tab_top + 4, b"+".as_ptr(), 1);
+        let plus_w = wide("+");
+        TextOutW(hdc, plus.left + 6, tab_top + 4, plus_w.as_ptr(), 1);
 
         let sb = RECT {
             left: 0,
@@ -856,13 +853,13 @@ impl Preview {
             crate::i18n::t("tb.width"),
             crate::i18n::t("prev.status_close"),
         );
-        let bytes = status.as_bytes();
-        TextOutA(
+        let status_w = wide(&status);
+        TextOutW(
             hdc,
             6,
             rc.bottom - STATUS_H + 2,
-            bytes.as_ptr(),
-            bytes.len() as i32,
+            status_w.as_ptr(),
+            (status_w.len() - 1) as i32,
         );
         SelectObject(hdc, old);
     }
@@ -964,11 +961,12 @@ impl Preview {
                 self.invalidate();
             }
             Err(e) => unsafe {
-                let text = format!("{}{}\0", crate::i18n::t("err.open_image"), e);
-                MessageBoxA(
+                let text = wide(&format!("{}{}", crate::i18n::t("err.open_image"), e));
+                let caption = wide("FastStone Editor");
+                MessageBoxW(
                     self.hwnd,
-                    text.as_ptr() as *const u8,
-                    CAPTION.as_ptr() as *const u8,
+                    text.as_ptr(),
+                    caption.as_ptr(),
                     MB_OK | MB_ICONERROR,
                 );
             },
@@ -995,34 +993,34 @@ impl Preview {
             }
             let item = |id: usize, text: &str, on: bool| {
                 let flags = MF_STRING | if on { 0 } else { MF_GRAYED };
-                let label = format!("{text}\0");
-                AppendMenuA(menu, flags, id, label.as_ptr() as *const u8);
+                let label = wide(text);
+                AppendMenuW(menu, flags, id, label.as_ptr());
             };
             item(1, crate::i18n::t("menu.open"), true);
             item(2, crate::i18n::t("menu.save_as"), has_image);
             item(3, crate::i18n::t("menu.save_all"), has_tabs);
             item(4, crate::i18n::t("menu.print"), has_image);
-            AppendMenuA(menu, MF_SEPARATOR, 0, std::ptr::null());
+            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
             item(6, crate::i18n::t("tb.copy"), has_image);
             item(7, crate::i18n::t("tb.cut"), has_sel);
             item(8, crate::i18n::t("tb.paste"), clip);
             item(9, crate::i18n::t("menu.delete"), has_sel);
             item(10, crate::i18n::t("tb.crop"), has_sel);
-            AppendMenuA(menu, MF_SEPARATOR, 0, std::ptr::null());
+            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
             item(12, crate::i18n::t("menu.draw_text"), has_image);
             item(13, crate::i18n::t("menu.actual_size"), has_image);
             item(14, crate::i18n::t("menu.fit_window"), has_image);
             item(15, crate::i18n::t("menu.fit_width"), has_image);
             item(16, "100%", has_image);
             item(17, "900%", has_image);
-            AppendMenuA(menu, MF_SEPARATOR, 0, std::ptr::null());
+            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
             item(20, crate::i18n::t("menu.close_tab"), has_image);
             item(21, crate::i18n::t("menu.close_other"), has_tabs);
             item(22, crate::i18n::t("menu.close_all"), has_image);
             item(19, crate::i18n::t("menu.new_tab"), true);
             item(23, crate::i18n::t("menu.next_tab"), has_tabs);
             item(24, crate::i18n::t("menu.prev_tab"), has_tabs);
-            AppendMenuA(menu, MF_SEPARATOR, 0, std::ptr::null());
+            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
             for (i, mode) in [
                 SelMode::Pan,
                 SelMode::Rect,
@@ -1040,8 +1038,8 @@ impl Preview {
                     } else {
                         0
                     };
-                let label = format!("Selection: {}\0", mode.label());
-                AppendMenuA(menu, flags, 30 + i, label.as_ptr() as *const u8);
+                let label = wide(&format!("Selection: {}", mode.label()));
+                AppendMenuW(menu, flags, 30 + i, label.as_ptr());
             }
             let mut pt = std::mem::zeroed();
             GetCursorPos(&mut pt);
@@ -1160,8 +1158,8 @@ impl Preview {
                     } else {
                         0
                     };
-                let label = format!("{}\0", mode.label());
-                AppendMenuA(menu, flags, 300 + i, label.as_ptr() as *const u8);
+                let label = wide(mode.label());
+                AppendMenuW(menu, flags, 300 + i, label.as_ptr());
             }
             let mut pt = std::mem::zeroed();
             GetCursorPos(&mut pt);
@@ -1318,11 +1316,12 @@ impl Preview {
             let handle = GetClipboardData(8);
             if handle.is_null() {
                 CloseClipboard();
-                let msg = format!("{}\0", crate::i18n::t("err.clipboard_empty"));
-                MessageBoxA(
+                let msg = wide(crate::i18n::t("err.clipboard_empty"));
+                let caption = wide("FastStone Editor");
+                MessageBoxW(
                     self.hwnd,
                     msg.as_ptr(),
-                    CAPTION.as_ptr() as *const u8,
+                    caption.as_ptr(),
                     MB_OK | MB_ICONERROR,
                 );
                 return;
@@ -1343,11 +1342,12 @@ impl Preview {
             let comp = rd_u32(16);
             if bw <= 0 || bh == 0 || comp != 0 || !(bpp == 24 || bpp == 32) {
                 CloseClipboard();
-                let msg = format!("{}\0", crate::i18n::t("err.clipboard_format"));
-                MessageBoxA(
+                let msg = wide(crate::i18n::t("err.clipboard_format"));
+                let caption = wide("FastStone Editor");
+                MessageBoxW(
                     self.hwnd,
                     msg.as_ptr(),
-                    CAPTION.as_ptr() as *const u8,
+                    caption.as_ptr(),
                     MB_OK | MB_ICONERROR,
                 );
                 return;
@@ -1413,11 +1413,12 @@ impl Preview {
         };
         if result as isize <= 32 {
             unsafe {
-                let msg = format!("{}\0", crate::i18n::t("err.no_print_app"));
-                MessageBoxA(
+                let msg = wide(crate::i18n::t("err.no_print_app"));
+                let caption = wide("FastStone Editor");
+                MessageBoxW(
                     self.hwnd,
                     msg.as_ptr(),
-                    CAPTION.as_ptr() as *const u8,
+                    caption.as_ptr(),
                     MB_OK | MB_ICONERROR,
                 );
             }
@@ -1436,11 +1437,12 @@ impl Preview {
         };
         if self.save_to(&path).is_err() {
             unsafe {
-                let msg = format!("{}\0", crate::i18n::t("err.save"));
-                MessageBoxA(
+                let msg = wide(crate::i18n::t("err.save"));
+                let caption = wide("FastStone Editor");
+                MessageBoxW(
                     self.hwnd,
                     msg.as_ptr(),
-                    CAPTION.as_ptr() as *const u8,
+                    caption.as_ptr(),
                     MB_OK | MB_ICONERROR,
                 );
             }

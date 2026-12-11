@@ -36,7 +36,7 @@ fn main() {
 
     // Resolve the UI language once up front: an explicit `LanguageNo` wins,
     // otherwise the OS default UI language (issue #13).
-    i18n::set_current(i18n::resolve(settings.language_no));
+    i18n::set_current(settings.language());
 
     if verify {
         // Config-only verification mode (previous baseline behaviour).
