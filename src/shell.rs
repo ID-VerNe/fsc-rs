@@ -381,10 +381,11 @@ pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(),
         });
     }
 
-    // Conflict visibility: build the report, always log it to stderr. When
-    // NotShowHotkeyConflict is off (default True suppresses the dialog),
-    // show a non-blocking warning once at startup; the toolbar affordance
-    // for the slot survives later, so the action is not lost.
+    // Conflict visibility: build the report, always log it to stderr.
+    // `not_show_hotkey_conflict` defaults to True (suppress the dialog);
+    // when it is False, show a non-blocking warning once at startup. The
+    // toolbar affordance for the slot survives later, so the action is not
+    // lost.
     let failed: Vec<Slot> = slots.iter().filter(|s| !s.registered).cloned().collect();
     if !failed.is_empty() {
         let report = build_conflict_report(&failed);
@@ -450,7 +451,18 @@ pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(),
                 // slot index (1..=15). Find the slot by id, not by
                 // vector position (the vector only holds assigned slots).
                 let id = msg.wParam as i32;
-                if let Some(s) = slots.iter().find(|s| s.id == id) {
+                let trace = std::env::var_os("FSC_RS_TRACE").is_some();
+                let matched = slots.iter().find(|s| s.id == id);
+                if trace {
+                    match matched {
+                        Some(s) => eprintln!(
+                            "[trace] WM_HOTKEY id={} mode={} registered={}",
+                            id, s.mode, s.registered
+                        ),
+                        None => eprintln!("[trace] WM_HOTKEY id={} no matching slot", id),
+                    }
+                }
+                if let Some(s) = matched {
                     if s.registered {
                         dispatch_mode(s.mode, &settings_ref, &editor, panel, &mut vis);
                     }
@@ -1231,6 +1243,23 @@ mod tests {
             Some("overlay window failed")
         );
         // take clears the value: the next capture starts clean.
+        assert!(crate::capture::take_capture_failure().is_none());
+    }
+
+    /// Symptom-level guard (issue #16): an overlay start failure must be
+    /// distinguishable from a user cancel. On the base build both returned
+    /// `None` with no reason; after the patch the failure records a reason
+    /// that `handle_capture_result` surfaces as an error message, while a
+    /// cancel still reads `None`.
+    #[test]
+    fn failure_is_distinguishable_from_cancel() {
+        // No recorded reason => the dispatch layer treats this as cancel.
+        assert!(crate::capture::take_capture_failure().is_none());
+        // A startup failure records a concrete reason.
+        crate::capture::note_capture_failure("create overlay window failed");
+        let reason = crate::capture::take_capture_failure();
+        assert_eq!(reason.as_deref(), Some("create overlay window failed"));
+        // Consumed: a later cancel must not inherit the stale reason.
         assert!(crate::capture::take_capture_failure().is_none());
     }
 }

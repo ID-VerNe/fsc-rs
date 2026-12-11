@@ -32,12 +32,15 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     mouse_event, RegisterHotKey, UnregisterHotKey,
     MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, VK_CONTROL, VK_ESCAPE, VK_SPACE,
 };
+use windows_sys::Win32::System::SystemInformation::GetTickCount;
+use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExA, DefWindowProcA, DestroyWindow, DispatchMessageA, GetMessageA, GetCursorPos,
-    LoadCursorA, RegisterClassExA, SetCursor, SetCursorPos, SetForegroundWindow, ShowWindow,
-    TranslateMessage, WindowFromPoint, WNDCLASSEXA, WS_EX_TOPMOST, WS_POPUP, WM_CLOSE,
-    WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST,
-    WM_PAINT, WM_HOTKEY, HTTRANSPARENT, SW_HIDE, SW_SHOW,
+    CreateWindowExA, DefWindowProcA, DestroyWindow, DispatchMessageA, GetForegroundWindow,
+    GetMessageA, GetCursorPos, GetWindowThreadProcessId, LoadCursorA, PeekMessageA,
+    RegisterClassExA, SetCursor, SetCursorPos, SetForegroundWindow, ShowWindow, TranslateMessage,
+    WindowFromPoint, WNDCLASSEXA, WS_EX_TOPMOST, WS_POPUP, WM_CLOSE, WM_DESTROY, WM_KEYDOWN,
+    WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_HOTKEY,
+    HTTRANSPARENT, SW_HIDE, SW_SHOW,
 };
 
 use crate::capture::freeze::{DesktopRect, FrozenDesktop};
@@ -200,6 +203,7 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
         let work_dc = CreateCompatibleDC(std::ptr::null_mut());
         if work_dc.is_null() {
             DeleteObject(hbmp as _);
+            crate::capture::note_capture_failure("create scroll overlay compatible DC failed");
             return None;
         }
         SelectObject(work_dc, hbmp as _);
@@ -295,6 +299,7 @@ fn create_and_run() -> bool {
             hIconSm: std::ptr::null_mut(),
         };
         if RegisterClassExA(&wc) == 0 {
+            crate::capture::note_capture_failure("register scroll overlay window class failed");
             return false;
         }
 
@@ -314,6 +319,7 @@ fn create_and_run() -> bool {
             std::ptr::null(),
         );
         if hwnd.is_null() {
+            crate::capture::note_capture_failure("create scroll overlay window failed");
             return false;
         }
         with(|o| o.hwnd = hwnd).expect("overlay missing");
@@ -329,7 +335,11 @@ fn create_and_run() -> bool {
         }
 
         ShowWindow(hwnd, SW_SHOW);
-        SetForegroundWindow(hwnd);
+        // Force foreground by polling WindowFromPoint at the overlay corner,
+        // attaching to the foreground thread's input queue (mirrors the
+        // window/object overlay). A single SetForegroundWindow from a thread
+        // that did not receive the last input event is a no-op.
+        force_foreground(hwnd, d);
 
         with(|o| o.activated = true).expect("overlay missing");
 
@@ -354,6 +364,42 @@ fn create_and_run() -> bool {
         }
         DestroyWindow(hwnd);
         true
+    }
+}
+
+/// Poll `WindowFromPoint` at the overlay's corner until it returns us,
+/// attaching to the foreground thread's input queue so `SetForegroundWindow`
+/// can actually raise the overlay. Mirrors `window_overlay::force_foreground`.
+unsafe fn force_foreground(hwnd: HWND, d: DesktopRect) {
+    let fg = GetForegroundWindow();
+    let fg_tid = GetWindowThreadProcessId(fg, std::ptr::null_mut());
+    let my_tid = GetCurrentThreadId();
+    if fg_tid != 0 && fg_tid != my_tid {
+        AttachThreadInput(my_tid, fg_tid, 1);
+    }
+
+    let start = GetTickCount();
+    let mut msg = mem::zeroed();
+    loop {
+        let pt = POINT {
+            x: d.left + 5,
+            y: d.top + 5,
+        };
+        if WindowFromPoint(pt) == hwnd {
+            break;
+        }
+        if GetTickCount() - start > 1000 {
+            break;
+        }
+        if PeekMessageA(&mut msg, std::ptr::null_mut(), 0, 0, 0) != 0 {
+            TranslateMessage(&msg);
+            DispatchMessageA(&msg);
+        }
+    }
+    SetForegroundWindow(hwnd);
+
+    if fg_tid != 0 && fg_tid != my_tid {
+        AttachThreadInput(my_tid, fg_tid, 0);
     }
 }
 
