@@ -231,6 +231,25 @@ pub struct Preview {
     vis: VisState,
 }
 
+/// Build the 40-byte `BITMAPINFOHEADER` for a CF_DIB. Pure so the header
+/// layout can be unit-tested without a window or the clipboard (issue #52).
+///
+/// `stride` is the row byte count (width × 4). `biSizeImage` is the image
+/// byte count as `u32`; `biHeight` stays positive for the bottom-up row
+/// order CF_DIB readers expect.
+fn dib_header(width: i32, height: i32, stride: usize) -> [u8; 40] {
+    let mut header = [0u8; 40];
+    header[0..4].copy_from_slice(&40u32.to_le_bytes());
+    header[4..8].copy_from_slice(&width.to_le_bytes());
+    header[8..12].copy_from_slice(&height.to_le_bytes());
+    header[12..14].copy_from_slice(&1u16.to_le_bytes());
+    header[14..16].copy_from_slice(&32u16.to_le_bytes());
+    // biCompression = BI_RGB (0), left zeroed.
+    let bi_size_image = (stride as u32).saturating_mul(height as u32);
+    header[20..24].copy_from_slice(&bi_size_image.to_le_bytes());
+    header
+}
+
 impl Preview {
     /// Create the window. Call [`Preview::open`] to load an image, then
     /// [`Preview::run`] to service messages.
@@ -1286,6 +1305,7 @@ impl Preview {
             return false;
         }
         let stride = sw as usize * 4;
+        let header = dib_header(sw, sh, stride);
         let size = 40 + stride * sh as usize;
         unsafe {
             let handle = GlobalAlloc(GMEM_MOVEABLE, size);
@@ -1296,15 +1316,7 @@ impl Preview {
             if base.is_null() {
                 return false;
             }
-            let header = std::slice::from_raw_parts_mut(base, 40);
-            header.fill(0);
-            header[0..4].copy_from_slice(&40u32.to_le_bytes());
-            header[4..8].copy_from_slice(&sw.to_le_bytes());
-            // Positive height = bottom-up rows, required by CF_DIB readers.
-            header[8..12].copy_from_slice(&sh.to_le_bytes());
-            header[12..14].copy_from_slice(&1u16.to_le_bytes());
-            header[14..16].copy_from_slice(&32u16.to_le_bytes());
-            header[20..24].copy_from_slice(&(stride * sh as usize).to_le_bytes());
+            std::slice::from_raw_parts_mut(base, 40).copy_from_slice(&header);
             let pixels = std::slice::from_raw_parts_mut(base.add(40), stride * sh as usize);
             for row in 0..sh as usize {
                 let sy = (y0 as usize) + (sh as usize - 1 - row);
@@ -2319,5 +2331,36 @@ mod tests {
         let mut empty_sel = preview_for_test(Some(RgbaImage::new(8, 4)));
         empty_sel.sel = Some(SelBox { l: 3, t: 2, r: 3, b: 4 });
         assert!(!empty_sel.copy_selection(false));
+    }
+
+    /// Issue #52 (crash): the CF_DIB header must be a 40-byte 32bpp bottom-up
+    /// header whose `biSizeImage` is the image byte count as `u32`. The old
+    /// code serialized a `usize` (8 bytes on x86_64) into the 4-byte
+    /// `biSizeImage` field and panicked inside the `extern "system"` window
+    /// callback; this test pins the header layout so that regression cannot
+    /// silently return.
+    #[test]
+    fn dib_header_is_32bpp_bottom_up_with_u32_size_image() {
+        let (w, h, stride) = (8i32, 4i32, 32usize);
+        let header = dib_header(w, h, stride);
+
+        assert_eq!(header.len(), 40);
+        let rd_u32 = |o: usize| u32::from_le_bytes(header[o..o + 4].try_into().unwrap());
+        let rd_i32 = |o: usize| i32::from_le_bytes(header[o..o + 4].try_into().unwrap());
+        let rd_u16 = |o: usize| u16::from_le_bytes(header[o..o + 2].try_into().unwrap());
+
+        assert_eq!(rd_u32(0), 40, "biSize");
+        assert_eq!(rd_i32(4), w, "biWidth");
+        assert!(rd_i32(8) > 0, "biHeight must be positive (bottom-up)");
+        assert_eq!(rd_i32(8), h, "biHeight");
+        assert_eq!(rd_u16(12), 1, "biPlanes");
+        assert_eq!(rd_u16(14), 32, "biBitCount");
+        assert_eq!(rd_u32(16), 0, "biCompression = BI_RGB");
+        let size_image = rd_u32(20);
+        assert_eq!(
+            size_image,
+            (stride as u32).saturating_mul(h as u32),
+            "biSizeImage"
+        );
     }
 }
