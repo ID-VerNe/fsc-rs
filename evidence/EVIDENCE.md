@@ -21,7 +21,7 @@
 | 29 | refactor(i18n): 残留 Draw 子面与预览标签英文硬编码待补 (#13 follow-up) | refactor | st/verify-pending · needs-live-verify | 待回签 | — | 待回签 | evidence/EVIDENCE.d/29.md |
 | 30 | bug(capture): 物理键盘下窗口/滚动热键弹出与滚动拼接复检（#16 / PR #24 遗留） | bug | st/verify-pending · needs-live-verify | bd3e93c | — | 239 passed / 0 failed | evidence/EVIDENCE.d/30.md |
 | 31 | refactor(i18n): shell 捕获失败/热键冲突错误框未走资源表且仍为 MessageBoxA (#13 follow-up) | refactor | st/verify-pending · needs-live-verify | 待回签 | — | 待回签 | evidence/EVIDENCE.d/31.md |
-| 38 | chore(fmt): 全仓 rustfmt 基线并清零测试模块 erasing_op | chore | st/verify-pending | <TBD> | <TBD> | 271 passed / 0 failed | evidence/EVIDENCE.d/38.md |
+| 38 | chore(fmt): 全仓 rustfmt 基线并清零测试模块 erasing_op | chore | st/verify-pending | 21d4a2a | 48892927094 | 271 passed / 0 failed | evidence/EVIDENCE.d/38.md |
 | 43 | test(ci): 本机↔CI 测试计数一致性诊断 + parity 守护脚本 | test | st/verify-pending | 8bb5f27 | 48863635903 | 268 passed / 0 failed | evidence/EVIDENCE.d/43.md |
 | 47 | feat(ui): 预览工具栏跟随 icon_size 档位 + 分档托盘图标（#22 现象 2/4） | feat | st/verify-pending · needs-live-verify | 9823213 | 48855062460 | 268 passed / 0 failed（263 基线 + 新增 5） | evidence/EVIDENCE.d/47.md |
 | 48 | fix(editor): 保存路径默认另存为对话框并回显写入路径 | fix | st/verify-pending · needs-live-verify | 2f72a4d | — | 262 passed / 0 failed（基线 258 + 新增 4） | evidence/EVIDENCE.d/48.md |
