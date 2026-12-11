@@ -19,12 +19,11 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExA, DefWindowProcA, DestroyMenu,
     DestroyWindow, DispatchMessageA, GetCursorPos, GetMessageA, GetSystemMetrics, GetWindowRect,
-    MessageBoxW, MoveWindow, PostQuitMessage, RegisterClassExA, SetForegroundWindow, ShowWindow,
-    TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HMENU, MB_ICONERROR,
+    LoadImageA, MessageBoxW, MoveWindow, PostQuitMessage, RegisterClassExA, SetForegroundWindow, ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HMENU, HICON, MB_ICONERROR,
     MB_ICONWARNING, MB_OK, MF_CHECKED, MF_DISABLED,
     MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DESTROY, WM_HOTKEY, WNDCLASSEXA, WS_EX_NOACTIVATE,
-    WS_POPUP,
+    WS_POPUP, IMAGE_ICON, LR_SHARED,
 };
 
 use crate::config::{IconSize, ProgramSettings};
@@ -309,16 +308,47 @@ fn show_messagebox(text: &str, icon: u32) {
     }
 }
 
-fn add_tray(hwnd: HWND) {
+/// Stock placeholder icon reused until distinct multi-size `.ico` assets are
+/// checked into `assets/` (issue #47).
+const TRAY_PLACEHOLDER_RESOURCE: u16 = 32512; // IDI_APPLICATION
+
+/// Which notification icon the tray shows for a tier (issue #47). Per-tier
+/// `.ico` assets are not yet in the repo; the placeholder loads the shared
+/// application stock icon at the tier's logical edge. The pure
+/// tier→resource/size mapping stays free of Win32 handles so it can be
+/// asserted headless.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TrayIconSpec {
+    resource: u16,
+    size: i32,
+}
+
+fn tray_icon_for(tier: IconSize) -> TrayIconSpec {
+    TrayIconSpec {
+        resource: TRAY_PLACEHOLDER_RESOURCE,
+        size: tier.pixels(),
+    }
+}
+
+/// Load the stock icon at the tier-requested edge. `LoadImageA` asks for a
+/// `size`×`size` icon; when distinct multi-size `.ico` assets land in
+/// `assets/`, `TrayIconSpec.resource` switches to their resource id.
+unsafe fn load_tray_icon(spec: TrayIconSpec) -> HICON {
+    LoadImageA(
+        std::ptr::null_mut(),
+        spec.resource as *const u8,
+        IMAGE_ICON,
+        spec.size,
+        spec.size,
+        LR_SHARED,
+    ) as HICON
+}
+
+fn add_tray(hwnd: HWND, tier: IconSize) {
     // NIF_ICON requires a valid hIcon; without one Windows 11 silently
-    // drops the notification. Use the app icon (the original ships one in
-    // the DFM; a placeholder icon is fine for the skeleton).
-    let hicon = unsafe {
-        windows_sys::Win32::UI::WindowsAndMessaging::LoadIconA(
-            std::ptr::null_mut(),
-            windows_sys::Win32::UI::WindowsAndMessaging::IDI_APPLICATION as *const u8,
-        )
-    };
+    // drops the notification. The icon edge follows the active tier
+    // (issue #47); a placeholder stock icon is fine for the skeleton.
+    let hicon = unsafe { load_tray_icon(tray_icon_for(tier)) };
     let mut nid: NOTIFYICONDATAA = unsafe { mem::zeroed() };
     nid.cbSize = mem::size_of::<NOTIFYICONDATAA>() as u32;
     nid.hWnd = hwnd;
@@ -349,21 +379,15 @@ pub trait TrayIconSink: 'static {
 }
 
 /// Win32 backend: updates the existing tray icon in place. The tier selects
-/// the icon once per-tier assets exist; the placeholder build reloads the
-/// app icon and the requested tier crosses the trait boundary for tests.
+/// the icon size through [`tray_icon_for`]; the placeholder build still loads
+/// the shared stock icon until per-tier `.ico` assets exist.
 struct WinTraySink {
     hwnd: HWND,
 }
 
 impl TrayIconSink for WinTraySink {
     fn set_tier(&self, tier: IconSize) {
-        let _ = tier;
-        let hicon = unsafe {
-            windows_sys::Win32::UI::WindowsAndMessaging::LoadIconA(
-                std::ptr::null_mut(),
-                windows_sys::Win32::UI::WindowsAndMessaging::IDI_APPLICATION as *const u8,
-            )
-        };
+        let hicon = unsafe { load_tray_icon(tray_icon_for(tier)) };
         let mut nid: NOTIFYICONDATAA = unsafe { mem::zeroed() };
         nid.cbSize = mem::size_of::<NOTIFYICONDATAA>() as u32;
         nid.hWnd = self.hwnd;
@@ -390,6 +414,13 @@ fn apply_icon_size_change(
         editor.set_icon_size(tier);
     }
     sink.set_tier(tier);
+    // An open preview reads the shared tier slot on its next repaint; queue
+    // that repaint so the change shows without a restart (issue #47).
+    if let Some(h) = crate::preview::hwnd() {
+        unsafe {
+            windows_sys::Win32::Graphics::Gdi::InvalidateRect(h, std::ptr::null(), 1);
+        }
+    }
 }
 
 pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(), String> {
@@ -480,7 +511,7 @@ pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(),
         }
     }
 
-    add_tray(hwnd);
+    add_tray(hwnd, settings.icon_size());
     let panel = crate::main_panel::create(hwnd, settings.icon_size());
     if panel.is_null() {
         eprintln!("[panel] creation failed; tray and hotkeys remain usable");
@@ -1347,6 +1378,20 @@ mod tests {
         let calls = sink.calls.lock().expect("recording sink lock").clone();
         assert_eq!(calls, vec![IconSize::XL]);
         assert_eq!(crate::main_panel::active_tier(), IconSize::XL);
+    }
+
+    #[test]
+    fn tray_icon_for_maps_each_tier_to_its_logical_edge() {
+        let sizes: Vec<i32> = IconSize::ALL.iter().map(|t| tray_icon_for(*t).size).collect();
+        assert_eq!(sizes, [16, 20, 24, 32]);
+        for w in sizes.windows(2) {
+            assert!(w[0] < w[1], "tray icon edge must grow across tiers: {sizes:?}");
+        }
+        for tier in IconSize::ALL {
+            let spec = tray_icon_for(tier);
+            assert_eq!(spec.resource, TRAY_PLACEHOLDER_RESOURCE);
+            assert!(spec.size > 0);
+        }
     }
 
     #[test]
