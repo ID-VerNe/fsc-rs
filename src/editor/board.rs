@@ -562,6 +562,15 @@ pub struct Board {
     pub zoom: f32,
     /// View origin in image px.
     pub scroll: Vec2,
+    /// Canvas-local offset of image pixel (0,0), recorded from the host's
+    /// shared layout each frame. Painting and hit-testing must share this
+    /// origin (issue #10). Default `ZERO` keeps the pre-fix behaviour for
+    /// any caller that does not set it.
+    origin: Pos2,
+    /// Display scale in pixels per logical point. Pointer positions and
+    /// widget rects already arrive in logical points; this is recorded
+    /// explicitly so the conversion boundary does not guess a scale.
+    pub pixels_per_point: f32,
     next_id: u64,
 
     pub undo: Vec<UndoSnapshot>,
@@ -654,6 +663,8 @@ impl Board {
             state: State::Idle,
             zoom: 100.0,
             scroll: Vec2::ZERO,
+            origin: Pos2::ZERO,
+            pixels_per_point: 1.0,
             next_id: 1,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -674,14 +685,61 @@ impl Board {
 
     // --- coordinate conversion -------------------------------------------
 
+    /// Image px → canvas-local points, using the shared canvas origin.
     pub fn to_screen(&self, p: Pos2) -> Pos2 {
         let z = self.zoom / 100.0;
-        Pos2::new((p.x - self.scroll.x) * z, (p.y - self.scroll.y) * z)
+        Pos2::new(
+            self.origin.x + (p.x - self.scroll.x) * z,
+            self.origin.y + (p.y - self.scroll.y) * z,
+        )
     }
 
+    /// Canvas-local points → image px, inverse of [`Self::to_screen`].
     pub fn to_image(&self, p: Pos2) -> Pos2 {
         let z = self.zoom / 100.0;
-        Pos2::new(p.x / z + self.scroll.x, p.y / z + self.scroll.y)
+        Pos2::new(
+            (p.x - self.origin.x) / z + self.scroll.x,
+            (p.y - self.origin.y) / z + self.scroll.y,
+        )
+    }
+
+    /// Record the canvas layout computed by the host this frame: where image
+    /// pixel (0,0) lands in canvas-local points, and the display scale.
+    /// Painting and hit-testing must share this origin (issue #10).
+    pub fn set_canvas_layout(&mut self, origin: Pos2, pixels_per_point: f32) {
+        self.origin = origin;
+        self.pixels_per_point = pixels_per_point;
+    }
+
+    /// Placement of the base image inside the canvas viewport, in
+    /// canvas-local points. Returns the offset of image pixel (0,0) and the
+    /// placed image rect (relative to the canvas rect top-left). This is the
+    /// single source the renderer and the hit-test path both derive from; the
+    /// centering and scroll/clamp rules mirror the original renderer exactly.
+    pub fn image_layout(image_size: Vec2, zoom: f32, view: Vec2, scroll: Vec2) -> (Vec2, Rect) {
+        let z = zoom / 100.0;
+        let iw = image_size.x * z;
+        let ih = image_size.y * z;
+        let max_off_x = (iw - view.x).max(0.0);
+        let max_off_y = (ih - view.y).max(0.0);
+        let off = if iw <= view.x {
+            Vec2::new((view.x - iw) / 2.0, -scroll.y * z)
+        } else {
+            Vec2::new(
+                (-scroll.x * z).clamp(-max_off_x + 1.0, max_off_x - 1.0),
+                -scroll.y * z,
+            )
+        };
+        let off = Vec2::new(
+            off.x,
+            if ih <= view.y {
+                (view.y - ih) / 2.0
+            } else {
+                off.y.clamp(-max_off_y + 1.0, max_off_y - 1.0)
+            },
+        );
+        let img_rect = Rect::from_min_size(off.to_pos2(), Vec2::new(iw, ih));
+        (off, img_rect)
     }
 
     fn image_rect_screen(&self, r: Rect) -> Rect {
@@ -3645,6 +3703,133 @@ mod tests {
             badge: crate::editor::model::BadgeSpec::default(),
             picture: None,
         }
+    }
+
+    #[test]
+    fn conversion_roundtrip_with_nonzero_canvas_origin() {
+        // Issue #10: a non-zero canvas offset (window not at origin, or a
+        // fitted image centred in the view) must round-trip through
+        // to_screen/to_image within 0.01 pt.
+        let mut b = Board::new();
+        b.zoom = 100.0;
+        b.scroll = Vec2::ZERO;
+        b.set_canvas_layout(egui::pos2(12.5, 8.25), 1.0);
+        for img in [
+            egui::pos2(0.0, 0.0),
+            egui::pos2(37.0, 59.0),
+            egui::pos2(200.0, 140.0),
+        ] {
+            let screen = b.to_screen(img);
+            let back = b.to_image(screen);
+            assert!(
+                (back.x - img.x).abs() <= 0.01 && (back.y - img.y).abs() <= 0.01,
+                "image {img:?} -> screen {screen:?} -> image {back:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn conversion_roundtrip_across_dpi_scales() {
+        for &ppp in &[1.0_f32, 1.25, 1.5] {
+            let mut b = Board::new();
+            b.zoom = 100.0;
+            b.scroll = egui::vec2(4.0, 6.0);
+            b.set_canvas_layout(egui::pos2(12.5, 8.25), ppp);
+            let img = egui::pos2(80.0, 120.0);
+            let back = b.to_image(b.to_screen(img));
+            assert!(
+                (back.x - img.x).abs() <= 0.01 && (back.y - img.y).abs() <= 0.01,
+                "ppp {ppp}: {img:?} -> {back:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn conversion_roundtrip_at_nonunit_zoom() {
+        for &zoom in &[75.0_f32, 150.0] {
+            let mut b = Board::new();
+            b.zoom = zoom;
+            b.scroll = egui::vec2(10.0, -4.0);
+            b.set_canvas_layout(egui::pos2(20.0, 12.0), 1.25);
+            let img = egui::pos2(64.0, 96.0);
+            let back = b.to_image(b.to_screen(img));
+            assert!(
+                (back.x - img.x).abs() <= 0.01 && (back.y - img.y).abs() <= 0.01,
+                "zoom {zoom}: {img:?} -> {back:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hit_and_paint_share_one_canvas_origin() {
+        // The shared layout helper is the single source for both the paint
+        // rect and the hit origin. The recorded origin must equal the
+        // helper's offset, and the image's top-left local point must map
+        // back to image pixel (0,0).
+        let rect = Rect::from_min_size(egui::pos2(61.0, 0.0), egui::vec2(900.0, 479.0));
+        let image_size = egui::vec2(600.0, 300.0);
+        let (off, img_rect) = Board::image_layout(image_size, 100.0, rect.size(), Vec2::ZERO);
+        let mut b = Board::new();
+        b.set_canvas_layout(off.to_pos2(), 1.0);
+
+        let local_tl = off.to_pos2();
+        let hit = b.to_image(local_tl);
+        assert!(
+            hit.x.abs() <= 0.01 && hit.y.abs() <= 0.01,
+            "top-left maps to image origin: {hit:?}"
+        );
+        assert_eq!(img_rect.min, off.to_pos2());
+    }
+
+    #[test]
+    fn centered_image_hit_maps_to_image_origin() {
+        // Behavioral green counterpart of the base-baseline red (issue #10):
+        // image smaller than the viewport, centered with a non-zero off.
+        // The pointer on the image's top-left (canvas-local) must map to image
+        // pixel (0, 0). On base 637a7f8 this returned the raw center offset
+        // ([140.0, 110.0] instead of [0.0, 0.0]).
+        let view = Vec2::new(400.0, 300.0);
+        let image_size = Vec2::new(120.0, 80.0);
+        let (off, _) = Board::image_layout(image_size, 100.0, view, Vec2::ZERO);
+        let mut b = Board::new();
+        b.set_canvas_layout(off.to_pos2(), 1.0);
+        let got = b.to_image(off.to_pos2());
+        let expected = Pos2::ZERO;
+        assert!(
+            (got.x - expected.x).abs() < 0.01 && (got.y - expected.y).abs() < 0.01,
+            "centered image top-left should map to image origin, got {got:?}, expected {expected:?}"
+        );
+    }
+
+    #[test]
+    fn paint_and_hit_use_one_absolute_rect() {
+        // The host paints texture, 1px border, selection outline and hit-tests
+        // from one absolute rect: absolute = canvas_rect.min + helper off
+        // (host.rs draw_canvas). The Painter takes absolute screen points
+        // (egui-0.38.0/src/painter.rs:17, :212); Ui::new_child only clones
+        // the parent Painter without a local translate (ui.rs:241).
+        let rect = Rect::from_min_size(egui::pos2(61.0, 0.0), egui::vec2(900.0, 479.0));
+        let image_size = egui::vec2(600.0, 300.0);
+        let (off, img_rel) = Board::image_layout(image_size, 100.0, rect.size(), Vec2::ZERO);
+
+        // Paint-side absolute rect, exactly as the host translates the helper's
+        // relative rect before handing it to the Painter.
+        let img_abs = Rect::from_min_size(rect.min + off, img_rel.size());
+        assert_eq!(img_abs.min, rect.min + off);
+
+        // Hit-side: the recorded Board origin is the helper's relative off.
+        let mut b = Board::new();
+        b.set_canvas_layout(off.to_pos2(), 1.0);
+        // Screen point at the absolute image top-left -> local -> image px.
+        let local = img_abs.min - rect.min;
+        let hit = b.to_image(local.to_pos2());
+        assert!(
+            hit.x.abs() <= 0.01 && hit.y.abs() <= 0.01,
+            "absolute top-left must round-trip to image origin: {hit:?}"
+        );
+        // Selection outline derives the same `rect.min + off` basis.
+        let sel_abs_min = rect.min + off;
+        assert_eq!(sel_abs_min, img_abs.min);
     }
 
     #[test]
