@@ -897,6 +897,22 @@ fn open_file_in_editor(
     }
 }
 
+/// Advance the visibility state after a headless active-window capture.
+///
+/// `accepted` mirrors the overlay accept (`Some` result) vs the failure /
+/// no-foreground path (`None`). Split out so the success-vs-cancel state
+/// mapping is unit-testable without a real foreground window.
+fn plan_capture_outcome(vis: &mut VisState, accepted: bool) -> Vec<Action> {
+    let raw = if accepted {
+        vis.plan(WinEvent::CaptureAccepted)
+    } else {
+        vis.plan(WinEvent::CaptureCancelled)
+    };
+    // Translate `Restore` snapshot actions into concrete Show/Hide for the
+    // execution layer; the accepted path has no restore actions.
+    vis.resolve(&raw)
+}
+
 fn capture_active_window(
     settings: &ProgramSettings,
     editor: &Option<EditorHandle>,
@@ -914,7 +930,7 @@ fn capture_active_window(
         if hwnd.is_null() {
             eprintln!("[active] no foreground window");
             show_messagebox(crate::i18n::t("err.active_window_no_foreground"), MB_ICONERROR);
-            apply_actions(&vis.plan(WinEvent::CaptureCancelled), panel, editor);
+            apply_actions(&plan_capture_outcome(vis, false), panel, editor);
             return;
         }
         let mut rc = windows_sys::Win32::Foundation::RECT::default();
@@ -929,6 +945,12 @@ fn capture_active_window(
                     "[capture] active window {}x{} at ({},{})",
                     r.width, r.height, r.left, r.top
                 );
+                // Rule 2: a successful capture hands the result to the
+                // preview; the accepted event advances the state out of
+                // Capturing. The preview window itself is shown by
+                // `run_preview`; the returned actions are not re-applied here,
+                // matching `handle_capture_result`.
+                let _ = plan_capture_outcome(vis, true);
                 open_preview(settings, &r, editor, panel, vis);
             }
             None => {
@@ -939,7 +961,7 @@ fn capture_active_window(
                     &crate::i18n::t("err.active_window_failed").replace("{err}", &err),
                     MB_ICONERROR,
                 );
-                apply_actions(&vis.plan(WinEvent::CaptureCancelled), panel, editor);
+                apply_actions(&plan_capture_outcome(vis, false), panel, editor);
             }
         }
     }
@@ -985,11 +1007,13 @@ fn handle_capture_result(
                     .replace("{mode}", mode_label(mode))
                     .replace("{err}", &err);
                 show_messagebox(&body, MB_ICONERROR);
-                apply_actions(&vis.plan(WinEvent::CaptureCancelled), panel, editor);
+                let raw = vis.plan(WinEvent::CaptureCancelled);
+                apply_actions(&vis.resolve(&raw), panel, editor);
             }
             None => {
                 println!("[capture] cancelled");
-                apply_actions(&vis.plan(WinEvent::CaptureCancelled), panel, editor);
+                let raw = vis.plan(WinEvent::CaptureCancelled);
+                apply_actions(&vis.resolve(&raw), panel, editor);
             }
         },
     }
@@ -1119,6 +1143,12 @@ fn apply_actions(actions: &[Action], panel: HWND, editor: &Option<EditorHandle>)
                     if let Some(e) = editor {
                         e.close();
                     }
+                }
+                Action::Restore(_) => {
+                    // Resolved to Show/Hide by `VisState::resolve` before this
+                    // layer runs; an unresolved restore here is a wiring bug, so
+                    // log and skip rather than guess a visibility.
+                    eprintln!("[shell] unresolved Restore action reached the execution layer; skipping");
                 }
             }
         }
@@ -1331,6 +1361,40 @@ mod tests {
         );
         // take clears the value: the next capture starts clean.
         assert!(crate::capture::take_capture_failure().is_none());
+    }
+
+    /// Issue #21 项1: the active-window capture success path must advance the
+    /// visibility state to Previewing (`CaptureAccepted`); the failure /
+    /// no-foreground path must not produce that accepted transition.
+    #[test]
+    fn active_window_outcome_accepts_only_on_success() {
+        let mut accepted = VisState::new();
+        let _ = accepted.plan(WinEvent::CaptureStart);
+        let accepted_actions = plan_capture_outcome(&mut accepted, true);
+        assert!(
+            has_action(&accepted_actions, Action::Show(Role::Preview)),
+            "accepted path must show the preview: {accepted_actions:?}"
+        );
+        assert!(
+            has_action(&accepted_actions, Action::Foreground(Role::Preview)),
+            "accepted path must foreground the preview: {accepted_actions:?}"
+        );
+
+        let mut failed = VisState::new();
+        let _ = failed.plan(WinEvent::CaptureStart);
+        let failed_actions = plan_capture_outcome(&mut failed, false);
+        assert!(
+            !has_action(&failed_actions, Action::Foreground(Role::Preview)),
+            "cancel path must not foreground the preview: {failed_actions:?}"
+        );
+        assert!(
+            !has_action(&failed_actions, Action::Show(Role::Preview)),
+            "cancel path must not show the preview: {failed_actions:?}"
+        );
+    }
+
+    fn has_action(actions: &[Action], action: Action) -> bool {
+        actions.contains(&action)
     }
 
     /// Symptom-level guard (issue #16): an overlay start failure must be
