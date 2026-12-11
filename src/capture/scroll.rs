@@ -151,7 +151,13 @@ fn with<R>(f: impl FnOnce(&mut Overlay) -> R) -> Option<R> {
 /// Run the scrolling capture. Returns the stitched result or None.
 pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
     let include_cursor = settings.display_mouse_cursor.unwrap_or(false);
-    let frozen = FrozenDesktop::grab(include_cursor)?;
+    let frozen = match FrozenDesktop::grab(include_cursor) {
+        Some(f) => f,
+        None => {
+            crate::capture::note_capture_failure("freeze desktop snapshot failed");
+            return None;
+        }
+    };
     let desktop = frozen.rect;
     let w = desktop.width as usize;
     let h = desktop.height as usize;
@@ -180,6 +186,7 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
             if !hbmp.is_null() {
                 DeleteObject(hbmp as _);
             }
+            crate::capture::note_capture_failure("create scroll overlay DIB section failed");
             return None;
         }
         let work_bits = bits as *mut u8;

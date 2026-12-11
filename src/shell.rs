@@ -11,7 +11,7 @@
 
 use std::mem;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
 use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconA, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NOTIFYICONDATAA,
@@ -19,8 +19,9 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuA, CreatePopupMenu, CreateWindowExA, DefWindowProcA, DestroyMenu,
     DestroyWindow, DispatchMessageA, GetCursorPos, GetMessageA, GetSystemMetrics, GetWindowRect,
-    MoveWindow, PostQuitMessage, RegisterClassExA, SetForegroundWindow, ShowWindow, TrackPopupMenu,
-    TranslateMessage, CS_HREDRAW, CS_VREDRAW, HMENU, MF_CHECKED, MF_DISABLED,
+    MessageBoxA, MoveWindow, PostQuitMessage, RegisterClassExA, SetForegroundWindow, ShowWindow,
+    TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HMENU, MB_ICONERROR,
+    MB_ICONWARNING, MB_OK, MF_CHECKED, MF_DISABLED,
     MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DESTROY, WM_HOTKEY, WNDCLASSEXA, WS_EX_NOACTIVATE,
     WS_POPUP,
@@ -48,12 +49,16 @@ pub const MODE_FULL_SCREEN: i32 = 5;
 
 /// One hotkey slot. RegisterHotKey id = slot index (the original uses
 /// GlobalAddAtom ids, an implementation detail unobservable to us).
+#[derive(Clone)]
 struct Slot {
     id: i32,
     mods: u32,
     vk: u32,
     mode: i32,
     registered: bool,
+    /// `GetLastError()` captured right after `RegisterHotKey`; 0 when the
+    /// call succeeded. Recorded so a conflict report can name the OS error.
+    last_error: u32,
 }
 
 /// Read (HotkeyCtrlN, HotkeyCodeN) from settings. Delphi Int8 widened to
@@ -125,13 +130,138 @@ fn mods_to_win32(ctrl: u32) -> u32 {
     m
 }
 
+/// Slot → capture-mode mapping (spec 04 §1.4, verified against fsc.db).
+///
+/// | slot | mode id | action |
+/// |------|---------|--------|
+/// | 1    | 1  (`MODE_MAGNIFIER`)        | screen magnifier toggle |
+/// | 2    | 2  (`MODE_WINDOW_OBJECT`)     | window / object picker overlay |
+/// | 3    | 3  (`MODE_RECTANGLE`)         | rectangular region overlay |
+/// | 6    | 6  (`MODE_SCROLLING`)         | scrolling-window stitch overlay |
+/// | other| 0                             | registered so a conflict surfaces, but no handler wired yet |
+///
+/// Slots 4 (freehand), 5 (active/full screen), 7–15 map to panel/tray
+/// commands rather than a global-hotkey capture mode; their hotkey combos
+/// are still registered so an OS-level conflict is reported instead of
+/// silently dropping the key.
 fn mode_for_slot(slot: usize) -> i32 {
     match slot {
         1 => MODE_MAGNIFIER,
         2 => MODE_WINDOW_OBJECT,
         3 => MODE_RECTANGLE,
         6 => MODE_SCROLLING,
-        _ => 0, // other slots: registered so conflicts surface, no handler yet
+        _ => 0,
+    }
+}
+
+/// Human-readable label for a Win32 `MOD_*` modifier bitmask.
+fn mods_label(mods: u32) -> String {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN,
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    if mods & MOD_CONTROL != 0 {
+        parts.push("Ctrl");
+    }
+    if mods & MOD_ALT != 0 {
+        parts.push("Alt");
+    }
+    if mods & MOD_SHIFT != 0 {
+        parts.push("Shift");
+    }
+    if mods & MOD_WIN != 0 {
+        parts.push("Win");
+    }
+    if parts.is_empty() {
+        "（无修饰键）".to_string()
+    } else {
+        parts.join("+")
+    }
+}
+
+/// Human-readable label for a virtual-key code.
+fn vk_label(vk: u32) -> String {
+    match vk {
+        0 => "（未分配）".to_string(),
+        0x08 => "Backspace".to_string(),
+        0x09 => "Tab".to_string(),
+        0x0D => "Enter".to_string(),
+        0x10 => "Shift".to_string(),
+        0x11 => "Ctrl".to_string(),
+        0x12 => "Alt".to_string(),
+        0x1B => "Esc".to_string(),
+        0x20 => "Space".to_string(),
+        0x2C => "逗号".to_string(),
+        v if (0x30..=0x39).contains(&v) || (0x41..=0x5A).contains(&v) => {
+            ((v as u8) as char).to_string()
+        }
+        v => format!("VK_{v:#04X}"),
+    }
+}
+
+/// Full combo label, e.g. `Alt+Shift+A` / `Ctrl+Alt+Shift+A`.
+fn combo_label(mods: u32, vk: u32) -> String {
+    format!("{}+{}", mods_label(mods), vk_label(vk))
+}
+
+/// Short human name for a capture mode, used in prompts and logs.
+fn mode_label(mode: i32) -> &'static str {
+    match mode {
+        MODE_MAGNIFIER => "放大镜",
+        MODE_WINDOW_OBJECT => "窗口/对象",
+        MODE_RECTANGLE => "矩形区域",
+        MODE_SCROLLING => "滚动长截图",
+        MODE_ACTIVE_WINDOW => "活动窗口",
+        MODE_FULL_SCREEN => "全屏",
+        _ => "未定义模式",
+    }
+}
+
+/// Suggested alternative combos when a mode's hotkey is occupied.
+fn suggested_alternatives(mode: i32) -> &'static str {
+    match mode {
+        MODE_WINDOW_OBJECT => "可尝试 Alt+Shift+W 或 Alt+Shift+O",
+        MODE_SCROLLING => "可尝试 Ctrl+Alt+Shift+S 或 Ctrl+Shift+S",
+        MODE_RECTANGLE => "可尝试 Alt+R 或 Alt+S",
+        MODE_MAGNIFIER => "可尝试 Alt+M",
+        MODE_ACTIVE_WINDOW => "可尝试 Alt+Shift+A",
+        MODE_FULL_SCREEN => "可尝试 Alt+F",
+        _ => "请在设置中更换未被占用的快捷键",
+    }
+}
+
+/// Build the conflict report for the slots whose `RegisterHotKey` failed.
+///
+/// Pure function: lists each occupied combo, its mode, the OS error code
+/// and a suggested alternative. Kept free of Win32 calls so it can be
+/// unit-tested without a desktop.
+fn build_conflict_report(failed: &[Slot]) -> String {
+    let mut out = String::from("以下快捷键注册失败（被其它程序占用或冲突）：\n");
+    for s in failed {
+        out.push_str(&format!(
+            "  · slot {}：{}（{}）—— {}\n",
+            s.id,
+            combo_label(s.mods, s.vk),
+            mode_label(s.mode),
+            suggested_alternatives(s.mode),
+        ));
+        if s.last_error != 0 {
+            out.push_str(&format!("    （系统错误码 {}）\n", s.last_error));
+        }
+    }
+    out.push_str("请在设置中更换未被占用的快捷键，或关闭占用该组合的程序。");
+    out
+}
+
+/// Visible non-blocking message box for a capture failure.
+fn show_messagebox(text: &str, icon: u32) {
+    unsafe {
+        MessageBoxA(
+            std::ptr::null_mut(),
+            text.as_ptr() as *const u8,
+            b"FastStone Capture\0".as_ptr() as *const u8,
+            icon | MB_OK,
+        );
     }
 }
 
@@ -226,7 +356,6 @@ pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(),
 
     // --- Register the 15 hotkey slots from settings -----------------------
     let mut slots: Vec<Slot> = Vec::new();
-    let mut conflicts: Vec<usize> = Vec::new();
     for slot in 1..=15usize {
         let (ctrl, code) = match ctrl_code(&settings, slot) {
             Some(pair) => pair,
@@ -241,33 +370,29 @@ pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(),
                 code,
             )
         };
-        if ok == 0 {
-            conflicts.push(slot);
-        }
+        let last_error = if ok == 0 { unsafe { GetLastError() } } else { 0 };
         slots.push(Slot {
             id: slot as i32,
             mods,
             vk: code,
             mode: mode_for_slot(slot),
             registered: ok != 0,
+            last_error,
         });
     }
 
-    if !conflicts.is_empty() {
-        // Original shows a warning dialog unless NotShowHotkeyConflict
-        // (fsc.db default True). Skeleton prints to stderr; the toolbar
-        // affordance for the slot survives later, so the action is not lost.
+    // Conflict visibility: build the report, always log it to stderr. When
+    // NotShowHotkeyConflict is off (default True suppresses the dialog),
+    // show a non-blocking warning once at startup; the toolbar affordance
+    // for the slot survives later, so the action is not lost.
+    let failed: Vec<Slot> = slots.iter().filter(|s| !s.registered).cloned().collect();
+    if !failed.is_empty() {
+        let report = build_conflict_report(&failed);
+        eprintln!("{report}");
         let suppress = settings.not_show_hotkey_conflict.unwrap_or(true);
-        let list: Vec<String> = conflicts.iter().map(|s| s.to_string()).collect();
-        eprintln!(
-            "hotkey registration failed for slot(s) {}{}",
-            list.join(", "),
-            if suppress {
-                " (warning suppressed)"
-            } else {
-                ""
-            }
-        );
+        if !suppress {
+            show_messagebox(&report, MB_ICONWARNING);
+        }
     }
 
     add_tray(hwnd);
@@ -276,12 +401,32 @@ pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(),
         eprintln!("[panel] creation failed; tray and hotkeys remain usable");
     }
 
+    let trace = std::env::var_os("FSC_RS_TRACE").is_some();
     println!("skeleton running, {} hotkey slot(s):", slots.len());
     for s in &slots {
+        let mode = mode_label(s.mode);
         if s.registered {
             println!(
-                "  slot {:2}  mods={:#04x} vk={:#04x}  mode={}",
-                s.id, s.mods, s.vk, s.mode
+                "  slot {:2}  combo={:<22} mode={}({}) registered=true",
+                s.id,
+                combo_label(s.mods, s.vk),
+                s.mode,
+                mode
+            );
+        } else {
+            eprintln!(
+                "  slot {:2}  combo={:<22} mode={}({}) registered=false last_error={}",
+                s.id,
+                combo_label(s.mods, s.vk),
+                s.mode,
+                mode,
+                s.last_error
+            );
+        }
+        if trace {
+            eprintln!(
+                "    [trace] slot {} mods={:#04x} vk={:#04x}",
+                s.id, s.mods, s.vk
             );
         }
     }
@@ -711,6 +856,7 @@ fn capture_active_window(
         let hwnd = windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
         if hwnd.is_null() {
             eprintln!("[active] no foreground window");
+            show_messagebox("活动窗口捕获失败：当前没有前台窗口。", MB_ICONERROR);
             apply_actions(&vis.plan(WinEvent::CaptureCancelled), panel, editor);
             return;
         }
@@ -730,6 +876,9 @@ fn capture_active_window(
             }
             None => {
                 eprintln!("[active] capture failed");
+                let err = crate::capture::take_capture_failure()
+                    .unwrap_or_else(|| "headless window capture returned no image".into());
+                show_messagebox(&format!("活动窗口捕获失败：\n{err}"), MB_ICONERROR);
                 apply_actions(&vis.plan(WinEvent::CaptureCancelled), panel, editor);
             }
         }
@@ -742,6 +891,51 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             0
         }
         _ => unsafe { DefWindowProcA(hwnd, msg, wp, lp) },
+    }
+}
+
+/// Shared accept / cancel / failure handling for the capture overlays.
+///
+/// A `None` result means either the user cancelled (Esc / right-click) or the
+/// overlay could not start (freeze / DIB / DC / window / foreground failure).
+/// The overlay records the latter in the capture-failure channel; when it is
+/// present we show a visible error instead of silently treating the failure
+/// as a cancel.
+fn handle_capture_result(
+    mode: i32,
+    result: Option<crate::capture::overlay::CaptureResult>,
+    settings: &ProgramSettings,
+    editor: &Option<EditorHandle>,
+    panel: HWND,
+    vis: &mut VisState,
+) {
+    match result {
+        Some(r) => {
+            println!(
+                "[capture] accepted {}x{} at ({},{})",
+                r.width, r.height, r.left, r.top
+            );
+            vis.plan(WinEvent::CaptureAccepted);
+            open_preview(settings, &r, editor, panel, vis);
+        }
+        None => match crate::capture::take_capture_failure() {
+            Some(err) => {
+                eprintln!("[capture] mode {mode} ({}) failed: {err}", mode_label(mode));
+                show_messagebox(
+                    &format!(
+                        "{}捕获启动失败：\n{}\n\n请确认前台窗口可交互后重试。",
+                        mode_label(mode),
+                        err
+                    ),
+                    MB_ICONERROR,
+                );
+                apply_actions(&vis.plan(WinEvent::CaptureCancelled), panel, editor);
+            }
+            None => {
+                println!("[capture] cancelled");
+                apply_actions(&vis.plan(WinEvent::CaptureCancelled), panel, editor);
+            }
+        },
     }
 }
 
@@ -759,20 +953,14 @@ fn dispatch_mode(
         MODE_RECTANGLE => {
             println!("[hotkey] rectangle capture (mode 3)");
             apply_actions(&vis.plan(WinEvent::CaptureStart), panel, editor);
-            match crate::capture::run(settings) {
-                Some(r) => {
-                    println!(
-                        "[capture] accepted {}x{} at ({},{})",
-                        r.width, r.height, r.left, r.top
-                    );
-                    vis.plan(WinEvent::CaptureAccepted);
-                    open_preview(settings, &r, editor, panel, vis);
-                }
-                None => {
-                    println!("[capture] cancelled");
-                    apply_actions(&vis.plan(WinEvent::CaptureCancelled), panel, editor);
-                }
-            }
+            handle_capture_result(
+                MODE_RECTANGLE,
+                crate::capture::run(settings),
+                settings,
+                editor,
+                panel,
+                vis,
+            );
         }
         MODE_WINDOW_OBJECT => {
             println!("[hotkey] window/object capture (mode 2)");
@@ -780,38 +968,26 @@ fn dispatch_mode(
                 crate::capture::probe_environment();
             }
             apply_actions(&vis.plan(WinEvent::CaptureStart), panel, editor);
-            match crate::capture::run_window(settings) {
-                Some(r) => {
-                    println!(
-                        "[capture] accepted {}x{} at ({},{})",
-                        r.width, r.height, r.left, r.top
-                    );
-                    vis.plan(WinEvent::CaptureAccepted);
-                    open_preview(settings, &r, editor, panel, vis);
-                }
-                None => {
-                    println!("[capture] cancelled");
-                    apply_actions(&vis.plan(WinEvent::CaptureCancelled), panel, editor);
-                }
-            }
+            handle_capture_result(
+                MODE_WINDOW_OBJECT,
+                crate::capture::run_window(settings),
+                settings,
+                editor,
+                panel,
+                vis,
+            );
         }
         MODE_SCROLLING => {
             println!("[hotkey] scrolling capture (mode 6)");
             apply_actions(&vis.plan(WinEvent::CaptureStart), panel, editor);
-            match crate::capture::run_scrolling(settings) {
-                Some(r) => {
-                    println!(
-                        "[capture] accepted {}x{} at ({},{})",
-                        r.width, r.height, r.left, r.top
-                    );
-                    vis.plan(WinEvent::CaptureAccepted);
-                    open_preview(settings, &r, editor, panel, vis);
-                }
-                None => {
-                    println!("[capture] cancelled");
-                    apply_actions(&vis.plan(WinEvent::CaptureCancelled), panel, editor);
-                }
-            }
+            handle_capture_result(
+                MODE_SCROLLING,
+                crate::capture::run_scrolling(settings),
+                settings,
+                editor,
+                panel,
+                vis,
+            );
         }
         MODE_MAGNIFIER => {
             println!("[hotkey] screen magnifier (mode 1)");
@@ -820,16 +996,14 @@ fn dispatch_mode(
         MODE_FULL_SCREEN => {
             println!("[hotkey] full screen (mode 5)");
             apply_actions(&vis.plan(WinEvent::CaptureStart), panel, editor);
-            match crate::capture::run_full_screen(settings) {
-                Some(r) => {
-                    vis.plan(WinEvent::CaptureAccepted);
-                    open_preview(settings, &r, editor, panel, vis);
-                }
-                None => {
-                    eprintln!("[fullscreen] capture failed");
-                    apply_actions(&vis.plan(WinEvent::CaptureCancelled), panel, editor);
-                }
-            }
+            handle_capture_result(
+                MODE_FULL_SCREEN,
+                crate::capture::run_full_screen(settings),
+                settings,
+                editor,
+                panel,
+                vis,
+            );
         }
         MODE_ACTIVE_WINDOW => {
             println!("[hotkey] active window (mode 20)");
@@ -977,4 +1151,86 @@ fn save_debug_png(r: &crate::capture::overlay::CaptureResult) {
         }
     }
     let _ = ColorType::Rgb8;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn slot(id: i32, mods: u32, vk: u32, mode: i32, registered: bool, last_error: u32) -> Slot {
+        Slot {
+            id,
+            mods,
+            vk,
+            mode,
+            registered,
+            last_error,
+        }
+    }
+
+    #[test]
+    fn slot_mode_mapping_matches_spec_04() {
+        assert_eq!(mode_for_slot(1), MODE_MAGNIFIER);
+        assert_eq!(mode_for_slot(2), MODE_WINDOW_OBJECT);
+        assert_eq!(mode_for_slot(3), MODE_RECTANGLE);
+        assert_eq!(mode_for_slot(6), MODE_SCROLLING);
+        // Slots 4, 5 and 7..=15 have no capture-mode handler wired yet.
+        for s in [4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15] {
+            assert_eq!(mode_for_slot(s), 0, "slot {s} must map to no handler");
+        }
+    }
+
+    #[test]
+    fn combo_labels_match_issue_combos() {
+        // fsc.db decoded values: slot 2 ctrl=5 code=65; slot 6 ctrl=7 code=65;
+        // slot 3 ctrl=1 code=65.
+        assert_eq!(combo_label(5, 65), "Alt+Shift+A");
+        assert_eq!(combo_label(7, 65), "Ctrl+Alt+Shift+A");
+        assert_eq!(combo_label(1, 65), "Alt+A");
+        assert_eq!(combo_label(0, 0), "（无修饰键）+（未分配）");
+    }
+
+    #[test]
+    fn conflict_report_lists_combo_mode_and_suggestion() {
+        let failed = vec![
+            slot(2, 5, 65, MODE_WINDOW_OBJECT, false, 1409),
+            slot(6, 7, 65, MODE_SCROLLING, false, 0),
+        ];
+        let report = build_conflict_report(&failed);
+        assert!(report.contains("Alt+Shift+A"), "report: {report}");
+        assert!(report.contains("窗口/对象"), "report: {report}");
+        assert!(report.contains("Alt+Shift+W"), "report: {report}");
+        assert!(report.contains("Ctrl+Alt+Shift+A"), "report: {report}");
+        assert!(report.contains("滚动长截图"), "report: {report}");
+        assert!(report.contains("Ctrl+Alt+Shift+S"), "report: {report}");
+        assert!(report.contains("系统错误码 1409"), "report: {report}");
+    }
+
+    #[test]
+    fn mode_label_is_nonempty_for_known_modes() {
+        for mode in [
+            MODE_MAGNIFIER,
+            MODE_WINDOW_OBJECT,
+            MODE_RECTANGLE,
+            MODE_SCROLLING,
+            MODE_ACTIVE_WINDOW,
+            MODE_FULL_SCREEN,
+        ] {
+            assert!(!mode_label(mode).is_empty());
+        }
+        assert_eq!(mode_label(999), "未定义模式");
+    }
+
+    #[test]
+    fn capture_failure_channel_records_then_clears() {
+        // A fresh thread has no recorded failure; take returns None.
+        assert!(crate::capture::take_capture_failure().is_none());
+        crate::capture::note_capture_failure("overlay window failed");
+        assert_eq!(
+            crate::capture::take_capture_failure().as_deref(),
+            Some("overlay window failed")
+        );
+        // take clears the value: the next capture starts clean.
+        assert!(crate::capture::take_capture_failure().is_none());
+    }
 }
