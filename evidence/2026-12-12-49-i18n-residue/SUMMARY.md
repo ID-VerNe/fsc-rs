@@ -8,9 +8,9 @@
 
 ## 2. 被测对象
 
-- 基线 commit：`cb4c180`（origin/master，合并 PR #64）。
+- 首轮基线 commit：`cb4c180`（origin/master，合并 PR #64）；评审后 rebase 到 `e68dbb0`（origin/master，#48/PR #65 已合并）。
 - 分支 / worktree：`fix/49-i18n-residue` / `.worktrees/wt-49`。
-- 对应 issue：#49；PR：见台账行（合并后回填）。
+- 对应 issue：#49；PR：#67。
 - 构建 profile：`cargo test --offline`（dev 测试 target）；未跑 `cargo fmt`（#38 全仓未 rustfmt 基线）。
 - 被测行为项：
   1. `eframe::run_native` 应用名硬编码 `"Draw"`（`src/editor/host.rs:337`）。
@@ -81,7 +81,7 @@ test result: FAILED. 2 passed; 5 failed; 0 ignored; 0 measured; 252 filtered out
 
 判定：红记录成立 —— 色板用例与既有上方放置用例同批变红，钉住「同一控件同一策略」。
 
-### 4.5 还原后全量（绿）
+### 4.5 首轮还原后全量（绿，pre-rebase 记录）
 
 命令：`cargo test --offline`
 
@@ -90,6 +90,34 @@ test result: ok. 259 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fi
 ```
 
 判定：PASS（258 基线 + 1 条新增色板放置策略用例）。
+
+### 4.6 首轮 CI（pre-rebase，run 48836911178，`build` success）
+
+```
+running 259 tests
+test result: ok. 259 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.58s
+```
+
+CI 链接：https://github.com/ID-VerNe/fsc-rs/actions/runs/48836911178
+
+### 4.7 rebase 到 e68dbb0 后全量（绿）
+
+命令：`cargo test --offline`
+
+```
+test result: ok. 263 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.76s
+```
+
+判定：PASS（e68dbb0 基线 262 + 1 条新增色板放置策略用例）；#48 保存路径改动与本 PR i18n/px/tooltip 复用共存，无键名冲突。
+
+### 4.8 head CI（run 48845186862，`build` success）
+
+```
+running 263 tests
+test result: ok. 263 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.75s
+```
+
+CI 链接：https://github.com/ID-VerNe/fsc-rs/actions/runs/48845186862
 
 ## 5. 偏差
 

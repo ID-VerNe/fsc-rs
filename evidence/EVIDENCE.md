@@ -20,6 +20,6 @@
 | 30 | bug(capture): 物理键盘下窗口/滚动热键弹出与滚动拼接复检（#16 / PR #24 遗留） | bug | st/verify-pending · needs-live-verify | bd3e93c | — | 239 passed / 0 failed | evidence/EVIDENCE.d/30.md |
 | 31 | refactor(i18n): shell 捕获失败/热键冲突错误框未走资源表且仍为 MessageBoxA (#13 follow-up) | refactor | st/verify-pending · needs-live-verify | 待回签 | — | 待回签 | evidence/EVIDENCE.d/31.md |
 | 48 | fix(editor): 保存路径默认另存为对话框并回显写入路径 | fix | st/verify-pending · needs-live-verify | 2f72a4d | — | 262 passed / 0 failed（基线 258 + 新增 4） | evidence/EVIDENCE.d/48.md |
-| 49 | chore(i18n): Draw 窗口标题/预览 px 残留硬编码 + 色板提示放置统一 | chore | st/verify-pending · needs-live-verify | 待回填 | — | 259 passed / 0 failed（基线 258 + 新增 1） | evidence/EVIDENCE.d/49.md |
+| 49 | chore(i18n): Draw 窗口标题/预览 px 残留硬编码 + 色板提示放置统一 | chore | st/verify-pending · needs-live-verify | 63cb5f0 | 48845186862 | 263 passed / 0 failed（262 基线 + 新增 1） | evidence/EVIDENCE.d/49.md |
 | 51 | fix(draw): Ctrl+S 只保存不退出（期望保存成功后关闭 Draw 页） | fix | st/verify-pending · needs-live-verify | 8b46bc9 | — | 243 passed / 0 failed | evidence/EVIDENCE.d/51.md |
 | 53 | fix(preview): 预览窗口闲置闪退 0xc0000409（BEX64 subcode 7，abort 类终止） | fix | st/verify-pending · needs-live-verify | 83c3c99 | 48812309196 | 258 passed / 0 failed | evidence/EVIDENCE.d/53.md |
