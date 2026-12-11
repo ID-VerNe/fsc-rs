@@ -14,7 +14,7 @@
 use std::cell::Cell;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
-use crate::config::ProgramSettings;
+use crate::config::{IconSize, ProgramSettings};
 use crate::image::RgbaImage;
 use windows_sys::Win32::Foundation::HINSTANCE;
 use windows_sys::Win32::Foundation::{COLORREF, FALSE, HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM};
@@ -64,6 +64,12 @@ const TAB_H: i32 = 22;
 const STATUS_H: i32 = 20;
 const TOOLBAR_BG: COLORREF = 0x00F0F0F0;
 const TOOLBAR_EDGE: COLORREF = 0x00A0A0A0;
+/// Toolbar band holds two rows. The button edge is clamped to the row pitch so
+/// a tall tier can never paint over the second row (issue #47).
+const TOOLBAR_ROW_H: i32 = 34;
+const TOOLBAR_ROW0_TOP: i32 = 5;
+const TOOLBAR_ROW1_TOP: i32 = 39;
+const TOOLBAR_SIDE: i32 = 8;
 
 const CAPTION: &[u8] = b"FastStone Editor\0";
 const CLASS_NAME: &[u8] = b"FscRsPreview\0";
@@ -107,6 +113,71 @@ fn clamp_geometry(
 /// Set `FSC_RS_TRACE` to log the preview's message loop.
 fn tracing() -> bool {
     std::env::var_os("FSC_RS_TRACE").is_some()
+}
+
+/// Derive preview-toolbar button geometry from the active icon tier
+/// (issue #47). Shares the `IconSize` / `pixels()` definition with the Draw
+/// rail (`editor::host_ui::rail_button`), instead of a parallel constant
+/// table. Returns `(button_edge, gap, text_inset)` in px.
+///
+/// `Small` reproduces the baseline 28 px button; the edge grows with the
+/// tier's logical icon size but is clamped to [`TOOLBAR_ROW_H`] so a tall
+/// tier can never overflow the two-row band.
+pub const fn toolbar_metrics(tier: IconSize) -> (i32, i32, i32) {
+    let raw = tier.pixels() + 12;
+    let edge = if raw > TOOLBAR_ROW_H { TOOLBAR_ROW_H } else { raw };
+    let gap = if matches!(tier, IconSize::XL) { 8 } else { 6 };
+    let inset = if edge > 30 { 8 } else { 7 };
+    (edge, gap, inset)
+}
+
+/// One laid-out toolbar button: slot index into [`Preview::toolbar_buttons`]
+/// and its client-area rect.
+struct ToolRect {
+    idx: usize,
+    left: i32,
+    top: i32,
+    w: i32,
+    h: i32,
+}
+
+/// Lay the two toolbar rows out for `tier` inside a `client_w`-px wide client
+/// area (issue #47). Narrow-window rule: a button whose right edge would pass
+/// `client_w - 2` is dropped together with every later button in that row
+/// (truncation; no third row). The other row is laid out independently, so a
+/// short first row cannot hide a still-fitting second row.
+fn toolbar_layout(tier: IconSize, client_w: i32, slots: &[(&'static str, i32, i32)]) -> Vec<ToolRect> {
+    let (edge, gap, _) = toolbar_metrics(tier);
+    let mut out = Vec::with_capacity(slots.len());
+    let mut left = TOOLBAR_SIDE;
+    let mut cur_top = -1;
+    for (i, &(_, base_w, top)) in slots.iter().enumerate() {
+        if top != cur_top {
+            cur_top = top;
+            left = TOOLBAR_SIDE;
+        }
+        let w = base_w + (edge - 28).max(0);
+        if left + w > client_w - 2 {
+            continue; // truncate overflowing buttons in this row
+        }
+        out.push(ToolRect {
+            idx: i,
+            left,
+            top,
+            w,
+            h: edge,
+        });
+        left += w + gap;
+    }
+    out
+}
+
+/// Tier the visible preview follows. Reads the same process-wide shared slot
+/// the panel and Draw page update on a tier change (`main_panel::active_tier`),
+/// so an open preview picks up the new tier on its next repaint without a
+/// restart (issue #47).
+fn active_tier() -> IconSize {
+    crate::main_panel::active_tier()
 }
 
 // The live preview, reachable from the window procedure.
@@ -747,28 +818,26 @@ impl Preview {
         let old = SelectObject(hdc, GetStockObject(DEFAULT_GUI_FONT));
         SetBkMode(hdc, TRANSPARENT as i32);
         SetTextColor(hdc, 0x0000_0000);
-        let mut left = 8;
-        let mut row = 5;
-        for (label, w, top) in Self::toolbar_buttons() {
-            if top != row {
-                row = top;
-                left = 8;
-            }
-            let r = RECT {
-                left,
-                top,
-                right: left + w,
-                bottom: top + 28,
+        let tier = active_tier();
+        let slots = Self::toolbar_buttons();
+        let (_, _, inset) = toolbar_metrics(tier);
+        for r in toolbar_layout(tier, rc.right, &slots) {
+            let label = slots[r.idx].0;
+            let rect = RECT {
+                left: r.left,
+                top: r.top,
+                right: r.left + r.w,
+                bottom: r.top + r.h,
             };
             let brush = CreateSolidBrush(0x00FF_FFFF);
-            FillRect(hdc, &r, brush);
+            FillRect(hdc, &rect, brush);
             DeleteObject(brush as *mut _);
             let brush = CreateSolidBrush(TOOLBAR_EDGE);
-            windows_sys::Win32::Graphics::Gdi::FrameRect(hdc, &r, brush);
+            windows_sys::Win32::Graphics::Gdi::FrameRect(hdc, &rect, brush);
             DeleteObject(brush as *mut _);
             let text = wide(crate::i18n::t(label));
-            TextOutW(hdc, left + 7, top + 7, text.as_ptr(), (text.len() - 1) as i32);
-            left += w + 6;
+            let dy = if r.h <= 28 { 7 } else { (r.h - 16) / 2 };
+            TextOutW(hdc, r.left + inset, r.top + dy, text.as_ptr(), (text.len() - 1) as i32);
         }
         // Row 3 carries the image dimensions, like the third dock's
         // read-only info panel. The dimension segment reuses the
@@ -891,44 +960,61 @@ impl Preview {
     }
 
     /// 16 toolbar slots; the first field is an i18n resource key (the "-" /
-    /// "+" zoom glyphs stay literal).
+    /// "+" zoom glyphs stay literal). The third field is the row top; button
+    /// edge / gap come from [`toolbar_metrics`] for the active tier.
     fn toolbar_buttons() -> [(&'static str, i32, i32); 16] {
         [
-            ("tb.save", 48, 5),
-            ("tb.print", 48, 5),
-            ("tb.draw", 48, 5),
-            ("tb.copy", 48, 5),
-            ("tb.cut", 44, 5),
-            ("tb.paste", 52, 5),
-            ("tb.close", 48, 5),
-            ("tb.crop", 48, 5),
-            ("tb.del", 42, 39),
-            ("tb.sel", 42, 39),
-            ("tb.all", 42, 39),
-            ("-", 26, 39),
-            ("+", 26, 39),
-            ("tb.fit", 38, 39),
-            ("tb.actual", 38, 39),
-            ("tb.width", 50, 39),
+            ("tb.save", 48, TOOLBAR_ROW0_TOP),
+            ("tb.print", 48, TOOLBAR_ROW0_TOP),
+            ("tb.draw", 48, TOOLBAR_ROW0_TOP),
+            ("tb.copy", 48, TOOLBAR_ROW0_TOP),
+            ("tb.cut", 44, TOOLBAR_ROW0_TOP),
+            ("tb.paste", 52, TOOLBAR_ROW0_TOP),
+            ("tb.close", 48, TOOLBAR_ROW0_TOP),
+            ("tb.crop", 48, TOOLBAR_ROW0_TOP),
+            ("tb.del", 42, TOOLBAR_ROW1_TOP),
+            ("tb.sel", 42, TOOLBAR_ROW1_TOP),
+            ("tb.all", 42, TOOLBAR_ROW1_TOP),
+            ("-", 26, TOOLBAR_ROW1_TOP),
+            ("+", 26, TOOLBAR_ROW1_TOP),
+            ("tb.fit", 38, TOOLBAR_ROW1_TOP),
+            ("tb.actual", 38, TOOLBAR_ROW1_TOP),
+            ("tb.width", 50, TOOLBAR_ROW1_TOP),
         ]
     }
 
-    /// Hit-test a click in the command bands; returns the button index.
+    /// Hit-test a click against a layout computed for `tier` inside a
+    /// `client_w`-px window. Pure over the layout table so headless tests can
+    /// pin the geometry without a window or the shared tier slot.
+    fn toolbar_hit_in(
+        x: i32,
+        y: i32,
+        tier: IconSize,
+        client_w: i32,
+        slots: &[(&'static str, i32, i32)],
+    ) -> Option<usize> {
+        toolbar_layout(tier, client_w, slots)
+            .into_iter()
+            .find(|r| y >= r.top && y < r.top + r.h && (r.left..r.left + r.w).contains(&x))
+            .map(|r| r.idx)
+    }
+
+    /// Hit-test a click in the command bands; returns the button index. Uses
+    /// the same [`toolbar_layout`] geometry as painting, so a button truncated
+    /// in a narrow window cannot be clicked through (issue #47).
     fn toolbar_hit(x: i32, y: i32) -> Option<usize> {
-        for (i, (_, w, top)) in Self::toolbar_buttons().iter().enumerate() {
-            if y >= *top && y < *top + 28 {
-                let mut left = 8;
-                for (j, (_, ww, tt)) in Self::toolbar_buttons().iter().enumerate() {
-                    if j < i && tt == top {
-                        left += ww + 6;
-                    }
+        let client_w = match hwnd() {
+            Some(h) => unsafe {
+                let mut rc = RECT::default();
+                if GetClientRect(h, &mut rc) == 0 {
+                    i32::MAX
+                } else {
+                    rc.right
                 }
-                if (left..left + w).contains(&x) {
-                    return Some(i);
-                }
-            }
-        }
-        None
+            },
+            None => i32::MAX,
+        };
+        Self::toolbar_hit_in(x, y, active_tier(), client_w, &Self::toolbar_buttons())
     }
 
     fn tab_click(&mut self, x: i32, y: i32) -> bool {
@@ -2231,29 +2317,90 @@ mod tests {
 
     #[test]
     fn toolbar_hit_reaches_every_button_and_ignores_the_image() {
-        for (i, (_, _, top)) in Preview::toolbar_buttons().iter().enumerate() {
+        let slots = Preview::toolbar_buttons();
+        for (i, (_, _, top)) in slots.iter().enumerate() {
             let mut left = 8;
-            for (j, (_, ww, tt)) in Preview::toolbar_buttons().iter().enumerate() {
+            for (j, (_, ww, tt)) in slots.iter().enumerate() {
                 if j < i && tt == top {
                     left += ww + 6;
                 }
             }
             assert_eq!(
-                Preview::toolbar_hit(left + 2, top + 6),
+                Preview::toolbar_hit_in(left + 2, top + 6, IconSize::Small, i32::MAX, &slots),
                 Some(i),
                 "button {i} at {left}"
             );
         }
         assert_eq!(
-            Preview::toolbar_hit(4, 16),
+            Preview::toolbar_hit_in(4, 16, IconSize::Small, i32::MAX, &slots),
             None,
             "left margin is not a button"
         );
         assert_eq!(
-            Preview::toolbar_hit(10, TOOLBAR_H + 4),
+            Preview::toolbar_hit_in(10, TOOLBAR_H + 4, IconSize::Small, i32::MAX, &slots),
             None,
             "image area is not the toolbar"
         );
+    }
+
+    #[test]
+    fn toolbar_metrics_are_monotonic_and_capped_to_the_row_band() {
+        let edges: Vec<i32> = IconSize::ALL
+            .iter()
+            .map(|t| toolbar_metrics(*t).0)
+            .collect();
+        // Non-decreasing across the four tiers; the cap holds for every tier.
+        for w in edges.windows(2) {
+            assert!(w[0] <= w[1], "edge must not shrink between tiers: {edges:?}");
+        }
+        for &e in &edges {
+            assert!(e <= TOOLBAR_ROW_H, "edge {e} overflows the row band");
+        }
+        // Small reproduces the baseline 28 px button (PIPE-FLAG-001).
+        assert_eq!(toolbar_metrics(IconSize::Small).0, 28);
+    }
+
+    #[test]
+    fn toolbar_layout_wide_window_keeps_all_slots() {
+        let slots = Preview::toolbar_buttons();
+        for tier in IconSize::ALL {
+            let laid = toolbar_layout(tier, i32::MAX, &slots);
+            assert_eq!(laid.len(), slots.len(), "tier {tier:?} must keep every slot wide");
+        }
+    }
+
+    #[test]
+    fn toolbar_layout_truncates_buttons_past_the_narrow_right_edge() {
+        let slots = Preview::toolbar_buttons();
+        // 100 px client: the first 48+6 button fits, the second does not.
+        let laid = toolbar_layout(IconSize::Small, 100, &slots);
+        assert!(laid.len() < slots.len(), "narrow window must drop overflowing slots");
+        assert_eq!(laid[0].idx, 0);
+        // A dropped slot past the edge is not hit-testable.
+        assert!(Preview::toolbar_hit_in(90, 10, IconSize::Small, 100, &slots).is_none());
+    }
+
+    #[test]
+    fn toolbar_layout_small_matches_baseline_widths_and_gaps() {
+        let slots = Preview::toolbar_buttons();
+        let laid = toolbar_layout(IconSize::Small, i32::MAX, &slots);
+        let (edge, gap, inset) = toolbar_metrics(IconSize::Small);
+        assert_eq!(edge, 28);
+        assert_eq!(gap, 6);
+        assert_eq!(inset, 7);
+        // Baseline horizontal geometry: side 8, per-row slot width untouched.
+        let mut left = TOOLBAR_SIDE;
+        let mut top = -1;
+        for (r, &(_, w, t)) in laid.iter().zip(slots.iter()) {
+            if t != top {
+                top = t;
+                left = TOOLBAR_SIDE;
+            }
+            assert_eq!(r.left, left);
+            assert_eq!(r.w, w);
+            assert_eq!(r.h, 28);
+            left += w + gap;
+        }
     }
 
     #[test]
