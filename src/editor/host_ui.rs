@@ -365,6 +365,18 @@ const TIP_MAX_WIDTH: f32 = 220.0;
 /// Gap between the icon rect and its tooltip.
 const TIP_GAP: f32 = 8.0;
 
+/// `Frame::popup` inner margin in egui 0.38: `Frame::popup` builds its frame
+/// with `style.spacing.menu_margin`, and `Spacing::default()` sets
+/// `menu_margin: Margin::same(6)` — 6 px on every side (12 px horizontal,
+/// 12 px vertical). Sources: egui-0.38.0 `src/containers/frame.rs:213-220`,
+/// `src/style/spacing.rs:119`.
+const TIP_POPUP_INNER_MARGIN: f32 = 6.0;
+/// Real text wrap width inside the popup: the popup frame eats 2·6 px of
+/// horizontal content width, so the estimate wraps no wider than the content
+/// area actually offers. Kept conservative (narrower) so the estimated
+/// wrapped height never under-estimates the real galley.
+const TIP_CONTENT_WIDTH: f32 = TIP_MAX_WIDTH - 2.0 * TIP_POPUP_INNER_MARGIN;
+
 /// Decide where a hover tooltip for an icon should be placed.
 ///
 /// The tooltip defaults to above the icon, centered on it; it flips below
@@ -419,13 +431,16 @@ fn tooltip_rect(anchor: Pos2, align: egui::RectAlign, size: Vec2) -> Rect {
     align.align_rect(&Rect::from_pos(anchor), size, 0.0)
 }
 
-/// Show a hover tooltip for an icon-sized widget, placed above it (flipping
-/// below near the top edge) and clamped inside the window.
-fn icon_tooltip(ui: &Ui, resp: &egui::Response, text: &str, icon: Rect) {
+/// Show a hover tooltip for a widget, placed above it (flipping below near the
+/// top edge) and clamped inside the window. `widget_rect` is the widget's
+/// screen rect used for placement.
+fn widget_tooltip(ui: &Ui, resp: &egui::Response, text: &str, widget_rect: Rect) {
     let ctx = ui.ctx();
     let screen = ctx.viewport_rect();
 
     // Estimate the wrapped tooltip size so the placement can reserve room.
+    // Wrap at the real popup content width (TIP_CONTENT_WIDTH) so the
+    // estimated line count and height never under-estimate the real galley.
     let font_id = ui
         .style()
         .text_styles
@@ -437,12 +452,12 @@ fn icon_tooltip(ui: &Ui, resp: &egui::Response, text: &str, icon: Rect) {
         font_id,
         INK,
     );
-    job.wrap = egui::epaint::text::TextWrapping::wrap_at_width(TIP_MAX_WIDTH);
+    job.wrap = egui::epaint::text::TextWrapping::wrap_at_width(TIP_CONTENT_WIDTH);
     let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
-    let tip_w = galley.size().x.min(TIP_MAX_WIDTH);
+    let tip_w = galley.size().x.min(TIP_CONTENT_WIDTH);
     let tip_h = galley.size().y;
 
-    let (anchor, align) = tooltip_placement(icon, screen, tip_w, tip_h);
+    let (anchor, align) = tooltip_placement(widget_rect, screen, tip_w, tip_h);
 
     let mut tooltip = egui::Tooltip::for_enabled(resp);
     tooltip.popup = tooltip
@@ -873,7 +888,7 @@ impl Page {
             ActualSize => crate::i18n::t("rail.actual_size").into(),
             Fit => crate::i18n::t("rail.fit").into(),
         };
-        icon_tooltip(ui, &resp, &tip, rect);
+        widget_tooltip(ui, &resp, &tip, rect);
         if hovered {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
@@ -971,13 +986,13 @@ impl Page {
             .fill(ACCENT)
             .corner_radius(2.0);
         let ok_resp = col.add_sized([88.0, 28.0], ok);
-        icon_tooltip(&col, &ok_resp, crate::i18n::t("draw.ok_tip"), ok_resp.rect);
+        widget_tooltip(&col, &ok_resp, crate::i18n::t("draw.ok_tip"), ok_resp.rect);
         if ok_resp.clicked() {
             request = Some(true);
         }
         col.add_space(4.0);
         let cancel_resp = col.add_sized([88.0, 24.0], egui::Button::new(crate::i18n::t("draw.cancel")));
-        icon_tooltip(
+        widget_tooltip(
             &col,
             &cancel_resp,
             crate::i18n::t("draw.cancel_tip"),
@@ -1014,7 +1029,7 @@ impl Page {
         col.add_space(4.0);
         col.label(RichText::new(crate::i18n::t("draw.col_insert")).size(10.0).color(MUTED));
         let emoji_resp = col.add_sized([120.0, 22.0], egui::Button::new(crate::i18n::t("draw.emoji_btn")));
-        icon_tooltip(
+        widget_tooltip(
             &col,
             &emoji_resp,
             crate::i18n::t("draw.emoji_tip"),
@@ -1024,7 +1039,7 @@ impl Page {
             self.emoji_picker = !self.emoji_picker;
         }
         let cursor_resp = col.add_sized([120.0, 22.0], egui::Button::new(crate::i18n::t("draw.cursor_btn")));
-        icon_tooltip(
+        widget_tooltip(
             &col,
             &cursor_resp,
             crate::i18n::t("draw.cursor_tip"),
@@ -1632,11 +1647,9 @@ impl Page {
             if ui.checkbox(&mut st.shadow.on, crate::i18n::t("fld.shadow")).changed() {
                 changed = true;
             }
-            if ui
-                .small_button("…")
-                .on_hover_text("Shadow Options")
-                .clicked()
-            {
+            let shadow_btn = ui.small_button("…");
+            widget_tooltip(ui, &shadow_btn, "Shadow Options", shadow_btn.rect);
+            if shadow_btn.clicked() {
                 self.show_shadow = true;
             }
         }
@@ -2156,15 +2169,18 @@ impl Page {
                             for col in 0..3 {
                                 let idx = row * 3 + col;
                                 let sel = self.expand.anchor == idx;
-                                if ui
-                                    .add_sized(
-                                        [22.0, 18.0],
-                                        egui::Button::new(if sel { "*" } else { "." })
-                                            .selected(sel),
-                                    )
-                                    .on_hover_text(format!("anchor {idx}"))
-                                    .clicked()
-                                {
+                                let anchor_btn = ui.add_sized(
+                                    [22.0, 18.0],
+                                    egui::Button::new(if sel { "*" } else { "." })
+                                        .selected(sel),
+                                );
+                                widget_tooltip(
+                                    ui,
+                                    &anchor_btn,
+                                    &format!("anchor {idx}"),
+                                    anchor_btn.rect,
+                                );
+                                if anchor_btn.clicked() {
                                     self.expand.anchor = idx;
                                     self.apply_expand();
                                 }
@@ -2995,6 +3011,60 @@ mod tests {
         // Tooltip bottom edge sits TIP_GAP above the icon top.
         assert!((tip.bottom() - (icon.top() - TIP_GAP)).abs() < 1e-3);
         assert!(tip.top() >= screen.top() - 1e-3);
+    }
+
+    #[test]
+    fn tooltip_placement_uses_real_headless_galley_metrics() {
+        // Headless egui pass: no GUI window is opened, but fonts are loaded and
+        // the text goes through the same `LayoutJob` -> `layout_job` -> galley
+        // path the production tooltip uses. The real galley size (not a
+        // synthetic stub) drives the placement assertion.
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1182.0, 572.0));
+        let long_text = "This is a deliberately long tooltip sentence so the wrapped galley spans more than one line inside the popup content width.";
+
+        let mut galley_size = egui::vec2(0.0, 0.0);
+        let output = ctx.run_pass(egui::RawInput::default(), |ctx| {
+            let mut ui = egui::Ui::new(
+                ctx.clone(),
+                egui::Id::new("tooltip-galley-test"),
+                egui::UiBuilder::new(),
+            );
+            let font_id = ui
+                .style()
+                .text_styles
+                .get(&egui::TextStyle::Body)
+                .cloned()
+                .unwrap_or_else(|| FontId::proportional(11.0));
+            let mut job = egui::epaint::text::LayoutJob::simple_singleline(
+                long_text.to_owned(),
+                font_id,
+                INK,
+            );
+            job.wrap = egui::epaint::text::TextWrapping::wrap_at_width(TIP_CONTENT_WIDTH);
+            galley_size = ui.fonts_mut(|fonts| fonts.layout_job(job)).size();
+        });
+        // Headless test: no backend to apply texture deltas to.
+        output.drop_without_applying_deltas();
+
+        // The long text really wraps to multiple lines; otherwise this test
+        // would not exercise the multi-line reserved-room path.
+        assert!(
+            galley_size.y > 20.0,
+            "expected a multi-line galley, got {galley_size:?}"
+        );
+
+        let icon = Rect::from_min_size(egui::pos2(10.0, 100.0), egui::vec2(26.0, 26.0));
+        let (anchor, align) = tooltip_placement(icon, screen, galley_size.x, galley_size.y);
+
+        assert_eq!(align, egui::RectAlign::TOP);
+        let tip = tooltip_rect(anchor, align, galley_size);
+        assert!(tip.top() >= screen.top() - 1e-3);
+        assert!(tip.bottom() <= icon.top() - TIP_GAP + 1e-3);
+
+        // The tooltip must not cover the pointer hotspot on the icon.
+        let hotspot = Rect::from_center_size(icon.center(), egui::vec2(4.0, 4.0));
+        assert!(!tip.intersects(hotspot));
     }
 
     #[test]
