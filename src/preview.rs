@@ -1068,8 +1068,12 @@ impl Preview {
                 1 => self.open_file_tab(),
                 2 | 3 => self.save_png(),
                 4 => self.print_image(),
-                6 => self.copy_selection(false),
-                7 => self.copy_selection(true),
+                6 => {
+                    self.copy_selection(false);
+                }
+                7 => {
+                    self.copy_selection(true);
+                }
                 8 => self.paste_clipboard(),
                 9 => self.delete_selection(),
                 10 => self.crop_selection(),
@@ -1113,8 +1117,12 @@ impl Preview {
             Some(0) => self.save_png(),
             Some(1) => self.print_image(),
             Some(2) => self.open_draw(),
-            Some(3) => self.copy_selection(false),
-            Some(4) => self.copy_selection(true),
+            Some(3) => {
+                self.copy_selection(false);
+            }
+            Some(4) => {
+                self.copy_selection(true);
+            }
             Some(5) => self.paste_clipboard(),
             Some(6) => {
                 self.closed = true;
@@ -1254,9 +1262,15 @@ impl Preview {
     /// Copy the selection (or the whole image) as a CF_DIB. With `cut`,
     /// the selected pixels are then filled with white, like the original's
     /// `BntCutClick`.
-    fn copy_selection(&mut self, cut: bool) {
+    ///
+    /// Returns `true` only when the DIB was actually handed to the clipboard:
+    /// the selection is non-empty, the shared-memory alloc/lock succeeded,
+    /// `OpenClipboard` opened the clipboard, and `SetClipboardData` accepted
+    /// the handle. The caller uses this to decide whether closing the preview
+    /// is safe (issue #52).
+    fn copy_selection(&mut self, cut: bool) -> bool {
         let Some(img) = self.image.as_ref() else {
-            return;
+            return false;
         };
         let (w, h) = (img.width as i32, img.height as i32);
         let sel = self.sel.unwrap_or(SelBox {
@@ -1269,18 +1283,18 @@ impl Preview {
         let (x1, y1) = (sel.r.min(w), sel.b.min(h));
         let (sw, sh) = (x1 - x0, y1 - y0);
         if sw <= 0 || sh <= 0 {
-            return;
+            return false;
         }
         let stride = sw as usize * 4;
         let size = 40 + stride * sh as usize;
         unsafe {
             let handle = GlobalAlloc(GMEM_MOVEABLE, size);
             if handle.is_null() {
-                return;
+                return false;
             }
             let base = GlobalLock(handle) as *mut u8;
             if base.is_null() {
-                return;
+                return false;
             }
             let header = std::slice::from_raw_parts_mut(base, 40);
             header.fill(0);
@@ -1305,14 +1319,48 @@ impl Preview {
                 }
             }
             GlobalUnlock(handle);
-            if OpenClipboard(self.hwnd) != 0 {
-                EmptyClipboard();
-                SetClipboardData(8, handle); // CF_DIB
-                CloseClipboard();
+            if OpenClipboard(self.hwnd) == 0 {
+                return false;
+            }
+            EmptyClipboard();
+            let stored = SetClipboardData(8, handle); // CF_DIB
+            CloseClipboard();
+            if stored.is_null() {
+                return false;
             }
         }
         if cut {
             self.delete_selection();
+        }
+        true
+    }
+
+    /// Issue #52: after a Ctrl+C copy, close the preview only when the DIB
+    /// was actually stored. The close reuses the existing `DestroyWindow` /
+    /// `WM_DESTROY` path; no third exit channel is added.
+    fn request_close_after_copy(&mut self, copied: bool) {
+        if !copied {
+            return;
+        }
+        self.closed = true;
+        if !self.hwnd.is_null() {
+            unsafe { DestroyWindow(self.hwnd) };
+        }
+    }
+
+    /// The clipboard write could not be completed (empty selection, clipboard
+    /// busy, or `SetClipboardData` rejected the handle). Show a readable
+    /// status instead of closing the preview.
+    fn notify_copy_failed(&mut self) {
+        unsafe {
+            let msg = wide(crate::i18n::t("err.copy_failed"));
+            let caption = wide("FastStone Editor");
+            MessageBoxW(
+                self.hwnd,
+                msg.as_ptr(),
+                caption.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
         }
     }
 
@@ -1800,7 +1848,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             const VK_TAB_U8: u8 = 0x09;
             let handled = with_live(|p| match vk as u8 {
                 b'C' | b'c' if ctrl => {
-                    p.copy_selection(false);
+                    let copied = p.copy_selection(false);
+                    if !copied {
+                        p.notify_copy_failed();
+                    }
+                    // Issue #52: a stored DIB closes the preview through the
+                    // existing destroy path; a failed copy keeps it open.
+                    p.request_close_after_copy(copied);
                     true
                 }
                 b'X' | b'x' if ctrl => {
@@ -2210,5 +2264,60 @@ mod tests {
         assert_eq!((loaded.width, loaded.height), (8, 4));
 
         let _ = std::fs::remove_file(dir);
+    }
+
+    /// Headless Preview instance for the clipboard/close-decision tests.
+    /// `hwnd` is null, so the destroy call is a no-op; the observable
+    /// contract is the `closed` flag.
+    fn preview_for_test(image: Option<RgbaImage>) -> Preview {
+        Preview {
+            hwnd: std::ptr::null_mut(),
+            image,
+            tabs: Vec::new(),
+            active_tab: 0,
+            sel: None,
+            sel_mode: SelMode::Rect,
+            drag_origin: None,
+            freehand: Vec::new(),
+            hbmp: std::ptr::null_mut(),
+            mem_dc: std::ptr::null_mut(),
+            bits: std::ptr::null_mut(),
+            zoom: 100.0,
+            fit: true,
+            scroll: (0, 0),
+            settings: crate::config::ProgramSettings::default(),
+            draw_requested: false,
+            closed: false,
+            editor: None,
+            last_saved: None,
+            vis: VisState::new(),
+        }
+    }
+
+    /// Issue #52: Ctrl+C closes the preview only after a successful copy. The
+    /// close goes through the existing destroy path; a failed copy must leave
+    /// the window open.
+    #[test]
+    fn ctrl_closes_the_preview_only_on_a_successful_copy() {
+        let mut p = preview_for_test(Some(RgbaImage::new(8, 4)));
+
+        p.request_close_after_copy(true);
+        assert!(p.closed, "a successful copy must close the preview");
+
+        let mut failed = preview_for_test(None);
+        failed.request_close_after_copy(false);
+        assert!(!failed.closed, "a failed copy must not close the preview");
+    }
+
+    /// Issue #52: `copy_selection` reports failure before touching the
+    /// clipboard when there is no image or the selection box is empty.
+    #[test]
+    fn copy_selection_reports_failure_without_an_image_or_an_empty_selection() {
+        let mut no_image = preview_for_test(None);
+        assert!(!no_image.copy_selection(false));
+
+        let mut empty_sel = preview_for_test(Some(RgbaImage::new(8, 4)));
+        empty_sel.sel = Some(SelBox { l: 3, t: 2, r: 3, b: 4 });
+        assert!(!empty_sel.copy_selection(false));
     }
 }
