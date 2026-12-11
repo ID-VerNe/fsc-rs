@@ -266,6 +266,10 @@ pub const EN: &[(&str, &str)] = &[
     ("prev.status_close", "Close"),
     ("prev.tab_image", "Image"),
     ("prev.no_image", "No image loaded."),
+    ("prev.tab_capture", "Capture {n}"),
+    ("prev.tab_unnamed", "Tab {n}"),
+    ("prev.tab_clipboard", "Clipboard {n}"),
+    ("prev.sel_menu", "Selection: {name}"),
     // --- Error messages ---
     ("err.open_file", "Could not open"),
     ("err.open_image", "Could not open the image:\n"),
@@ -286,6 +290,10 @@ pub const EN: &[(&str, &str)] = &[
     ("draw.cursor_btn", "Cursor…"),
     ("draw.emoji_tip", "Place an emoji on the canvas"),
     ("draw.cursor_tip", "Place a mouse pointer on the canvas"),
+    ("draw.dimensions", "{w} x {h} px"),
+    ("draw.object_count", "{n} object(s)"),
+    ("draw.pick_emoji", "Pick emoji…"),
+    ("draw.pick_cursor", "Pick cursor…"),
     // --- Option field captions ---
     ("fld.color", "Color"),
     ("fld.opacity", "Opacity"),
@@ -313,6 +321,9 @@ pub const EN: &[(&str, &str)] = &[
     ("fld.style", "Style"),
     ("fld.strength", "Strength"),
     ("fld.glyph", "Glyph"),
+    ("fld.rgb", "RGB"),
+    ("fld.hex", "Hex"),
+    ("fld.more", "More"),
     ("opt.gray", "Gray"),
     ("opt.smooth", "Smooth"),
     ("opt.pixelated", "Pixelated"),
@@ -349,6 +360,26 @@ pub const EN: &[(&str, &str)] = &[
     ("cap.flat", "Flat"),
     ("cap.block", "Block"),
     ("cap.dot", "Dot"),
+    // --- Cursor picker 19 pointer tags (DFM `CursorPopupMenu`) ---
+    ("cursor.0", "Arrow"),
+    ("cursor.1", "Hand"),
+    ("cursor.2", "Text"),
+    ("cursor.3", "Cross"),
+    ("cursor.4", "Busy"),
+    ("cursor.5", "WE"),
+    ("cursor.6", "NS"),
+    ("cursor.7", "SW"),
+    ("cursor.8", "SE"),
+    ("cursor.9", "All"),
+    ("cursor.10", "Error"),
+    ("cursor.11", "Question"),
+    ("cursor.12", "Information"),
+    ("cursor.13", "OK"),
+    ("cursor.14", "Cancel"),
+    ("cursor.15", "Tip"),
+    ("cursor.16", "Smile"),
+    ("cursor.17", "Left Click"),
+    ("cursor.18", "Right Click"),
     // --- Rail non-tool items ---
     ("rail.insert_image", "Insert Image — place an image file on the canvas"),
     ("rail.expand_canvas", "Expand Canvas — add or remove canvas border"),
@@ -377,6 +408,7 @@ pub const EN: &[(&str, &str)] = &[
     ("dlg.emoji_hint", "Click an emoji to place it at the image centre."),
     ("dlg.cursor_hint", "Click a pointer to place it at the image centre."),
     ("dlg.reset", "Reset"),
+    ("dlg.anchor_tip", "Anchor {idx}"),
     // --- 27 Draw option-page titles ---
     ("page.ready", "Ready"),
     ("page.text_box", "Rectangular Text Box"),
@@ -588,6 +620,10 @@ pub const ZH: &[(&str, &str)] = &[
     ("prev.status_close", "关闭"),
     ("prev.tab_image", "图像"),
     ("prev.no_image", "未加载图像。"),
+    ("prev.tab_capture", "捕获 {n}"),
+    ("prev.tab_unnamed", "标签页 {n}"),
+    ("prev.tab_clipboard", "剪贴板 {n}"),
+    ("prev.sel_menu", "选区：{name}"),
     ("err.open_file", "无法打开"),
     ("err.open_image", "无法打开图像：\n"),
     ("err.clipboard_empty", "剪贴板中没有图像。"),
@@ -606,6 +642,10 @@ pub const ZH: &[(&str, &str)] = &[
     ("draw.cursor_btn", "指针…"),
     ("draw.emoji_tip", "在画布上放置表情"),
     ("draw.cursor_tip", "在画布上放置鼠标指针"),
+    ("draw.dimensions", "{w} × {h} 像素"),
+    ("draw.object_count", "{n} 个对象"),
+    ("draw.pick_emoji", "选择表情…"),
+    ("draw.pick_cursor", "选择指针…"),
     ("fld.color", "颜色"),
     ("fld.opacity", "不透明度"),
     ("fld.shape", "形状"),
@@ -632,6 +672,9 @@ pub const ZH: &[(&str, &str)] = &[
     ("fld.style", "样式"),
     ("fld.strength", "强度"),
     ("fld.glyph", "字形"),
+    ("fld.rgb", "RGB"),
+    ("fld.hex", "十六进制"),
+    ("fld.more", "更多"),
     ("opt.gray", "灰度"),
     ("opt.smooth", "平滑"),
     ("opt.pixelated", "像素化"),
@@ -666,6 +709,26 @@ pub const ZH: &[(&str, &str)] = &[
     ("cap.flat", "平直"),
     ("cap.block", "方块"),
     ("cap.dot", "圆点"),
+    // --- 指针选择器 19 个游标标签（DFM `CursorPopupMenu`） ---
+    ("cursor.0", "箭头"),
+    ("cursor.1", "手型"),
+    ("cursor.2", "文本"),
+    ("cursor.3", "十字"),
+    ("cursor.4", "忙碌"),
+    ("cursor.5", "左右"),
+    ("cursor.6", "上下"),
+    ("cursor.7", "左下"),
+    ("cursor.8", "右下"),
+    ("cursor.9", "移动"),
+    ("cursor.10", "错误"),
+    ("cursor.11", "问号"),
+    ("cursor.12", "信息"),
+    ("cursor.13", "确定"),
+    ("cursor.14", "取消"),
+    ("cursor.15", "提示"),
+    ("cursor.16", "笑脸"),
+    ("cursor.17", "左键"),
+    ("cursor.18", "右键"),
     ("rail.insert_image", "插入图像 — 在画布上放置图像文件"),
     ("rail.expand_canvas", "扩展画布 — 增加或移除画布边框"),
     ("rail.delete", "删除对象  [Del]"),
@@ -691,6 +754,7 @@ pub const ZH: &[(&str, &str)] = &[
     ("dlg.emoji_hint", "点击一个表情，放置到图像中心。"),
     ("dlg.cursor_hint", "点击一个指针，放置到图像中心。"),
     ("dlg.reset", "重置"),
+    ("dlg.anchor_tip", "锚点 {idx}"),
     ("page.ready", "就绪"),
     ("page.text_box", "矩形文本框"),
     ("page.step", "序号 1 2 3 …"),
@@ -826,6 +890,83 @@ mod tests {
                 let out = tr(lang, key);
                 assert!(!out.is_empty(), "{key} empty in {lang:?}");
                 assert_ne!(out, *key, "{key} leaks in {lang:?}");
+            }
+        }
+    }
+
+    /// Extract `{placeholder}` tokens from a translated string, in order.
+    fn placeholders(s: &str) -> Vec<&str> {
+        let mut out = Vec::new();
+        let mut rest = s;
+        while let Some(open) = rest.find('{') {
+            let Some(close) = rest[open..].find('}') else { break };
+            out.push(&rest[open + 1..open + close]);
+            rest = &rest[open + close + 1..];
+        }
+        out
+    }
+
+    #[test]
+    fn placeholder_tokens_match_between_tables() {
+        use std::collections::HashMap;
+        assert_eq!(EN.len(), ZH.len(), "table sizes differ");
+        let en: HashMap<&str, Vec<&str>> = EN
+            .iter()
+            .map(|(k, v)| (*k, placeholders(v)))
+            .collect();
+        let zh: HashMap<&str, Vec<&str>> = ZH
+            .iter()
+            .map(|(k, v)| (*k, placeholders(v)))
+            .collect();
+        assert_eq!(en.keys().len(), zh.keys().len(), "key sets differ");
+        for (key, en_tokens) in &en {
+            let zh_tokens = zh.get(key).unwrap_or_else(|| panic!("{key} missing in ZH"));
+            assert_eq!(
+                en_tokens, zh_tokens,
+                "{key} placeholder tokens differ between languages"
+            );
+        }
+    }
+
+    #[test]
+    fn filled_templates_have_no_residual_placeholder() {
+        // Every token the tables use today; fill each so a missed token shows
+        // up as a residual `{...}` instead of shipping to the UI.
+        const FILL: [(&str, &str); 11] = [
+            ("{n}", "1"),
+            ("{w}", "1"),
+            ("{h}", "1"),
+            ("{name}", "x"),
+            ("{idx}", "0"),
+            ("{id}", "1"),
+            ("{combo}", "x"),
+            ("{mode}", "x"),
+            ("{suggest}", "x"),
+            ("{code}", "1"),
+            ("{err}", "x"),
+        ];
+        for table in [EN, ZH] {
+            for (key, value) in table {
+                let mut filled = value.to_string();
+                for (token, subst) in FILL {
+                    filled = filled.replace(token, subst);
+                }
+                assert!(
+                    !filled.contains('{'),
+                    "{key} leaves a residual placeholder after fill"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cursor_names_resolve_in_both_languages() {
+        for i in 0..19 {
+            let key = format!("cursor.{i}");
+            for lang in Lang::ALL {
+                let out = tr(lang, &key);
+                assert!(!out.is_empty(), "{key} empty in {lang:?}");
+                assert_ne!(out, key, "{key} leaks in {lang:?}");
             }
         }
     }

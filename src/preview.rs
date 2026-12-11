@@ -351,13 +351,13 @@ impl Preview {
                 self.sync_active_tab();
                 let n = self.tabs.len() + 1;
                 self.tabs.push(Tab {
-                    name: format!("Capture {n}"),
+                    name: crate::i18n::t("prev.tab_capture").replace("{n}", &n.to_string()),
                     image: image.clone(),
                 });
                 self.active_tab = self.tabs.len() - 1;
             } else {
                 self.tabs = vec![Tab {
-                    name: "Capture 1".into(),
+                    name: crate::i18n::t("prev.tab_capture").replace("{n}", "1"),
                     image: image.clone(),
                 }];
                 self.active_tab = 0;
@@ -955,7 +955,11 @@ impl Preview {
                     .unwrap_or_else(|| crate::i18n::t("prev.tab_image"))
                     .to_string();
                 self.tabs.push(Tab {
-                    name: if name.len() > 18 { format!("Tab {n}") } else { name },
+                    name: if name.len() > 18 {
+                        crate::i18n::t("prev.tab_unnamed").replace("{n}", &n.to_string())
+                    } else {
+                        name
+                    },
                     image: img.clone(),
                 });
                 self.active_tab = self.tabs.len() - 1;
@@ -1042,7 +1046,9 @@ impl Preview {
                     } else {
                         0
                     };
-                let label = wide(&format!("Selection: {}", mode.label()));
+                let label = wide(
+                    &crate::i18n::t("prev.sel_menu").replace("{name}", mode.label()),
+                );
                 AppendMenuW(menu, flags, 30 + i, label.as_ptr());
             }
             let mut pt = std::mem::zeroed();
@@ -1381,7 +1387,7 @@ impl Preview {
             self.sync_active_tab();
             let n = self.tabs.len() + 1;
             self.tabs.push(Tab {
-                name: format!("Clipboard {n}"),
+                name: crate::i18n::t("prev.tab_clipboard").replace("{n}", &n.to_string()),
                 image: img.clone(),
             });
             self.active_tab = self.tabs.len() - 1;
