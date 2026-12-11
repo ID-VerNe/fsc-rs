@@ -19,7 +19,7 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExA, DefWindowProcA, DestroyMenu,
     DestroyWindow, DispatchMessageA, GetCursorPos, GetMessageA, GetSystemMetrics, GetWindowRect,
-    MessageBoxA, MoveWindow, PostQuitMessage, RegisterClassExA, SetForegroundWindow, ShowWindow,
+    MessageBoxW, MoveWindow, PostQuitMessage, RegisterClassExA, SetForegroundWindow, ShowWindow,
     TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HMENU, MB_ICONERROR,
     MB_ICONWARNING, MB_OK, MF_CHECKED, MF_DISABLED,
     MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW,
@@ -173,7 +173,7 @@ fn mods_label(mods: u32) -> String {
         parts.push("Win");
     }
     if parts.is_empty() {
-        "（无修饰键）".to_string()
+        crate::i18n::t("combo.no_modifiers").to_string()
     } else {
         parts.join("+")
     }
@@ -182,7 +182,7 @@ fn mods_label(mods: u32) -> String {
 /// Human-readable label for a virtual-key code.
 fn vk_label(vk: u32) -> String {
     match vk {
-        0 => "（未分配）".to_string(),
+        0 => crate::i18n::t("combo.vk_unassigned").to_string(),
         0x08 => "Backspace".to_string(),
         0x09 => "Tab".to_string(),
         0x0D => "Enter".to_string(),
@@ -191,7 +191,7 @@ fn vk_label(vk: u32) -> String {
         0x12 => "Alt".to_string(),
         0x1B => "Esc".to_string(),
         0x20 => "Space".to_string(),
-        0x2C => "逗号".to_string(),
+        0x2C => crate::i18n::t("combo.vk_comma").to_string(),
         v if (0x30..=0x39).contains(&v) || (0x41..=0x5A).contains(&v) => {
             ((v as u8) as char).to_string()
         }
@@ -204,30 +204,40 @@ fn combo_label(mods: u32, vk: u32) -> String {
     format!("{}+{}", mods_label(mods), vk_label(vk))
 }
 
-/// Short human name for a capture mode, used in prompts and logs.
-fn mode_label(mode: i32) -> &'static str {
+/// i18n key for a capture mode's display name.
+fn mode_key(mode: i32) -> &'static str {
     match mode {
-        MODE_MAGNIFIER => "放大镜",
-        MODE_WINDOW_OBJECT => "窗口/对象",
-        MODE_RECTANGLE => "矩形区域",
-        MODE_SCROLLING => "滚动长截图",
-        MODE_ACTIVE_WINDOW => "活动窗口",
-        MODE_FULL_SCREEN => "全屏",
-        _ => "未定义模式",
+        MODE_MAGNIFIER => "mode.magnifier",
+        MODE_WINDOW_OBJECT => "mode.window_object",
+        MODE_RECTANGLE => "mode.rectangle",
+        MODE_SCROLLING => "mode.scrolling",
+        MODE_ACTIVE_WINDOW => "mode.active_window",
+        MODE_FULL_SCREEN => "mode.full_screen",
+        _ => "mode.unknown",
+    }
+}
+
+/// Short human name for a capture mode, used in prompts and messages.
+fn mode_label(mode: i32) -> &'static str {
+    crate::i18n::t(mode_key(mode))
+}
+
+/// i18n key for the suggested alternative combo of a mode.
+fn suggest_key(mode: i32) -> &'static str {
+    match mode {
+        MODE_WINDOW_OBJECT => "hk.suggest.window_object",
+        MODE_SCROLLING => "hk.suggest.scrolling",
+        MODE_RECTANGLE => "hk.suggest.rectangle",
+        MODE_MAGNIFIER => "hk.suggest.magnifier",
+        MODE_ACTIVE_WINDOW => "hk.suggest.active_window",
+        MODE_FULL_SCREEN => "hk.suggest.full_screen",
+        _ => "hk.suggest.fallback",
     }
 }
 
 /// Suggested alternative combos when a mode's hotkey is occupied.
 fn suggested_alternatives(mode: i32) -> &'static str {
-    match mode {
-        MODE_WINDOW_OBJECT => "可尝试 Alt+Shift+W 或 Alt+Shift+O",
-        MODE_SCROLLING => "可尝试 Ctrl+Alt+Shift+S 或 Ctrl+Shift+S",
-        MODE_RECTANGLE => "可尝试 Alt+R 或 Alt+S",
-        MODE_MAGNIFIER => "可尝试 Alt+M",
-        MODE_ACTIVE_WINDOW => "可尝试 Alt+Shift+A",
-        MODE_FULL_SCREEN => "可尝试 Alt+F",
-        _ => "请在设置中更换未被占用的快捷键",
-    }
+    crate::i18n::t(suggest_key(mode))
 }
 
 /// Build the conflict report for the slots whose `RegisterHotKey` failed.
@@ -236,30 +246,34 @@ fn suggested_alternatives(mode: i32) -> &'static str {
 /// and a suggested alternative. Kept free of Win32 calls so it can be
 /// unit-tested without a desktop.
 fn build_conflict_report(failed: &[Slot]) -> String {
-    let mut out = String::from("以下快捷键注册失败（被其它程序占用或冲突）：\n");
+    let mut out = String::from(crate::i18n::t("hk.conflict_header"));
     for s in failed {
-        out.push_str(&format!(
-            "  · slot {}：{}（{}）—— {}\n",
-            s.id,
-            combo_label(s.mods, s.vk),
-            mode_label(s.mode),
-            suggested_alternatives(s.mode),
-        ));
+        let entry = crate::i18n::t("hk.conflict_entry")
+            .replace("{id}", &s.id.to_string())
+            .replace("{combo}", &combo_label(s.mods, s.vk))
+            .replace("{mode}", mode_label(s.mode))
+            .replace("{suggest}", suggested_alternatives(s.mode));
+        out.push_str(&entry);
         if s.last_error != 0 {
-            out.push_str(&format!("    （系统错误码 {}）\n", s.last_error));
+            out.push_str(
+                &crate::i18n::t("hk.conflict_error_code")
+                    .replace("{code}", &s.last_error.to_string()),
+            );
         }
     }
-    out.push_str("请在设置中更换未被占用的快捷键，或关闭占用该组合的程序。");
+    out.push_str(crate::i18n::t("hk.conflict_footer"));
     out
 }
 
 /// Visible non-blocking message box for a capture failure.
 fn show_messagebox(text: &str, icon: u32) {
+    let caption = crate::i18n::wide_nul(crate::i18n::t("app.title"));
+    let body = crate::i18n::wide_nul(text);
     unsafe {
-        MessageBoxA(
+        MessageBoxW(
             std::ptr::null_mut(),
-            text.as_ptr() as *const u8,
-            b"FastStone Capture\0".as_ptr() as *const u8,
+            body.as_ptr(),
+            caption.as_ptr(),
             icon | MB_OK,
         );
     }
@@ -405,7 +419,8 @@ pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(),
     let trace = std::env::var_os("FSC_RS_TRACE").is_some();
     println!("skeleton running, {} hotkey slot(s):", slots.len());
     for s in &slots {
-        let mode = mode_label(s.mode);
+        // Internal trace stays English by design (see i18n.rs module docs).
+        let mode = crate::i18n::tr(crate::i18n::Lang::EnUs, mode_key(s.mode));
         if s.registered {
             println!(
                 "  slot {:2}  combo={:<22} mode={}({}) registered=true",
@@ -898,7 +913,7 @@ fn capture_active_window(
         let hwnd = windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
         if hwnd.is_null() {
             eprintln!("[active] no foreground window");
-            show_messagebox("活动窗口捕获失败：当前没有前台窗口。", MB_ICONERROR);
+            show_messagebox(crate::i18n::t("err.active_window_no_foreground"), MB_ICONERROR);
             apply_actions(&vis.plan(WinEvent::CaptureCancelled), panel, editor);
             return;
         }
@@ -920,7 +935,10 @@ fn capture_active_window(
                 eprintln!("[active] capture failed");
                 let err = crate::capture::take_capture_failure()
                     .unwrap_or_else(|| "headless window capture returned no image".into());
-                show_messagebox(&format!("活动窗口捕获失败：\n{err}"), MB_ICONERROR);
+                show_messagebox(
+                    &crate::i18n::t("err.active_window_failed").replace("{err}", &err),
+                    MB_ICONERROR,
+                );
                 apply_actions(&vis.plan(WinEvent::CaptureCancelled), panel, editor);
             }
         }
@@ -962,15 +980,11 @@ fn handle_capture_result(
         }
         None => match crate::capture::take_capture_failure() {
             Some(err) => {
-                eprintln!("[capture] mode {mode} ({}) failed: {err}", mode_label(mode));
-                show_messagebox(
-                    &format!(
-                        "{}捕获启动失败：\n{}\n\n请确认前台窗口可交互后重试。",
-                        mode_label(mode),
-                        err
-                    ),
-                    MB_ICONERROR,
-                );
+                eprintln!("[capture] mode {mode} ({}) failed: {err}", crate::i18n::tr(crate::i18n::Lang::EnUs, mode_key(mode)));
+                let body = crate::i18n::t("err.capture_start_failed")
+                    .replace("{mode}", mode_label(mode))
+                    .replace("{err}", &err);
+                show_messagebox(&body, MB_ICONERROR);
                 apply_actions(&vis.plan(WinEvent::CaptureCancelled), panel, editor);
             }
             None => {
@@ -1225,11 +1239,19 @@ mod tests {
     #[test]
     fn combo_labels_match_issue_combos() {
         // fsc.db decoded values: slot 2 ctrl=5 code=65; slot 6 ctrl=7 code=65;
-        // slot 3 ctrl=1 code=65.
+        // slot 3 ctrl=1 code=65. Modifier/VK proper nouns are ASCII; only the
+        // two fallback placeholders resolve through i18n (#31).
         assert_eq!(combo_label(5, 65), "Alt+Shift+A");
         assert_eq!(combo_label(7, 65), "Ctrl+Alt+Shift+A");
         assert_eq!(combo_label(1, 65), "Alt+A");
-        assert_eq!(combo_label(0, 0), "（无修饰键）+（未分配）");
+        assert_eq!(
+            combo_label(0, 0),
+            format!(
+                "{}+{}",
+                crate::i18n::t("combo.no_modifiers"),
+                crate::i18n::t("combo.vk_unassigned")
+            )
+        );
     }
 
     #[test]
@@ -1239,13 +1261,47 @@ mod tests {
             slot(6, 7, 65, MODE_SCROLLING, false, 0),
         ];
         let report = build_conflict_report(&failed);
+        // Combo letters are ASCII proper nouns; mode names and suggestions
+        // resolve through i18n (#31). Assert against the resolved zh-CN
+        // values (the test process defaults to ZhCn) instead of hardcoded
+        // Chinese literals.
         assert!(report.contains("Alt+Shift+A"), "report: {report}");
-        assert!(report.contains("窗口/对象"), "report: {report}");
-        assert!(report.contains("Alt+Shift+W"), "report: {report}");
+        assert!(
+            report.contains(crate::i18n::tr(
+                crate::i18n::Lang::ZhCn,
+                "mode.window_object"
+            )),
+            "report: {report}"
+        );
+        assert!(
+            report.contains(crate::i18n::tr(
+                crate::i18n::Lang::ZhCn,
+                "hk.suggest.window_object"
+            )),
+            "report: {report}"
+        );
         assert!(report.contains("Ctrl+Alt+Shift+A"), "report: {report}");
-        assert!(report.contains("滚动长截图"), "report: {report}");
-        assert!(report.contains("Ctrl+Alt+Shift+S"), "report: {report}");
-        assert!(report.contains("系统错误码 1409"), "report: {report}");
+        assert!(
+            report.contains(crate::i18n::tr(
+                crate::i18n::Lang::ZhCn,
+                "mode.scrolling"
+            )),
+            "report: {report}"
+        );
+        assert!(
+            report.contains(crate::i18n::tr(
+                crate::i18n::Lang::ZhCn,
+                "hk.suggest.scrolling"
+            )),
+            "report: {report}"
+        );
+        assert!(
+            report.contains(
+                &crate::i18n::tr(crate::i18n::Lang::ZhCn, "hk.conflict_error_code")
+                    .replace("{code}", "1409")
+            ),
+            "report: {report}"
+        );
     }
 
     #[test]
@@ -1260,7 +1316,8 @@ mod tests {
         ] {
             assert!(!mode_label(mode).is_empty());
         }
-        assert_eq!(mode_label(999), "未定义模式");
+        // Fallback resolves through the i18n unknown-mode key, not a literal.
+        assert_eq!(mode_label(999), crate::i18n::t("mode.unknown"));
     }
 
     #[test]
