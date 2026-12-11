@@ -21,11 +21,25 @@
 //! instead of showing one flat panel for every tool.
 
 use super::*;
+use crate::config::IconSize;
 use crate::editor::board::Tool;
 use crate::editor::model::{Align, Kind, SelShape, DASH_ORDER};
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
 
 pub(super) const RAIL_W: f32 = 60.0;
+
+/// Rail button edge for a tier. Capped so all 17 rows still fit the minimum
+/// 560 px viewport (issue #14); the rail glyphs themselves are not redrawn.
+pub(super) fn rail_button(icon: IconSize) -> f32 {
+    (icon.pixels() as f32 + 10.0).min(28.0)
+}
+
+/// Rail width for a tier: two button columns plus 3 px side margins and a
+/// 2 px inter-column gap. `Small` reproduces the DFM 60 px rail.
+pub(super) fn rail_width(icon: IconSize) -> f32 {
+    let btn = rail_button(icon);
+    3.0 * 2.0 + 2.0 * btn + 2.0
+}
 pub(super) const ACTION_W: f32 = 205.0;
 pub(super) const PAGES_H: f32 = 80.0;
 /// `ImageEnV` ends at y=479 and `PagesPanel` starts at y=482.
@@ -661,9 +675,10 @@ impl Page {
             Stroke::new(1.0, BORDER),
         );
 
-        let btn = 26.0;
+        let btn = rail_button(self.icon_size);
         let gap = 2.0;
-        let col_x = [rect.min.x + 3.0, rect.min.x + 3.0 + btn + gap];
+        let rail_w = rail_width(self.icon_size);
+        let col_x = [rect.min.x + 3.0, rect.min.x + rail_w - 3.0 - btn];
         let mut y = rect.min.y + 5.0;
         let mut idx = 0usize;
         for group in RAIL {
@@ -2716,6 +2731,34 @@ mod tests {
         assert_eq!(page.top(), 482.0, "3 px gap below the canvas");
         assert_eq!(page.bottom(), 562.0, "10 px bottom margin");
         assert_eq!(action.bottom(), canvas.bottom(), "action column ends at 479");
+    }
+
+    #[test]
+    fn rail_width_small_matches_dfm() {
+        assert_eq!(rail_width(IconSize::Small), RAIL_W);
+        assert_eq!(rail_button(IconSize::Small), 26.0);
+    }
+
+    #[test]
+    fn rail_keeps_seventeen_rows_for_small_and_xl() {
+        // 17 tool/action rows must paint fully inside the rail at both ends
+        // of the tier range; the minimum Draw viewport is 560 px high.
+        for tier in [IconSize::Small, IconSize::XL] {
+            let btn = rail_button(tier);
+            let gap = 2.0;
+            let mut y = 5.0;
+            for group in RAIL {
+                let rows = (group.len() + 1) / 2;
+                y += rows as f32 * (btn + gap);
+                y += 5.0;
+            }
+            let used = y - 5.0;
+            assert!(used <= 560.0 - 4.0, "tier {tier:?} rail overflows: {used}");
+            // Both columns stay inside the derived rail width.
+            let right_col = 3.0 + btn + gap + btn;
+            assert!(right_col <= rail_width(tier) - 3.0, "tier {tier:?} rail clips a column");
+        }
+        assert_eq!(RAIL.iter().map(|g| (g.len() + 1) / 2).sum::<usize>(), 17);
     }
 
     #[test]

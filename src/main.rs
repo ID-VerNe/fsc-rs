@@ -244,7 +244,7 @@ fn main() {
         return;
     }
 
-    if let Err(e) = shell::run(settings) {
+    if let Err(e) = shell::run(settings, path) {
         eprintln!("shell failed: {e}");
         std::process::exit(1);
     }

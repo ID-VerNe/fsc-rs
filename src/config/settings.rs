@@ -5,6 +5,61 @@ use super::tpf0::{
     encode_string, as_bool, as_i16, as_i32, as_i8, as_ident, as_set, as_string, Ident, Props, Value,
 };
 
+/// Toolbar / Draw-rail icon tier (issue #14). Persisted as the `IconSize`
+/// Int8 key. `Small` reproduces the baseline 16 px look (PIPE-FLAG-001: a new
+/// behaviour must not change the baseline appearance by default).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IconSize {
+    /// 16×16 — baseline look.
+    #[default]
+    Small = 0,
+    /// 20×20.
+    Medium = 1,
+    /// 24×24.
+    Large = 2,
+    /// 32×32.
+    XL = 3,
+}
+
+impl IconSize {
+    pub const ALL: [IconSize; 4] = [Self::Small, Self::Medium, Self::Large, Self::XL];
+
+    /// Logical icon edge in px for the tier.
+    pub const fn pixels(self) -> i32 {
+        match self {
+            Self::Small => 16,
+            Self::Medium => 20,
+            Self::Large => 24,
+            Self::XL => 32,
+        }
+    }
+
+    /// Decode from the persisted Int8; unknown values return `None` so the
+    /// caller can fall back to the default instead of materialising garbage.
+    pub fn from_i8(v: i8) -> Option<Self> {
+        Some(match v {
+            0 => Self::Small,
+            1 => Self::Medium,
+            2 => Self::Large,
+            3 => Self::XL,
+            _ => return None,
+        })
+    }
+
+    pub const fn as_i8(self) -> i8 {
+        self as i8
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Small => "Small (16)",
+            Self::Medium => "Medium (20)",
+            Self::Large => "Large (24)",
+            Self::XL => "XL (32)",
+        }
+    }
+}
+
 /// Full `TProgramSettings` schema as stored in `fsc.db`.
 ///
 /// Every field is `Option` so that a key missing from the file round-trips as
@@ -441,7 +496,7 @@ pub struct ProgramSettings {
     pub dpi: Option<i8>,
     /// `DPI2` (Int8)
     pub dpi2: Option<i8>,
-    /// `IconSize` (Int8)
+    /// `IconSize` (Int8) — toolbar/rail icon tier (issue #14); see [`IconSize`].
     pub icon_size: Option<i8>,
     /// `LastBrightness` (Int8)
     pub last_brightness: Option<i8>,
@@ -3017,6 +3072,12 @@ impl ProgramSettings {
         s
     }
 
+    /// Resolved toolbar/rail icon tier; absent or persisted-invalid values
+    /// fall back to [`IconSize::Small`] (16 px, baseline look).
+    pub fn icon_size(&self) -> IconSize {
+        self.icon_size.and_then(IconSize::from_i8).unwrap_or_default()
+    }
+
     pub fn to_props(&self) -> Props {
         let mut p = Props::new();
         if let Some(v) = &self.user_name {
@@ -4515,5 +4576,29 @@ impl ProgramSettings {
         }
         p.extend(self.extra.iter().cloned());
         p
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icon_size_round_trips_through_props() {
+        for tier in IconSize::ALL {
+            let mut s = ProgramSettings::default();
+            s.icon_size = Some(tier.as_i8());
+            let back = ProgramSettings::from_props(s.to_props());
+            assert_eq!(back.icon_size(), tier, "{tier:?} did not round-trip");
+        }
+    }
+
+    #[test]
+    fn missing_or_invalid_icon_size_falls_back_to_small() {
+        let s = ProgramSettings::default();
+        assert_eq!(s.icon_size(), IconSize::Small);
+        let mut s = ProgramSettings::default();
+        s.icon_size = Some(99);
+        assert_eq!(s.icon_size(), IconSize::Small);
     }
 }
