@@ -614,6 +614,16 @@ pub struct Board {
     /// Live dimensions while dragging, for the size readout (spec 05 §3.2
     /// "size buttons pop up near the cursor").
     pub size_readout: Option<(i32, i32)>,
+    /// Whether a pointer gesture this Board services is in flight. Set on
+    /// the press, cleared on the release, so the host can close the gesture
+    /// on the release frame even when egui never raises `drag_stopped()`
+    /// for a plain click (issue #12). Without this the Board stayed in
+    /// `Dragging` / `RubberBand` and the next press was swallowed by the
+    /// in-flight guard below.
+    pointer_held: bool,
+    /// Canvas-local position recorded at the press; the release fallback when
+    /// the pointer has left the widget rect by the time it lifts.
+    press_local: Pos2,
 }
 
 /// One history entry. Vector edits snapshot the object list (cheap, and it
@@ -701,6 +711,8 @@ impl Board {
             sel_draw_start: Pos2::ZERO,
             sel_draw_pts: Vec::new(),
             size_readout: None,
+            pointer_held: false,
+            press_local: Pos2::ZERO,
         }
     }
 
@@ -905,6 +917,19 @@ impl Board {
     /// Screen-space origin of the rubber band in flight, for painting.
     pub fn rubber_from_screen(&self) -> Option<egui::Pos2> {
         self.rubber_from
+    }
+
+    /// True while a press-started-in-canvas gesture is in flight. The host
+    /// reads this on the release frame so the gesture is closed exactly once,
+    /// even for a plain click that never crosses the drag threshold.
+    pub fn is_pointer_held(&self) -> bool {
+        self.pointer_held
+    }
+
+    /// Canvas-local position recorded at the press; release fallback when the
+    /// pointer left the widget rect before lifting.
+    pub fn press_local(&self) -> Pos2 {
+        self.press_local
     }
 
     pub fn clear_object_selection(&mut self) {
@@ -2109,6 +2134,8 @@ impl Board {
         self.drag_origin_image = self.to_image(p);
         self.threshold_passed = false;
         self.size_readout = None;
+        self.pointer_held = true;
+        self.press_local = p;
 
         // 1. A handle on the current selection beats everything else.
         if let Some(r) = self.selection_rect() {
@@ -2462,6 +2489,7 @@ impl Board {
             }
             State::Idle => {}
         }
+        self.pointer_held = false;
         self.size_readout = None;
     }
 
@@ -2600,6 +2628,7 @@ impl Board {
             self.creating_index = None;
             self.rubber_from = None;
             self.state = State::Idle;
+            self.pointer_held = false;
             return true;
         }
         false
@@ -4094,6 +4123,111 @@ mod tests {
         b.on_pointer_down(screen, false);
         assert_eq!(b.selected, vec![0], "hit must not drift under zoom/ppp");
         b.on_pointer_up(screen);
+    }
+
+    #[test]
+    fn click_blank_click_reselects_the_same_object() {
+        // Issue #12: select → click blank to deselect → click the same object
+        // again must re-select it. Every press ends in a clean Idle state; a
+        // residual Dragging/RubberBand would make the next press a no-op.
+        let mut b = Board::new();
+        b.objects.push(rect_obj(10.0, 10.0, 60.0, 40.0));
+
+        // First click selects.
+        b.on_pointer_down(egui::pos2(30.0, 25.0), false);
+        assert_eq!(b.selected, vec![0]);
+        assert!(b.is_pointer_held());
+        b.on_pointer_up(egui::pos2(30.0, 25.0));
+        assert_eq!(b.state, State::Idle);
+        assert!(!b.is_pointer_held());
+
+        // Blank click clears the selection.
+        b.on_pointer_down(egui::pos2(200.0, 200.0), false);
+        assert!(b.selected.is_empty());
+        b.on_pointer_up(egui::pos2(200.0, 200.0));
+        assert_eq!(b.state, State::Idle);
+        assert!(!b.is_pointer_held());
+
+        // Re-click the same object selects it again.
+        b.on_pointer_down(egui::pos2(30.0, 25.0), false);
+        assert_eq!(b.selected, vec![0]);
+        b.on_pointer_up(egui::pos2(30.0, 25.0));
+        assert_eq!(b.selected, vec![0]);
+        assert_eq!(b.state, State::Idle);
+    }
+
+    #[test]
+    fn plain_click_leaves_no_drag_state_or_undo_entry() {
+        // Issue #12: a press-and-release without movement must settle back to
+        // Idle, keep the geometry untouched, and record no undo checkpoint.
+        let mut b = Board::new();
+        b.objects.push(rect_obj(10.0, 10.0, 60.0, 40.0));
+        let before = b.objects[0].geom.bounding();
+        b.on_pointer_down(egui::pos2(30.0, 25.0), false);
+        assert!(b.is_pointer_held());
+        b.on_pointer_up(egui::pos2(30.0, 25.0));
+        assert_eq!(b.state, State::Idle);
+        assert!(!b.is_pointer_held());
+        assert_eq!(b.objects[0].geom.bounding(), before);
+        assert!(b.undo.is_empty());
+    }
+
+    #[test]
+    fn all_eight_handles_resize_their_expected_edges() {
+        // Issue #12: each of the eight handles grabs the edge it is drawn on;
+        // a corner moves both axes, an edge midpoint one axis only. The
+        // handle hit is checked before the object body, which is checked
+        // before the rubber band.
+        use crate::editor::model::HANDLES;
+        // (moved min.x, moved max.x, moved min.y, moved max.y) per handle id.
+        let expected: [(bool, bool, bool, bool); 8] = [
+            (true, false, true, false), // 0 top-left
+            (false, false, true, false), // 1 top
+            (false, true, true, false), // 2 top-right
+            (false, true, false, false), // 3 right
+            (false, true, false, true), // 4 bottom-right
+            (false, false, false, true), // 5 bottom
+            (true, false, false, true), // 6 bottom-left
+            (true, false, false, false), // 7 left
+        ];
+        let dx = 10.0;
+        let dy = 8.0;
+        for (id, &(ml, mr, mt, mb)) in expected.iter().enumerate() {
+            let mut b = Board::new();
+            b.objects.push(rect_obj(10.0, 10.0, 60.0, 40.0));
+            b.selected = vec![0];
+            let r = b.selection_rect().unwrap();
+            let (fx, fy) = HANDLES[id];
+            let center = egui::pos2(
+                r.min.x + fx * r.width(),
+                r.min.y + fy * r.height(),
+            );
+            b.on_pointer_down(center, false);
+            assert_eq!(b.state, State::Resizing, "handle {id} must grab on press");
+            let drag = egui::pos2(center.x + dx, center.y + dy);
+            b.on_pointer_drag(drag);
+            let after = b.objects[0].geom.bounding();
+            let before = rect_obj(10.0, 10.0, 60.0, 40.0).geom.bounding();
+            let approx = |a: f32, e: f32| (a - e).abs() < 0.01;
+            assert!(
+                approx(after.min.x, before.min.x + if ml { dx } else { 0.0 }),
+                "handle {id} min.x: {after:?}"
+            );
+            assert!(
+                approx(after.max.x, before.max.x + if mr { dx } else { 0.0 }),
+                "handle {id} max.x: {after:?}"
+            );
+            assert!(
+                approx(after.min.y, before.min.y + if mt { dy } else { 0.0 }),
+                "handle {id} min.y: {after:?}"
+            );
+            assert!(
+                approx(after.max.y, before.max.y + if mb { dy } else { 0.0 }),
+                "handle {id} max.y: {after:?}"
+            );
+            b.on_pointer_up(drag);
+            assert_eq!(b.state, State::Idle, "handle {id} release must settle Idle");
+        }
     }
 
     #[test]

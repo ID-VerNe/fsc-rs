@@ -1143,14 +1143,22 @@ impl Page {
             }
         }
 
-        // Press frame: decide the gesture from the *press origin*, not the
-        // current pointer position. egui only reports a drag after the click
-        // threshold is crossed, so reading the current position at
-        // `drag_started()` already misses the handle a few pixels off
-        // (issue #12). A pure click now reaches `on_pointer_down` at all.
+        // Press → drag → release state machine (issue #12). egui only raises
+        // `drag_stopped()` for a drag that crossed the click threshold; a
+        // plain click (press and release without moving) used to skip
+        // `on_pointer_up` entirely, leaving the Board in Dragging /
+        // RubberBand so the next press was swallowed by the in-flight guard.
+        // We track the gesture ourselves: record that the press landed inside
+        // the canvas, and close it on the primary release whatever the
+        // gesture did. The release must fire even when the press and release
+        // land in the same frame (a very short click).
         let pressed = ctx.input(|i| {
             i.pointer.any_pressed() && i.pointer.button_down(egui::PointerButton::Primary)
         });
+        let released = ctx.input(|i| {
+            i.pointer.any_released() && i.pointer.button_released(egui::PointerButton::Primary)
+        });
+
         if pressed {
             let Some(p) = ctx
                 .input(|i| i.pointer.press_origin())
@@ -1179,25 +1187,36 @@ impl Page {
             }
             self.board.on_pointer_down(local, shift || ctrl);
             self.dirty = true;
-        } else if let Some(p) = c_resp.interact_pointer_pos() {
-            // One screen→local conversion at the entry, against the same
-            // allocated rect the renderer paints into.
-            let local = (p - canvas_rect.min).to_pos2();
-            if c_resp.dragged() {
+        }
+
+        if released && self.board.is_pointer_held() {
+            // The gesture this Board services started in the canvas. Resolve
+            // the release position from the latest pointer even if it has
+            // left the allocated rect by now; fall back to the press origin.
+            let local = ctx
+                .input(|i| i.pointer.latest_pos())
+                .or_else(|| c_resp.interact_pointer_pos())
+                .map(|p| (p - canvas_rect.min).to_pos2())
+                .unwrap_or_else(|| self.board.press_local());
+            if self.trace_io {
+                eprintln!(
+                    "[draw] up at ({:.0},{:.0}) objects={}",
+                    local.x,
+                    local.y,
+                    self.board.objects.len()
+                );
+            }
+            self.board.on_pointer_up(local);
+            self.dirty = true;
+        } else if !pressed && self.board.is_pointer_held() && c_resp.dragged() {
+            if let Some(p) = ctx
+                .input(|i| i.pointer.latest_pos())
+                .or_else(|| c_resp.interact_pointer_pos())
+            {
+                let local = (p - canvas_rect.min).to_pos2();
                 if self.board.on_pointer_drag(local) {
                     self.dirty = true;
                 }
-            } else if c_resp.drag_stopped() {
-                if self.trace_io {
-                    eprintln!(
-                        "[draw] up at ({:.0},{:.0}) objects={}",
-                        local.x,
-                        local.y,
-                        self.board.objects.len()
-                    );
-                }
-                self.board.on_pointer_up(local);
-                self.dirty = true;
             }
         }
 
