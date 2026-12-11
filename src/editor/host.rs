@@ -167,6 +167,51 @@ pub fn is_spawned() -> bool {
     PAGE.get().is_some()
 }
 
+/// State behind the Ctrl+S "save then close" gesture (issue #51).
+///
+/// The flag is armed on the keypress; the page closes only after the save
+/// replies `Result::Saved`. A failed save disarms the flag and keeps the
+/// window open, so a missing write can never silently dismiss the editor.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct SaveThenClose {
+    armed: bool,
+    pending_close: bool,
+}
+
+impl SaveThenClose {
+    /// Arm the gesture on a Ctrl+S press.
+    fn arm(&mut self) {
+        self.armed = true;
+    }
+
+    /// Apply the outcome of the save just serviced. Returns true when the
+    /// page must close; a failed save (`saved == false`) disarms and keeps
+    /// the window open.
+    fn finish(&mut self, saved: bool) -> bool {
+        if !self.armed {
+            return false;
+        }
+        if saved {
+            self.pending_close = true;
+            true
+        } else {
+            self.armed = false;
+            false
+        }
+    }
+
+    /// Take the pending close flag, clearing it (and the arm state) so the
+    /// close fires exactly once.
+    fn take_pending_close(&mut self) -> bool {
+        let pending = self.pending_close;
+        if pending {
+            self.pending_close = false;
+            self.armed = false;
+        }
+        pending
+    }
+}
+
 struct Page {
     rx: Receiver<Cmd>,
     tx: Sender<Result>,
@@ -235,6 +280,9 @@ struct Page {
     cursor_picker: bool,
     /// Shadow Options dialog visibility (DFM `BntShadowSettingsClick`).
     show_shadow: bool,
+    /// Ctrl+S "save then close" state (issue #51): armed on the keypress,
+    /// closed only after a successful `Saved` reply; a failed save disarms.
+    save_then_close: SaveThenClose,
 }
 
 /// The Expand Canvas panel's live state (spec 07 §12).
@@ -317,6 +365,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Result>, handle: EditorHandle, theme: Theme
                 emoji_picker: false,
                 cursor_picker: false,
                 show_shadow: false,
+                save_then_close: SaveThenClose::default(),
             };
             Ok(Box::new(page) as Box<dyn eframe::App>)
         }),
@@ -379,7 +428,8 @@ impl Page {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 Cmd::Save { path } => {
-                    self.service_save(path);
+                    let saved = self.service_save(path).is_some();
+                    self.save_then_close.finish(saved);
                 }
                 Cmd::SetIconSize { tier } => {
                     self.icon_size = tier;
@@ -939,6 +989,7 @@ impl eframe::App for Page {
 mod tests {
     use super::{cap_name, end_label};
     use super::{Cmd, EditorHandle, Result};
+    use super::SaveThenClose;
     use crate::editor::model::END_STYLES;
 
     /// Review B1: the End combo labels must be derived from the
@@ -1025,5 +1076,43 @@ mod tests {
             _ => panic!("expected SetIconSize command"),
         }
         let _ = out_tx;
+    }
+
+    /// Issue #51: Ctrl+S arms "save then close". The close fires only after
+    /// a successful save (`Saved`); an un-armed save must not close the page
+    /// on its own, and the one-shot flag is consumed after firing.
+    #[test]
+    fn save_then_close_closes_only_after_a_successful_save() {
+        let mut gesture = SaveThenClose::default();
+
+        // Not armed: a successful save must not close the page by itself.
+        assert!(!gesture.finish(true));
+        assert!(!gesture.take_pending_close());
+
+        // Armed: the save succeeds and replies Saved; the page then closes.
+        gesture.arm();
+        assert!(gesture.finish(true));
+        assert!(gesture.take_pending_close());
+        // One-shot: a second take yields nothing.
+        assert!(!gesture.take_pending_close());
+    }
+
+    /// Issue #51: a failed save disarms the gesture and keeps the window
+    /// open. The failed attempt must not close the page retroactively after
+    /// the flag has been disarmed.
+    #[test]
+    fn save_then_close_failure_keeps_the_window_open_and_disarms() {
+        let mut gesture = SaveThenClose::default();
+        gesture.arm();
+
+        // Failed save: no `Saved` reply; the window stays open and the flag
+        // is disarmed.
+        assert!(!gesture.finish(false));
+        assert!(!gesture.take_pending_close());
+
+        // Disarmed state: this failed attempt must not close the page behind
+        // a later save.
+        assert!(!gesture.finish(true));
+        assert!(!gesture.take_pending_close());
     }
 }

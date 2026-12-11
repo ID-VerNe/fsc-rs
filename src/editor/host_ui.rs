@@ -547,6 +547,12 @@ impl Page {
         }
 
         // --- report back ----------------------------------------------
+        // Ctrl+S "save then close" (issue #51): the close follows the
+        // successful `Saved` reply; a failed save already disarmed the flag
+        // in the save service, so this cannot close a page that did not save.
+        if self.save_then_close.take_pending_close() {
+            accepted = true;
+        }
         if accepted {
             if let Some((pixels, w, h)) = self.flatten_current() {
                 let _ = self.tx.send(Result::Accepted {
@@ -717,6 +723,10 @@ impl Page {
                     }
                     egui::Key::S if ctrl => {
                         if !editing {
+                            // Arm "save then close" (issue #51): the page
+                            // closes only after the save replies `Saved`;
+                            // a failed save keeps the window open.
+                            self.save_then_close.arm();
                             self.request_save();
                         }
                     }
