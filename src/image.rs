@@ -63,13 +63,6 @@ impl RgbaImage {
         self.data[i..i + 4].copy_from_slice(&px);
     }
 
-    /// Fill the whole buffer with one colour.
-    pub fn fill(&mut self, c: [u8; 4]) {
-        for px in self.data.chunks_exact_mut(4) {
-            px.copy_from_slice(&c);
-        }
-    }
-
     /// Cropped copy. Out-of-range coordinates are clamped; an empty result
     /// is returned rather than panicking, so a selection that slid off the
     /// screen degrades instead of crashing (spec 04 §4.2 records the

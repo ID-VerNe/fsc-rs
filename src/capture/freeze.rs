@@ -100,9 +100,6 @@ pub struct FrozenDesktop {
     pub hbmp: HBITMAP,
     pub bits: *mut u8,
     pub stride: usize,
-    /// Cursor hotspot position in desktop coords, if the cursor was
-    /// composited. None when not composited or cursor hidden.
-    pub cursor_pos: Option<(i32, i32)>,
 }
 
 impl FrozenDesktop {
@@ -353,12 +350,13 @@ impl FrozenDesktop {
 
             let stride = (rect.width as usize * 3 + 3) & !3;
 
-            // Optional cursor compositing (0x775f18).
-            let mut cursor_pos = None;
+            // Optional cursor compositing (0x775f18). The cursor is drawn
+            // straight into the frozen DIB; its hotspot position is not read
+            // by any consumer, so the returned value is discarded.
             if include_cursor {
                 let hdc_target = GetDC(std::ptr::null_mut());
                 if !hdc_target.is_null() {
-                    cursor_pos = composite_cursor(hdc_target, rect);
+                    let _ = composite_cursor(hdc_target, rect);
                     ReleaseDC(std::ptr::null_mut(), hdc_target);
                 }
             }
@@ -380,7 +378,6 @@ impl FrozenDesktop {
                 hbmp,
                 bits: bits as *mut u8,
                 stride,
-                cursor_pos,
             })
         }
     }

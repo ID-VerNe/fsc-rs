@@ -78,12 +78,15 @@ const INFO_LINES: [&str; 5] = [
 #[derive(PartialEq, Clone, Copy)]
 enum Panel {
     None,
+    /// Per-window info panel. The original's info text was never decoded
+    /// (spec 03 §6 [U]); this state is never triggered in our build, so the
+    /// variant is retained for the record rather than constructed.
+    #[allow(dead_code)]
     Info,
     Tips,
 }
 
 struct Overlay {
-    frozen: FrozenDesktop,
     desktop: DesktopRect,
     /// 24-bit DIB copy of the frozen desktop (BGR), top-down.
     work_bits: *mut u8,
@@ -205,7 +208,6 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
         let prev_foreground = windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
 
         let mut ov = Box::new(Overlay {
-            frozen,
             desktop,
             work_bits,
             work_stride: stride,
@@ -876,12 +878,11 @@ pub fn capture_at(pt: POINT, hwnd: HWND, settings: &ProgramSettings) -> Option<C
             );
         }
         let backdrop = backdrop_color(settings);
-        let mut result: Option<CaptureResult> = None;
+        let result: Option<CaptureResult>;
         {
             // Reuse accept_single's crop logic through a minimal overlay
             // stub: it only reads the fields we fill here.
             let mut stub = Overlay {
-                frozen,
                 desktop,
                 work_bits,
                 work_stride: stride,

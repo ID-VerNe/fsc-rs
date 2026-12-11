@@ -161,12 +161,6 @@ pub fn spawn_once(theme: Theme, icon: IconSize) -> Option<EditorHandle> {
     PAGE.get_or_init(|| spawn(theme, icon)).clone()
 }
 
-/// True once the page thread has been started. Useful for tests that want to
-/// know whether a request could possibly have been served.
-pub fn is_spawned() -> bool {
-    PAGE.get().is_some()
-}
-
 /// State behind the Ctrl+S "save then close" gesture (issue #51).
 ///
 /// The flag is armed on the keypress; the page closes only after the save

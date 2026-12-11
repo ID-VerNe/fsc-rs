@@ -73,8 +73,6 @@ const HAIR_COLOR: u32 = 0x00FFFFFF;
 
 struct Magnifier {
     hwnd: HWND,
-    hook: windows_sys::Win32::UI::WindowsAndMessaging::HHOOK,
-    kbd_hook: windows_sys::Win32::UI::WindowsAndMessaging::HHOOK,
     desktop: RECT,
     dpi: i32,
     zoom: f64,
@@ -236,8 +234,6 @@ pub fn run(settings: &ProgramSettings) {
 
     let mag = Box::new(Magnifier {
         hwnd,
-        hook,
-        kbd_hook,
         desktop,
         dpi,
         zoom,
@@ -314,12 +310,6 @@ fn set_active(active: bool) {
         }
         repaint(m);
     });
-}
-
-/// Toggle entry point for the hotkey wiring.
-pub fn toggle() {
-    let active = with(|m| m.active).unwrap_or(false);
-    set_active(!active);
 }
 
 /// Close and quit (Esc / right-click / Alt-release).
@@ -724,8 +714,6 @@ mod tests {
     fn test_mag(shape: i32, zoom: f64, dpi: i32, half_height: bool) -> Magnifier {
         Magnifier {
             hwnd: std::ptr::null_mut(),
-            hook: std::ptr::null_mut(),
-            kbd_hook: std::ptr::null_mut(),
             desktop: RECT {
                 left: 0,
                 top: 0,
@@ -750,7 +738,7 @@ mod tests {
 
     #[test]
     fn layout_source_is_panel_divided_by_zoom() {
-        let mut m = test_mag(0, 3.0, 96, false);
+        let m = test_mag(0, 3.0, 96, false);
         let cursor = POINT { x: 960, y: 540 };
         let mon = unsafe { crate::capture::tips::monitor_at(cursor.x, cursor.y) };
         let (panel, src) = layout_on(&m, cursor, mon);
@@ -770,7 +758,7 @@ mod tests {
 
     #[test]
     fn layout_strip_shape_pins_to_monitor_right_edge() {
-        let mut m = test_mag(3, 3.0, 96, false);
+        let m = test_mag(3, 3.0, 96, false);
         let mon = unsafe { crate::capture::tips::monitor_at(100, 100) };
         let (panel, _src) = layout_on(&m, POINT { x: 100, y: 100 }, mon);
         // Full monitor height, pinned right.
@@ -781,7 +769,7 @@ mod tests {
 
     #[test]
     fn layout_half_height_doubles_panel_height() {
-        let mut m = test_mag(0, 3.0, 96, true);
+        let m = test_mag(0, 3.0, 96, true);
         let (panel, _src) = layout(&m, POINT { x: 960, y: 540 });
         assert_eq!(panel.bottom - panel.top, PANEL_H * 2);
     }

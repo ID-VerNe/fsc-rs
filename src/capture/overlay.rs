@@ -67,7 +67,6 @@ enum State {
 }
 
 pub struct Overlay {
-    frozen: FrozenDesktop,
     /// Clean copy of the frozen desktop for cropping (spec 01 §11.8:
     /// crop from a clean master, never from the XOR-edited one).
     /// Backed by `master_hbmp`; `master_stride` bytes per row.
@@ -97,9 +96,8 @@ pub struct Overlay {
     /// Monitor index the tips are currently anchored to (spec 01 §6.3).
     pub tips_monitor: i32,
     pub desktop: DesktopRect,
-    /// Benchmarks: when `run()` started, and whether the first WM_PAINT
-    /// has completed. Drives the `[bench]` lines on stderr.
-    pub t0: std::time::Instant,
+    /// Whether the first WM_PAINT has completed. Drives the `[bench]`
+    /// lines on stderr.
     pub painted: bool,
     /// 3-px thick lines at >=192 dpi unless AlwaysThinLines (spec 01 §2.5).
     thick: bool,
@@ -113,7 +111,6 @@ pub struct Overlay {
     result: Option<CaptureResult>,
     hwnd: HWND,
     font: windows_sys::Win32::Graphics::Gdi::HFONT,
-    prev_foreground: HWND,
 }
 
 
@@ -127,9 +124,6 @@ pub struct TipsPanel {
 }
 
 impl TipsPanel {
-    pub const W: i32 = 244;
-    pub const H: i32 = 359;
-
     fn hidden() -> Self {
         TipsPanel { left: 0, top: 0, visible: false }
     }
@@ -308,10 +302,7 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
         );
         let (hint_font, _readout_font) = make_tips_fonts(dpi);
 
-        let prev_foreground = windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
-
         let mut ov = Box::new(Overlay {
-            frozen,
             master_bits: master_bits as usize,
             master_stride,
             master_dc,
@@ -333,7 +324,6 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
             tips_panel2: TipsPanel::hidden(),
             tips_monitor: -1,
             desktop,
-            t0,
             painted: false,
             thick: false, // set below after DPI query
             dpi,
@@ -341,7 +331,6 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
             result: None,
             hwnd: std::ptr::null_mut(),
             font,
-            prev_foreground,
         });
 
         // Thick-line mode: >=192 dpi AND not AlwaysThinLines (spec 01 §2.5).
@@ -410,24 +399,6 @@ fn destroy_overlay_resources(ov: &mut Overlay) {
         }
         if !ov.work_hbmp.is_null() {
             windows_sys::Win32::Graphics::Gdi::DeleteObject(ov.work_hbmp as _);
-        }
-    }
-}
-
-fn get_dpi() -> i32 {
-    // The original uses Screen.PixelsPerInch (DPI-aware). Our process is
-    // not DPI-aware unless manifested, so query the system DPI directly.
-    unsafe {
-        let mut h: i32 = 0;
-        let hdc = windows_sys::Win32::Graphics::Gdi::GetDC(std::ptr::null_mut());
-        if !hdc.is_null() {
-            h = windows_sys::Win32::Graphics::Gdi::GetDeviceCaps(hdc, 88 /* LOGPIXELSX */);
-            windows_sys::Win32::Graphics::Gdi::ReleaseDC(std::ptr::null_mut(), hdc);
-        }
-        if h <= 0 {
-            96
-        } else {
-            h
         }
     }
 }
@@ -815,13 +786,13 @@ unsafe fn update_tick(ov: &mut Overlay) {
         // Erase the previous band and label from the work copy.
         if ov.band.0 != NOT_SET {
             let b = ov.band;
-            dirty.union(Rect::fromLTRB(b.0, b.1, b.2, b.3));
+            dirty.union(Rect::from_ltrb(b.0, b.1, b.2, b.3));
             draw_band_rect(ov, b.0, b.1, b.2, b.3); // XOR off
             ov.band = (NOT_SET, NOT_SET, NOT_SET, NOT_SET);
         }
         if ov.label_rect.0 != NOT_SET {
             let lr = ov.label_rect;
-            dirty.union(Rect::fromLTRB(lr.0, lr.1, lr.2, lr.3));
+            dirty.union(Rect::from_ltrb(lr.0, lr.1, lr.2, lr.3));
             restore_label_area(ov);
         }
         ov.corner2 = (cx, cy);
@@ -835,10 +806,10 @@ unsafe fn update_tick(ov: &mut Overlay) {
         draw_size_label(ov);
         if ov.label_rect.0 != NOT_SET {
             let lr = ov.label_rect;
-            dirty.union(Rect::fromLTRB(lr.0, lr.1, lr.2, lr.3));
+            dirty.union(Rect::from_ltrb(lr.0, lr.1, lr.2, lr.3));
         }
         draw_band_rect(ov, l, t, r, b);
-        dirty.union(Rect::fromLTRB(l, t, r, b));
+        dirty.union(Rect::from_ltrb(l, t, r, b));
     }
 
     // Tips panels follow the cursor's monitor; their loupe tracks the
@@ -857,8 +828,8 @@ unsafe fn update_tick(ov: &mut Overlay) {
 /// horizontal line plus the full-height vertical line.
 fn crosshair_rect(x: i32, y: i32, w: i32, h: i32, pw: i32) -> Rect {
     let half = (pw / 2).max(0);
-    let hline = Rect::fromLTRB(0, y - half, w - 1, y + half);
-    let vline = Rect::fromLTRB(x - half, 0, x + half, h - 1);
+    let hline = Rect::from_ltrb(0, y - half, w - 1, y + half);
+    let vline = Rect::from_ltrb(x - half, 0, x + half, h - 1);
     let mut r = hline;
     r.union(vline);
     r
@@ -1093,12 +1064,8 @@ impl Rect {
         self.b - self.t + 1
     }
 
-    fn fromLTRB(l: i32, t: i32, r: i32, b: i32) -> Rect {
+    fn from_ltrb(l: i32, t: i32, r: i32, b: i32) -> Rect {
         Rect { l, t, r, b }
-    }
-
-    fn from_wh(l: i32, t: i32, w: i32, h: i32) -> Rect {
-        Rect::fromLTRB(l, t, l + w - 1, t + h - 1)
     }
 }
 
@@ -1131,12 +1098,6 @@ unsafe fn flush_rect(ov: &Overlay, dirty: Rect) {
         SRCCOPY,
     );
     windows_sys::Win32::Graphics::Gdi::ReleaseDC(ov.hwnd, hdc_win);
-}
-
-/// Push the whole work bitmap (used once, after the window is shown).
-unsafe fn blit_full(ov: &Overlay) {
-    let d = Rect::from_wh(0, 0, ov.desktop.width, ov.desktop.height);
-    flush_rect(ov, d);
 }
 
 // --- tips panels (spec 01 §6) --------------------------------------------

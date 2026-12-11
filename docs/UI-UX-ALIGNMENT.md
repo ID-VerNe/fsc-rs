@@ -102,7 +102,7 @@
 
 - `cargo test`：**175 passed, 0 failed**（主面板 12 槽不重叠/每个可点槽命中/标题按钮不拖动、预览几何夹取、DFM 精确矩形、Emoji 61 项、Cursor 精灵表 981×116 等）。
 - `tests/e2e-*.ps1` 串行实机（Windows 真机、FSC_RS_TRACE）：
-  - `e2e-draw`：D → 首帧 28.0 ms（阈值 100 ms），PASS
+  - `e2e-draw`：D → 首帧打点就绪；首帧耗时为**本机单次测量、机器相关**（本次记录 28.0 ms，评审另测 94.5 ms，阈值 100 ms 余量约 5.5 ms），不写固定目标值；阈值余量与首帧优化另立跟进单。
   - `e2e-annot`：矩形回写，DIFF 684，PASS
   - `e2e-option`：笔色改蓝后回写，边框 blue=222 / red=0，PASS
   - `e2e-textopt`：文本 + 蓝色字，DIFF 850 / BLUE 287，PASS
@@ -121,6 +121,15 @@
 - 调色板是 19 色 swatch + RGB/Hex 内联编辑 + 系统取色器；popup 的 egui sizing pass 只影响首帧，测试与截图读稳定帧。
 - 预览窗口按 `TIMGFRAME` 的 `MainDock`（三行）/`PageControl1`（`Screenshot` 标签）/`StatusBar` 结构绘制；按钮命中与快捷键共用动作函数；Save 走 `GetSaveFileNameW`，`FSC_RS_OUT` 只作为 e2e 的无对话框钩子。
 - 截图选择层的 XOR 十字线、橡皮筋、`W x H` 尺寸标签、双角 tips 均在 `capture/overlay.rs`；DFM 的 tips 文案随语言资源变化，英文串按 DFM 默认。
+
+### 5.1 真人复检清单（issue #9 NIT-3）
+
+以下四个工具越过非范围从「禁用并说明」改为「已实现」，其几何/字形为占位口径，**必须对照原程序 DFM 或实机截图逐项复检**，未过检前不得记为对齐：
+
+- **Bracket（括号）**：`style_index & 0x07` 选 8 种臂布局（双边/左/右/上/下/四角/上下/全框），臂长取短边 × 0.28（下限 6 px）。待核：臂长比例、八种模式与 DFM 臂向是否一一对应。
+- **Magnifier（放大镜）**：倍率 `2.0 + 0.5·n`（封顶 4x），源区按镜头中心等比缩放。待核：倍率档位表、镜头圆/方形状判定、镜头内采样边界。
+- **Marker（马克笔 / Highlighter）**：半透明高亮块，圆角/方角由 `style_index & 0x03` 选。待核：笔锋/字形、不透明度档位、块边缘处理。
+- **LMarker（花线 / LineMarker）**：花线描边，端点为占位口径。待核：端点样式（圆/方/平）、线帽与花线间距。
 
 ## 6. 对 issue #7 描述的更正
 

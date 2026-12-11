@@ -17,7 +17,7 @@
 //! the user rather than silently accepted — see spec 05 §6.
 
 use crate::editor::model::{
-    handle_at, BadgeSpec, Dash, DrawObject, Geom, Kind, Picture, SelShape, Style, TextSpec,
+    handle_at, BadgeSpec, DrawObject, Geom, Kind, Picture, SelShape, Style, TextSpec,
 };
 use crate::editor::raster::{self, Canvas};
 use ab_glyph::FontArc;
@@ -358,93 +358,6 @@ pub struct TextEdit {
     pub draft: String,
 }
 
-/// One option-panel change, as an edit to the board's style.
-///
-/// The panel edits a `Style` copy and sends the resulting diff here; the
-/// board applies it through `apply_option` (selected objects + template,
-/// spec 06 §10.1). Every variant maps 1:1 to a control on the panel.
-#[derive(Clone, Debug)]
-pub enum OptionChange {
-    PenWidth(f32),
-    PenColor(Color32),
-    /// `None` = hollow (brush style 1).
-    Fill(Option<Color32>),
-    Dash(Dash),
-    EndStyle(usize),
-    Transparency(u8),
-    OutlineWidth(u8),
-    OutlineColor(Color32),
-}
-
-impl OptionChange {
-    /// Apply to a style copy.
-    pub fn apply(&self, s: &mut Style) {
-        match self {
-            OptionChange::PenWidth(w) => s.pen_width = *w,
-            OptionChange::PenColor(c) => s.pen_color = *c,
-            OptionChange::Fill(f) => s.fill = *f,
-            OptionChange::Dash(d) => s.dash = *d,
-            OptionChange::EndStyle(i) => s.end_style = *i,
-            OptionChange::Transparency(t) => s.transparency = *t,
-            OptionChange::OutlineWidth(w) => s.outline_width = *w,
-            OptionChange::OutlineColor(c) => s.outline_color = *c,
-        }
-    }
-}
-
-/// Text-option change (spec 07 §2.3/§2.4/§13.5). Text options live on the
-/// object's `TextSpec`, not on `Style`, so they travel through their own
-/// change type and `Board::apply_text_option`.
-#[derive(Clone, Debug)]
-pub enum TextOption {
-    /// Text fill colour (page 20 `PTextColor`, pages 1/21 border colour).
-    Color(Color32),
-    /// Background on/off (page 1 `ChkTextBackground`).
-    Background(bool),
-    /// Background colour (page 1 `TextBackgroundColor`, default white).
-    BackgroundColor(Color32),
-    /// Corner radius; 0 = square (page 1 `TextRoundCorner`).
-    Round(f32),
-    /// Line spacing in px (page 1 `TextSpace`, 0..60).
-    LineSpacing(f32),
-    /// Border weight (page 1 `TextWeight`, 0..60). Maps to the object's
-    /// `Style::pen_width` for boxes — kept here so the panel has one
-    /// change type; `apply` writes both.
-    BorderWidth(f32),
-    /// Font size in pt (page 20 `PTextFontSize`, font strip `FontSize`).
-    Size(f32),
-    Bold(bool),
-    Italic(bool),
-    Align(crate::editor::model::Align),
-    /// Outline width 0..10 (page 20 `PTextBorder`, font strip `TextBorther1`).
-    OutlineWidth(f32),
-    OutlineColor(Color32),
-    /// Font family name (spec 07 §13.5 `FontNameList`, dispatcher kind 1).
-    Font(String),
-}
-
-impl TextOption {
-    /// Apply to a text-spec copy. `BorderWidth` also needs the object's
-    /// `Style::pen_width`; the caller applies that through `OptionChange`.
-    pub fn apply(&self, s: &mut TextSpec) {
-        match self {
-            TextOption::Color(c) => s.color = *c,
-            TextOption::Background(b) => s.bg = *b,
-            TextOption::BackgroundColor(c) => s.bg_color = *c,
-            TextOption::Round(r) => s.round = *r,
-            TextOption::LineSpacing(l) => s.line_spacing = *l,
-            TextOption::BorderWidth(_) => {}
-            TextOption::Size(sz) => s.size = *sz,
-            TextOption::Bold(b) => s.bold = *b,
-            TextOption::Italic(b) => s.italic = *b,
-            TextOption::Align(a) => s.align = *a,
-            TextOption::OutlineWidth(w) => s.outline_width = *w,
-            TextOption::OutlineColor(c) => s.outline_color = *c,
-            TextOption::Font(f) => s.font = f.clone(),
-        }
-    }
-}
-
 /// Drag threshold in screen px (spec 05 §3.2: "< 3 px movement is a click").
 pub const DRAG_THRESHOLD: f32 = 3.0;
 /// Handle visual box edge length in logical points. The host draws the same
@@ -479,46 +392,6 @@ impl SelRegion {
     pub fn new_lasso(shape: SelShape, pts: Vec<Pos2>, rect: Rect) -> Self {
         SelRegion { shape, rect, pts }
     }
-
-    /// Does `p` (image px) fall inside this region?
-    pub fn contains(&self, p: Pos2) -> bool {
-        match self.shape {
-            SelShape::Rectangle | SelShape::RoundRect => self.rect.contains(p),
-            SelShape::Oval => {
-                let cx = (self.rect.width() - 1.0) / 2.0;
-                let cy = (self.rect.height() - 1.0) / 2.0;
-                if cx <= 0.0 || cy <= 0.0 {
-                    return false;
-                }
-                let nx = (p.x - self.rect.min.x - cx) / (cx + 0.5);
-                let ny = (p.y - self.rect.min.y - cy) / (cy + 0.5);
-                nx * nx + ny * ny <= 1.0
-            }
-            SelShape::Freehand | SelShape::Polygon => point_in_poly(&self.pts, p),
-        }
-    }
-}
-
-/// Even-odd point-in-polygon test.
-fn point_in_poly(pts: &[Pos2], p: Pos2) -> bool {
-    let mut inside = false;
-    let n = pts.len();
-    if n < 3 {
-        return false;
-    }
-    let mut j = n - 1;
-    for i in 0..n {
-        let (xi, yi) = (pts[i].x, pts[i].y);
-        let (xj, yj) = (pts[j].x, pts[j].y);
-        if (yi > p.y) != (yj > p.y) {
-            let xint = (xj - xi) * (p.y - yi) / (yj - yi) + xi;
-            if p.x < xint {
-                inside = !inside;
-            }
-        }
-        j = i;
-    }
-    inside
 }
 
 pub struct Board {
@@ -3780,11 +3653,6 @@ fn paint_magnifier(canvas: &mut Canvas, o: &DrawObject, alpha: f32) {
     );
 }
 
-/// Dash patterns, exposed for the option pages (spec 06).
-pub fn dash_pattern(d: Dash) -> &'static [f32] {
-    d.pattern()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4891,15 +4759,8 @@ mod tests {
     }
 
     #[test]
-    fn text_option_font_round_trips() {
-        let mut ts = TextSpec::default();
-        TextOption::Font("Arial".into()).apply(&mut ts);
-        assert_eq!(ts.font, "Arial");
-    }
-
-    #[test]
     fn resolve_object_font_falls_back_for_unknown_family() {
-        use ab_glyph::{Font, ScaleFont};
+        use ab_glyph::Font;
         let Some(fallback) = raster::default_font() else {
             return;
         };
@@ -5471,7 +5332,6 @@ mod tests {
         let pixels = b.pixels.as_mut().unwrap();
         let i = (0 * 12 + 0) * 4;
         pixels[i] = 255; // pure red corner
-        drop(pixels);
         b.canvas_selection = Some(vec![SelRegion::new_rect(egui::Rect::from_two_pos(
             egui::pos2(3.0, 3.0),
             egui::pos2(8.0, 8.0),

@@ -42,7 +42,6 @@ unsafe extern "system" {
         sy: i32,
         r: u32,
     ) -> i32;
-    fn GetObjectW(o: *mut core::ffi::c_void, n: i32, buf: *mut core::ffi::c_void) -> i32;
 }
 
 #[link(name = "user32")]

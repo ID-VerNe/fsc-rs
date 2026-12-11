@@ -1654,13 +1654,6 @@ impl Preview {
         self.invalidate();
     }
 
-    /// Zoom so the current selection fills the viewport (spec 04 §7
-    /// `MenuZoomSelectionClick`, shortcut `Z`). The preview host has no
-    /// selection of its own — the selection lives in the Draw page — so
-    /// this is a no-op here and the real implementation belongs to the
-    /// editor. Recorded rather than silently dropped.
-    pub fn zoom_selection(&mut self) {}
-
     fn scroll_by(&mut self, dx: i32, dy: i32) {
         self.fit = false;
         self.scroll.0 = (self.scroll.0 + dx).max(0);
