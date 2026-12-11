@@ -435,8 +435,13 @@ impl TextOption {
 
 /// Drag threshold in screen px (spec 05 §3.2: "< 3 px movement is a click").
 pub const DRAG_THRESHOLD: f32 = 3.0;
-/// Handle hit tolerance, screen px.
-pub const HANDLE_TOL: f32 = 5.0;
+/// Handle visual box edge length in logical points. The host draws the same
+/// 7x7 box around each handle (host.rs `draw_canvas`); the hit region covers
+/// the whole box plus [`HANDLE_GRAB`] so the nine drawn points are all
+/// clickable instead of a fixed 5 px spot (issue #12).
+pub const HANDLE_BOX: f32 = 7.0;
+/// Extra grab margin beyond the drawn handle box, points.
+pub const HANDLE_GRAB: f32 = 1.0;
 /// Object hit tolerance, screen px.
 pub const OBJECT_TOL: f32 = 4.0;
 
@@ -583,6 +588,9 @@ pub struct Board {
     drag_origin_image: Pos2,
     threshold_passed: bool,
     resize_handle: usize,
+    /// Selection bbox in image px captured when a resize gesture starts, so
+    /// the anchor / snap-back has a stable reference to work from.
+    resize_start_bbox: Option<Rect>,
     rubber_from: Option<Pos2>,
     pub text_edit: Option<TextEdit>,
     creating_index: Option<usize>,
@@ -674,6 +682,7 @@ impl Board {
             drag_origin_image: Pos2::ZERO,
             threshold_passed: false,
             resize_handle: 0,
+            resize_start_bbox: None,
             rubber_from: None,
             text_edit: None,
             creating_index: None,
@@ -890,11 +899,21 @@ impl Board {
         self.selected.clear();
     }
 
-    /// Topmost object under `p`. List order is paint order, so the *last*
-    /// hit is the frontmost (spec 05 §2.2).
+    /// Topmost object under `p` (widget coordinates). List order is paint
+    /// order, so the *last* hit is the frontmost (spec 05 §2.2). The point
+    /// goes through the shared `to_image` basis so hit-testing and painting
+    /// never drift apart (issue #10 / #12).
     pub fn object_at(&self, p: Pos2) -> Option<usize> {
+        let ip = self.to_image(p);
         let tol = OBJECT_TOL / (self.zoom / 100.0);
-        self.objects.iter().rposition(|o| o.hit_test(p, tol))
+        self.objects.iter().rposition(|o| o.hit_test(ip, tol))
+    }
+
+    /// Handle hit tolerance in widget points: half the drawn box plus the
+    /// grab margin. The handle box stays a constant screen size, so this
+    /// does not scale with zoom.
+    fn handle_tol(&self) -> f32 {
+        HANDLE_BOX / 2.0 + HANDLE_GRAB
     }
 
     /// Click-select (spec 05 §3.2): exclusive by default; Ctrl/Shift keeps
@@ -2059,7 +2078,20 @@ impl Board {
     // --- interaction ------------------------------------------------------
 
     /// Mouse-down on the canvas, `p` in widget coordinates.
+    ///
+    /// The press only decides the gesture (handle / object / rubber band);
+    /// geometry is not written until the drag passes [`DRAG_THRESHOLD`], and
+    /// the undo checkpoint for a move / resize is taken at that first
+    /// threshold-crossing frame, not on press (issue #12).
     pub fn on_pointer_down(&mut self, p: Pos2, extend: bool) {
+        // A second press while a gesture is already in flight is a stray
+        // event; do not reset the active drag/resize/create state.
+        if matches!(
+            self.state,
+            State::Creating | State::Dragging | State::Resizing | State::RubberBand | State::SelDraw
+        ) {
+            return;
+        }
         self.drag_origin_screen = p;
         self.drag_last_screen = p;
         self.drag_origin_image = self.to_image(p);
@@ -2069,9 +2101,9 @@ impl Board {
         // 1. A handle on the current selection beats everything else.
         if let Some(r) = self.selection_rect() {
             let sr = self.image_rect_screen(r);
-            if let Some(h) = handle_at(sr, p, HANDLE_TOL) {
-                self.push_undo(UndoSnapshot::Objects(self.objects.clone()));
+            if let Some(h) = handle_at(sr, p, self.handle_tol()) {
                 self.resize_handle = h;
+                self.resize_start_bbox = Some(r);
                 self.state = State::Resizing;
                 return;
             }
@@ -2168,11 +2200,12 @@ impl Board {
             return;
         }
 
-        // 3. Otherwise select, or start a rubber band.
+        // 3. Otherwise select, or start a rubber band. The selection itself
+        // is not an undoable edit; the Dragging checkpoint is deferred to
+        // the first threshold-crossing drag frame.
         let hit = self.select_at(p, extend);
         match hit {
             Some(_) => {
-                self.push_undo(UndoSnapshot::Objects(self.objects.clone()));
                 self.state = State::Dragging;
             }
             None => {
@@ -2189,6 +2222,12 @@ impl Board {
                 return false;
             }
             self.threshold_passed = true;
+            // First frame past the threshold: take the undo checkpoint for
+            // the move / resize gesture (issue #12). Below the threshold the
+            // gesture is a plain click and records nothing.
+            if matches!(self.state, State::Dragging | State::Resizing) {
+                self.push_undo(UndoSnapshot::Objects(self.objects.clone()));
+            }
         }
         let delta = p - self.drag_last_screen;
         self.drag_last_screen = p;
@@ -2362,7 +2401,10 @@ impl Board {
                     self.state = State::Idle;
                 }
             }
-            State::Dragging | State::Resizing => self.state = State::Idle,
+            State::Dragging | State::Resizing => {
+                self.resize_start_bbox = None;
+                self.state = State::Idle;
+            }
             State::RubberBand => {
                 if let Some(from) = self.rubber_from {
                     if !was_click {
@@ -3916,6 +3958,129 @@ mod tests {
         b.selected = vec![0, 1];
         b.select_at(egui::pos2(55.0, 55.0), false);
         assert_eq!(b.selected, vec![1]);
+    }
+
+    #[test]
+    fn click_inside_object_selects_without_geometry_change() {
+        // Issue #12: a plain click inside an existing object must select it,
+        // leave its bbox untouched, and must not push an undo checkpoint
+        // (selection alone is not an undoable geometry edit).
+        let mut b = Board::new();
+        b.objects.push(rect_obj(10.0, 10.0, 60.0, 40.0));
+        let before = b.objects[0].geom.bounding();
+        b.on_pointer_down(egui::pos2(30.0, 25.0), false);
+        assert_eq!(b.selected, vec![0], "click inside an object must select it");
+        b.on_pointer_up(egui::pos2(30.0, 25.0));
+        assert_eq!(b.objects[0].geom.bounding(), before);
+        assert!(
+            b.undo.is_empty(),
+            "a pure click must not leave an undo entry"
+        );
+    }
+
+    #[test]
+    fn sub_threshold_drag_on_object_does_not_move_or_commit() {
+        // Issue #12: below the drag threshold the gesture is a click; the
+        // object must stay put and no undo checkpoint may be recorded.
+        let mut b = Board::new();
+        b.objects.push(rect_obj(10.0, 10.0, 60.0, 40.0));
+        b.on_pointer_down(egui::pos2(30.0, 25.0), false);
+        b.on_pointer_drag(egui::pos2(31.0, 26.0)); // ~1.4 pt < 3 pt
+        let r = b.objects[0].geom.bounding();
+        assert_eq!(r, rect_obj(10.0, 10.0, 60.0, 40.0).geom.bounding());
+        b.on_pointer_up(egui::pos2(31.0, 26.0));
+        assert!(b.undo.is_empty());
+    }
+
+    #[test]
+    fn drag_object_translates_then_undo_restores() {
+        // Issue #12: dragging the interior moves the object by the drag
+        // delta; one undo step restores the original bbox.
+        let mut b = Board::new();
+        b.objects.push(rect_obj(10.0, 10.0, 60.0, 40.0));
+        b.on_pointer_down(egui::pos2(30.0, 25.0), false);
+        b.on_pointer_drag(egui::pos2(80.0, 55.0)); // +50, +30
+        let r = b.objects[0].geom.bounding();
+        assert!((r.min.x - 60.0).abs() < 0.01, "min.x {}", r.min.x);
+        assert!((r.min.y - 40.0).abs() < 0.01, "min.y {}", r.min.y);
+        assert!((r.max.x - 110.0).abs() < 0.01, "max.x {}", r.max.x);
+        assert!((r.max.y - 70.0).abs() < 0.01, "max.y {}", r.max.y);
+        b.on_pointer_up(egui::pos2(80.0, 55.0));
+        b.undo_step();
+        let r = b.objects[0].geom.bounding();
+        assert!((r.min.x - 10.0).abs() < 0.01, "undo min.x {}", r.min.x);
+        assert!((r.max.x - 60.0).abs() < 0.01, "undo max.x {}", r.max.x);
+        assert!((r.min.y - 10.0).abs() < 0.01, "undo min.y {}", r.min.y);
+        assert!((r.max.y - 40.0).abs() < 0.01, "undo max.y {}", r.max.y);
+    }
+
+    #[test]
+    fn drag_bottom_right_handle_resizes_then_undo_restores() {
+        // Issue #12: the bottom-right handle (id 4) resizes the bbox; one
+        // undo step restores it.
+        let mut b = Board::new();
+        b.objects.push(rect_obj(10.0, 10.0, 60.0, 40.0));
+        b.selected = vec![0];
+        // Press a couple of pt inside the bottom-right handle at (60, 40).
+        b.on_pointer_down(egui::pos2(61.0, 41.0), false);
+        assert_eq!(b.state, State::Resizing);
+        b.on_pointer_drag(egui::pos2(80.0, 55.0));
+        let r = b.objects[0].geom.bounding();
+        assert!((r.max.x - 79.0).abs() < 0.01, "max.x {}", r.max.x);
+        assert!((r.max.y - 54.0).abs() < 0.01, "max.y {}", r.max.y);
+        b.on_pointer_up(egui::pos2(80.0, 55.0));
+        b.undo_step();
+        let r = b.objects[0].geom.bounding();
+        assert!((r.max.x - 60.0).abs() < 0.01, "undo max.x {}", r.max.x);
+        assert!((r.max.y - 40.0).abs() < 0.01, "undo max.y {}", r.max.y);
+    }
+
+    #[test]
+    fn handle_hit_tolerance_covers_the_visual_handle_box() {
+        // The host draws a 7x7 pt box centred on each handle; the hit region
+        // must cover that box, so a press at the box edge still hits.
+        let mut b = Board::new();
+        b.objects.push(rect_obj(10.0, 10.0, 60.0, 40.0));
+        b.selected = vec![0];
+        // Bottom-right handle centre (60, 40); 3.5 pt out along the diagonal.
+        let edge = egui::pos2(60.0 + 2.47, 40.0 + 2.47);
+        b.on_pointer_down(edge, false);
+        assert_eq!(
+            b.state,
+            State::Resizing,
+            "press at the drawn box edge must still grab the handle"
+        );
+    }
+
+    #[test]
+    fn blank_click_clears_selection_and_enters_rubber_band() {
+        // Issue #12: pressing empty canvas clears the object selection and
+        // starts a rubber band; a release without drag keeps it cleared.
+        let mut b = Board::new();
+        b.objects.push(rect_obj(10.0, 10.0, 60.0, 40.0));
+        b.selected = vec![0];
+        b.on_pointer_down(egui::pos2(200.0, 200.0), false);
+        assert_eq!(b.state, State::RubberBand);
+        assert!(b.selected.is_empty(), "blank press must clear selection");
+        b.on_pointer_up(egui::pos2(200.0, 200.0));
+        assert!(b.selected.is_empty());
+    }
+
+    #[test]
+    fn hit_test_follows_shared_layout_at_zoom_and_ppp() {
+        // Issue #12 / #10: hit-testing and painting share one origin; at
+        // zoom 150 % and ppp 1.25 the reported hit must not drift.
+        let mut b = Board::new();
+        b.zoom = 150.0;
+        b.scroll = Vec2::ZERO;
+        b.set_canvas_layout(egui::pos2(40.0, 30.0), 1.25);
+        b.objects.push(rect_obj(10.0, 10.0, 60.0, 40.0));
+        // Object centre in image px is (35, 25); screen position under the
+        // recorded origin and 1.5 scale.
+        let screen = egui::pos2(40.0 + 35.0 * 1.5, 30.0 + 25.0 * 1.5);
+        b.on_pointer_down(screen, false);
+        assert_eq!(b.selected, vec![0], "hit must not drift under zoom/ppp");
+        b.on_pointer_up(screen);
     }
 
     #[test]

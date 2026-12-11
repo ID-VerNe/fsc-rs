@@ -638,7 +638,9 @@ impl Page {
                     | egui::Key::PageDown
                     | egui::Key::Home
                     | egui::Key::End) => {
-                        if !editing && self.board.selected.is_empty() {
+                        // With a selection these nudge / resize it; with none
+                        // they scroll the view (Board `on_nav_key` branches).
+                        if !editing {
                             self.board.on_nav_key(*k, shift, canvas_view);
                         }
                     }
@@ -982,7 +984,7 @@ impl Page {
         // This allocated rect is the one rect the interaction handler and
         // the renderer both use; do not recompute a second origin from the
         // layout `rect`.
-        let (canvas_rect, c_resp) = canvas_ui.allocate_exact_size(rect.size(), Sense::drag());
+        let (canvas_rect, c_resp) = canvas_ui.allocate_exact_size(rect.size(), Sense::click_and_drag());
 
         if self.board.tool == Tool::SelectImage
             && self.board.canvas_selection.is_some()
@@ -996,29 +998,47 @@ impl Page {
             }
         }
 
-        if let Some(p) = c_resp.interact_pointer_pos() {
+        // Press frame: decide the gesture from the *press origin*, not the
+        // current pointer position. egui only reports a drag after the click
+        // threshold is crossed, so reading the current position at
+        // `drag_started()` already misses the handle a few pixels off
+        // (issue #12). A pure click now reaches `on_pointer_down` at all.
+        let pressed = ctx.input(|i| {
+            i.pointer.any_pressed() && i.pointer.button_down(egui::PointerButton::Primary)
+        });
+        if pressed {
+            let Some(p) = ctx
+                .input(|i| i.pointer.press_origin())
+                .or_else(|| c_resp.interact_pointer_pos())
+            else {
+                return;
+            };
+            if !canvas_rect.contains(p) {
+                return;
+            }
+            let local = (p - canvas_rect.min).to_pos2();
+            if self.trace_io {
+                eprintln!(
+                    "[draw] down at ({:.0},{:.0}) tool={:?} objects={}",
+                    local.x,
+                    local.y,
+                    self.board.tool,
+                    self.board.objects.len()
+                );
+            }
+            // Pixel tools need the editable layer (spec 07 §6).
+            if matches!(self.board.tool, Tool::Eraser | Tool::FloodFill | Tool::Blur) {
+                if let Some(b) = self.base.as_ref() {
+                    self.board.init_pixel_layer(&b.data, b.width, b.height);
+                }
+            }
+            self.board.on_pointer_down(local, shift || ctrl);
+            self.dirty = true;
+        } else if let Some(p) = c_resp.interact_pointer_pos() {
             // One screen→local conversion at the entry, against the same
             // allocated rect the renderer paints into.
             let local = (p - canvas_rect.min).to_pos2();
-            if c_resp.drag_started() {
-                if self.trace_io {
-                    eprintln!(
-                        "[draw] down at ({:.0},{:.0}) tool={:?} objects={}",
-                        local.x,
-                        local.y,
-                        self.board.tool,
-                        self.board.objects.len()
-                    );
-                }
-                // Pixel tools need the editable layer (spec 07 §6).
-                if matches!(self.board.tool, Tool::Eraser | Tool::FloodFill | Tool::Blur) {
-                    if let Some(b) = self.base.as_ref() {
-                        self.board.init_pixel_layer(&b.data, b.width, b.height);
-                    }
-                }
-                self.board.on_pointer_down(local, shift || ctrl);
-                self.dirty = true;
-            } else if c_resp.dragged() {
+            if c_resp.dragged() {
                 if self.board.on_pointer_drag(local) {
                     self.dirty = true;
                 }
