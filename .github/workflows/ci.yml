@@ -24,11 +24,11 @@ jobs:
 
       # lint：warn 级，不加 `-D warnings`。
       # #38 已清零 `#[cfg(test)]` 测试代码里 13 条 correctness 组（deny-by-default）
-      # erasing_op 命中（src/editor/board.rs 测试模块）；当前残留 134 条去重后的
-      # warn 级历史告警（cargo 汇总 256：example 1 / bin 122 / test 133，test 含
-      # 112 条重复），全部归 follow-up issue #75 分批清理。`--cap-lints warn` 保留
-      # 仅作为未来 deny 命中不直接炸 CI 的兜底；待 #75 清零后再评估去掉 cap 并挂
-      # `-D warnings`。
+      # erasing_op 命中（src/editor/board.rs 测试模块）；当前残留 warn 级历史告警
+      # 以 CI fresh 构建汇总为准：example 1 / bin 129 / test 142（117 条重复，
+      # 日志去重 143 条 URL 命中），全部归 follow-up issue #75 分批清理。
+      # `--cap-lints warn` 保留仅作为未来 deny 命中不直接炸 CI 的兜底；待 #75
+      # 清零后再评估去掉 cap 并挂 `-D warnings`。
       - name: clippy (warn-level)
         env:
           RUSTFLAGS: --cap-lints warn
