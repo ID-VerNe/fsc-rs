@@ -207,10 +207,10 @@ impl Tool {
             Tool::Number => "Number",
             Tool::Line => "Arrow line",
             Tool::Line2 => "Fancy line",
-            Tool::Polyline => "Polyline (2-point)",
+            Tool::Polyline => "Polygon (2-point drag)",
             Tool::Eraser => "Eraser",
             Tool::LLine => "Line (2-point)",
-            Tool::PLine => "Polyline (click-click)",
+            Tool::PLine => "Arrow (2-point)",
             Tool::Rectangle1 => "Rectangle",
             Tool::Rectangle2 => "Filled Rectangle",
             Tool::Ellipse1 => "Ellipse",
@@ -4630,6 +4630,93 @@ mod tests {
         // outline tool keeps that exact label, the filled one is distinct.
         assert_eq!(Tool::Rectangle1.label(), "Rectangle");
         assert_eq!(Tool::Rectangle2.label(), "Filled Rectangle");
+    }
+
+    #[test]
+    fn tool_labels_match_created_kind() {
+        // Issue #6 (R1): the Polyline/PLine labels both said "Polyline",
+        // even though Polyline drags out a two-point Polygon and PLine
+        // drags out a two-point Arrow. A label / short name / tooltip must
+        // name the kind the tool actually creates, in both languages, and
+        // must not swap their object words.
+        use crate::i18n::{self, Lang};
+
+        // label uniqueness / non-empty
+        for t in Tool::ALL {
+            assert!(!t.label().is_empty(), "tool {t:?} has an empty label");
+        }
+        let mut labels: Vec<&'static str> = Tool::ALL.iter().map(|t| t.label()).collect();
+        let before = labels.len();
+        labels.sort_unstable();
+        labels.dedup();
+        assert_eq!(labels.len(), before, "every Tool::ALL label must stay unique");
+
+        // Wrong-shape nouns that must never appear next to a tool creating a
+        // different kind (checked for both EN and ZH text).
+        fn forbidden(kind: Kind) -> &'static [&'static str] {
+            match kind {
+                Kind::Arrow | Kind::Line => &["polyline", "折线", "polygon", "多边形"],
+                Kind::Rect => &["polyline", "折线", "ellipse", "椭圆", "polygon", "多边形"],
+                Kind::Ellipse => &["polyline", "折线", "rectangle", "矩形", "polygon", "多边形"],
+                Kind::Polygon => &["polyline", "折线"],
+                _ => &[],
+            }
+        }
+
+        for t in Tool::ALL {
+            let Some(kind) = t.creates() else { continue };
+            for lang in Lang::ALL {
+                let texts = [
+                    t.label(),
+                    i18n::tr(lang, t.short_name_key()),
+                    i18n::tr(lang, t.tooltip_key()),
+                ];
+                for text in texts {
+                    for bad in forbidden(kind) {
+                        assert!(
+                            !text.to_lowercase().contains(&bad.to_lowercase()),
+                            "tool {t:?} ({kind:?}) {lang:?} text {text:?} must not name {bad:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Polyline -> two-point drag polygon: label/short/tooltip name the
+        // Polygon kind in both languages.
+        assert_eq!(Tool::Polyline.creates(), Some(Kind::Polygon));
+        for lang in Lang::ALL {
+            let texts = [
+                Tool::Polyline.label(),
+                i18n::tr(lang, Tool::Polyline.short_name_key()),
+                i18n::tr(lang, Tool::Polyline.tooltip_key()),
+            ];
+            for text in texts {
+                let lower = text.to_lowercase();
+                assert!(
+                    lower.contains("polygon") || text.contains("多边形"),
+                    "Polyline {lang:?} text {text:?} must name Polygon"
+                );
+            }
+        }
+
+        // PLine -> two-point arrow line: label/short/tooltip name the Arrow
+        // kind in both languages.
+        assert_eq!(Tool::PLine.creates(), Some(Kind::Arrow));
+        for lang in Lang::ALL {
+            let texts = [
+                Tool::PLine.label(),
+                i18n::tr(lang, Tool::PLine.short_name_key()),
+                i18n::tr(lang, Tool::PLine.tooltip_key()),
+            ];
+            for text in texts {
+                let lower = text.to_lowercase();
+                assert!(
+                    lower.contains("arrow") || text.contains("箭头"),
+                    "PLine {lang:?} text {text:?} must name Arrow"
+                );
+            }
+        }
     }
 
     #[test]
