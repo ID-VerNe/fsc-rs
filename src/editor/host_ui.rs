@@ -355,6 +355,102 @@ const RAIL: &[&[RailItem]] = &[
     &[ZoomIn, ActualSize, Fit],
 ];
 
+/// Max width of an icon tooltip; longer text wraps instead of being elided.
+const TIP_MAX_WIDTH: f32 = 220.0;
+/// Gap between the icon rect and its tooltip.
+const TIP_GAP: f32 = 8.0;
+
+/// Decide where a hover tooltip for an icon should be placed.
+///
+/// The tooltip defaults to above the icon, centered on it; it flips below
+/// when there is no room at the top, and its anchor is clamped horizontally
+/// so it never leaves `screen`.
+///
+/// `tip_w`/`tip_h` are the tooltip's estimated wrapped size. Returns the
+/// anchor position and the [`RectAlign`] that aligns the tooltip rect to it.
+fn tooltip_placement(
+    icon: Rect,
+    screen: Rect,
+    tip_w: f32,
+    tip_h: f32,
+) -> (Pos2, egui::RectAlign) {
+    // Clamp the anchor center horizontally; when the tooltip is (unusually)
+    // wider than the screen, center it instead of clamping an impossible range.
+    let half = tip_w / 2.0;
+    let (min_x, max_x) = if screen.width() <= tip_w {
+        (screen.center().x, screen.center().x)
+    } else {
+        (screen.left() + half, screen.right() - half)
+    };
+    let anchor_x = icon.center().x.clamp(min_x, max_x);
+
+    let above_fits = icon.top() - TIP_GAP - tip_h >= screen.top();
+    let below_fits = icon.bottom() + TIP_GAP + tip_h <= screen.bottom();
+
+    // When neither side fits, keep the side with the most vertical room.
+    let place_above = match (above_fits, below_fits) {
+        (true, _) => true,
+        (false, true) => false,
+        (false, false) => icon.top() - screen.top() >= screen.bottom() - icon.bottom(),
+    };
+
+    if place_above {
+        (
+            Pos2::new(anchor_x, icon.top() - TIP_GAP),
+            egui::RectAlign::TOP,
+        )
+    } else {
+        (
+            Pos2::new(anchor_x, icon.bottom() + TIP_GAP),
+            egui::RectAlign::BOTTOM,
+        )
+    }
+}
+
+/// Reconstruct the tooltip rect from a [`tooltip_placement`] result.
+/// Test-only geometry helper; the production popup lays the area out itself.
+#[cfg(test)]
+fn tooltip_rect(anchor: Pos2, align: egui::RectAlign, size: Vec2) -> Rect {
+    align.align_rect(&Rect::from_pos(anchor), size, 0.0)
+}
+
+/// Show a hover tooltip for an icon-sized widget, placed above it (flipping
+/// below near the top edge) and clamped inside the window.
+fn icon_tooltip(ui: &Ui, resp: &egui::Response, text: &str, icon: Rect) {
+    let ctx = ui.ctx();
+    let screen = ctx.viewport_rect();
+
+    // Estimate the wrapped tooltip size so the placement can reserve room.
+    let font_id = ui
+        .style()
+        .text_styles
+        .get(&egui::TextStyle::Body)
+        .cloned()
+        .unwrap_or_else(|| FontId::proportional(11.0));
+    let mut job = egui::epaint::text::LayoutJob::simple_singleline(
+        text.to_owned(),
+        font_id,
+        INK,
+    );
+    job.wrap = egui::epaint::text::TextWrapping::wrap_at_width(TIP_MAX_WIDTH);
+    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+    let tip_w = galley.size().x.min(TIP_MAX_WIDTH);
+    let tip_h = galley.size().y;
+
+    let (anchor, align) = tooltip_placement(icon, screen, tip_w, tip_h);
+
+    let mut tooltip = egui::Tooltip::for_enabled(resp);
+    tooltip.popup = tooltip
+        .popup
+        .anchor(anchor)
+        .gap(0.0)
+        .width(TIP_MAX_WIDTH)
+        .align(align);
+    tooltip.show(|ui| {
+        ui.label(text);
+    });
+}
+
 impl Page {
     // ------------------------------------------------------------------
     // entry point
@@ -770,7 +866,7 @@ impl Page {
             ActualSize => "Actual Size  [1]".into(),
             Fit => "Fit image to window".into(),
         };
-        let resp = resp.on_hover_text(tip);
+        icon_tooltip(ui, &resp, &tip, rect);
         if hovered {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
@@ -867,16 +963,19 @@ impl Page {
         let ok = egui::Button::new(RichText::new("OK").strong().color(Color32::WHITE))
             .fill(ACCENT)
             .corner_radius(2.0);
-        let ok_resp = col
-            .add_sized([88.0, 28.0], ok)
-            .on_hover_text("Apply and close  [Ctrl+S]");
+        let ok_resp = col.add_sized([88.0, 28.0], ok);
+        icon_tooltip(&col, &ok_resp, "Apply and close  [Ctrl+S]", ok_resp.rect);
         if ok_resp.clicked() {
             request = Some(true);
         }
         col.add_space(4.0);
-        let cancel_resp = col
-            .add_sized([88.0, 24.0], egui::Button::new("Cancel"))
-            .on_hover_text("Close without applying  [Esc]");
+        let cancel_resp = col.add_sized([88.0, 24.0], egui::Button::new("Cancel"));
+        icon_tooltip(
+            &col,
+            &cancel_resp,
+            "Close without applying  [Esc]",
+            cancel_resp.rect,
+        );
         if cancel_resp.clicked() {
             request = Some(false);
         }
@@ -907,18 +1006,24 @@ impl Page {
         col.separator();
         col.add_space(4.0);
         col.label(RichText::new("Insert").size(10.0).color(MUTED));
-        if col
-            .add_sized([120.0, 22.0], egui::Button::new("Emoji…"))
-            .on_hover_text("Place an emoji on the canvas")
-            .clicked()
-        {
+        let emoji_resp = col.add_sized([120.0, 22.0], egui::Button::new("Emoji…"));
+        icon_tooltip(
+            &col,
+            &emoji_resp,
+            "Place an emoji on the canvas",
+            emoji_resp.rect,
+        );
+        if emoji_resp.clicked() {
             self.emoji_picker = !self.emoji_picker;
         }
-        if col
-            .add_sized([120.0, 22.0], egui::Button::new("Cursor…"))
-            .on_hover_text("Place a mouse pointer on the canvas")
-            .clicked()
-        {
+        let cursor_resp = col.add_sized([120.0, 22.0], egui::Button::new("Cursor…"));
+        icon_tooltip(
+            &col,
+            &cursor_resp,
+            "Place a mouse pointer on the canvas",
+            cursor_resp.rect,
+        );
+        if cursor_resp.clicked() {
             self.cursor_picker = !self.cursor_picker;
         }
 
@@ -2841,5 +2946,88 @@ mod tests {
         let mut rect_box = obj(Kind::TextBox);
         rect_box.style = Style::default();
         assert_eq!(PageId::from_object(&rect_box), PageId::TextBox);
+    }
+
+    #[test]
+    fn tooltip_sits_above_the_icon_when_there_is_room() {
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1182.0, 572.0));
+        let icon = Rect::from_min_size(egui::pos2(10.0, 100.0), egui::vec2(26.0, 26.0));
+        let (anchor, align) = tooltip_placement(icon, screen, 220.0, 40.0);
+
+        assert_eq!(align, egui::RectAlign::TOP);
+        let tip = tooltip_rect(anchor, align, egui::vec2(220.0, 40.0));
+        // Tooltip bottom edge sits TIP_GAP above the icon top.
+        assert!((tip.bottom() - (icon.top() - TIP_GAP)).abs() < 1e-3);
+        assert!(tip.top() >= screen.top() - 1e-3);
+    }
+
+    #[test]
+    fn tooltip_flips_below_when_the_top_edge_has_no_room() {
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1182.0, 572.0));
+        // Icon flush with the top edge; a 40px tooltip cannot fit above it.
+        let icon = Rect::from_min_size(egui::pos2(10.0, 0.0), egui::vec2(26.0, 26.0));
+        let (anchor, align) = tooltip_placement(icon, screen, 220.0, 40.0);
+
+        assert_eq!(align, egui::RectAlign::BOTTOM);
+        let tip = tooltip_rect(anchor, align, egui::vec2(220.0, 40.0));
+        assert!(tip.top() >= icon.bottom() + TIP_GAP - 1e-3);
+        assert!(tip.bottom() <= screen.bottom() + 1e-3);
+    }
+
+    #[test]
+    fn tooltip_clamps_near_the_left_and_right_screen_edges() {
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1182.0, 572.0));
+
+        // Icon near the left edge: a 220px tooltip would overflow left.
+        let left = Rect::from_min_size(egui::pos2(0.0, 100.0), egui::vec2(26.0, 26.0));
+        let (anchor, align) = tooltip_placement(left, screen, 220.0, 40.0);
+        let tip = tooltip_rect(anchor, align, egui::vec2(220.0, 40.0));
+        assert!(tip.left() >= screen.left() - 1e-3);
+
+        // Icon near the right edge: tooltip clamped to the right edge.
+        let right = Rect::from_min_size(egui::pos2(1156.0, 100.0), egui::vec2(26.0, 26.0));
+        let (anchor, align) = tooltip_placement(right, screen, 220.0, 40.0);
+        let tip = tooltip_rect(anchor, align, egui::vec2(220.0, 40.0));
+        assert!(tip.right() <= screen.right() + 1e-3);
+    }
+
+    #[test]
+    fn tooltip_height_fits_a_wrapped_two_line_text() {
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1182.0, 572.0));
+        let icon = Rect::from_min_size(egui::pos2(10.0, 100.0), egui::vec2(26.0, 26.0));
+        // Two wrapped lines: the placement must reserve this much vertical
+        // room instead of assuming a single-line tooltip.
+        let (anchor, align) = tooltip_placement(icon, screen, 200.0, 32.0);
+
+        assert_eq!(align, egui::RectAlign::TOP);
+        let tip = tooltip_rect(anchor, align, egui::vec2(200.0, 32.0));
+        assert!((tip.height() - 32.0).abs() < 1e-3);
+        assert!(tip.bottom() <= icon.top() - TIP_GAP + 1e-3);
+    }
+
+    #[test]
+    fn tooltip_never_covers_the_pointer_hotspot() {
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1182.0, 572.0));
+        let icons = [
+            Rect::from_min_size(egui::pos2(10.0, 100.0), egui::vec2(26.0, 26.0)),
+            Rect::from_min_size(egui::pos2(10.0, 0.0), egui::vec2(26.0, 26.0)),
+            Rect::from_min_size(egui::pos2(10.0, 546.0), egui::vec2(26.0, 26.0)),
+            Rect::from_min_size(egui::pos2(950.0, 200.0), egui::vec2(26.0, 26.0)),
+        ];
+        for icon in icons {
+            let (anchor, align) = tooltip_placement(icon, screen, 220.0, 40.0);
+            let tip = tooltip_rect(anchor, align, egui::vec2(220.0, 40.0));
+            // Pointer hotspot centered on the icon (issue acceptance: the
+            // tooltip must not cover the pointer hotspot).
+            let hotspot = Rect::from_center_size(icon.center(), egui::vec2(4.0, 4.0));
+            assert!(
+                !tip.intersects(hotspot),
+                "tooltip {tip:?} covers hotspot {hotspot:?} for icon {icon:?}"
+            );
+            assert!(tip.left() >= screen.left() - 1e-3);
+            assert!(tip.right() <= screen.right() + 1e-3);
+            assert!(tip.top() >= screen.top() - 1e-3);
+            assert!(tip.bottom() <= screen.bottom() + 1e-3);
+        }
     }
 }
