@@ -775,8 +775,29 @@ impl Board {
         (off, img_rect)
     }
 
-    fn image_rect_screen(&self, r: Rect) -> Rect {
+    /// Image-px rect → canvas-local screen rect, on the shared recorded
+    /// origin. This is the single image→screen transform the host's overlay
+    /// painters (selection outline, canvas selection, rubber band) must use
+    /// so they never fall back to treating image px as screen px (issue #10).
+    pub fn to_screen_rect(&self, r: Rect) -> Rect {
         Rect::from_two_pos(self.to_screen(r.min), self.to_screen(r.max))
+    }
+
+    /// Image-px point → absolute screen point for the host Painter:
+    /// `canvas_min + self.to_screen(p)`. The Painter has no translate
+    /// transform; `canvas_min` is the canvas rect's top-left (issue #10).
+    pub fn image_point_to_screen(&self, canvas_min: Pos2, p: Pos2) -> Pos2 {
+        canvas_min + self.to_screen(p).to_vec2()
+    }
+
+    /// Image-px rect → absolute screen rect. This is the conversion every
+    /// overlay painter in the host must use, instead of adding image px
+    /// straight onto `rect.min + off` (issue #10).
+    pub fn image_rect_to_screen(&self, canvas_min: Pos2, r: Rect) -> Rect {
+        Rect::from_two_pos(
+            self.image_point_to_screen(canvas_min, r.min),
+            self.image_point_to_screen(canvas_min, r.max),
+        )
     }
 
     // --- history ----------------------------------------------------------
@@ -2139,7 +2160,7 @@ impl Board {
 
         // 1. A handle on the current selection beats everything else.
         if let Some(r) = self.selection_rect() {
-            let sr = self.image_rect_screen(r);
+            let sr = self.to_screen_rect(r);
             if let Some(h) = handle_at(sr, p, self.handle_tol()) {
                 self.resize_handle = h;
                 self.resize_start_bbox = Some(r);
@@ -3914,6 +3935,99 @@ mod tests {
         // Selection outline derives the same `rect.min + off` basis.
         let sel_abs_min = rect.min + off;
         assert_eq!(sel_abs_min, img_abs.min);
+    }
+
+    #[test]
+    fn overlay_image_rect_matches_layout_formula() {
+        // Issue #10: the selection outline, canvas selection and rubber band
+        // must all map image px → absolute screen through one transform.
+        // Absolute = img_rect.min + (r - scroll) * zoom/100, where img_rect is
+        // the shared layout rect. Check the Cartesian product of zoom, scroll
+        // and pixels-per-point, plus the to_screen/to_image round trip.
+        let zooms = [50.0_f32, 100.0, 250.0];
+        let scrolls = [Vec2::ZERO, Vec2::new(37.0, 53.0)];
+        let ppps = [1.0_f32, 1.25];
+        let image_size = Vec2::new(640.0, 480.0);
+        let view = Vec2::new(900.0, 600.0);
+        let rect_min = Pos2::new(61.0, 12.0);
+        let r = Rect::from_min_size(Pos2::new(40.0, 30.0), Vec2::new(120.0, 90.0));
+
+        for &zoom in &zooms {
+            for &scroll in &scrolls {
+                for &ppp in &ppps {
+                    let (off, img_rel) =
+                        Board::image_layout(image_size, zoom, view, scroll);
+                    let mut b = Board::new();
+                    b.zoom = zoom;
+                    b.scroll = scroll;
+                    b.set_canvas_layout(off.to_pos2(), ppp);
+
+                    let z = zoom / 100.0;
+                    let off_min = Vec2::new((r.min.x - scroll.x) * z, (r.min.y - scroll.y) * z);
+                    let off_max = Vec2::new((r.max.x - scroll.x) * z, (r.max.y - scroll.y) * z);
+                    let expected_min = img_rel.min + off_min;
+                    let expected_max = img_rel.min + off_max;
+                    let got_local = b.to_screen_rect(r);
+                    assert!(
+                        (got_local.min - expected_min).length() <= 0.01
+                            && (got_local.max - expected_max).length() <= 0.01,
+                        "zoom={zoom} scroll={scroll:?} ppp={ppp}: local {got_local:?} vs {expected_min:?}..{expected_max:?}"
+                    );
+
+                    let got_abs = b.image_rect_to_screen(rect_min, r);
+                    let exp_abs_min = rect_min + expected_min.to_vec2();
+                    let exp_abs_max = rect_min + expected_max.to_vec2();
+                    assert!(
+                        (got_abs.min - exp_abs_min).length() <= 0.01
+                            && (got_abs.max - exp_abs_max).length() <= 0.01,
+                        "zoom={zoom} scroll={scroll:?} ppp={ppp}: abs {got_abs:?} vs {exp_abs_min:?}..{exp_abs_max:?}"
+                    );
+
+                    // Round trip: to_screen(to_image(p)) == p for the corners.
+                    for p in [r.min, r.max, Pos2::new(0.0, 0.0)] {
+                        let back = b.to_image(b.to_screen(p));
+                        assert!(
+                            back.distance(p) <= 0.01,
+                            "zoom={zoom} scroll={scroll:?} ppp={ppp}: {p:?} -> {back:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rubber_band_lifts_local_start_to_absolute() {
+        // Issue #10: the rubber band mixes a canvas-local start (`rubber_from`)
+        // with an egui absolute `to`. The host lifts the local start onto the
+        // same `rect.min` absolute basis as the image rect and selection
+        // outline. Verify the lifted absolute point agrees with the Board's
+        // local ↔ image round trip.
+        let rect_min = egui::pos2(61.0, 12.0);
+        let image_size = egui::vec2(600.0, 300.0);
+        let view = egui::vec2(900.0, 479.0);
+        let (off, _) = Board::image_layout(image_size, 100.0, view, Vec2::ZERO);
+        let mut b = Board::new();
+        b.zoom = 100.0;
+        b.scroll = Vec2::ZERO;
+        b.set_canvas_layout(off.to_pos2(), 1.0);
+
+        let from_local = egui::pos2(140.0, 90.0);
+        // Host: band.min = rect.min + from (local lifted to absolute).
+        let band_min = rect_min + from_local.to_vec2();
+        // Board round trip: local -> image px -> local returns the same point.
+        let img = b.to_image(from_local);
+        let back = b.to_image(b.to_screen(img));
+        assert!(
+            back.distance(img) <= 0.01,
+            "round trip: {back:?} vs {img:?}"
+        );
+        // The image-px point re-mapped to absolute lands on the lifted band min.
+        let abs_from = b.image_point_to_screen(rect_min, img);
+        assert!(
+            (abs_from - band_min).length() <= 0.01,
+            "abs {abs_from:?} vs {band_min:?}"
+        );
     }
 
     #[test]

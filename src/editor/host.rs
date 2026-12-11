@@ -675,13 +675,12 @@ impl Page {
         }
 
         // Selection outline + the 8 handles, drawn in screen space so they
-        // stay a constant size at any zoom (spec 05 §3.2).
+        // stay a constant size at any zoom (spec 05 §3.2). The selection rect
+        // is image px; map it to absolute screen through the shared Board
+        // transform. The old code added image px onto `rect.min + off`
+        // directly, dropping the zoom scale and scroll offset (issue #10).
         if let Some(r) = self.board.selection_rect() {
-            let o = rect.min.to_vec2() + off;
-            let sr = Rect::from_two_pos(
-                (o + r.min.to_vec2()).to_pos2(),
-                (o + r.max.to_vec2()).to_pos2(),
-            );
+            let sr = self.board.image_rect_to_screen(rect.min, r);
             let blue = Color32::from_rgb(0, 120, 215);
             painter.rect_stroke(
                 sr,
@@ -708,8 +707,10 @@ impl Page {
         // region, in the region's shape.
         let blue = Color32::from_rgb(0, 120, 215);
         if let Some(regions) = self.board.canvas_selection.as_ref() {
-            let o = rect.min.to_vec2() + off;
-            let to_screen = |p: egui::Pos2| (o + p.to_vec2()).to_pos2();
+            // `region.rect` / `region.pts` are image px; map through the same
+            // image→screen transform as the selection outline, adding
+            // `rect.min` exactly once (issue #10).
+            let to_screen = |p: egui::Pos2| self.board.image_point_to_screen(rect.min, p);
             for region in regions {
                 match region.shape {
                     SelShape::Rectangle | SelShape::RoundRect => {
@@ -750,11 +751,16 @@ impl Page {
             }
         }
 
-        // Rubber band.
+        // Rubber band. `from` is canvas-local (recorded against the allocated
+        // canvas rect); `to` is the egui absolute screen point. The old code
+        // built the band straight from these two different bases, so it
+        // opened on the wrong corner whenever the canvas was scrolled or
+        // zoomed (issue #10). Lift the local start onto the same `rect.min`
+        // absolute basis as the image rect and the selection outline.
         if self.board.state == State::RubberBand {
             if let Some(from) = self.board.rubber_from_screen() {
                 if let Some(to) = ui.ctx().pointer_interact_pos() {
-                    let band = Rect::from_two_pos(from, to);
+                    let band = Rect::from_two_pos(rect.min + from.to_vec2(), to);
                     painter.rect_stroke(
                         band,
                         0.0,
