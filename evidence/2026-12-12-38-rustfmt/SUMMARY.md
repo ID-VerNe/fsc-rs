@@ -5,13 +5,13 @@
 | 机型 | 系统版本 | 固件 | 连接方式 | 备注 |
 |---|---|---|---|---|
 | VERENEDES14 本机桌面 | Windows（PowerShell 7.6.4，rustc / cargo 1.97.0） | — | 本机直连 | 离线 `cargo test --offline` / `cargo clippy --all-targets --offline`；独立 `CARGO_TARGET_DIR=.worktrees/target-38`；`CARGO_INCREMENTAL=0`、`RUSTC_WRAPPER=''`；未新增 cargo 依赖 |
-| GitHub Actions windows-latest | 同 runner 镜像 | — | CI `build` job | fresh 构建，门禁以 CI 汇总为准（最终 head run 48897738321；impl run 48892927094） |
+| GitHub Actions windows-latest | 同 runner 镜像 | — | CI `build` job | fresh 构建，门禁以 CI 汇总为准（最终 head run 48899859156；impl run 48892927094） |
 
 ## 2. 被测对象
 
 - 基线 commit：`10c01f8`（origin/master，PR #70 合并后）。
 - 分支 / worktree：`chore/38-rustfmt` / `.worktrees/wt-38`。
-- 对应 issue：#38；PR：#76；代码承载 commit `21d4a2a`，最终 head commit `3aed973`（仅证据回填 + ci.yml 注释口径修正）。
+- 对应 issue：#38；PR：#76；代码承载 commit `21d4a2a`，最终 head commit `7a985f4`（仅证据回填 + ci.yml 注释口径修正）。
 - 构建 profile：dev 测试 target，离线构建。
 - 被测行为项：
   1. 全仓 `cargo fmt --all` 落地格式化基线；仓库无 `rustfmt.toml` / `.rustfmt.toml`，使用 rustfmt 默认配置。
@@ -88,7 +88,7 @@ Running unittests examples\spike_eframe.rs -> 0 tests
 
 判定：PASS（271 全绿，格式化未改变行为；erasing_op deny 命中清零）。
 
-### 4.3 CI fresh 构建（最终 head run 48897738321，`build` job，4m45s，全绿；impl run 48892927094）
+### 4.3 CI fresh 构建（最终 head run 48899859156，`build` job，4m50s，全绿；impl run 48892927094）
 
 ```
 ✓ checkout
@@ -111,7 +111,7 @@ test（CI 原始输出）：
 
 ```
 running 271 tests
-test result: ok. 271 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.59s
+test result: ok. 271 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.69s
 running 0 tests
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 running 0 tests
@@ -124,7 +124,7 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 检查结束: 未发现违规。
 ```
 
-CI 链接（最终 head）：https://github.com/ID-VerNe/fsc-rs/actions/runs/48897738321 ；impl run：https://github.com/ID-VerNe/fsc-rs/actions/runs/48892927094
+CI 链接（最终 head）：https://github.com/ID-VerNe/fsc-rs/actions/runs/48899859156 ；impl run：https://github.com/ID-VerNe/fsc-rs/actions/runs/48892927094
 
 ### 4.4 规模（`git diff --stat`，相对 `10c01f8`）
 
@@ -183,4 +183,4 @@ CI 链接（最终 head）：https://github.com/ID-VerNe/fsc-rs/actions/runs/488
 | 补丁后 clippy（cap）`post-clippy-cap.txt` | 出仓 | `.worktrees/target-38/` |
 | 补丁后测试 `post-test.txt` | 出仓 | `.worktrees/target-38/` |
 | CI 日志 `ci-run-log.txt`（impl run 48892927094） | 出仓 | `.worktrees/target-38/` |
-| CI 日志 `ci-run-log-final.txt`（最终 head run 48897738321） | 出仓 | `.worktrees/target-38/` |
+| CI 日志 `ci-run-log-final.txt`（最终 head run 48899859156） | 出仓 | `.worktrees/target-38/` |
