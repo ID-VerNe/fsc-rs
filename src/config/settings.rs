@@ -3078,6 +3078,12 @@ impl ProgramSettings {
         self.icon_size.and_then(IconSize::from_i8).unwrap_or_default()
     }
 
+    /// Resolved UI language; absent or invalid `LanguageNo` follows the OS
+    /// default UI language (issue #13).
+    pub fn language(&self) -> crate::i18n::Lang {
+        crate::i18n::resolve(self.language_no)
+    }
+
     pub fn to_props(&self) -> Props {
         let mut p = Props::new();
         if let Some(v) = &self.user_name {

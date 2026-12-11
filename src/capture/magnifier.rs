@@ -194,7 +194,7 @@ pub fn run(settings: &ProgramSettings) {
         CreateWindowExA(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
             class_name.as_ptr() as *const u8,
-            b"Screen Magnifier\0".as_ptr() as *const u8,
+            format!("{}\0", crate::i18n::t("cmd.magnifier")).as_ptr(),
             WS_POPUP,
             desktop.left,
             desktop.top,

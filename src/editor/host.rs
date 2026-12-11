@@ -251,7 +251,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Result>, theme: Theme, icon: IconSize) {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             // TTextBoard.Caption (dfm/TTEXTBOARD.json): "Draw".
-            .with_title("Draw")
+            .with_title(crate::i18n::t("tb.draw"))
             // TTextBoard.ClientWidth/Height = 1182x572 at 96 dpi.
             .with_inner_size([1182.0, 572.0])
             // Below this the left rail (17 rows) no longer fits.

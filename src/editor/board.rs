@@ -229,32 +229,38 @@ impl Tool {
     /// `tool id 12` leaked an internal language into the UI). Gesture
     /// plus product, no internal ids; never promises unimplemented
     /// behaviour (review B2).
-    pub fn tooltip(self) -> &'static str {
+    /// Resource key for the rail one-line description.
+    fn tooltip_key(self) -> &'static str {
         match self {
-            Tool::Select => "Pick and move objects",
-            Tool::SelectImage => "Draw a canvas selection, then crop or copy it",
-            Tool::Text => "Click to place free text",
-            Tool::TextOvalBox => "Drag an oval box, type text inside it",
-            Tool::TextRectBox => "Drag a rectangle box, type text inside it",
-            Tool::Number => "Click to stamp a step number",
-            Tool::Line => "Drag a two-point arrow line",
-            Tool::Line2 => "Drag a line with the chosen style variant",
-            Tool::Polyline => "Drag a two-point line",
-            Tool::Eraser => "Drag to erase pixels",
-            Tool::LLine => "Drag a two-point straight line",
-            Tool::PLine => "Click point by point to draw a polyline",
-            Tool::Rectangle1 => "Drag an outline rectangle",
-            Tool::Rectangle2 => "Drag a filled rectangle",
-            Tool::Ellipse1 => "Drag an outline ellipse",
-            Tool::Ellipse2 => "Drag a filled ellipse",
-            Tool::LMarker => "Drag a translucent highlighter line",
-            Tool::Marker => "Drag a translucent highlighter block",
-            Tool::FloodFill => "Click to fill a connected region",
-            Tool::Blur => "Drag a box to blur the pixels under it",
-            Tool::Bracket => "Drag bracket arms around an area",
-            Tool::Magnifier => "Magnify part of the image",
-            Tool::Polygon => "Click point by point for a closed polygon",
+            Tool::Select => "tool.tip.select",
+            Tool::SelectImage => "tool.tip.select_image",
+            Tool::Text => "tool.tip.text",
+            Tool::TextOvalBox => "tool.tip.text_oval_box",
+            Tool::TextRectBox => "tool.tip.text_rect_box",
+            Tool::Number => "tool.tip.number",
+            Tool::Line => "tool.tip.line",
+            Tool::Line2 => "tool.tip.line2",
+            Tool::Polyline => "tool.tip.polyline",
+            Tool::Eraser => "tool.tip.eraser",
+            Tool::LLine => "tool.tip.lline",
+            Tool::PLine => "tool.tip.pline",
+            Tool::Rectangle1 => "tool.tip.rectangle1",
+            Tool::Rectangle2 => "tool.tip.rectangle2",
+            Tool::Ellipse1 => "tool.tip.ellipse1",
+            Tool::Ellipse2 => "tool.tip.ellipse2",
+            Tool::LMarker => "tool.tip.lmarker",
+            Tool::Marker => "tool.tip.marker",
+            Tool::FloodFill => "tool.tip.flood_fill",
+            Tool::Blur => "tool.tip.blur",
+            Tool::Bracket => "tool.tip.bracket",
+            Tool::Magnifier => "tool.tip.magnifier",
+            Tool::Polygon => "tool.tip.polygon",
         }
+    }
+
+    /// One-line description for the tooltip, resolved through i18n.
+    pub fn tooltip(self) -> &'static str {
+        crate::i18n::t(self.tooltip_key())
     }
 
     /// True when the tool has a working gesture or object kind. Every
@@ -270,32 +276,38 @@ impl Tool {
     /// Short caption for the rail tooltip header (DFM `Hint` vocabulary,
     /// spec 06 §1.4). Kept separate from `label()`: the latter is the
     /// stable `FSC_RS_TRACE` button id the e2e harness parses.
-    pub fn short_name(self) -> &'static str {
+    /// Resource key for the rail short caption.
+    fn short_name_key(self) -> &'static str {
         match self {
-            Tool::Select => "Select",
-            Tool::SelectImage => "Select Canvas",
-            Tool::Text => "Text",
-            Tool::TextOvalBox => "Oval Text Box",
-            Tool::TextRectBox => "Rectangular Text Box",
-            Tool::Number => "Step",
-            Tool::Line => "Line",
-            Tool::Line2 => "Fancy Line",
-            Tool::Polyline => "Polyline",
-            Tool::Eraser => "Eraser",
-            Tool::LLine => "L-Line",
-            Tool::PLine => "Polyline (click)",
-            Tool::Rectangle1 => "Rectangle",
-            Tool::Rectangle2 => "Filled Rectangle",
-            Tool::Ellipse1 => "Oval",
-            Tool::Ellipse2 => "Filled Oval",
-            Tool::LMarker => "Line Highlighter",
-            Tool::Marker => "Highlighter",
-            Tool::FloodFill => "Fill with Color",
-            Tool::Blur => "Blur",
-            Tool::Bracket => "Bracket",
-            Tool::Magnifier => "Magnifier",
-            Tool::Polygon => "Filled Polygon",
+            Tool::Select => "tool.short.select",
+            Tool::SelectImage => "tool.short.select_image",
+            Tool::Text => "tool.short.text",
+            Tool::TextOvalBox => "tool.short.text_oval_box",
+            Tool::TextRectBox => "tool.short.text_rect_box",
+            Tool::Number => "tool.short.number",
+            Tool::Line => "tool.short.line",
+            Tool::Line2 => "tool.short.line2",
+            Tool::Polyline => "tool.short.polyline",
+            Tool::Eraser => "tool.short.eraser",
+            Tool::LLine => "tool.short.lline",
+            Tool::PLine => "tool.short.pline",
+            Tool::Rectangle1 => "tool.short.rectangle1",
+            Tool::Rectangle2 => "tool.short.rectangle2",
+            Tool::Ellipse1 => "tool.short.ellipse1",
+            Tool::Ellipse2 => "tool.short.ellipse2",
+            Tool::LMarker => "tool.short.lmarker",
+            Tool::Marker => "tool.short.marker",
+            Tool::FloodFill => "tool.short.flood_fill",
+            Tool::Blur => "tool.short.blur",
+            Tool::Bracket => "tool.short.bracket",
+            Tool::Magnifier => "tool.short.magnifier",
+            Tool::Polygon => "tool.short.polygon",
         }
+    }
+
+    /// Short caption for the rail tooltip header, resolved through i18n.
+    pub fn short_name(self) -> &'static str {
+        crate::i18n::t(self.short_name_key())
     }
 
     /// Keyboard shortcut from the DFM `Hint` suffixes (F1…F12, Ctrl+F3/6/
