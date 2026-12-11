@@ -11,9 +11,73 @@ mod shell;
 mod winvis;
 
 use std::path::PathBuf;
+use std::panic::PanicHookInfo;
+
+/// Directory that holds per-process crash diagnostics (issue #53).
+fn crash_log_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir())
+        .join("fsc-rs")
+}
+
+/// Append one panic record to `crash-<pid>.log`. Logging failures must not
+/// abort a second time, so every IO error is swallowed.
+fn write_crash_log(info: &PanicHookInfo<'_>, dir: &std::path::Path) -> Option<PathBuf> {
+    let _ = std::fs::create_dir_all(dir);
+    let pid = std::process::id();
+    let path = dir.join(format!("crash-{pid}.log"));
+
+    let stamp: String = unsafe {
+        let mut st: windows_sys::Win32::Foundation::SYSTEMTIME = std::mem::zeroed();
+        windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut st);
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+        )
+    };
+
+    let location = info
+        .location()
+        .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+        .unwrap_or_else(|| "<unknown location>".to_string());
+    let payload = match info.payload().downcast_ref::<&str>() {
+        Some(s) => (*s).to_string(),
+        None => match info.payload().downcast_ref::<String>() {
+            Some(s) => s.clone(),
+            None => "non-string panic payload".to_string(),
+        },
+    };
+    let backtrace = std::backtrace::Backtrace::force_capture();
+
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .ok()?;
+    use std::io::Write;
+    let _ = writeln!(file, "=== panic {stamp} pid={pid} ===");
+    let _ = writeln!(file, "location: {location}");
+    let _ = writeln!(file, "payload: {payload}");
+    let _ = writeln!(file, "backtrace:\n{backtrace}");
+    Some(path)
+}
+
+/// Install the global panic hook: keep the default stderr dump, and in
+/// parallel persist a crash record. A panic that crosses an `extern "system"`
+/// callback boundary cannot unwind and aborts with `0xc0000409`; the record
+/// still leaves a `file:line`, payload and backtrace for dump analysis (#53).
+fn install_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        previous(info);
+        let _ = write_crash_log(info, &crash_log_dir());
+    }));
+}
 
 fn main() {
     // Must precede every window/DC creation: see src/dpi.rs.
+    install_panic_hook();
     let (awareness, dpi) = dpi::declare_per_monitor_v2();
     eprintln!("[dpi] awareness={awareness} dpi={dpi}");
 
@@ -269,5 +333,46 @@ fn main() {
     if let Err(e) = shell::run(settings, path) {
         eprintln!("shell failed: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod panic_hook_tests {
+    use super::*;
+    use std::io::Read;
+
+    /// The installed hook must persist a panic record to `crash-<pid>.log`
+    /// with `file:line`, payload and backtrace, even when the panic happens
+    /// on a spawned thread (issue #53).
+    #[test]
+    fn hook_writes_crash_log_with_location_payload_and_backtrace() {
+        let dir = std::env::temp_dir().join(format!("fsc-rs-crash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let previous = std::panic::take_hook();
+        let hook_dir = dir.clone();
+        std::panic::set_hook(Box::new(move |info| {
+            let _ = write_crash_log(info, &hook_dir);
+        }));
+
+        let child = std::thread::spawn(|| panic!("hook-test-payload-42"));
+        let joined = child.join();
+        std::panic::set_hook(previous);
+
+        assert!(joined.is_err(), "the spawned thread must have panicked");
+
+        let path = dir.join(format!("crash-{}.log", std::process::id()));
+        let mut text = String::new();
+        std::fs::File::open(&path)
+            .expect("crash log must be written by the hook")
+            .read_to_string(&mut text)
+            .expect("read crash log");
+        assert!(
+            text.contains("hook-test-payload-42"),
+            "payload missing:\n{text}"
+        );
+        assert!(text.contains("location:"), "location missing:\n{text}");
+        assert!(text.contains("backtrace:"), "backtrace missing:\n{text}");
+        assert!(text.contains("main.rs"), "file:line missing:\n{text}");
     }
 }

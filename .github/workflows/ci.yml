@@ -4,6 +4,7 @@ on:
   pull_request:
   push:
     branches: [master]
+  workflow_dispatch:
 
 # PIPE-CI-001: 门禁至少包含 lint（clippy）与测试两类步骤。
 # job 名固定为 `build`，供分支保护 required check 引用（PIPE-CI-003）。

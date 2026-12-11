@@ -55,3 +55,8 @@ opt-level = 1
 [profile.release]
 opt-level = 3
 lto = "thin"
+# Emit line-table debug info into `fsc_rs.pdb` next to the exe so Windows
+# Error Reporting dumps (event ID 1000 / CrashDumps minidumps) can be
+# symbolised to `file:line` after an abort (issue #53). Cost: a sizable PDB
+# alongside the exe; the release binary itself stays optimized.
+debug = 1
