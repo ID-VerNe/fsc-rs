@@ -103,7 +103,7 @@ clippy（CI 汇总，fresh 构建；本地增量缓存条数略低，以 CI 为�
 ```
 warning: `fsc-rs` (example "spike_eframe") generated 1 warning
 warning: `fsc-rs` (bin "fsc-rs") generated 129 warnings
-warning: `fsc-rs` (bin "fsc-rs" test) generated 142 warnings (119 duplicates)
+warning: `fsc-rs` (bin "fsc-rs" test) generated 142 warnings（重复条数随增量缓存波动）
 erasing_op = 0 条（CI 日志无 `will always return zero` / `erasing_op` 命中）
 ```
 
