@@ -17,7 +17,10 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 use crate::config::{IconSize, ProgramSettings};
 use crate::image::RgbaImage;
 use windows_sys::Win32::Foundation::HINSTANCE;
-use windows_sys::Win32::Foundation::{COLORREF, FALSE, HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM};
+use windows_sys::Win32::Foundation::{
+    GetLastError, COLORREF, ERROR_CLASS_ALREADY_EXISTS, FALSE, HWND, LPARAM, LRESULT, RECT, TRUE,
+    WPARAM,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject,
     Ellipse, FillRect, GetObjectA, GetStockObject, LineTo, MoveToEx, Polyline, Rectangle,
@@ -361,9 +364,18 @@ impl Preview {
                 style: CS_HREDRAW | CS_VREDRAW,
                 ..std::mem::zeroed()
             };
-            if RegisterClassExA(&wc) == 0 {
-                report_last_error("RegisterClassExA");
-                return None;
+            let registered = RegisterClassExA(&wc);
+            if registered == 0 {
+                let err = GetLastError();
+                // The class survives the previous preview window's destruction
+                // and is never unregistered on a clean close, so a second
+                // preview round-trip hits ERROR_CLASS_ALREADY_EXISTS (1410).
+                // That is not a failure: reuse the already-registered class
+                // (issue #78, continuous round-trip).
+                if err != ERROR_CLASS_ALREADY_EXISTS {
+                    report_last_error("RegisterClassExA");
+                    return None;
+                }
             }
 
             // Restore the last geometry (spec 04 §5.2). The spec marks the
@@ -1403,13 +1415,14 @@ impl Preview {
         let Some(img) = self.image.as_ref() else {
             return false;
         };
+        // Issue #78: without an explicit selection there is nothing to copy.
+        // Falling back to the whole image would close the preview behind a
+        // Ctrl+C that never picked a region; the preview stays open and shows
+        // the copy-failed prompt instead.
+        let Some(sel) = self.sel.as_ref() else {
+            return false;
+        };
         let (w, h) = (img.width as i32, img.height as i32);
-        let sel = self.sel.unwrap_or(SelBox {
-            l: 0,
-            t: 0,
-            r: w,
-            b: h,
-        });
         let (x0, y0) = (sel.l.max(0), sel.t.max(0));
         let (x1, y1) = (sel.r.min(w), sel.b.min(h));
         let (sw, sh) = (x1 - x0, y1 - y0);
@@ -2135,7 +2148,11 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 p.bits = std::ptr::null_mut();
             });
             LIVE.with(|c| c.set(None));
-            PostQuitMessage(0);
+            // Issue #78: closing the preview must **not** post WM_QUIT to the
+            // shell thread. The nested preview loop exits on the `closed`
+            // flag; a leaked WM_QUIT would otherwise break the outer shell
+            // message loop and terminate the whole process. Process exit is
+            // owned by the shell's explicit exit commands only.
             0
         }
         _ => DefWindowProcA(hwnd, msg, wp, lp),
@@ -2581,6 +2598,23 @@ mod tests {
             b: 4,
         });
         assert!(!empty_sel.copy_selection(false));
+    }
+
+    /// Issue #78: Ctrl+C without a picked selection must not fall back to
+    /// copying the whole image and must not close the preview. The gesture
+    /// stays on the preview (copy-failed prompt), so the process cannot exit
+    /// behind an empty selection.
+    #[test]
+    fn copy_without_selection_reports_failure_and_keeps_preview_open() {
+        let mut p = preview_for_test(Some(RgbaImage::new(8, 4)));
+        assert!(p.sel.is_none());
+
+        let copied = p.copy_selection(false);
+        assert!(!copied);
+        assert!(
+            !p.closed,
+            "an empty-selection copy must not close the preview"
+        );
     }
 
     /// Issue #52 (crash): the CF_DIB header must be a 40-byte 32bpp bottom-up

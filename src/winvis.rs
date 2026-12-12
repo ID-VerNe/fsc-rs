@@ -471,4 +471,44 @@ mod tests {
         assert_eq!(s.preview, Vis::Hidden);
         assert_eq!(s.draw, Vis::Hidden);
     }
+
+    /// Issue #78: cancelling the Draw page or closing the preview must only
+    /// emit visibility actions. The visibility layer owns no process-exit
+    /// signal; breaking the shell loop stays reserved for the explicit
+    /// `CMD_EXIT` command, so no close gesture can terminate the process.
+    #[test]
+    fn close_preview_or_draw_emit_no_process_exit_signal() {
+        let mut s = VisState::new();
+        let _ = s.plan(WinEvent::CaptureStart);
+        let _ = s.plan(WinEvent::CaptureAccepted);
+        let _ = s.plan(WinEvent::DrawRequested);
+
+        // Draw cancelled: only Hide(Draw) + Show/Foreground(Preview).
+        let cancelled = s.plan(WinEvent::DrawCancelled);
+        for action in &cancelled {
+            assert!(
+                matches!(
+                    action,
+                    Action::Show(_) | Action::Hide(_) | Action::Foreground(_) | Action::Restore(_)
+                ),
+                "close gesture must not emit an exit action: {action:?}"
+            );
+        }
+        assert!(has(&cancelled, Action::Hide(Role::Draw)));
+        assert!(has(&cancelled, Action::Show(Role::Preview)));
+
+        // Preview closed: only Hide(Draw) + Show(Panel).
+        let closed = s.plan(WinEvent::PreviewClosed);
+        for action in &closed {
+            assert!(
+                matches!(
+                    action,
+                    Action::Show(_) | Action::Hide(_) | Action::Foreground(_) | Action::Restore(_)
+                ),
+                "close gesture must not emit an exit action: {action:?}"
+            );
+        }
+        assert!(has(&closed, Action::Hide(Role::Draw)));
+        assert!(has(&closed, Action::Show(Role::Panel)));
+    }
 }

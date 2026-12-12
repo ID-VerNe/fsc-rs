@@ -1267,4 +1267,23 @@ mod tests {
         assert!(!gesture.finish(true));
         assert!(!gesture.take_pending_close());
     }
+
+    /// Issue #78 regression: the Draw page stays open until a `Saved` reply
+    /// arrives. An armed Ctrl+S with no save reply must not queue a close; a
+    /// failed / cancelled save disarms and must not leave a retroactive close
+    /// behind the later successful save.
+    #[test]
+    fn draw_page_stays_open_until_saved_reply_arrives() {
+        let mut gesture = SaveThenClose::default();
+
+        // Armed on the keypress, but no `Saved` reply yet: no pending close.
+        gesture.arm();
+        assert!(!gesture.take_pending_close());
+
+        // A failed / cancelled save disarms and leaves no retroactive close.
+        assert!(!gesture.finish(false));
+        assert!(!gesture.take_pending_close());
+        assert!(!gesture.finish(true));
+        assert!(!gesture.take_pending_close());
+    }
 }
