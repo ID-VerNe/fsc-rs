@@ -40,6 +40,19 @@ jobs:
         shell: pwsh
         run: cargo test --all-targets
 
+      # 用例名单产物（#43）：把 `--all-targets -- --list` 的用例名清单落盘并上传，
+      # 将来计数漂移可直接对照用例名定位（only-local / only-CI），不改动既有门禁口径。
+      - name: test case list
+        shell: pwsh
+        run: cargo test --all-targets -- --list > test-case-list.txt
+
+      - name: upload test case list
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-case-list
+          path: test-case-list.txt
+
       # 资产 / 隐私门（PIPE-CI-005）：拒绝二进制/签名/日志/截图、超大文件与隐私模式命中。
       - name: assets / privacy gate
         shell: pwsh
