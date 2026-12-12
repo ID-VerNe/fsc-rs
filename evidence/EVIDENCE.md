@@ -22,7 +22,7 @@
 | 30 | bug(capture): 物理键盘下窗口/滚动热键弹出与滚动拼接复检（#16 / PR #24 遗留） | bug | st/verify-pending · needs-live-verify | bd3e93c | — | 239 passed / 0 failed | evidence/EVIDENCE.d/30.md |
 | 31 | refactor(i18n): shell 捕获失败/热键冲突错误框未走资源表且仍为 MessageBoxA (#13 follow-up) | refactor | st/verify-pending · needs-live-verify | 待回签 | — | 待回签 | evidence/EVIDENCE.d/31.md |
 | 38 | chore(fmt): 全仓 rustfmt 基线并清零测试模块 erasing_op | chore | st/verify-pending | 21d4a2a | 48892927094 | 271 passed / 0 failed | evidence/EVIDENCE.d/38.md |
-| 43 | test(ci): 本机↔CI 测试计数一致性诊断 + parity 守护脚本 | test | st/verify-pending | <HEAD> | <RUN> | 278 passed / 0 failed | evidence/EVIDENCE.d/43.md |
+| 43 | test(ci): 本机↔CI 测试计数一致性诊断 + parity 守护脚本 | test | st/verify-pending | 6eeffe855d1fe74246cdfc529caa8bacae0c1ee0 | 48993324846 | 278 passed / 0 failed | evidence/EVIDENCE.d/43.md |
 | 47 | feat(ui): 预览工具栏跟随 icon_size 档位 + 分档托盘图标（#22 现象 2/4） | feat | st/verify-pending · needs-live-verify | 9823213 | 48855062460 | 268 passed / 0 failed（263 基线 + 新增 5） | evidence/EVIDENCE.d/47.md |
 | 48 | chore(editor): 保存路径可见性（FSC_RS_OUT 缺省静默回退临时目录） | chore | st/review · needs-live-verify | 90a5a038040a5ef1dfb021ae3778fbbe48ed804b | — | 278 passed / 0 failed（275 基线 + 新增 3） | evidence/EVIDENCE.d/48.md |
 | 49 | chore(i18n): Draw 窗口标题/预览 px 残留硬编码 + 色板提示放置统一 | chore | st/verify-pending · needs-live-verify | 63cb5f0 | 48845186862 | 263 passed / 0 failed（262 基线 + 新增 1） | evidence/EVIDENCE.d/49.md |
