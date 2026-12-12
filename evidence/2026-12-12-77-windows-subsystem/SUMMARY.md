@@ -10,7 +10,7 @@
 
 - 基线 commit：`690fcca387753cec2348faf85da48a28dd45b06d`（origin/master，PR #84 合并）。
 - 分支 / worktree：`fix/77-windows-subsystem` / `.worktrees/wt-77`。
-- 对应 issue：#77；PR：[#87](https://github.com/ID-VerNe/fsc-rs/pull/87)；代码提交 `149e69d470d080f5b76ed37fa7c06cd303b76711`；CI run `48972353016`（build pass，7m58s）。
+- 对应 issue：#77；PR：[#87](https://github.com/ID-VerNe/fsc-rs/pull/87)；代码提交 `149e69d470d080f5b76ed37fa7c06cd303b76711`；CI run `48973184382`（build pass，5m36s）；PR checks 见 https://github.com/ID-VerNe/fsc-rs/pull/87/checks 。
 - 构建 profile：`cargo test --offline`（dev 测试 target）；release 本机 E2E exe：`target-77/release/fsc-rs.exe`，SHA256 `07E49DB484203CC0EB54595A22A7350522B82BEE419F64A261B06A979ED19A71`，9,894,400 B。
 - 被测行为项：
   1. release 链接为 Windows GUI 子系统，启动不再附带黑色控制台窗口；debug 保留 Console 便于开发读日志。
