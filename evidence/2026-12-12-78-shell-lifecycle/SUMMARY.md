@@ -11,7 +11,7 @@
 - 基线 commit：`ca485bd`（origin/master，PR #80 合并）。
 - 分支 / worktree：`fix/78-shell-lifecycle` / `.worktrees/wt-78`。
 - 对应 issue：#78；PR：[#81](https://github.com/ID-VerNe/fsc-rs/pull/81)；代码提交 `3614dfb06d53b01488f0ed143efb32c91f5ad399`。
-- 构建 profile：`cargo test --offline`（dev 测试 target）；release 本机 E2E（`target-78/release/fsc-rs.exe`，SHA256 `32FD7A9F5E79A43C793BFE5A884E6EC556E47FDA33FCEB45D9A5F393D7345786`，9,891,328 B）。
+- 构建 profile：`cargo test --offline`（dev 测试 target）；release 本机 E2E 七场景 exe：`target-78/release/fsc-rs.exe`，SHA256 `32FD7A9F5E79A43C793BFE5A884E6EC556E47FDA33FCEB45D9A5F393D7345786`，9,891,328 B。行尾归一化 LF 后重构建的复检 exe：SHA256 `61FB137BD88E70E071F095F0607CE7FA01EFF00A7D0DF2E40DFEB4E2657870A8`，9,891,328 B（仅复跑 WindowFlow / Save，见 4.5）。
 - 被测行为项：
   1. 预览 / 壳 `WM_DESTROY` 不再 `PostQuitMessage`，避免残留 `WM_QUIT` 打断外壳主消息循环。
   2. 无选区 Ctrl+C 不再回退整图复制；复制失败保留预览并给提示。
@@ -73,6 +73,17 @@ test result: ok. 275 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fi
 | CopyNoSelection | PASS 2/2 | `20261212-154653` | `96136F5A31892DEE` |
 | RoundTrip | PASS 11/11（两轮预览均打开、进程存活、Draw 关闭） | `20261212-154701` | `D355487E902F1BEA` |
 
+### 4.5 行尾归一化后复检（复检 exe `61FB137B…`）
+
+提交历史重写后，用归一化 LF 的代码重构建 release，复跑打包/落盘关键路径：
+
+| 场景 | 结果 | 报告目录（`tests/out/acceptance/`） |
+| --- | --- | --- |
+| WindowFlow | PASS 4/4（预览可见/前台、Draw 前台、预览隐藏） | `20261212-171035` |
+| Save | PASS 6/6（进程存活、落盘 2,826,258 B、预览恢复/前台、Draw 隐藏） | `20261212-171043` |
+
+复检理由：仅归一化行尾、未改产品逻辑；按要求至少复跑 WindowFlow + Save 确认打包/落盘无回归，其余五场景结果沿用 4.4。
+
 ## 5. 偏差
 
 - n=1，E2E 单轮本机样本；未在物理多机型 / 多分辨率复测，未做 A/B/A 三次比对。
@@ -99,6 +110,6 @@ test result: ok. 275 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fi
 | 变异红日志 `preview-noselection-red.log` | `89A9229A9FADA615E014CA504AAB58C4496457BDD3E91DAAD7AB69CDBDE3A2D4` | 出仓：`.worktrees/wt-78/tests/out/mutation-78/` |
 | 七场景 E2E RESULT.md / 进程日志 / 窗口截图 | 见 4.4 表 RESULT.md 哈希；原始日志出仓 | 出仓：`.worktrees/wt-78/tests/out/acceptance/20261212-1546*` |
 | 基线红 E2E 报告（release `24739D36…`） | 见 4.1 表目录 | 出仓：`fsc-rs/tests/out/acceptance/20261212-13*` |
-| CI 日志（head 最新 green run） | 见 PR #81 checks / [Actions runs](https://github.com/ID-VerNe/fsc-rs/actions)；重推前最近一次 green run `48950401063`（build success，rustfmt/clippy/test/assets-privacy gate 全 success） | 见 PR 正文「测试」段 |
+| CI 日志（head green run `48955482802`） | build success，rustfmt/clippy/test/assets-privacy gate 全 success：https://github.com/ID-VerNe/fsc-rs/actions/runs/48955482802 | 见 PR 正文「测试」段 |
 
 - 原始日志 / 截图不入库（PIPE-EVID-005），仓内只留摘要、关键行与上表哈希定位。
