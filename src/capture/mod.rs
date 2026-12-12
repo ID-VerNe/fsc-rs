@@ -4,14 +4,14 @@
 //! overlay covering the whole desktop -> run the mouse/keyboard state
 //! machine -> on accept crop the selection out of the frozen bitmap.
 
-pub mod overlay;
 pub mod freeze;
-pub mod tips;
 pub mod hit;
-pub mod window_overlay;
+pub mod magnifier;
+pub mod overlay;
 pub mod scroll;
 pub mod scroll_engine;
-pub mod magnifier;
+pub mod tips;
+pub mod window_overlay;
 
 use crate::config::ProgramSettings;
 
@@ -186,7 +186,9 @@ pub fn run_headless_test(out_png: &std::path::Path) -> Result<(i32, i32, i32, i3
         unsafe {
             for row in (0..d.height).step_by(16) {
                 for col in (0..d.width).step_by(16) {
-                    let p = frozen.bits.add(row as usize * frozen.stride + col as usize * 3);
+                    let p = frozen
+                        .bits
+                        .add(row as usize * frozen.stride + col as usize * 3);
                     total += 1;
                     if *p != 0 || *p.add(1) != 0 || *p.add(2) != 0 {
                         nonzero += 1;
@@ -210,10 +212,9 @@ pub fn run_headless_test(out_png: &std::path::Path) -> Result<(i32, i32, i32, i3
                 _clip: *mut windows_sys::Win32::Foundation::RECT,
                 data: windows_sys::Win32::Foundation::LPARAM,
             ) -> i32 {
-                let mut mi: windows_sys::Win32::Graphics::Gdi::MONITORINFO =
-                    std::mem::zeroed();
-                mi.cbSize = std::mem::size_of::<windows_sys::Win32::Graphics::Gdi::MONITORINFO>()
-                    as u32;
+                let mut mi: windows_sys::Win32::Graphics::Gdi::MONITORINFO = std::mem::zeroed();
+                mi.cbSize =
+                    std::mem::size_of::<windows_sys::Win32::Graphics::Gdi::MONITORINFO>() as u32;
                 if windows_sys::Win32::Graphics::Gdi::GetMonitorInfoA(hmon, &mut mi) != 0 {
                     let r = mi.rcMonitor;
                     let out = data as *mut Vec<(i32, i32, i32, i32)>;
@@ -225,7 +226,8 @@ pub fn run_headless_test(out_png: &std::path::Path) -> Result<(i32, i32, i32, i3
                 std::ptr::null_mut(),
                 std::ptr::null(),
                 Some(cb),
-                &mut mons as *mut Vec<(i32, i32, i32, i32)> as windows_sys::Win32::Foundation::LPARAM,
+                &mut mons as *mut Vec<(i32, i32, i32, i32)>
+                    as windows_sys::Win32::Foundation::LPARAM,
             );
             eprintln!(
                 "[freeze-diag] SM_CMONITORS={} monitors={:?}",

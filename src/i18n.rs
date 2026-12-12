@@ -93,7 +93,9 @@ pub fn current() -> Lang {
 }
 
 fn lookup(table: &'static [(&'static str, &'static str)], key: &str) -> Option<&'static str> {
-    table.iter().find_map(|(k, v)| if *k == key { Some(*v) } else { None })
+    table
+        .iter()
+        .find_map(|(k, v)| if *k == key { Some(*v) } else { None })
 }
 
 /// Translate `key` for an explicit language. Falls back to the English
@@ -847,20 +849,41 @@ pub const ZH: &[(&str, &str)] = &[
     ("combo.no_modifiers", "（无修饰键）"),
     ("combo.vk_unassigned", "（未分配）"),
     ("combo.vk_comma", "逗号"),
-    ("hk.conflict_header", "以下快捷键注册失败（被其它程序占用或冲突）：\n"),
-    ("hk.conflict_entry", "  · slot {id}：{combo}（{mode}）—— {suggest}\n"),
+    (
+        "hk.conflict_header",
+        "以下快捷键注册失败（被其它程序占用或冲突）：\n",
+    ),
+    (
+        "hk.conflict_entry",
+        "  · slot {id}：{combo}（{mode}）—— {suggest}\n",
+    ),
     ("hk.conflict_error_code", "    （系统错误码 {code}）\n"),
-    ("hk.conflict_footer", "请在设置中更换未被占用的快捷键，或关闭占用该组合的程序。"),
-    ("hk.suggest.window_object", "可尝试 Alt+Shift+W 或 Alt+Shift+O"),
-    ("hk.suggest.scrolling", "可尝试 Ctrl+Alt+Shift+S 或 Ctrl+Shift+S"),
+    (
+        "hk.conflict_footer",
+        "请在设置中更换未被占用的快捷键，或关闭占用该组合的程序。",
+    ),
+    (
+        "hk.suggest.window_object",
+        "可尝试 Alt+Shift+W 或 Alt+Shift+O",
+    ),
+    (
+        "hk.suggest.scrolling",
+        "可尝试 Ctrl+Alt+Shift+S 或 Ctrl+Shift+S",
+    ),
     ("hk.suggest.rectangle", "可尝试 Alt+R 或 Alt+S"),
     ("hk.suggest.magnifier", "可尝试 Alt+M"),
     ("hk.suggest.active_window", "可尝试 Alt+Shift+A"),
     ("hk.suggest.full_screen", "可尝试 Alt+F"),
     ("hk.suggest.fallback", "请在设置中更换未被占用的快捷键"),
-    ("err.active_window_no_foreground", "活动窗口捕获失败：当前没有前台窗口。"),
+    (
+        "err.active_window_no_foreground",
+        "活动窗口捕获失败：当前没有前台窗口。",
+    ),
     ("err.active_window_failed", "活动窗口捕获失败：\n{err}"),
-    ("err.capture_start_failed", "{mode}捕获启动失败：\n{err}\n\n请确认前台窗口可交互后重试。"),
+    (
+        "err.capture_start_failed",
+        "{mode}捕获启动失败：\n{err}\n\n请确认前台窗口可交互后重试。",
+    ),
 ];
 
 #[cfg(test)]
@@ -905,7 +928,9 @@ mod tests {
         let mut out = Vec::new();
         let mut rest = s;
         while let Some(open) = rest.find('{') {
-            let Some(close) = rest[open..].find('}') else { break };
+            let Some(close) = rest[open..].find('}') else {
+                break;
+            };
             out.push(&rest[open + 1..open + close]);
             rest = &rest[open + close + 1..];
         }
@@ -916,14 +941,8 @@ mod tests {
     fn placeholder_tokens_match_between_tables() {
         use std::collections::HashMap;
         assert_eq!(EN.len(), ZH.len(), "table sizes differ");
-        let en: HashMap<&str, Vec<&str>> = EN
-            .iter()
-            .map(|(k, v)| (*k, placeholders(v)))
-            .collect();
-        let zh: HashMap<&str, Vec<&str>> = ZH
-            .iter()
-            .map(|(k, v)| (*k, placeholders(v)))
-            .collect();
+        let en: HashMap<&str, Vec<&str>> = EN.iter().map(|(k, v)| (*k, placeholders(v))).collect();
+        let zh: HashMap<&str, Vec<&str>> = ZH.iter().map(|(k, v)| (*k, placeholders(v))).collect();
         assert_eq!(en.keys().len(), zh.keys().len(), "key sets differ");
         for (key, en_tokens) in &en {
             let zh_tokens = zh.get(key).unwrap_or_else(|| panic!("{key} missing in ZH"));

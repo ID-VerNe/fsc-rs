@@ -32,7 +32,11 @@ impl RgbaImage {
         if data.len() != width * height * 4 {
             return None;
         }
-        Some(RgbaImage { width, height, data })
+        Some(RgbaImage {
+            width,
+            height,
+            data,
+        })
     }
 
     pub fn idx(&self, x: usize, y: usize) -> usize {
@@ -95,15 +99,14 @@ impl RgbaImage {
     }
 
     /// PNG bytes. Only PNG output is required (locked stack decision).
-    pub fn save_png(&self, path: &std::path::Path) -> std::io::Result<()> {        let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
+    pub fn save_png(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
             ImageBuffer::from_raw(self.width as u32, self.height as u32, self.data.clone())
                 .ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "zero-sized image",
-                    )
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "zero-sized image")
                 })?;
-        img.save(path).map_err(|e| std::io::Error::other(e.to_string()))
+        img.save(path)
+            .map_err(|e| std::io::Error::other(e.to_string()))
     }
 }
 
@@ -118,7 +121,11 @@ pub fn dib24_to_rgba(bits: *const u8, width: usize, height: usize, stride: usize
     for y in 0..height {
         // biHeight < 0 means bottom-up, so row 0 of the output is the last
         // row of the DIB.
-        let src_row = if stride == width * 3 { height - 1 - y } else { height - 1 - y };
+        let src_row = if stride == width * 3 {
+            height - 1 - y
+        } else {
+            height - 1 - y
+        };
         let src = unsafe { std::slice::from_raw_parts(bits.add(src_row * stride), width * 3) };
         for x in 0..width {
             let b = src[x * 3] as u8;
@@ -169,13 +176,17 @@ mod tests {
         dib[0] = 0; // B
         dib[1] = 0; // G
         dib[2] = 255; // R
-        // DIB row 1 (top of the image) = pixel (0,0) green.
+                      // DIB row 1 (top of the image) = pixel (0,0) green.
         dib[stride + 0] = 0;
         dib[stride + 1] = 255;
         dib[stride + 2] = 0;
 
         let img = dib24_to_rgba(dib.as_ptr(), w, h, stride);
-        assert_eq!(img.get_rgb(0, 0), [0, 255, 0], "row 0 must be the DIB's last row");
+        assert_eq!(
+            img.get_rgb(0, 0),
+            [0, 255, 0],
+            "row 0 must be the DIB's last row"
+        );
         assert_eq!(img.get_rgb(0, 1), [255, 0, 0]);
         // Padding bytes must not leak into the image.
         assert_eq!(img.get_rgb(1, 0), [0, 0, 0]);

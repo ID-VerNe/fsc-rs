@@ -27,9 +27,11 @@ fn main() {
     let r = eframe::run_native(
         "Spike",
         opts,
-        Box::new(|_cc| -> Result<Box<dyn eframe::App>, Box<dyn std::error::Error + Send + Sync>> {
-            Ok(Box::new(App::default()))
-        }),
+        Box::new(
+            |_cc| -> Result<Box<dyn eframe::App>, Box<dyn std::error::Error + Send + Sync>> {
+                Ok(Box::new(App::default()))
+            },
+        ),
     );
     eprintln!(
         "[spike] run_native returned ok={} after {} us",
@@ -57,7 +59,12 @@ enum Phase {
 
 impl Default for App {
     fn default() -> Self {
-        App { frames: 0, phase: Phase::Warmup, show_requested_at: None, shows: 0 }
+        App {
+            frames: 0,
+            phase: Phase::Warmup,
+            show_requested_at: None,
+            shows: 0,
+        }
     }
 }
 
@@ -108,8 +115,7 @@ impl eframe::App for App {
                     self.show_requested_at = None;
                     if self.shows >= 3 {
                         self.phase = Phase::Done;
-                        ui.ctx()
-                            .send_viewport_cmd(egui::ViewportCommand::Close);
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                     } else {
                         ui.ctx()
                             .send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -125,13 +131,11 @@ impl eframe::App for App {
         });
 
         if self.phase == Phase::Done && self.frames > 400 {
-            ui.ctx()
-                .send_viewport_cmd(egui::ViewportCommand::Close);
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
         // While hidden eframe still calls this on a repaint request; keep
         // asking so the parked-window CPU number is measured honestly.
         let _ = Duration::from_millis(16);
-        ui.ctx()
-            .request_repaint_after(Duration::from_millis(16));
+        ui.ctx().request_repaint_after(Duration::from_millis(16));
     }
 }

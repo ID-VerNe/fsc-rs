@@ -19,9 +19,9 @@
 
 use windows_sys::Win32::Foundation::{POINT, RECT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateFontA, CreateSolidBrush, DeleteObject, FillRect, GetMonitorInfoA, GetDeviceCaps,
-    MonitorFromPoint, SelectObject, SetBkMode, SetTextColor, StretchBlt, TextOutA,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY, DEFAULT_CHARSET,
+    CreateFontA, CreateSolidBrush, DeleteObject, FillRect, GetDeviceCaps, GetMonitorInfoA,
+    MonitorFromPoint, SelectObject, SetBkMode, SetTextColor, StretchBlt, TextOutA, DEFAULT_CHARSET,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
@@ -67,12 +67,24 @@ pub unsafe fn monitor_at(x: i32, y: i32) -> MonitorInfo {
     let pt = POINT { x, y };
     let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
     if hmon.is_null() {
-        return MonitorInfo { index: -1, left: 0, top: 0, right: 0, bottom: 0 };
+        return MonitorInfo {
+            index: -1,
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
     }
     let mut mi: MONITORINFO = std::mem::zeroed();
     mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
     if GetMonitorInfoA(hmon, &mut mi) == 0 {
-        return MonitorInfo { index: -1, left: 0, top: 0, right: 0, bottom: 0 };
+        return MonitorInfo {
+            index: -1,
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
     }
     MonitorInfo {
         index: hmon as i32,
@@ -140,8 +152,16 @@ pub unsafe fn update_tips_visibility(ov: &mut Overlay) -> Rect {
     let mut dirty = Rect::INVALID;
 
     // Remember where the panels were so we can erase them if they move.
-    let old1 = (ov.tips_panel1.left, ov.tips_panel1.top, ov.tips_panel1.visible);
-    let old2 = (ov.tips_panel2.left, ov.tips_panel2.top, ov.tips_panel2.visible);
+    let old1 = (
+        ov.tips_panel1.left,
+        ov.tips_panel1.top,
+        ov.tips_panel1.visible,
+    );
+    let old2 = (
+        ov.tips_panel2.left,
+        ov.tips_panel2.top,
+        ov.tips_panel2.visible,
+    );
 
     if !ov.tips_visible {
         ov.tips_panel1.visible = false;
@@ -212,7 +232,12 @@ pub unsafe fn update_tips_visibility(ov: &mut Overlay) -> Rect {
 fn panel_rect(p: &TipsPanel, dpi: i32) -> Rect {
     let w = scale(PANEL_W, dpi);
     let h = scale(PANEL_H, dpi);
-    Rect { l: p.left, t: p.top, r: p.left + w - 1, b: p.top + h - 1 }
+    Rect {
+        l: p.left,
+        t: p.top,
+        r: p.left + w - 1,
+        b: p.top + h - 1,
+    }
 }
 
 /// Copy the clean master back over a panel's footprint.
@@ -225,8 +250,11 @@ unsafe fn restore_region(ov: &Overlay, left: i32, top: i32, dpi: i32) {
         if sy < 0 || sy >= limit {
             continue;
         }
-        let src = (ov.master_bits as *const u8).add(sy as usize * ov.master_stride + (left as usize) * 3);
-        let dst = ov.work_bits_ptr.add(sy as usize * ov.work_stride + (left as usize) * 3);
+        let src =
+            (ov.master_bits as *const u8).add(sy as usize * ov.master_stride + (left as usize) * 3);
+        let dst = ov
+            .work_bits_ptr
+            .add(sy as usize * ov.work_stride + (left as usize) * 3);
         std::ptr::copy_nonoverlapping(src, dst, (w as usize) * 3);
     }
 }
@@ -274,7 +302,12 @@ unsafe fn draw_panel(ov: &mut Overlay, p: TipsPanel, dirty: &mut Rect) {
 
     // 1. Black container (the whole panel reads black behind the loupe).
     let black = CreateSolidBrush(0x000000);
-    let rc = RECT { left: p.left, top: p.top, right: p.left + pw - 1, bottom: p.top + ph - 1 };
+    let rc = RECT {
+        left: p.left,
+        top: p.top,
+        right: p.left + pw - 1,
+        bottom: p.top + ph - 1,
+    };
     FillRect(dc, &rc, black);
     DeleteObject(black as _);
 
@@ -344,7 +377,15 @@ unsafe fn draw_panel(ov: &mut Overlay, p: TipsPanel, dirty: &mut Rect) {
     let max_w = sw - scale(8, dpi);
     let mut y = text_top;
     for hint in HINTS {
-        y = draw_wrapped(dc, ov.hint_font, p.left + m + scale(2, dpi), y, hint, max_w, line_h);
+        y = draw_wrapped(
+            dc,
+            ov.hint_font,
+            p.left + m + scale(2, dpi),
+            y,
+            hint,
+            max_w,
+            line_h,
+        );
         if y > strip_top + sh - 2 {
             break;
         }
@@ -377,7 +418,15 @@ pub fn loupe_src(v: i32, dpi: i32) -> i32 {
 
 /// Draw `text` word-wrapped into `max_w` px starting at (x, y).
 /// Returns the y after the last line.
-unsafe fn draw_wrapped(dc: HDC, font: HFONT, x: i32, mut y: i32, text: &str, max_w: i32, line_h: i32) -> i32 {
+unsafe fn draw_wrapped(
+    dc: HDC,
+    font: HFONT,
+    x: i32,
+    mut y: i32,
+    text: &str,
+    max_w: i32,
+    line_h: i32,
+) -> i32 {
     let _ = SelectObject(dc, font);
     let bytes = text.as_bytes();
     let mut sz = SIZE { cx: 0, cy: 0 };
@@ -406,7 +455,11 @@ unsafe fn draw_wrapped(dc: HDC, font: HFONT, x: i32, mut y: i32, text: &str, max
                 (brk - line_start) as i32,
             );
             y += line_h;
-            line_start = if brk < bytes.len() { brk + 1 } else { bytes.len() };
+            line_start = if brk < bytes.len() {
+                brk + 1
+            } else {
+                bytes.len()
+            };
             last_space = None;
         }
         pos += 1;
@@ -424,7 +477,19 @@ pub unsafe fn make_tips_fonts(dpi: i32) -> (HFONT, HFONT) {
     let h = -scale(11, dpi);
     let mk = |weight: i32, face: &[u8]| -> HFONT {
         CreateFontA(
-            h, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, 0, 0,
+            h,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            0,
+            0,
+            0,
+            0,
             face.as_ptr() as *const u8,
         )
     };

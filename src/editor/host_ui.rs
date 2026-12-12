@@ -132,9 +132,10 @@ fn build_font_definitions() -> egui::FontDefinitions {
     let mut cjk_names: Vec<String> = Vec::new();
     for face in CJK_FACES {
         if let Some(bytes) = load_system_font(face.path) {
-            fonts
-                .font_data
-                .insert(face.name.to_owned(), egui::FontData::from_owned(bytes).into());
+            fonts.font_data.insert(
+                face.name.to_owned(),
+                egui::FontData::from_owned(bytes).into(),
+            );
             cjk_names.push(face.name.to_owned());
         }
     }
@@ -482,12 +483,7 @@ const TIP_CONTENT_WIDTH: f32 = TIP_MAX_WIDTH - 2.0 * TIP_POPUP_INNER_MARGIN;
 ///
 /// `tip_w`/`tip_h` are the tooltip's estimated wrapped size. Returns the
 /// anchor position and the [`RectAlign`] that aligns the tooltip rect to it.
-fn tooltip_placement(
-    icon: Rect,
-    screen: Rect,
-    tip_w: f32,
-    tip_h: f32,
-) -> (Pos2, egui::RectAlign) {
+fn tooltip_placement(icon: Rect, screen: Rect, tip_w: f32, tip_h: f32) -> (Pos2, egui::RectAlign) {
     // Clamp the anchor center horizontally; when the tooltip is (unusually)
     // wider than the screen, center it instead of clamping an impossible range.
     let half = tip_w / 2.0;
@@ -545,11 +541,7 @@ pub(super) fn widget_tooltip(ui: &Ui, resp: &egui::Response, text: &str, widget_
         .get(&egui::TextStyle::Body)
         .cloned()
         .unwrap_or_else(|| FontId::proportional(11.0));
-    let mut job = egui::epaint::text::LayoutJob::simple_singleline(
-        text.to_owned(),
-        font_id,
-        INK,
-    );
+    let mut job = egui::epaint::text::LayoutJob::simple_singleline(text.to_owned(), font_id, INK);
     job.wrap = egui::epaint::text::TextWrapping::wrap_at_width(TIP_CONTENT_WIDTH);
     let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
     let tip_w = galley.size().x.min(TIP_CONTENT_WIDTH);
@@ -974,7 +966,11 @@ impl Page {
                 if t.implemented() {
                     format!("{} — {}{}", t.short_name(), t.tooltip(), sc)
                 } else {
-                    format!("{} — {}", t.short_name(), crate::i18n::t("tool.tip.unimplemented"))
+                    format!(
+                        "{} — {}",
+                        t.short_name(),
+                        crate::i18n::t("tool.tip.unimplemented")
+                    )
                 }
             }
             InsertImage => crate::i18n::t("rail.insert_image").into(),
@@ -1084,16 +1080,23 @@ impl Page {
                 .layout(egui::Layout::top_down(egui::Align::LEFT)),
         );
         col.add_space(OK_TOP - ACTION_INSET_Y);
-        let ok = egui::Button::new(RichText::new(crate::i18n::t("draw.ok")).strong().color(Color32::WHITE))
-            .fill(ACCENT)
-            .corner_radius(2.0);
+        let ok = egui::Button::new(
+            RichText::new(crate::i18n::t("draw.ok"))
+                .strong()
+                .color(Color32::WHITE),
+        )
+        .fill(ACCENT)
+        .corner_radius(2.0);
         let ok_resp = col.add_sized([ACTION_BTN_W, OK_H], ok);
         widget_tooltip(&col, &ok_resp, crate::i18n::t("draw.ok_tip"), ok_resp.rect);
         if ok_resp.clicked() {
             request = Some(true);
         }
         col.add_space(OK_CANCEL_GAP);
-        let cancel_resp = col.add_sized([ACTION_BTN_W, CANCEL_H], egui::Button::new(crate::i18n::t("draw.cancel")));
+        let cancel_resp = col.add_sized(
+            [ACTION_BTN_W, CANCEL_H],
+            egui::Button::new(crate::i18n::t("draw.cancel")),
+        );
         widget_tooltip(
             &col,
             &cancel_resp,
@@ -1107,21 +1110,36 @@ impl Page {
         col.add_space(14.0);
         col.separator();
         col.add_space(6.0);
-        col.label(RichText::new(crate::i18n::t("draw.col_image")).size(10.0).color(MUTED));
+        col.label(
+            RichText::new(crate::i18n::t("draw.col_image"))
+                .size(10.0)
+                .color(MUTED),
+        );
         let (iw, ih) = self
             .base
             .as_ref()
             .map(|b| (b.width, b.height))
             .unwrap_or((0, 0));
-        col.label(RichText::new(
-            crate::i18n::t("draw.dimensions")
-                .replace("{w}", &iw.to_string())
-                .replace("{h}", &ih.to_string()),
-        ).size(11.0));
+        col.label(
+            RichText::new(
+                crate::i18n::t("draw.dimensions")
+                    .replace("{w}", &iw.to_string())
+                    .replace("{h}", &ih.to_string()),
+            )
+            .size(11.0),
+        );
         col.add_space(6.0);
-        col.label(RichText::new(crate::i18n::t("draw.col_objects")).size(10.0).color(MUTED));
+        col.label(
+            RichText::new(crate::i18n::t("draw.col_objects"))
+                .size(10.0)
+                .color(MUTED),
+        );
         col.label(RichText::new(format!("{}", self.board.objects.len())).size(11.0));
-        col.label(RichText::new(crate::i18n::t("draw.col_selection")).size(10.0).color(MUTED));
+        col.label(
+            RichText::new(crate::i18n::t("draw.col_selection"))
+                .size(10.0)
+                .color(MUTED),
+        );
         col.label(
             RichText::new(if self.board.selected.is_empty() {
                 "—".to_string()
@@ -1134,8 +1152,15 @@ impl Page {
         col.add_space(8.0);
         col.separator();
         col.add_space(4.0);
-        col.label(RichText::new(crate::i18n::t("draw.col_insert")).size(10.0).color(MUTED));
-        let emoji_resp = col.add_sized([120.0, 22.0], egui::Button::new(crate::i18n::t("draw.emoji_btn")));
+        col.label(
+            RichText::new(crate::i18n::t("draw.col_insert"))
+                .size(10.0)
+                .color(MUTED),
+        );
+        let emoji_resp = col.add_sized(
+            [120.0, 22.0],
+            egui::Button::new(crate::i18n::t("draw.emoji_btn")),
+        );
         widget_tooltip(
             &col,
             &emoji_resp,
@@ -1145,7 +1170,10 @@ impl Page {
         if emoji_resp.clicked() {
             self.emoji_picker = !self.emoji_picker;
         }
-        let cursor_resp = col.add_sized([120.0, 22.0], egui::Button::new(crate::i18n::t("draw.cursor_btn")));
+        let cursor_resp = col.add_sized(
+            [120.0, 22.0],
+            egui::Button::new(crate::i18n::t("draw.cursor_btn")),
+        );
         widget_tooltip(
             &col,
             &cursor_resp,
@@ -1215,8 +1243,10 @@ impl Page {
             .as_ref()
             .map(|b| egui::vec2(b.width as f32, b.height as f32))
             .unwrap_or_default();
-        let (off, _) = Board::image_layout(image_size, self.board.zoom, rect.size(), self.board.scroll);
-        self.board.set_canvas_layout(off.to_pos2(), ctx.pixels_per_point());
+        let (off, _) =
+            Board::image_layout(image_size, self.board.zoom, rect.size(), self.board.scroll);
+        self.board
+            .set_canvas_layout(off.to_pos2(), ctx.pixels_per_point());
 
         let mut canvas_ui = ui.new_child(
             egui::UiBuilder::new()
@@ -1226,7 +1256,8 @@ impl Page {
         // This allocated rect is the one rect the interaction handler and
         // the renderer both use; do not recompute a second origin from the
         // layout `rect`.
-        let (canvas_rect, c_resp) = canvas_ui.allocate_exact_size(rect.size(), Sense::click_and_drag());
+        let (canvas_rect, c_resp) =
+            canvas_ui.allocate_exact_size(rect.size(), Sense::click_and_drag());
 
         if self.board.tool == Tool::SelectImage
             && self.board.canvas_selection.is_some()
@@ -1468,11 +1499,17 @@ impl Page {
             st.style_index ^= 0x10;
         }
         let mut indent = st.style_index & 0x20 != 0;
-        if ui.checkbox(&mut indent, crate::i18n::t("opt.indent")).changed() {
+        if ui
+            .checkbox(&mut indent, crate::i18n::t("opt.indent"))
+            .changed()
+        {
             st.style_index ^= 0x20;
         }
         let mut pixel = st.style_index & 0x40 != 0;
-        if ui.checkbox(&mut pixel, crate::i18n::t("opt.pixel")).changed() {
+        if ui
+            .checkbox(&mut pixel, crate::i18n::t("opt.pixel"))
+            .changed()
+        {
             st.style_index ^= 0x40;
         }
         ui.checkbox(&mut st.shadow.on, crate::i18n::t("fld.shadow"));
@@ -1513,7 +1550,10 @@ impl Page {
             }
         }
         let mut pixel = st.style_index & 0x40 != 0;
-        if ui.checkbox(&mut pixel, crate::i18n::t("opt.pixel")).changed() {
+        if ui
+            .checkbox(&mut pixel, crate::i18n::t("opt.pixel"))
+            .changed()
+        {
             st.style_index ^= 0x40;
         }
         ui.checkbox(&mut st.shadow.on, crate::i18n::t("fld.shadow"));
@@ -1537,8 +1577,14 @@ impl Page {
         );
         field(ui, crate::i18n::t("fld.shape"));
         let label_keys = [
-            "bracket.both", "bracket.left", "bracket.right", "bracket.top",
-            "bracket.bottom", "bracket.corners", "bracket.topbot", "bracket.frame",
+            "bracket.both",
+            "bracket.left",
+            "bracket.right",
+            "bracket.top",
+            "bracket.bottom",
+            "bracket.corners",
+            "bracket.topbot",
+            "bracket.frame",
         ];
         egui::ComboBox::from_id_salt("bracket shape")
             .width(96.0)
@@ -1746,7 +1792,10 @@ impl Page {
         if with_fill {
             field(ui, crate::i18n::t("fld.fill"));
             let mut solid = st.fill.is_some();
-            if ui.checkbox(&mut solid, crate::i18n::t("opt.solid")).changed() {
+            if ui
+                .checkbox(&mut solid, crate::i18n::t("opt.solid"))
+                .changed()
+            {
                 st.fill = if solid {
                     Some(st.fill.unwrap_or(Color32::WHITE))
                 } else {
@@ -1780,11 +1829,19 @@ impl Page {
                     changed = true;
                 }
             }
-            if ui.checkbox(&mut st.shadow.on, crate::i18n::t("fld.shadow")).changed() {
+            if ui
+                .checkbox(&mut st.shadow.on, crate::i18n::t("fld.shadow"))
+                .changed()
+            {
                 changed = true;
             }
             let shadow_btn = ui.small_button("…");
-            widget_tooltip(ui, &shadow_btn, crate::i18n::t("dlg.shadow_options"), shadow_btn.rect);
+            widget_tooltip(
+                ui,
+                &shadow_btn,
+                crate::i18n::t("dlg.shadow_options"),
+                shadow_btn.rect,
+            );
             if shadow_btn.clicked() {
                 self.show_shadow = true;
             }
@@ -1954,10 +2011,16 @@ impl Page {
                 bs.size_level = lvl;
             }
         }
-        if ui.selectable_label(bs.round, crate::i18n::t("shape.round")).clicked() {
+        if ui
+            .selectable_label(bs.round, crate::i18n::t("shape.round"))
+            .clicked()
+        {
             bs.round = true;
         }
-        if ui.selectable_label(!bs.round, crate::i18n::t("shape.square")).clicked() {
+        if ui
+            .selectable_label(!bs.round, crate::i18n::t("shape.square"))
+            .clicked()
+        {
             bs.round = false;
         }
         field(ui, crate::i18n::t("fld.border"));
@@ -2002,7 +2065,10 @@ impl Page {
             self.board.fill_tolerance = tol;
         }
         if ui
-            .add_enabled(self.board.fill_tolerance != 32, egui::Button::new(crate::i18n::t("dlg.reset")))
+            .add_enabled(
+                self.board.fill_tolerance != 32,
+                egui::Button::new(crate::i18n::t("dlg.reset")),
+            )
             .clicked()
         {
             self.board.fill_tolerance = 32;
@@ -2019,10 +2085,16 @@ impl Page {
                 .speed(1.0),
         );
         field(ui, crate::i18n::t("fld.style"));
-        if ui.selectable_label(es.eraser_blur, crate::i18n::t("page.blur")).clicked() {
+        if ui
+            .selectable_label(es.eraser_blur, crate::i18n::t("page.blur"))
+            .clicked()
+        {
             es.eraser_blur = true;
         }
-        if ui.selectable_label(!es.eraser_blur, crate::i18n::t("opt.pixel")).clicked() {
+        if ui
+            .selectable_label(!es.eraser_blur, crate::i18n::t("opt.pixel"))
+            .clicked()
+        {
             es.eraser_blur = false;
         }
         if es != before {
@@ -2034,10 +2106,16 @@ impl Page {
     fn blur_page(&mut self, ui: &mut Ui) {
         let mut bs = self.board.option_blur();
         let before = bs.clone();
-        if ui.selectable_label(bs.blur_style, crate::i18n::t("opt.smooth")).clicked() {
+        if ui
+            .selectable_label(bs.blur_style, crate::i18n::t("opt.smooth"))
+            .clicked()
+        {
             bs.blur_style = true;
         }
-        if ui.selectable_label(!bs.blur_style, crate::i18n::t("opt.pixelated")).clicked() {
+        if ui
+            .selectable_label(!bs.blur_style, crate::i18n::t("opt.pixelated"))
+            .clicked()
+        {
             bs.blur_style = false;
         }
         field(ui, crate::i18n::t("fld.strength"));
@@ -2180,12 +2258,17 @@ impl Page {
                 }
             }
         }
-        if ui.add_enabled(has_sel, egui::Button::new(crate::i18n::t("tb.copy"))).clicked()
+        if ui
+            .add_enabled(has_sel, egui::Button::new(crate::i18n::t("tb.copy")))
+            .clicked()
             && self.board.copy_selection()
         {
             self.status = crate::i18n::t("status.copied").into();
         }
-        if ui.add_enabled(has_sel, egui::Button::new(crate::i18n::t("tb.cut"))).clicked() {
+        if ui
+            .add_enabled(has_sel, egui::Button::new(crate::i18n::t("tb.cut")))
+            .clicked()
+        {
             if let Some(b) = self.base.as_ref() {
                 self.board.init_pixel_layer(&b.data, b.width, b.height);
             }
@@ -2206,7 +2289,10 @@ impl Page {
             }
         }
         let fill_color = self.board.fill_color;
-        if ui.add_enabled(has_sel, egui::Button::new(crate::i18n::t("fld.fill"))).clicked() {
+        if ui
+            .add_enabled(has_sel, egui::Button::new(crate::i18n::t("fld.fill")))
+            .clicked()
+        {
             if let Some(b) = self.base.as_ref() {
                 self.board.init_pixel_layer(&b.data, b.width, b.height);
             }
@@ -2215,7 +2301,10 @@ impl Page {
             }
         }
         if ui
-            .add_enabled(has_sel && !polygon_sel, egui::Button::new(crate::i18n::t("btn.spot_light")))
+            .add_enabled(
+                has_sel && !polygon_sel,
+                egui::Button::new(crate::i18n::t("btn.spot_light")),
+            )
             .clicked()
         {
             if let Some(b) = self.base.as_ref() {
@@ -2249,7 +2338,10 @@ impl Page {
             }
         }
         if ui
-            .add_enabled(!self.board.objects.is_empty(), egui::Button::new(crate::i18n::t("btn.flatten")))
+            .add_enabled(
+                !self.board.objects.is_empty(),
+                egui::Button::new(crate::i18n::t("btn.flatten")),
+            )
             .clicked()
         {
             if let (Some(b), Some(font)) = (self.base.as_ref(), self.font.as_ref()) {
@@ -2307,13 +2399,13 @@ impl Page {
                                 let sel = self.expand.anchor == idx;
                                 let anchor_btn = ui.add_sized(
                                     [22.0, 18.0],
-                                    egui::Button::new(if sel { "*" } else { "." })
-                                        .selected(sel),
+                                    egui::Button::new(if sel { "*" } else { "." }).selected(sel),
                                 );
                                 widget_tooltip(
                                     ui,
                                     &anchor_btn,
-                                    &crate::i18n::t("dlg.anchor_tip").replace("{idx}", &idx.to_string()),
+                                    &crate::i18n::t("dlg.anchor_tip")
+                                        .replace("{idx}", &idx.to_string()),
                                     anchor_btn.rect,
                                 );
                                 if anchor_btn.clicked() {
@@ -3054,7 +3146,11 @@ mod tests {
         assert_eq!(page.right(), 1180.0, "PagesPanel right edge");
         assert_eq!(page.top(), 482.0, "3 px gap below the canvas");
         assert_eq!(page.bottom(), 562.0, "10 px bottom margin");
-        assert_eq!(action.bottom(), canvas.bottom(), "action column ends at 479");
+        assert_eq!(
+            action.bottom(),
+            canvas.bottom(),
+            "action column ends at 479"
+        );
     }
 
     #[test]
@@ -3067,7 +3163,11 @@ mod tests {
         assert_eq!(ACTION_BTN_W, 73.0);
         assert_eq!(OK_H, 30.0);
         assert_eq!(CANCEL_H, 25.0);
-        assert_eq!(action.left() + ACTION_INSET_X, 997.0, "button left edge aligns to DFM x=997");
+        assert_eq!(
+            action.left() + ACTION_INSET_X,
+            997.0,
+            "button left edge aligns to DFM x=997"
+        );
         // DFM absolute stacks: OK 38..68, Cancel 73..98.
         assert_eq!(OK_TOP + OK_H, 68.0);
         assert_eq!(OK_TOP + OK_H + OK_CANCEL_GAP, 73.0);
@@ -3137,7 +3237,10 @@ mod tests {
             assert!(used <= 560.0 - 4.0, "tier {tier:?} rail overflows: {used}");
             // Both columns stay inside the derived rail width.
             let right_col = 3.0 + btn + gap + btn;
-            assert!(right_col <= rail_width(tier) - 3.0, "tier {tier:?} rail clips a column");
+            assert!(
+                right_col <= rail_width(tier) - 3.0,
+                "tier {tier:?} rail clips a column"
+            );
         }
         assert_eq!(RAIL.iter().map(|g| (g.len() + 1) / 2).sum::<usize>(), 17);
     }
@@ -3404,8 +3507,10 @@ mod tests {
         // Issue #54: no physical key may carry two tool bindings, so a
         // repeated (key, ctrl) pair would silently shadow the first arm.
         let bindings = shortcut_bindings();
-        let mut pairs: Vec<(egui::Key, bool)> =
-            bindings.iter().map(|(key, ctrl, _)| (*key, *ctrl)).collect();
+        let mut pairs: Vec<(egui::Key, bool)> = bindings
+            .iter()
+            .map(|(key, ctrl, _)| (*key, *ctrl))
+            .collect();
         let before = pairs.len();
         pairs.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
         pairs.dedup();
@@ -3476,10 +3581,7 @@ mod tests {
         // CJK face is appended and no missing `font_data` entry is referenced.
         let mut fonts = egui::FontDefinitions::default();
         attach_cjk_fallback(&mut fonts, &[]);
-        for family in [
-            egui::FontFamily::Proportional,
-            egui::FontFamily::Monospace,
-        ] {
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
             let chain = fonts.families.get(&family).expect("family bound");
             assert!(!chain.is_empty(), "builtin chain must survive");
             assert!(
@@ -3501,23 +3603,21 @@ mod tests {
                 .insert(n.clone(), egui::FontData::from_owned(Vec::new()).into());
         }
         attach_cjk_fallback(&mut fonts, &names);
-        for family in [
-            egui::FontFamily::Proportional,
-            egui::FontFamily::Monospace,
-        ] {
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
             let chain = fonts.families.get(&family).expect("family bound");
             let tail: Vec<&String> = chain.iter().rev().take(names.len()).rev().collect();
-            assert_eq!(tail, names.iter().collect::<Vec<_>>(), "CJK faces must keep their priority order");
+            assert_eq!(
+                tail,
+                names.iter().collect::<Vec<_>>(),
+                "CJK faces must keep their priority order"
+            );
         }
     }
 
     #[test]
     fn cjk_faces_are_in_the_built_fallback_chain() {
         let fonts = build_font_definitions();
-        for family in [
-            egui::FontFamily::Proportional,
-            egui::FontFamily::Monospace,
-        ] {
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
             let chain = fonts.families.get(&family).expect("family bound");
             // On this machine at least one CJK face loaded and sits after the
             // Latin primary in fallback order.

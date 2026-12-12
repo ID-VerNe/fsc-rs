@@ -42,7 +42,9 @@ pub fn load(path: &Path) -> Result<ProgramSettings, LoadError> {
     let bytes = std::fs::read(path)?;
     let root = tpf0::parse(&bytes)?;
     if root.class != b"TProgramSettings" {
-        return Err(LoadError::WrongClass(String::from_utf8_lossy(&root.class).into_owned()));
+        return Err(LoadError::WrongClass(
+            String::from_utf8_lossy(&root.class).into_owned(),
+        ));
     }
     Ok(ProgramSettings::from_props(root.props))
 }

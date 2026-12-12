@@ -17,19 +17,19 @@ use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconA, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_MODIFY, NOTIFYICONDATAA,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExA, DefWindowProcA, DestroyMenu,
-    DestroyWindow, DispatchMessageA, GetCursorPos, GetMessageA, GetSystemMetrics, GetWindowRect,
-    LoadImageA, MessageBoxW, MoveWindow, PostQuitMessage, RegisterClassExA, SetForegroundWindow, ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HMENU, HICON, MB_ICONERROR,
-    MB_ICONWARNING, MB_OK, MF_CHECKED, MF_DISABLED,
-    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DESTROY, WM_HOTKEY, WNDCLASSEXA, WS_EX_NOACTIVATE,
-    WS_POPUP, IMAGE_ICON, LR_SHARED,
+    AppendMenuW, CreatePopupMenu, CreateWindowExA, DefWindowProcA, DestroyMenu, DestroyWindow,
+    DispatchMessageA, GetCursorPos, GetMessageA, GetSystemMetrics, GetWindowRect, LoadImageA,
+    MessageBoxW, MoveWindow, PostQuitMessage, RegisterClassExA, SetForegroundWindow, ShowWindow,
+    TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HICON, HMENU, IMAGE_ICON, LR_SHARED,
+    MB_ICONERROR, MB_ICONWARNING, MB_OK, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, WM_DESTROY, WM_HOTKEY, WNDCLASSEXA, WS_EX_NOACTIVATE, WS_POPUP,
 };
 
 use crate::config::{IconSize, ProgramSettings};
 use crate::editor::host::EditorHandle;
-use crate::winvis::{Action, Role, VisState, WinEvent};
 use crate::winvis::force_foreground;
+use crate::winvis::{Action, Role, VisState, WinEvent};
 
 /// Capture-mode ids (spec 04 §1.4: slot number == mode id for 1..13,15).
 pub const MODE_WINDOW_OBJECT: i32 = 2;
@@ -495,14 +495,15 @@ pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(),
     for s in slots.iter_mut() {
         let ok = unsafe {
             windows_sys::Win32::UI::Input::KeyboardAndMouse::RegisterHotKey(
-                hwnd,
-                s.id,
-                s.mods,
-                s.vk,
+                hwnd, s.id, s.mods, s.vk,
             )
         };
         s.registered = ok != 0;
-        s.last_error = if ok == 0 { unsafe { GetLastError() } } else { 0 };
+        s.last_error = if ok == 0 {
+            unsafe { GetLastError() }
+        } else {
+            0
+        };
     }
 
     // Conflict visibility: build the report, always log it to stderr.
@@ -691,21 +692,71 @@ fn tray_menu(owner: HWND, panel: HWND, settings: &ProgramSettings) -> Option<i32
             AppendMenuW(m, MF_POPUP, child as usize, label.as_ptr());
         };
 
-        item(menu, MF_STRING, TRAY_MINIMIZE, crate::i18n::t("tray.minimize"));
+        item(
+            menu,
+            MF_STRING,
+            TRAY_MINIMIZE,
+            crate::i18n::t("tray.minimize"),
+        );
         sep(menu);
 
-        item(menu, MF_STRING, crate::main_panel::CMD_ACTIVE_WINDOW as usize, crate::i18n::t("cmd.active_window"));
-        item(menu, MF_STRING, crate::main_panel::CMD_WINDOW_OBJECT as usize, crate::i18n::t("cmd.window_object"));
-        item(menu, MF_STRING, crate::main_panel::CMD_RECTANGLE as usize, crate::i18n::t("cmd.rectangle_region"));
-        item(menu, MF_GRAYED | MF_STRING, 1401, crate::i18n::t("cmd.freehand_region"));
-        item(menu, MF_STRING, crate::main_panel::CMD_FULL_SCREEN as usize, crate::i18n::t("cmd.full_screen"));
-        item(menu, MF_STRING, crate::main_panel::CMD_SCROLLING as usize, crate::i18n::t("cmd.scrolling_window"));
-        item(menu, MF_GRAYED | MF_STRING, 1402, crate::i18n::t("cmd.fixed_region"));
-        item(menu, MF_STRING, crate::main_panel::CMD_REPEAT as usize, crate::i18n::t("cmd.repeat_last"));
+        item(
+            menu,
+            MF_STRING,
+            crate::main_panel::CMD_ACTIVE_WINDOW as usize,
+            crate::i18n::t("cmd.active_window"),
+        );
+        item(
+            menu,
+            MF_STRING,
+            crate::main_panel::CMD_WINDOW_OBJECT as usize,
+            crate::i18n::t("cmd.window_object"),
+        );
+        item(
+            menu,
+            MF_STRING,
+            crate::main_panel::CMD_RECTANGLE as usize,
+            crate::i18n::t("cmd.rectangle_region"),
+        );
+        item(
+            menu,
+            MF_GRAYED | MF_STRING,
+            1401,
+            crate::i18n::t("cmd.freehand_region"),
+        );
+        item(
+            menu,
+            MF_STRING,
+            crate::main_panel::CMD_FULL_SCREEN as usize,
+            crate::i18n::t("cmd.full_screen"),
+        );
+        item(
+            menu,
+            MF_STRING,
+            crate::main_panel::CMD_SCROLLING as usize,
+            crate::i18n::t("cmd.scrolling_window"),
+        );
+        item(
+            menu,
+            MF_GRAYED | MF_STRING,
+            1402,
+            crate::i18n::t("cmd.fixed_region"),
+        );
+        item(
+            menu,
+            MF_STRING,
+            crate::main_panel::CMD_REPEAT as usize,
+            crate::i18n::t("cmd.repeat_last"),
+        );
         sep(menu);
 
         sub(menu, crate::i18n::t("cmd.output"), &|m| {
-            item(m, MF_STRING | MF_DISABLED, 0, crate::i18n::t("tray.dest_caption"));
+            item(
+                m,
+                MF_STRING | MF_DISABLED,
+                0,
+                crate::i18n::t("tray.dest_caption"),
+            );
             sep(m);
             for (i, key) in DESTINATIONS.iter().enumerate() {
                 let id = TRAY_DEST_BASE + i;
@@ -730,19 +781,49 @@ fn tray_menu(owner: HWND, panel: HWND, settings: &ProgramSettings) -> Option<i32
                     item(m, flags, TRAY_DELAY_BASE + i, crate::i18n::t(key));
                 }
                 sep(m);
-                item(m, MF_GRAYED | MF_STRING, 0, crate::i18n::t("tray.delay_auto_reset"));
+                item(
+                    m,
+                    MF_GRAYED | MF_STRING,
+                    0,
+                    crate::i18n::t("tray.delay_auto_reset"),
+                );
             });
             sep(m);
             item(
                 m,
-                MF_STRING | if INCLUDE_CURSOR.load(std::sync::atomic::Ordering::Relaxed) { MF_CHECKED } else { 0 },
+                MF_STRING
+                    | if INCLUDE_CURSOR.load(std::sync::atomic::Ordering::Relaxed) {
+                        MF_CHECKED
+                    } else {
+                        0
+                    },
                 TRAY_TOGGLE_BASE,
                 crate::i18n::t("tray.include_pointer"),
             );
-            item(m, MF_GRAYED | MF_STRING, TRAY_TOGGLE_BASE + 1, crate::i18n::t("tray.copy_clipboard"));
-            item(m, MF_GRAYED | MF_STRING, TRAY_TOGGLE_BASE + 2, crate::i18n::t("tray.auto_caption"));
-            item(m, MF_GRAYED | MF_STRING, TRAY_TOGGLE_BASE + 3, crate::i18n::t("tray.auto_watermark"));
-            item(m, MF_GRAYED | MF_STRING, TRAY_TOGGLE_BASE + 4, crate::i18n::t("tray.preview_editor"));
+            item(
+                m,
+                MF_GRAYED | MF_STRING,
+                TRAY_TOGGLE_BASE + 1,
+                crate::i18n::t("tray.copy_clipboard"),
+            );
+            item(
+                m,
+                MF_GRAYED | MF_STRING,
+                TRAY_TOGGLE_BASE + 2,
+                crate::i18n::t("tray.auto_caption"),
+            );
+            item(
+                m,
+                MF_GRAYED | MF_STRING,
+                TRAY_TOGGLE_BASE + 3,
+                crate::i18n::t("tray.auto_watermark"),
+            );
+            item(
+                m,
+                MF_GRAYED | MF_STRING,
+                TRAY_TOGGLE_BASE + 4,
+                crate::i18n::t("tray.preview_editor"),
+            );
             sep(m);
             sub(m, crate::i18n::t("tray.icon_size"), &|m| {
                 for tier in IconSize::ALL {
@@ -750,38 +831,133 @@ fn tray_menu(owner: HWND, panel: HWND, settings: &ProgramSettings) -> Option<i32
                     if settings.icon_size() == tier {
                         flags |= MF_CHECKED;
                     }
-                    item(m, flags, TRAY_ICON_BASE + tier.as_i8() as usize, tier.label());
+                    item(
+                        m,
+                        flags,
+                        TRAY_ICON_BASE + tier.as_i8() as usize,
+                        tier.label(),
+                    );
                 }
             });
         });
         sep(menu);
 
         sub(menu, crate::i18n::t("cmd.open_file"), &|m| {
-            item(m, MF_GRAYED | MF_STRING, 1500, crate::i18n::t("tray.open_file_new"));
-            item(m, MF_GRAYED | MF_STRING, 1501, crate::i18n::t("tray.open_file_open"));
-            item(m, MF_GRAYED | MF_STRING, 1502, crate::i18n::t("tray.open_file_clipboard"));
+            item(
+                m,
+                MF_GRAYED | MF_STRING,
+                1500,
+                crate::i18n::t("tray.open_file_new"),
+            );
+            item(
+                m,
+                MF_GRAYED | MF_STRING,
+                1501,
+                crate::i18n::t("tray.open_file_open"),
+            );
+            item(
+                m,
+                MF_GRAYED | MF_STRING,
+                1502,
+                crate::i18n::t("tray.open_file_clipboard"),
+            );
         });
-        item(menu, MF_GRAYED | MF_STRING, 1503, crate::i18n::t("tray.open_last_location"));
+        item(
+            menu,
+            MF_GRAYED | MF_STRING,
+            1503,
+            crate::i18n::t("tray.open_last_location"),
+        );
         sep(menu);
 
-        item(menu, MF_GRAYED | MF_STRING, 1510, crate::i18n::t("cmd.interval_capture"));
-        item(menu, MF_GRAYED | MF_STRING, 1511, crate::i18n::t("cmd.recorder"));
-        item(menu, MF_GRAYED | MF_STRING, 1512, crate::i18n::t("cmd.screen_focus"));
-        item(menu, MF_STRING, crate::main_panel::CMD_MAGNIFIER as usize, crate::i18n::t("cmd.magnifier"));
-        item(menu, MF_GRAYED | MF_STRING, 1513, crate::i18n::t("cmd.color_picker"));
-        item(menu, MF_GRAYED | MF_STRING, 1514, crate::i18n::t("cmd.crosshair"));
-        item(menu, MF_GRAYED | MF_STRING, 1515, crate::i18n::t("cmd.ruler"));
+        item(
+            menu,
+            MF_GRAYED | MF_STRING,
+            1510,
+            crate::i18n::t("cmd.interval_capture"),
+        );
+        item(
+            menu,
+            MF_GRAYED | MF_STRING,
+            1511,
+            crate::i18n::t("cmd.recorder"),
+        );
+        item(
+            menu,
+            MF_GRAYED | MF_STRING,
+            1512,
+            crate::i18n::t("cmd.screen_focus"),
+        );
+        item(
+            menu,
+            MF_STRING,
+            crate::main_panel::CMD_MAGNIFIER as usize,
+            crate::i18n::t("cmd.magnifier"),
+        );
+        item(
+            menu,
+            MF_GRAYED | MF_STRING,
+            1513,
+            crate::i18n::t("cmd.color_picker"),
+        );
+        item(
+            menu,
+            MF_GRAYED | MF_STRING,
+            1514,
+            crate::i18n::t("cmd.crosshair"),
+        );
+        item(
+            menu,
+            MF_GRAYED | MF_STRING,
+            1515,
+            crate::i18n::t("cmd.ruler"),
+        );
         sep(menu);
 
-        item(menu, MF_GRAYED | MF_STRING, 1520, crate::i18n::t("cmd.acquire_scanner"));
-        item(menu, MF_GRAYED | MF_STRING, 1521, crate::i18n::t("cmd.to_pdf"));
-        item(menu, MF_GRAYED | MF_STRING, 1522, crate::i18n::t("cmd.join_images"));
+        item(
+            menu,
+            MF_GRAYED | MF_STRING,
+            1520,
+            crate::i18n::t("cmd.acquire_scanner"),
+        );
+        item(
+            menu,
+            MF_GRAYED | MF_STRING,
+            1521,
+            crate::i18n::t("cmd.to_pdf"),
+        );
+        item(
+            menu,
+            MF_GRAYED | MF_STRING,
+            1522,
+            crate::i18n::t("cmd.join_images"),
+        );
         sep(menu);
 
-        item(menu, MF_GRAYED | MF_STRING, 1530, crate::i18n::t("cmd.settings"));
-        item(menu, MF_STRING, TRAY_RESET_POS, crate::i18n::t("tray.reset_position"));
-        item(menu, MF_STRING, TRAY_POS_UR, crate::i18n::t("tray.upper_right"));
-        item(menu, MF_STRING, TRAY_POS_LR, crate::i18n::t("tray.lower_right"));
+        item(
+            menu,
+            MF_GRAYED | MF_STRING,
+            1530,
+            crate::i18n::t("cmd.settings"),
+        );
+        item(
+            menu,
+            MF_STRING,
+            TRAY_RESET_POS,
+            crate::i18n::t("tray.reset_position"),
+        );
+        item(
+            menu,
+            MF_STRING,
+            TRAY_POS_UR,
+            crate::i18n::t("tray.upper_right"),
+        );
+        item(
+            menu,
+            MF_STRING,
+            TRAY_POS_LR,
+            crate::i18n::t("tray.lower_right"),
+        );
         sep(menu);
         sub(menu, crate::i18n::t("tray.language"), &|m| {
             for lang in crate::i18n::Lang::ALL {
@@ -789,10 +965,20 @@ fn tray_menu(owner: HWND, panel: HWND, settings: &ProgramSettings) -> Option<i32
                 if crate::i18n::current() == lang {
                     flags |= MF_CHECKED;
                 }
-                item(m, flags, TRAY_LANG_BASE + lang.as_i8() as usize, lang.label());
+                item(
+                    m,
+                    flags,
+                    TRAY_LANG_BASE + lang.as_i8() as usize,
+                    lang.label(),
+                );
             }
         });
-        item(menu, MF_STRING, crate::main_panel::CMD_EXIT as usize, crate::i18n::t("cmd.exit"));
+        item(
+            menu,
+            MF_STRING,
+            crate::main_panel::CMD_EXIT as usize,
+            crate::i18n::t("cmd.exit"),
+        );
 
         let mut pt = mem::zeroed();
         GetCursorPos(&mut pt);
@@ -943,8 +1129,8 @@ fn run_panel_command(
     vis: &mut VisState,
 ) {
     use crate::main_panel::{
-        CMD_ACTIVE_WINDOW, CMD_FULL_SCREEN, CMD_MAGNIFIER, CMD_OPEN_FILE, CMD_RECTANGLE, CMD_REPEAT,
-        CMD_SCROLLING, CMD_WINDOW_OBJECT,
+        CMD_ACTIVE_WINDOW, CMD_FULL_SCREEN, CMD_MAGNIFIER, CMD_OPEN_FILE, CMD_RECTANGLE,
+        CMD_REPEAT, CMD_SCROLLING, CMD_WINDOW_OBJECT,
     };
     match cmd {
         CMD_OPEN_FILE => open_file_in_editor(settings, editor, panel, vis),
@@ -1043,7 +1229,10 @@ fn capture_active_window(
         let hwnd = windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
         if hwnd.is_null() {
             eprintln!("[active] no foreground window");
-            show_messagebox(crate::i18n::t("err.active_window_no_foreground"), MB_ICONERROR);
+            show_messagebox(
+                crate::i18n::t("err.active_window_no_foreground"),
+                MB_ICONERROR,
+            );
             apply_actions(&plan_capture_outcome(vis, false), panel, editor);
             return;
         }
@@ -1081,7 +1270,8 @@ fn capture_active_window(
     }
 }
 
-unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {    match msg {
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
         WM_DESTROY => {
             unsafe { PostQuitMessage(0) };
             0
@@ -1116,7 +1306,10 @@ fn handle_capture_result(
         }
         None => match crate::capture::take_capture_failure() {
             Some(err) => {
-                eprintln!("[capture] mode {mode} ({}) failed: {err}", crate::i18n::tr(crate::i18n::Lang::EnUs, mode_key(mode)));
+                eprintln!(
+                    "[capture] mode {mode} ({}) failed: {err}",
+                    crate::i18n::tr(crate::i18n::Lang::EnUs, mode_key(mode))
+                );
                 let body = crate::i18n::t("err.capture_start_failed")
                     .replace("{mode}", mode_label(mode))
                     .replace("{err}", &err);
@@ -1140,7 +1333,15 @@ pub(crate) fn dispatch_mode(
     panel: HWND,
     vis: &mut VisState,
 ) {
-    if matches!(mode, MODE_MAGNIFIER | MODE_WINDOW_OBJECT | MODE_RECTANGLE | MODE_SCROLLING | MODE_ACTIVE_WINDOW | MODE_FULL_SCREEN) {
+    if matches!(
+        mode,
+        MODE_MAGNIFIER
+            | MODE_WINDOW_OBJECT
+            | MODE_RECTANGLE
+            | MODE_SCROLLING
+            | MODE_ACTIVE_WINDOW
+            | MODE_FULL_SCREEN
+    ) {
         LAST_MODE.store(mode, std::sync::atomic::Ordering::Relaxed);
     }
     match mode {
@@ -1262,7 +1463,9 @@ fn apply_actions(actions: &[Action], panel: HWND, editor: &Option<EditorHandle>)
                     // Resolved to Show/Hide by `VisState::resolve` before this
                     // layer runs; an unresolved restore here is a wiring bug, so
                     // log and skip rather than guess a visibility.
-                    eprintln!("[shell] unresolved Restore action reached the execution layer; skipping");
+                    eprintln!(
+                        "[shell] unresolved Restore action reached the execution layer; skipping"
+                    );
                 }
             }
         }
@@ -1394,10 +1597,16 @@ mod tests {
 
     #[test]
     fn tray_icon_for_maps_each_tier_to_its_logical_edge() {
-        let sizes: Vec<i32> = IconSize::ALL.iter().map(|t| tray_icon_for(*t).size).collect();
+        let sizes: Vec<i32> = IconSize::ALL
+            .iter()
+            .map(|t| tray_icon_for(*t).size)
+            .collect();
         assert_eq!(sizes, [16, 20, 24, 32]);
         for w in sizes.windows(2) {
-            assert!(w[0] < w[1], "tray icon edge must grow across tiers: {sizes:?}");
+            assert!(
+                w[0] < w[1],
+                "tray icon edge must grow across tiers: {sizes:?}"
+            );
         }
         for tier in IconSize::ALL {
             let spec = tray_icon_for(tier);
@@ -1475,10 +1684,7 @@ mod tests {
         );
         assert!(report.contains("Ctrl+Alt+Shift+A"), "report: {report}");
         assert!(
-            report.contains(crate::i18n::tr(
-                crate::i18n::Lang::ZhCn,
-                "mode.scrolling"
-            )),
+            report.contains(crate::i18n::tr(crate::i18n::Lang::ZhCn, "mode.scrolling")),
             "report: {report}"
         );
         assert!(

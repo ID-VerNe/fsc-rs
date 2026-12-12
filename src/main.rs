@@ -1,5 +1,5 @@
-mod config;
 mod capture;
+mod config;
 mod dpi;
 mod editor;
 mod i18n;
@@ -10,8 +10,8 @@ mod probe;
 mod shell;
 mod winvis;
 
-use std::path::PathBuf;
 use std::panic::PanicHookInfo;
+use std::path::PathBuf;
 
 /// Directory that holds per-process crash diagnostics (issue #53).
 fn crash_log_dir() -> PathBuf {
@@ -154,7 +154,14 @@ fn main() {
             .unwrap_or_else(|| std::env::temp_dir().join("fsc-rs-capture-test.png"));
         match capture::run_headless_test(&out) {
             Ok((left, top, w, h)) => {
-                println!("capture-test OK: {}x{} at ({},{}) -> {}", w, h, left, top, out.display());
+                println!(
+                    "capture-test OK: {}x{} at ({},{}) -> {}",
+                    w,
+                    h,
+                    left,
+                    top,
+                    out.display()
+                );
             }
             Err(e) => {
                 eprintln!("capture-test FAILED: {e}");
@@ -168,14 +175,8 @@ fn main() {
     // (or a given hwnd) and run the accept path, no overlay UI. Used by
     // the e2e harness on machines where cursor injection is unreliable.
     if let Some(pos) = args.iter().position(|a| a == "--window-test") {
-        let x: i32 = args
-            .get(pos + 1)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(-1);
-        let y: i32 = args
-            .get(pos + 2)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(-1);
+        let x: i32 = args.get(pos + 1).and_then(|s| s.parse().ok()).unwrap_or(-1);
+        let y: i32 = args.get(pos + 2).and_then(|s| s.parse().ok()).unwrap_or(-1);
         let out = args
             .get(pos + 3)
             .map(PathBuf::from)
@@ -204,7 +205,8 @@ fn main() {
                 for p in rgb.chunks_exact(3) {
                     rgba.extend_from_slice(&[p[0], p[1], p[2], 255]);
                 }
-                let img = crate::image::RgbaImage::from_raw(r.width as usize, r.height as usize, rgba);
+                let img =
+                    crate::image::RgbaImage::from_raw(r.width as usize, r.height as usize, rgba);
                 match img {
                     Some(img) => match img.save_png(&out) {
                         Ok(_) => {
@@ -240,7 +242,10 @@ fn main() {
     if args.iter().any(|a| a == "--pixel-consistency") {
         match capture::run_pixel_consistency_test() {
             Ok((w, h, diff)) => {
-                println!("pixel-consistency: {}x{} region, {} differing pixels", w, h, diff);
+                println!(
+                    "pixel-consistency: {}x{} region, {} differing pixels",
+                    w, h, diff
+                );
                 if diff > 0 {
                     std::process::exit(2);
                 }

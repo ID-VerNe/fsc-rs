@@ -20,29 +20,27 @@ use windows_sys::Win32::Foundation::HINSTANCE;
 use windows_sys::Win32::Foundation::{COLORREF, FALSE, HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject,
-    Ellipse, FillRect, GetObjectA, GetStockObject, LineTo, MoveToEx, Polyline, Rectangle, ReleaseDC,
-    RoundRect, SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt, TextOutW,
-    BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DEFAULT_GUI_FONT, DIB_RGB_COLORS, HALFTONE,
-    HBITMAP, HDC, NULL_BRUSH, PS_DOT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    Ellipse, FillRect, GetObjectA, GetStockObject, LineTo, MoveToEx, Polyline, Rectangle,
+    ReleaseDC, RoundRect, SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt,
+    TextOutW, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DEFAULT_GUI_FONT, DIB_RGB_COLORS,
+    HALFTONE, HBITMAP, HDC, NULL_BRUSH, PS_DOT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     SetClipboardData,
 };
 use windows_sys::Win32::System::Memory::{
-    GlobalAlloc, GlobalLock, GlobalUnlock, GlobalSize, GMEM_MOVEABLE,
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, AppendMenuW, CreatePopupMenu, CreateWindowExA,
-    DestroyMenu, DestroyWindow, DispatchMessageA, GetClientRect, GetCursorPos,
-    GetMessageA, GetSystemMetrics, IsWindowVisible, LoadCursorA,
-    MessageBoxW, PostMessageW, RegisterClassExA, SetForegroundWindow, SetTimer, ShowWindow, TrackPopupMenu,
-    TranslateMessage, UnregisterClassA, CS_HREDRAW, CS_VREDRAW, IDC_ARROW, MB_ICONERROR, MB_OK,
-    MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOW, TPM_RETURNCMD, TPM_RIGHTBUTTON, WS_EX_ACCEPTFILES,
-    WS_OVERLAPPEDWINDOW,
+    AdjustWindowRectEx, AppendMenuW, CreatePopupMenu, CreateWindowExA, DestroyMenu, DestroyWindow,
+    DispatchMessageA, GetClientRect, GetCursorPos, GetMessageA, GetSystemMetrics, IsWindowVisible,
+    LoadCursorA, MessageBoxW, PostMessageW, RegisterClassExA, SetForegroundWindow, SetTimer,
+    ShowWindow, TrackPopupMenu, TranslateMessage, UnregisterClassA, CS_HREDRAW, CS_VREDRAW,
+    IDC_ARROW, MB_ICONERROR, MB_OK, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOW,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WS_EX_ACCEPTFILES, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::editor::host::{EditorHandle, Result as DrawResult};
@@ -134,7 +132,11 @@ fn tracing() -> bool {
 /// tier can never overflow the two-row band.
 pub const fn toolbar_metrics(tier: IconSize) -> (i32, i32, i32) {
     let raw = tier.pixels() + 12;
-    let edge = if raw > TOOLBAR_ROW_H { TOOLBAR_ROW_H } else { raw };
+    let edge = if raw > TOOLBAR_ROW_H {
+        TOOLBAR_ROW_H
+    } else {
+        raw
+    };
     let gap = if matches!(tier, IconSize::XL) { 8 } else { 6 };
     let inset = if edge > 30 { 8 } else { 7 };
     (edge, gap, inset)
@@ -155,7 +157,11 @@ struct ToolRect {
 /// `client_w - 2` is dropped together with every later button in that row
 /// (truncation; no third row). The other row is laid out independently, so a
 /// short first row cannot hide a still-fitting second row.
-fn toolbar_layout(tier: IconSize, client_w: i32, slots: &[(&'static str, i32, i32)]) -> Vec<ToolRect> {
+fn toolbar_layout(
+    tier: IconSize,
+    client_w: i32,
+    slots: &[(&'static str, i32, i32)],
+) -> Vec<ToolRect> {
     let (edge, gap, _) = toolbar_metrics(tier);
     let mut out = Vec::with_capacity(slots.len());
     let mut left = TOOLBAR_SIDE;
@@ -575,7 +581,9 @@ impl Preview {
     }
 
     fn image_bounds(&self) -> Option<(i32, i32)> {
-        self.image.as_ref().map(|i| (i.width as i32, i.height as i32))
+        self.image
+            .as_ref()
+            .map(|i| (i.width as i32, i.height as i32))
     }
 
     /// Convert a client point to image pixels using the same fitted rect
@@ -800,7 +808,6 @@ impl Preview {
         DeleteObject(white as *mut _);
     }
 
-
     /// Top action band and bottom status strip. The original's
     /// `MainDock` carries three docked toolbars; this is the subset with
     /// real commands here, so every button does something.
@@ -846,7 +853,13 @@ impl Preview {
             DeleteObject(brush as *mut _);
             let text = wide(crate::i18n::t(label));
             let dy = if r.h <= 28 { 7 } else { (r.h - 16) / 2 };
-            TextOutW(hdc, r.left + inset, r.top + dy, text.as_ptr(), (text.len() - 1) as i32);
+            TextOutW(
+                hdc,
+                r.left + inset,
+                r.top + dy,
+                text.as_ptr(),
+                (text.len() - 1) as i32,
+            );
         }
         // Row 3 carries the image dimensions, like the third dock's
         // read-only info panel. The dimension segment reuses the
@@ -907,7 +920,13 @@ impl Preview {
                 DeleteObject(accent as *mut _);
             }
             let name = wide(&tab.name);
-            TextOutW(hdc, tr.left + 6, tab_top + 5, name.as_ptr(), (name.len() - 1) as i32);
+            TextOutW(
+                hdc,
+                tr.left + 6,
+                tab_top + 5,
+                name.as_ptr(),
+                (name.len() - 1) as i32,
+            );
             // Close box.
             MoveToEx(hdc, tr.right - 13, tab_top + 6, std::ptr::null_mut());
             LineTo(hdc, tr.right - 7, tab_top + 12);
@@ -1160,9 +1179,7 @@ impl Preview {
                     } else {
                         0
                     };
-                let label = wide(
-                    &crate::i18n::t("prev.sel_menu").replace("{name}", mode.label()),
-                );
+                let label = wide(&crate::i18n::t("prev.sel_menu").replace("{name}", mode.label()));
                 AppendMenuW(menu, flags, 30 + i, label.as_ptr());
             }
             let mut pt = std::mem::zeroed();
@@ -1497,9 +1514,27 @@ impl Preview {
                 CloseClipboard();
                 return;
             }
-            let rd_u32 = |o: usize| u32::from_le_bytes(std::slice::from_raw_parts(base.add(o), 4).try_into().unwrap());
-            let rd_i32 = |o: usize| i32::from_le_bytes(std::slice::from_raw_parts(base.add(o), 4).try_into().unwrap());
-            let rd_u16 = |o: usize| u16::from_le_bytes(std::slice::from_raw_parts(base.add(o), 2).try_into().unwrap());
+            let rd_u32 = |o: usize| {
+                u32::from_le_bytes(
+                    std::slice::from_raw_parts(base.add(o), 4)
+                        .try_into()
+                        .unwrap(),
+                )
+            };
+            let rd_i32 = |o: usize| {
+                i32::from_le_bytes(
+                    std::slice::from_raw_parts(base.add(o), 4)
+                        .try_into()
+                        .unwrap(),
+                )
+            };
+            let rd_u16 = |o: usize| {
+                u16::from_le_bytes(
+                    std::slice::from_raw_parts(base.add(o), 2)
+                        .try_into()
+                        .unwrap(),
+                )
+            };
             let header = rd_u32(0);
             let bw = rd_i32(4);
             let bh = rd_i32(8);
@@ -1594,9 +1629,7 @@ impl Preview {
     fn save_png(&mut self) {
         let target = std::env::var_os("FSC_RS_OUT")
             .map(std::path::PathBuf::from)
-            .or_else(|| {
-                crate::editor::filedialog::save_image("Screenshot.png", None, self.hwnd)
-            });
+            .or_else(|| crate::editor::filedialog::save_image("Screenshot.png", None, self.hwnd));
         let Some(path) = target else {
             return;
         };
@@ -2146,7 +2179,9 @@ fn apply_actions(actions: &[Action], hwnd: HWND, editor: &Option<EditorHandle>) 
                 Action::Restore(_) => {
                     // Resolved to Show/Hide by `VisState::resolve` before this
                     // layer runs; an unresolved restore here is a wiring bug.
-                    eprintln!("[preview] unresolved Restore action reached the execution layer; skipping");
+                    eprintln!(
+                        "[preview] unresolved Restore action reached the execution layer; skipping"
+                    );
                 }
             }
         }
@@ -2180,14 +2215,7 @@ pub fn add_capture(image: RgbaImage) -> bool {
     }
     let hwnd = unsafe { (*ptr).hwnd };
     let payload = Box::into_raw(Box::new(image));
-    let posted = unsafe {
-        PostMessageW(
-            hwnd,
-            WM_APP_ADD_TAB,
-            payload as usize,
-            0,
-        )
-    } != 0;
+    let posted = unsafe { PostMessageW(hwnd, WM_APP_ADD_TAB, payload as usize, 0) } != 0;
     if !posted {
         // The target died between the check and the post; reclaim the image.
         unsafe {
@@ -2262,10 +2290,38 @@ mod tests {
     #[test]
     fn selection_box_normalizes_and_clamps_to_the_image() {
         let s = SelBox::normalized(90, 80, 10, 20, 100, 60);
-        assert_eq!(s, SelBox { l: 10, t: 20, r: 90, b: 60 });
-        let s = SelBox { l: -20, t: -5, r: 400, b: 900 }.clamp(100, 60);
-        assert_eq!(s, SelBox { l: 0, t: 0, r: 100, b: 60 });
-        assert!(SelBox { l: 5, t: 5, r: 6, b: 6 }.is_empty());
+        assert_eq!(
+            s,
+            SelBox {
+                l: 10,
+                t: 20,
+                r: 90,
+                b: 60
+            }
+        );
+        let s = SelBox {
+            l: -20,
+            t: -5,
+            r: 400,
+            b: 900,
+        }
+        .clamp(100, 60);
+        assert_eq!(
+            s,
+            SelBox {
+                l: 0,
+                t: 0,
+                r: 100,
+                b: 60
+            }
+        );
+        assert!(SelBox {
+            l: 5,
+            t: 5,
+            r: 6,
+            b: 6
+        }
+        .is_empty());
     }
 
     #[test]
@@ -2282,16 +2338,16 @@ mod tests {
         for m in modes {
             assert!(!m.label().is_empty());
         }
-        assert_eq!(
-            SelMode::RoundRect.label(),
-            crate::i18n::t("sel.roundrect")
-        );
+        assert_eq!(SelMode::RoundRect.label(), crate::i18n::t("sel.roundrect"));
     }
 
     #[test]
     fn toolbar_exposes_image_edit_actions_and_tabs_are_separate() {
         let labels: Vec<_> = Preview::toolbar_buttons().iter().map(|b| b.0).collect();
-        for needed in ["tb.save", "tb.print", "tb.draw", "tb.copy", "tb.cut", "tb.paste", "tb.crop", "tb.del", "tb.sel"] {
+        for needed in [
+            "tb.save", "tb.print", "tb.draw", "tb.copy", "tb.cut", "tb.paste", "tb.crop", "tb.del",
+            "tb.sel",
+        ] {
             assert!(labels.contains(&needed), "missing {needed}");
         }
         assert_eq!(Preview::toolbar_buttons().len(), 16);
@@ -2350,7 +2406,10 @@ mod tests {
             .collect();
         // Non-decreasing across the four tiers; the cap holds for every tier.
         for w in edges.windows(2) {
-            assert!(w[0] <= w[1], "edge must not shrink between tiers: {edges:?}");
+            assert!(
+                w[0] <= w[1],
+                "edge must not shrink between tiers: {edges:?}"
+            );
         }
         for &e in &edges {
             assert!(e <= TOOLBAR_ROW_H, "edge {e} overflows the row band");
@@ -2364,7 +2423,11 @@ mod tests {
         let slots = Preview::toolbar_buttons();
         for tier in IconSize::ALL {
             let laid = toolbar_layout(tier, i32::MAX, &slots);
-            assert_eq!(laid.len(), slots.len(), "tier {tier:?} must keep every slot wide");
+            assert_eq!(
+                laid.len(),
+                slots.len(),
+                "tier {tier:?} must keep every slot wide"
+            );
         }
     }
 
@@ -2373,7 +2436,10 @@ mod tests {
         let slots = Preview::toolbar_buttons();
         // 100 px client: the first 48+6 button fits, the second does not.
         let laid = toolbar_layout(IconSize::Small, 100, &slots);
-        assert!(laid.len() < slots.len(), "narrow window must drop overflowing slots");
+        assert!(
+            laid.len() < slots.len(),
+            "narrow window must drop overflowing slots"
+        );
         assert_eq!(laid[0].idx, 0);
         // A dropped slot past the edge is not hit-testable.
         assert!(Preview::toolbar_hit_in(90, 10, IconSize::Small, 100, &slots).is_none());
@@ -2508,7 +2574,12 @@ mod tests {
         assert!(!no_image.copy_selection(false));
 
         let mut empty_sel = preview_for_test(Some(RgbaImage::new(8, 4)));
-        empty_sel.sel = Some(SelBox { l: 3, t: 2, r: 3, b: 4 });
+        empty_sel.sel = Some(SelBox {
+            l: 3,
+            t: 2,
+            r: 3,
+            b: 4,
+        });
         assert!(!empty_sel.copy_selection(false));
     }
 

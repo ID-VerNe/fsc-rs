@@ -23,8 +23,8 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontA, CreatePen, CreateSolidBrush,
     DeleteDC, DeleteObject, FrameRgn, GetDC, OffsetRgn, ReleaseDC, SelectClipRgn, SelectObject,
-    SRCCOPY, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DEFAULT_CHARSET, NOTSRCCOPY, PS_SOLID,
-    BI_RGB,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DEFAULT_CHARSET, DIB_RGB_COLORS, NOTSRCCOPY, PS_SOLID,
+    SRCCOPY,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_CONTROL, VK_ESCAPE, VK_F1, VK_RETURN, VK_SHIFT, VK_SPACE,
@@ -32,9 +32,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExA, DefWindowProcA, DestroyWindow, GetCursorPos, KillTimer, LoadCursorA,
     RegisterClassExA, SetCursor, SetForegroundWindow, SetTimer, TranslateMessage, WindowFromPoint,
-    WNDCLASSEXA, WS_EX_TOPMOST, WS_POPUP, WM_CLOSE,
-    WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP,
-    WM_TIMER, WM_USER,
+    WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP,
+    WM_TIMER, WM_USER, WNDCLASSEXA, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::capture::freeze::{DesktopRect, FrozenDesktop};
@@ -171,7 +170,14 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
         };
         let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
         let hdc_ref = GetDC(std::ptr::null_mut());
-        let hbmp = CreateDIBSection(hdc_ref, &mut bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+        let hbmp = CreateDIBSection(
+            hdc_ref,
+            &mut bmi,
+            DIB_RGB_COLORS,
+            &mut bits,
+            std::ptr::null_mut(),
+            0,
+        );
         if !hdc_ref.is_null() {
             ReleaseDC(std::ptr::null_mut(), hdc_ref);
         }
@@ -202,7 +208,19 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
         let dpi = screen_dpi();
         let frame_extra = if dpi >= 144 { 1 } else { 0 };
         let tips_font = CreateFontA(
-            -scale(11, dpi), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, 0, 0,
+            -scale(11, dpi),
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            0,
+            0,
+            0,
+            0,
             b"Tahoma\0".as_ptr() as *const u8,
         );
         let prev_foreground = windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
@@ -283,7 +301,8 @@ unsafe fn destroy_resources(ov: &mut Overlay) {
 fn create_and_run() -> bool {
     unsafe {
         let class_name = b"FSCaptureWindowOverlay\0";
-        let hinstance = windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(std::ptr::null());
+        let hinstance =
+            windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(std::ptr::null());
 
         let wc = WNDCLASSEXA {
             cbSize: mem::size_of::<WNDCLASSEXA>() as u32,
@@ -331,12 +350,18 @@ fn create_and_run() -> bool {
         with(|o| build_grid(o)).expect("overlay missing");
 
         // Hand cursor over the overlay (spec 03 §12: crHandPoint).
-        let hand = LoadCursorA(std::ptr::null_mut(), windows_sys::Win32::UI::WindowsAndMessaging::OCR_HAND as *const u8);
+        let hand = LoadCursorA(
+            std::ptr::null_mut(),
+            windows_sys::Win32::UI::WindowsAndMessaging::OCR_HAND as *const u8,
+        );
         if !hand.is_null() {
             SetCursor(hand);
         }
 
-        windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(hwnd, windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOW);
+        windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
+            hwnd,
+            windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOW,
+        );
         windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
         // Force foreground by polling (spec 03 §2.2 FormActivate: verify
         // WindowFromPoint(Left+5, Top+5) is us).
@@ -346,7 +371,10 @@ fn create_and_run() -> bool {
 
         if std::env::var_os("FSC_RS_TRACE").is_some() {
             let fg = windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
-            let corner = WindowFromPoint(POINT { x: d.left + 5, y: d.top + 5 });
+            let corner = WindowFromPoint(POINT {
+                x: d.left + 5,
+                y: d.top + 5,
+            });
             println!(
                 "[wov] created hwnd={hwnd:?} fg={fg:?} corner={corner:?} desktop={}x{}@({},{})",
                 d.width, d.height, d.left, d.top
@@ -362,7 +390,12 @@ fn create_and_run() -> bool {
 
         let mut msg = mem::zeroed();
         loop {
-            let r = windows_sys::Win32::UI::WindowsAndMessaging::GetMessageA(&mut msg, std::ptr::null_mut(), 0, 0);
+            let r = windows_sys::Win32::UI::WindowsAndMessaging::GetMessageA(
+                &mut msg,
+                std::ptr::null_mut(),
+                0,
+                0,
+            );
             if r <= 0 {
                 break;
             }
@@ -385,7 +418,10 @@ unsafe fn force_foreground(hwnd: HWND, d: DesktopRect) {
     // (the overlay is created inside its WM_HOTKEY dispatch, so it is
     // foreground by construction at this point).
     let fg = windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
-    let fg_tid = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(fg, std::ptr::null_mut());
+    let fg_tid = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
+        fg,
+        std::ptr::null_mut(),
+    );
     let my_tid = windows_sys::Win32::System::Threading::GetCurrentThreadId();
     if fg_tid != 0 && fg_tid != my_tid {
         windows_sys::Win32::System::Threading::AttachThreadInput(my_tid, fg_tid, 1);
@@ -394,7 +430,10 @@ unsafe fn force_foreground(hwnd: HWND, d: DesktopRect) {
     let start = windows_sys::Win32::System::SystemInformation::GetTickCount();
     let mut msg = mem::zeroed();
     loop {
-        let pt = POINT { x: d.left + 5, y: d.top + 5 };
+        let pt = POINT {
+            x: d.left + 5,
+            y: d.top + 5,
+        };
         if WindowFromPoint(pt) == hwnd {
             break;
         }
@@ -402,8 +441,13 @@ unsafe fn force_foreground(hwnd: HWND, d: DesktopRect) {
             break;
         }
         if windows_sys::Win32::UI::WindowsAndMessaging::PeekMessageA(
-            &mut msg, std::ptr::null_mut(), 0, 0, 0,
-        ) != 0 {
+            &mut msg,
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+        ) != 0
+        {
             TranslateMessage(&msg);
             windows_sys::Win32::UI::WindowsAndMessaging::DispatchMessageA(&msg);
         }
@@ -507,8 +551,16 @@ unsafe fn place_panel(ov: &mut Overlay, sx: i32, sy: i32) {
     let mid_x = (mon.left + mon.right) / 2;
     let mid_y = (mon.top + mon.bottom) / 2;
     // Opposite side of the cursor within the monitor.
-    let mut lx = if sx < mid_x { mon.right - PANEL_W - off } else { mon.left + off };
-    let mut ly = if sy < mid_y { mon.bottom - PANEL_H - off } else { mon.top + off };
+    let mut lx = if sx < mid_x {
+        mon.right - PANEL_W - off
+    } else {
+        mon.left + off
+    };
+    let mut ly = if sy < mid_y {
+        mon.bottom - PANEL_H - off
+    } else {
+        mon.top + off
+    };
     lx = lx.clamp(mon.left, mon.right - PANEL_W);
     ly = ly.clamp(mon.top, mon.bottom - PANEL_H);
     ov.panel_rect = Some((lx - ov.desktop.left, ly - ov.desktop.top));
@@ -716,14 +768,22 @@ unsafe fn accept_single(ov: &mut Overlay, backdrop: u32) {
     if item.kind == crate::capture::hit::ShapeKind::Rect {
         let mut pixels = vec![0u8; (w as usize) * (h as usize) * 3];
         for row in 0..h as usize {
-            let src = ov.work_bits.add((dt as usize + row) * stride + (dl as usize) * 3);
+            let src = ov
+                .work_bits
+                .add((dt as usize + row) * stride + (dl as usize) * 3);
             std::ptr::copy_nonoverlapping(
                 src,
                 pixels.as_mut_ptr().add(row * w as usize * 3),
                 w as usize * 3,
             );
         }
-        ov.result = Some(CaptureResult { left: l, top: t, width: w, height: h, pixels });
+        ov.result = Some(CaptureResult {
+            left: l,
+            top: t,
+            width: w,
+            height: h,
+            pixels,
+        });
         return;
     }
 
@@ -744,7 +804,14 @@ unsafe fn accept_single(ov: &mut Overlay, backdrop: u32) {
     };
     let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
     let hdc_ref = GetDC(std::ptr::null_mut());
-    let hbmp = CreateDIBSection(hdc_ref, &mut bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+    let hbmp = CreateDIBSection(
+        hdc_ref,
+        &mut bmi,
+        DIB_RGB_COLORS,
+        &mut bits,
+        std::ptr::null_mut(),
+        0,
+    );
     if !hdc_ref.is_null() {
         ReleaseDC(std::ptr::null_mut(), hdc_ref);
     }
@@ -762,7 +829,12 @@ unsafe fn accept_single(ov: &mut Overlay, backdrop: u32) {
     SelectObject(tdc, hbmp as _);
     // Fill with the backdrop first (COLORREF -> BGR bytes).
     let bbrush = CreateSolidBrush(backdrop);
-    let rc = RECT { left: 0, top: 0, right: w, bottom: h };
+    let rc = RECT {
+        left: 0,
+        top: 0,
+        right: w,
+        bottom: h,
+    };
     windows_sys::Win32::Graphics::Gdi::FillRect(tdc, &rc, bbrush);
     DeleteObject(bbrush as _);
     // Clone the region and offset it so the window lands at the temp's
@@ -791,7 +863,13 @@ unsafe fn accept_single(ov: &mut Overlay, backdrop: u32) {
     }
     DeleteDC(tdc);
     DeleteObject(hbmp as _);
-    ov.result = Some(CaptureResult { left: l, top: t, width: w, height: h, pixels });
+    ov.result = Some(CaptureResult {
+        left: l,
+        top: t,
+        width: w,
+        height: h,
+        pixels,
+    });
 }
 
 /// Backdrop colour for clipped-away areas (spec 03 §8.1 step 6): white
@@ -840,7 +918,14 @@ pub fn capture_at(pt: POINT, hwnd: HWND, settings: &ProgramSettings) -> Option<C
         };
         let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
         let hdc_ref = GetDC(std::ptr::null_mut());
-        let hbmp = CreateDIBSection(hdc_ref, &mut bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+        let hbmp = CreateDIBSection(
+            hdc_ref,
+            &mut bmi,
+            DIB_RGB_COLORS,
+            &mut bits,
+            std::ptr::null_mut(),
+            0,
+        );
         if !hdc_ref.is_null() {
             ReleaseDC(std::ptr::null_mut(), hdc_ref);
         }
@@ -873,8 +958,13 @@ pub fn capture_at(pt: POINT, hwnd: HWND, settings: &ProgramSettings) -> Option<C
         if std::env::var_os("FSC_RS_TRACE").is_some() {
             println!(
                 "[wov] pick hwnd={:?} rect=({},{})-({},{}) dwm={} kind={:?}",
-                item.hwnd, item.rect.left, item.rect.top, item.rect.right, item.rect.bottom,
-                item.dwm, item.kind
+                item.hwnd,
+                item.rect.left,
+                item.rect.top,
+                item.rect.right,
+                item.rect.bottom,
+                item.dwm,
+                item.kind
             );
         }
         let backdrop = backdrop_color(settings);
@@ -970,7 +1060,14 @@ unsafe fn accept_multi(ov: &mut Overlay) {
     };
     let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
     let hdc_ref = GetDC(std::ptr::null_mut());
-    let hbmp = CreateDIBSection(hdc_ref, &mut bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+    let hbmp = CreateDIBSection(
+        hdc_ref,
+        &mut bmi,
+        DIB_RGB_COLORS,
+        &mut bits,
+        std::ptr::null_mut(),
+        0,
+    );
     if !hdc_ref.is_null() {
         ReleaseDC(std::ptr::null_mut(), hdc_ref);
     }
@@ -1027,7 +1124,12 @@ unsafe fn accept_multi(ov: &mut Overlay) {
 
 // --- window procedure ------------------------------------------------------
 
-unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> windows_sys::Win32::Foundation::LRESULT {
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> windows_sys::Win32::Foundation::LRESULT {
     let Some(()) = with(|_| ()) else {
         return DefWindowProcA(hwnd, msg, wp, lp);
     };

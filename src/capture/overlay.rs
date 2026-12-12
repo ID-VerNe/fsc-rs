@@ -23,25 +23,25 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 type HdcAlias = windows_sys::Win32::Graphics::Gdi::HDC;
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontA, DeleteDC, DeleteObject,
-    EndPaint, GetDC, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS,
-    DEFAULT_CHARSET, R2_XORPEN, SRCCOPY, BI_RGB,
+    EndPaint, GetDC, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    DEFAULT_CHARSET, DIB_RGB_COLORS, R2_XORPEN, SRCCOPY,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_DOWN, VK_ESCAPE, VK_F1, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExA, DefWindowProcA, DestroyWindow, DispatchMessageA, GetMessageA, GetCursorPos,
-    LoadCursorA, RegisterClassExA, SetCursor, SetForegroundWindow, ShowWindow,
-    TranslateMessage, WindowFromPoint, WNDCLASSEXA, WS_POPUP, WM_CLOSE, WM_DESTROY, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, SW_SHOW,
+    CreateWindowExA, DefWindowProcA, DestroyWindow, DispatchMessageA, GetCursorPos, GetMessageA,
+    LoadCursorA, RegisterClassExA, SetCursor, SetForegroundWindow, ShowWindow, TranslateMessage,
+    WindowFromPoint, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_PAINT, WNDCLASSEXA, WS_POPUP,
 };
 
-use crate::config::ProgramSettings;
 use crate::capture::freeze::{DesktopRect, FrozenDesktop};
 use crate::capture::tips::{
     draw_tips, make_tips_fonts, monitor_at, place_tips_panels, scale, screen_dpi,
     update_tips_visibility,
 };
+use crate::config::ProgramSettings;
 
 /// Result of an accepted capture: 24-bit RGB pixels, top-down, plus the
 /// selection rect in desktop coordinates.
@@ -113,7 +113,6 @@ pub struct Overlay {
     font: windows_sys::Win32::Graphics::Gdi::HFONT,
 }
 
-
 /// One tips panel: 244x359, positioned at a monitor corner (spec 01 §6.1).
 #[derive(Clone, Copy)]
 pub struct TipsPanel {
@@ -125,7 +124,11 @@ pub struct TipsPanel {
 
 impl TipsPanel {
     fn hidden() -> Self {
-        TipsPanel { left: 0, top: 0, visible: false }
+        TipsPanel {
+            left: 0,
+            top: 0,
+            visible: false,
+        }
     }
 }
 
@@ -198,7 +201,14 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
         };
         let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
         let hdc_ref = GetDC(std::ptr::null_mut());
-        let master_hbmp = CreateDIBSection(hdc_ref, &mut bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+        let master_hbmp = CreateDIBSection(
+            hdc_ref,
+            &mut bmi,
+            DIB_RGB_COLORS,
+            &mut bits,
+            std::ptr::null_mut(),
+            0,
+        );
         if hdc_ref.is_null() {
             ReleaseDC(std::ptr::null_mut(), hdc_ref);
         } else {
@@ -229,7 +239,10 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
             return None;
         }
         SelectObject(master_dc, master_hbmp as _);
-        eprintln!("[bench] master dib+copy {} us", t_master.elapsed().as_micros());
+        eprintln!(
+            "[bench] master dib+copy {} us",
+            t_master.elapsed().as_micros()
+        );
 
         // DIB for the work bitmap so the window can blit from it.
         let mut bmi = BITMAPINFO {
@@ -246,7 +259,14 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
         };
         let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
         let hdc_ref = GetDC(std::ptr::null_mut());
-        let work_hbmp = CreateDIBSection(hdc_ref, &mut bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+        let work_hbmp = CreateDIBSection(
+            hdc_ref,
+            &mut bmi,
+            DIB_RGB_COLORS,
+            &mut bits,
+            std::ptr::null_mut(),
+            0,
+        );
         ReleaseDC(std::ptr::null_mut(), hdc_ref);
         if work_hbmp.is_null() || bits.is_null() {
             if !work_hbmp.is_null() {
@@ -261,7 +281,14 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
         // the delivered image (spec 01 §11.8).
         let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
         let hdc_ref = GetDC(std::ptr::null_mut());
-        let work_hbmp = CreateDIBSection(hdc_ref, &mut bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+        let work_hbmp = CreateDIBSection(
+            hdc_ref,
+            &mut bmi,
+            DIB_RGB_COLORS,
+            &mut bits,
+            std::ptr::null_mut(),
+            0,
+        );
         if !hdc_ref.is_null() {
             ReleaseDC(std::ptr::null_mut(), hdc_ref);
         }
@@ -291,13 +318,28 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
             return None;
         }
         SelectObject(work_dc, work_hbmp as _);
-        eprintln!("[bench] work dib+copy {} us", t_master.elapsed().as_micros());
+        eprintln!(
+            "[bench] work dib+copy {} us",
+            t_master.elapsed().as_micros()
+        );
 
         // Fonts: DFM authored at 96 dpi with Font.Height=-11 (Tahoma 8pt);
         // every metric is MulDiv'd by PixelsPerInch/96 (spec 01 §2.5).
         let dpi = screen_dpi();
         let font = CreateFontA(
-            -scale(11, dpi), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, 0, 0,
+            -scale(11, dpi),
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            0,
+            0,
+            0,
+            0,
             b"Tahoma\0".as_ptr() as *const u8,
         );
         let (hint_font, _readout_font) = make_tips_fonts(dpi);
@@ -408,7 +450,8 @@ fn destroy_overlay_resources(ov: &mut Overlay) {
 fn create_and_run_overlay(t_start: std::time::Instant) -> bool {
     unsafe {
         let class_name = b"FSCaptureRectOverlay\0";
-        let hinstance = windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(std::ptr::null());
+        let hinstance =
+            windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(std::ptr::null());
 
         let wc = WNDCLASSEXA {
             cbSize: mem::size_of::<WNDCLASSEXA>() as u32,
@@ -452,7 +495,10 @@ fn create_and_run_overlay(t_start: std::time::Instant) -> bool {
 
         // Custom cross cursor (original uses resource 1780; the system
         // cross cursor is the closest built-in equivalent).
-        let cross = LoadCursorA(std::ptr::null_mut(), windows_sys::Win32::UI::WindowsAndMessaging::OCR_CROSS as *const u8);
+        let cross = LoadCursorA(
+            std::ptr::null_mut(),
+            windows_sys::Win32::UI::WindowsAndMessaging::OCR_CROSS as *const u8,
+        );
         if !cross.is_null() {
             SetCursor(cross);
         }
@@ -513,8 +559,13 @@ unsafe fn force_foreground(hwnd: HWND, d: DesktopRect) {
         }
         // Pump without dispatching to keep the UI responsive.
         if windows_sys::Win32::UI::WindowsAndMessaging::PeekMessageA(
-            &mut msg, std::ptr::null_mut(), 0, 0, 0 /* PM_NOREMOVE */,
-        ) != 0 {
+            &mut msg,
+            std::ptr::null_mut(),
+            0,
+            0,
+            0, /* PM_NOREMOVE */
+        ) != 0
+        {
             TranslateMessage(&msg);
             DispatchMessageA(&msg);
         }
@@ -647,14 +698,7 @@ unsafe fn finish_selection(ov: &mut Overlay) {
     }
     // Crop from the CLEAN master, not the XOR-edited work copy
     // (spec 01 §11.8: a rewrite should crop from a clean master).
-    match crop_rect(
-        ov.master_slice(),
-        ov.master_stride,
-        ax,
-        ay,
-        bx,
-        by,
-    ) {
+    match crop_rect(ov.master_slice(), ov.master_stride, ax, ay, bx, by) {
         Some((left, top, w, h, pixels)) => {
             ov.result = Some(CaptureResult {
                 left: ov.desktop.left + left,
@@ -917,7 +961,9 @@ unsafe fn restore_label_area(ov: &mut Overlay) {
     }
     // Copy master pixels back into the work DIB.
     let src = (ov.master_bits as *const u8).add((t as usize) * ov.master_stride + (l as usize) * 3);
-    let dst = ov.work_bits_ptr.add((t as usize) * ov.work_stride + (l as usize) * 3);
+    let dst = ov
+        .work_bits_ptr
+        .add((t as usize) * ov.work_stride + (l as usize) * 3);
     for row in 0..h as usize {
         std::ptr::copy_nonoverlapping(
             src.add(row * ov.master_stride),
@@ -981,7 +1027,13 @@ unsafe fn draw_size_label(ov: &mut Overlay) {
     // Text in dark blue.
     let old_text = windows_sys::Win32::Graphics::Gdi::SetTextColor(dc, 0x4D1100u32);
     let old_bk = windows_sys::Win32::Graphics::Gdi::SetBkMode(dc, 2 /* OPAQUE */);
-    windows_sys::Win32::Graphics::Gdi::TextOutA(dc, lx, ly, bytes.as_ptr() as *const u8, bytes.len() as i32);
+    windows_sys::Win32::Graphics::Gdi::TextOutA(
+        dc,
+        lx,
+        ly,
+        bytes.as_ptr() as *const u8,
+        bytes.len() as i32,
+    );
     windows_sys::Win32::Graphics::Gdi::SetBkMode(dc, old_bk);
     windows_sys::Win32::Graphics::Gdi::SetTextColor(dc, old_text);
 
@@ -1087,15 +1139,7 @@ unsafe fn flush_rect(ov: &Overlay, dirty: Rect) {
     let w = dirty.width();
     let h = dirty.height();
     BitBlt(
-        hdc_win,
-        dirty.l,
-        dirty.t,
-        w,
-        h,
-        ov.work_dc,
-        dirty.l,
-        dirty.t,
-        SRCCOPY,
+        hdc_win, dirty.l, dirty.t, w, h, ov.work_dc, dirty.l, dirty.t, SRCCOPY,
     );
     windows_sys::Win32::Graphics::Gdi::ReleaseDC(ov.hwnd, hdc_win);
 }
