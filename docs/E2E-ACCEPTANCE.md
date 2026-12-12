@@ -8,7 +8,7 @@
 - 关闭原版 **FastStone Capture**（`FSCapture.exe`）。它的红色截图 overlay 会污染截图和前台判断。
 - 显示器缩放可以是 150%；脚本启动时调用 `SetProcessDpiAwarenessContext(-4)`，坐标按物理像素处理。
 - 使用 **Windows PowerShell 5.1** 运行（脚本含中文，必须保持 UTF-8 BOM）。
-- 不需要 PIP/虚拟桌面；脚本用 Win32 `SetCursorPos`、`mouse_event`、`keybd_event` 和 `CopyFromScreen` 操作本机桌面。
+- 不需要 PIP/虚拟桌面；截图用 `CopyFromScreen`。Copy 场景的选区拖拽走 `PostMessage` 鼠标消息直送预览 hwnd（客户区坐标）；Ctrl+C 在 `AttachThreadInput` + `SetForegroundWindow` + 轮询确认前台后用 `keybd_event` 发送。`SetCursorPos`/`mouse_event` 物理光标仅保留给 Save/RoundTrip 的 Draw 图标点击场景。
 
 ## 2. 快速开始
 
@@ -94,16 +94,18 @@ $t = [IO.File]::ReadAllText($p, [Text.Encoding]::UTF8)
 
 ## 6. 当前基线（2026-12-12）
 
-被测：`target\release\fsc-rs.exe`，9,894,400 B，SHA256 `07E49DB484203CC0EB54595A22A7350522B82BEE419F64A261B06A979ED19A71`；PE 头 `Subsystem=2 (Windows GUI)`（#77，旧 master 构建为 `Subsystem=3 (Console)`）。
+被测：`target\release\fsc-rs.exe`，9,894,400 B，PE 头 `Subsystem=2 (Windows GUI)`（#77，旧 master 构建为 `Subsystem=3 (Console)`）；本机构建 SHA256 见对应轮次 `RESULT.md`。
 
 | 场景 | 结果 | 归因 |
 | --- | --- | --- |
 | `WindowFlow` | PASS | 4/4：捕获/预览/Draw 置顶链路正常；`release.no-console` 无控制台宿主窗口 |
 | `Save` | PASS | 6/6：显式 `FSC_RS_OUT` 下落盘 2,794,778 B；Draw 关闭；预览恢复/前台；无控制台窗口 |
 | `Save -DefaultSavePath` | PASS | 5/5：另存为对话框可见；Esc 取消后 Draw 保留、进程存活、无新落盘文件；确认落盘分支注入不稳记 SKIP（`save.dialog-confirm`） |
-| `EscapeClose` / `RoundTrip` / `Copy` / `CopyNoSelection` | 本单未重跑 | 沿用 #78 回签结果（见 `evidence/2026-12-12-78-shell-lifecycle/SUMMARY.md`）；关闭路径回归不在 #77 改动面内 |
+| `Copy` | PASS | #83：选区拖拽走直接窗口消息（`WM_LBUTTONDOWN`/`WM_MOUSEMOVE`/`WM_LBUTTONUP`，客户区坐标）；落点按客户区比例计算，预留顶部工具栏 98px、底部标签+状态栏 42px，纵向取中线 ±10%。Ctrl+C 前 `AttachThreadInput` → `SetForegroundWindow` → 轮询确认 `GetForegroundWindow()==preview`，拿不到记 `copy.foreground-failed` 并重试整轮；`copy.preview-closed`、`copy.clipboard-image` PASS |
+| `CopyNoSelection` | PASS | 无选区 Ctrl+C 不关预览、不退进程（`copy.noselection.preview-visible` PASS） |
+| `EscapeClose` / `RoundTrip` | PASS | Esc 回面板（预览隐藏、主面板恢复）；两轮截图→D→Ctrl+S 闭环，无回归 |
 
-结论：本单改动面内的启动子系统与保存链路通过；release 不再附带控制台窗口；显式路径 `Save` 无回归。其余关闭路径的回签状态以 #78 台账为准。
+结论：本单改动面内的 Copy 选区注入链路通过；无选区、Esc 与连续两轮路径无回归。release 不再附带控制台窗口；其余关闭路径的回签状态以 #78 台账为准。
 
 ## 7. Release gate
 
