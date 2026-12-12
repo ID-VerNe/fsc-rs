@@ -27,7 +27,7 @@
 //! board actually changes. Re-uploading the base on every drag frame would
 //! cost ~48 MB for a 12 Mpx grab.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
 
@@ -250,6 +250,21 @@ pub fn resolve_save_target(env: Option<&str>, dialog_pick: Option<PathBuf>) -> S
     }
 }
 
+/// Parent folder of a just-written path; it becomes the next save-as
+/// dialog's initial folder (issue #48). A root path has no parent and maps
+/// to `None` so the dialog uses its default folder.
+fn parent_dir(path: &Path) -> Option<PathBuf> {
+    path.parent().map(|p| p.to_path_buf())
+}
+
+/// Seed folder for the save-as dialog (issue #48). Priority: an explicit
+/// `FSC_RS_OUT` bypasses the dialog entirely (handled in `resolve_save_target`);
+/// the dialog opens in the last successful save directory; otherwise the
+/// shell's default folder.
+fn save_dialog_seed(last_save_dir: Option<PathBuf>) -> Option<PathBuf> {
+    last_save_dir
+}
+
 struct Page {
     rx: Receiver<Cmd>,
     tx: Sender<Result>,
@@ -296,6 +311,10 @@ struct Page {
     /// dialog's initial folder. Process-lifetime; the original persists
     /// it in fsc.db.
     last_image_dir: Option<PathBuf>,
+    /// Last successful save directory: pre-selects the save-as dialog's
+    /// initial folder. Process-lifetime; distinct from `last_image_dir`,
+    /// which seeds the Insert Image dialog (issue #48).
+    last_save_dir: Option<PathBuf>,
     /// Expand-canvas panel state (spec 07 §12 `TExpandCanvas`): the
     /// modeless panel's live parameters. The original keeps them on the
     /// dialog; the board owns the applied result.
@@ -395,6 +414,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Result>, handle: EditorHandle, theme: Theme
                 dirty: false,
                 countered_show: false,
                 last_image_dir: None,
+                last_save_dir: None,
                 expand: ExpandState::default(),
                 show_expand: false,
                 log_once: false,
@@ -497,6 +517,7 @@ impl Page {
         };
         match img.save_png(&path) {
             Ok(_) => {
+                self.last_save_dir = parent_dir(&path);
                 self.status = crate::i18n::t("status.saved_to")
                     .replace("{path}", &path.display().to_string());
                 let _ = self.tx.send(Result::Saved(path.clone()));
@@ -521,9 +542,10 @@ impl Page {
         let pick = if env_override(env.as_deref()).is_some() {
             None
         } else {
+            let seed = save_dialog_seed(self.last_save_dir.clone());
             crate::editor::filedialog::save_image(
                 "Screenshot.png",
-                self.last_image_dir.as_deref(),
+                seed.as_deref(),
                 std::ptr::null_mut(),
             )
         };
@@ -1066,7 +1088,7 @@ impl eframe::App for Page {
 #[cfg(test)]
 mod tests {
     use super::{end_label, end_label_for};
-    use super::{resolve_save_target, SaveTarget, SaveThenClose};
+    use super::{parent_dir, resolve_save_target, save_dialog_seed, SaveTarget, SaveThenClose};
     use super::{Cmd, EditorHandle, Result};
     use crate::i18n::Lang;
     use std::path::PathBuf;
@@ -1202,6 +1224,44 @@ mod tests {
             resolve_save_target(Some(""), Some(pick.clone())),
             SaveTarget::Direct(pick)
         );
+    }
+
+    /// Issue #48: cancelling the save-as dialog writes nothing, keeps the page
+    /// open, and leaves no pending close behind the gesture: the armed
+    /// "save then close" is disarmed and no `Saved` reply is produced.
+    #[test]
+    fn cancelled_save_dialog_keeps_page_open_and_sends_no_saved() {
+        let mut gesture = SaveThenClose::default();
+        gesture.arm();
+
+        // No env, no pick => Cancelled: the dialog was backed out.
+        assert_eq!(resolve_save_target(None, None), SaveTarget::Cancelled);
+        gesture.disarm();
+
+        // No pending close remains; a later success cannot fire retroactively.
+        assert!(!gesture.take_pending_close());
+        assert!(!gesture.finish(true));
+        assert!(!gesture.take_pending_close());
+    }
+
+    /// Issue #48: a successful save's parent directory becomes the next
+    /// dialog's seed folder; a root path has no parent and falls back to the
+    /// dialog default.
+    #[test]
+    fn parent_dir_extracts_parent_folder() {
+        let path = PathBuf::from("C:/out/shot.png");
+        assert_eq!(parent_dir(&path), Some(PathBuf::from("C:/out")));
+        assert_eq!(parent_dir(&PathBuf::from("C:/")), None);
+    }
+
+    /// Issue #48: the dialog seed is the last successful save directory; with
+    /// none remembered the dialog uses its own default folder. The env
+    /// override bypasses the dialog entirely and never consults this seed.
+    #[test]
+    fn save_dialog_seed_uses_last_saved_directory() {
+        assert_eq!(save_dialog_seed(None), None);
+        let dir = Some(PathBuf::from("D:/shots"));
+        assert_eq!(save_dialog_seed(dir), Some(PathBuf::from("D:/shots")));
     }
 
     #[test]

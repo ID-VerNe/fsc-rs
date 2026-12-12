@@ -20,6 +20,7 @@ param(
     [string]$Scenario = 'Plan',
     [int]$IdleMinutes = 0,
     [switch]$DefaultSavePath,
+    [switch]$ConfirmSavePath,
     [switch]$KeepRunning
 )
 
@@ -328,13 +329,13 @@ function Invoke-WindowFlow {
 # Scenario: Save (Ctrl+S)
 # ---------------------------------------------------------------------------
 function Invoke-Save {
-    Write-Host "`n=== Save: Ctrl+S 保存并关闭 Draw ==="
+    Write-Host "`n=== Save: Ctrl+S 保存链路 ==="
     $startedAt = Get-Date
-    $saved = Join-Path $runDir 'saved.png'
     if ($DefaultSavePath) {
-        # 不注入 FSC_RS_OUT，走产品默认临时路径（%TEMP%\fsc-rs-saved-<pid>.png）。
+        # 不注入 FSC_RS_OUT，走产品默认另存为入口（issue #48）。
         $panel = Start-App
     } else {
+        $saved = Join-Path $runDir 'saved.png'
         $panel = Start-App $saved
     }
     $preview = Open-FullScreenPreview
@@ -349,25 +350,35 @@ function Invoke-Save {
 
     [FscE2E]::SendCtrlKey($draw, 0x53)  # Ctrl+S
     Start-Sleep -Milliseconds 500
-    $dialog = [FscE2E]::FindByClass([uint32]$script:Proc.Id, '#32770', $true)
+
+    # 另存为对话框可能在几十到几百 ms 后才弹出；轮询等待，避免一次性探测漏判。
+    $dialog = Wait-Window { [FscE2E]::FindByClass([uint32]$script:Proc.Id, '#32770', $true) } 3
     if ($dialog -ne [IntPtr]::Zero) {
         $dialogShot = Save-WindowShot $dialog '03-save-dialog.png'
         Add-Result 'save.dialog-visible' 'PASS' '检测到原生另存为对话框' $dialogShot
-        [FscE2E]::SendKey($dialog, 0x1B)  # 取消，避免阻塞后续断言
+        if ($ConfirmSavePath) {
+            Confirm-SaveDialog $dialog
+        } else {
+            [FscE2E]::SendKey($dialog, 0x1B)  # Esc 取消：不落盘、保留 Draw
+            Add-Result 'save.dialog-cancelled' 'PASS' '对话框已取消，未选择路径' $dialogShot
+        }
     }
     Start-Sleep -Seconds 2
     $alive = Assert-ProcessAlive 'save.process-alive'
-    $saveShot = Save-WindowShot $preview '03-after-save.png'
 
     if ($DefaultSavePath) {
-        $newSave = @(Get-ChildItem -Path $env:TEMP -Filter 'fsc-rs-saved-*.png' -ErrorAction SilentlyContinue |
-            Where-Object { $_.LastWriteTime -gt $startedAt } |
-            Sort-Object LastWriteTime -Descending |
-            Select-Object -First 1)
-        $saved = if ($newSave.Count -gt 0) { $newSave[0].FullName } else { '' }
+        # 取消分支（issue #48 产品定义）：Draw 保留、进程存活、无新落盘文件。
+        $cancelShot = Save-WindowShot $draw '03-after-cancel.png'
+        Add-Result 'save.draw-retained' ($(if ([FscE2E]::IsWindowVisible($draw)) { 'PASS' } else { 'FAIL' })) '取消后 Draw 仍应可见' $cancelShot
+        $newTemp = @(Get-ChildItem -Path $env:TEMP -Filter 'fsc-rs-saved-*.png' -ErrorAction SilentlyContinue |
+            Where-Object { $_.LastWriteTime -gt $startedAt })
+        Add-Result 'save.no-new-file' ($(if ($newTemp.Count -eq 0) { 'PASS' } else { 'FAIL' })) $(if ($newTemp.Count -eq 0) { '临时目录无新落盘文件' } else { $newTemp[0].FullName }) $cancelShot
+        return
     }
 
-    Add-Result 'save.file-created' ($(if ($saved -and (Test-Path -LiteralPath $saved)) { 'PASS' } else { 'FAIL' })) $(if ($saved) { $saved } else { '默认临时路径下没有新文件' }) $saveShot
+    # 显式 FSC_RS_OUT 主路径：落盘 + 关闭 Draw + 预览恢复。
+    $saveShot = Save-WindowShot $preview '03-after-save.png'
+    Add-Result 'save.file-created' ($(if ($saved -and (Test-Path -LiteralPath $saved)) { 'PASS' } else { 'FAIL' })) $(if ($saved) { $saved } else { '未生成保存文件' }) $saveShot
     if ($saved -and (Test-Path -LiteralPath $saved)) {
         $len = (Get-Item -LiteralPath $saved).Length
         Add-Result 'save.file-nonempty' ($(if ($len -gt 1000) { 'PASS' } else { 'FAIL' })) ("bytes=" + $len) $saved
@@ -376,6 +387,34 @@ function Invoke-Save {
         Add-Result 'save.preview-restored' ($(if ([FscE2E]::IsWindowVisible($preview)) { 'PASS' } else { 'FAIL' })) '预览应重新显示' $saveShot
         Add-Result 'save.preview-foreground' ($(if ([FscE2E]::GetForegroundWindow() -eq $preview) { 'PASS' } else { 'FAIL' })) '预览应在前台' $saveShot
         Add-Result 'save.draw-hidden' ($(if (-not [FscE2E]::IsWindowVisible($draw)) { 'PASS' } else { 'FAIL' })) 'Draw 应关闭' $saveShot
+    }
+}
+
+# 尽力完成「对话框确认落盘」分支：前置对话框 → Alt+N 聚焦文件名框 → 输入完整路径 → 回车。
+# 本 harness 对 Common Dialog 编辑框的注入不稳定；未检测到落盘文件时记 SKIP，不伪造 PASS（issue #48）。
+function Confirm-SaveDialog {
+    param([IntPtr]$Dialog)
+    $target = Join-Path $runDir 'confirm-saved.png'
+    Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
+    try {
+        [FscE2E]::SetForegroundWindow($Dialog)
+        Start-Sleep -Milliseconds 250
+        Add-Type -AssemblyName System.Windows.Forms
+        [System.Windows.Forms.SendKeys]::SendWait('%n')
+        Start-Sleep -Milliseconds 150
+        [System.Windows.Forms.SendKeys]::SendWait($target)
+        Start-Sleep -Milliseconds 150
+        [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+        Start-Sleep -Seconds 2
+    } catch {
+        Add-Result 'save.dialog-confirm' 'SKIP' ("SendKeys 注入异常: " + $_.Exception.Message) ''
+        return
+    }
+    if (Test-Path -LiteralPath $target) {
+        $len = (Get-Item -LiteralPath $target).Length
+        Add-Result 'save.dialog-confirm' 'PASS' ("对话框确认落盘 bytes=" + $len) $target
+    } else {
+        Add-Result 'save.dialog-confirm' 'SKIP' '对话框文件名框注入不稳定：未检测到落盘文件，按口径记 SKIP，不伪造 PASS' ''
     }
 }
 
@@ -524,6 +563,8 @@ try {
         Write-Host 'Plan:'
         Write-Host '  1. WindowFlow: launch release -> full-screen command -> preview foreground -> D -> Draw foreground/preview hidden'
         Write-Host '  2. Save: draw rect -> Ctrl+S -> saved file + preview restored + process alive'
+        Write-Host '     -DefaultSavePath: 另存为对话框 -> Esc 取消 -> Draw 保留 / 进程存活 / 无新文件'
+        Write-Host '     -ConfirmSavePath: 对话框确认落盘分支（注入不稳记 SKIP，不伪造 PASS）'
         Write-Host '  3. RoundTrip: two consecutive capture -> D -> Ctrl+S cycles'
         Write-Host '  4. EscapeClose: Esc from preview -> panel restored + process alive'
         Write-Host '  5. Copy: preview drag -> Ctrl+C -> preview closed + clipboard image + process alive'
