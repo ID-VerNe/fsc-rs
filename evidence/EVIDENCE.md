@@ -29,3 +29,4 @@
 | 51 | fix(draw): Ctrl+S 只保存不退出（期望保存成功后关闭 Draw 页） | fix | st/verify-pending · needs-live-verify | 8b46bc9 | — | 243 passed / 0 failed | evidence/EVIDENCE.d/51.md |
 | 53 | fix(preview): 预览窗口闲置闪退 0xc0000409（BEX64 subcode 7，abort 类终止） | fix | st/verify-pending · needs-live-verify | 83c3c99 | 48812309196 | 258 passed / 0 failed | evidence/EVIDENCE.d/53.md |
 | 71 | fix(preview): 预览信息条去除无依据的对象计数（恒显示「1 个对象」） | fix | st/verify-pending · needs-live-verify | 84cd225 | 48871831812 | 269 passed / 0 failed（268 基线 + 新增 1） | evidence/EVIDENCE.d/71.md |
+| 78 | fix(shell): Draw/预览关闭路径终止整个进程，Ctrl+S 不落盘、Ctrl+C 不复制（P0） | fix | st/review | 3614dfb06d53b01488f0ed143efb32c91f5ad399 | head 最新 green run 见 PR #81 checks（重推前最近一次 green run 48950401063，build success） | 275 passed / 0 failed（271 基线 + 新增 4） | evidence/EVIDENCE.d/78.md |
