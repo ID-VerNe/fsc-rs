@@ -100,16 +100,6 @@ public class FscE2E
         }, IntPtr.Zero);
         return found;
     }
-    public static IntPtr FindConsole(uint pid, string exePath) {
-        IntPtr found = IntPtr.Zero;
-        EnumWindows(delegate(IntPtr h, IntPtr l) {
-            uint p; GetWindowThreadProcessId(h, out p);
-            if (p == pid && Class(h) == "CASCADIA_HOSTING_WINDOW_CLASS" &&
-                Title(h).IndexOf(exePath, StringComparison.OrdinalIgnoreCase) >= 0) { found = h; return false; }
-            return true;
-        }, IntPtr.Zero);
-        return found;
-    }
     public static RECT Rect(IntPtr h) {
         RECT r; GetWindowRect(h, out r); return r;
     }
@@ -204,12 +194,12 @@ function Start-App {
         -RedirectStandardOutput $script:LogOut -RedirectStandardError $script:LogErr
     Start-Sleep -Milliseconds 1600
 
-    # 当前 release 仍是 Console 子系统（见 issue #77）；把控制台藏掉，避免遮挡。
-    $console = [FscE2E]::FindConsole([uint32]$script:Proc.Id, $Exe)
-    if ($console -ne [IntPtr]::Zero) { [FscE2E]::ShowWindow($console, 0) | Out-Null }
-
     $panel = Wait-Window { [FscE2E]::FindByClass([uint32]$script:Proc.Id, 'FSCaptureMainPanel', $true) } 8
     if ($panel -eq [IntPtr]::Zero) { throw 'main panel did not appear' }
+    # GUI 子系统下不应附带控制台宿主窗口（issue #77）；枚举本进程可见窗口按类断言。
+    $consoleHost = [FscE2E]::FindByClass([uint32]$script:Proc.Id, 'CASCADIA_HOSTING_WINDOW_CLASS', $true)
+    $panelShot = Save-WindowShot $panel '00-panel.png'
+    Add-Result 'release.no-console' ($(if ($consoleHost -eq [IntPtr]::Zero) { 'PASS' } else { 'FAIL' })) '无控制台宿主窗口' $panelShot
     # 固定面板位置，避免与桌面上的原版 FastStone Capture/其他工具条重叠。
     [FscE2E]::SetWindowPos($panel, [IntPtr]::Zero, 100, 100, 0, 0, 0x0041) | Out-Null
     Start-Sleep -Milliseconds 200
@@ -579,7 +569,15 @@ try {
         Write-Host 'WARN: 检测到原版 FSCapture.exe；请先关闭它，否则 overlay/工具条可能干扰结果。' -ForegroundColor Yellow
     }
 
-    switch ($Scenario) {
+    # Release gate：PE 头子系统断言（issue #77）。失败记 FAIL，不允许静默跳过；
+    # 门禁未过则不再启动场景，避免把 Console 子系统的截图当成 GUI 验收证据。
+    $subScript = Join-Path $root 'scripts\check-release-subsystem.ps1'
+    $subOut = & pwsh -NoProfile -ExecutionPolicy Bypass -File $subScript -Exe $Exe 2>&1
+    $subOk = ($LASTEXITCODE -eq 0)
+    Add-Result 'release.subsystem' ($(if ($subOk) { 'PASS' } else { 'FAIL' })) ($subOut -join '; ') ''
+
+    if ($subOk) {
+        switch ($Scenario) {
         'WindowFlow' { Invoke-WindowFlow }
         'Save' { Invoke-Save }
         'RoundTrip' { Invoke-RoundTrip }
@@ -596,6 +594,7 @@ try {
             Invoke-CopyNoSelection
             Invoke-Idle
         }
+    }
     }
 } catch {
     Add-Result 'harness.exception' 'FAIL' $_.Exception.Message ''

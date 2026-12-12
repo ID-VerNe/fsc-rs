@@ -1,3 +1,7 @@
+// Release 链接为 Windows GUI 子系统：启动不再附带黑色控制台窗口（issue #77）。
+// debug 构建保留 Console 子系统，便于开发时读取启动日志；该属性在非 Windows 目标上被忽略。
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod capture;
 mod config;
 mod dpi;

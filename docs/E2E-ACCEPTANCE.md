@@ -94,21 +94,23 @@ $t = [IO.File]::ReadAllText($p, [Text.Encoding]::UTF8)
 
 ## 6. 当前基线（2026-12-12）
 
-被测：`target\release\fsc-rs.exe`，9,893,888 B，SHA256 `42D314FD88B36BB5D491CC642FFFB3912F9CDF4565303BA5C10081BD09D61B3E`。
+被测：`target\release\fsc-rs.exe`，9,894,400 B，SHA256 `07E49DB484203CC0EB54595A22A7350522B82BEE419F64A261B06A979ED19A71`；PE 头 `Subsystem=2 (Windows GUI)`（#77，旧 master 构建为 `Subsystem=3 (Console)`）。
 
 | 场景 | 结果 | 归因 |
 | --- | --- | --- |
-| `WindowFlow` | PASS | 4/4：捕获/预览/Draw 置顶链路正常 |
-| `Save` | PASS | 6/6：显式 `FSC_RS_OUT` 下落盘 2,954,692 B；Draw 关闭；预览恢复 |
+| `WindowFlow` | PASS | 4/4：捕获/预览/Draw 置顶链路正常；`release.no-console` 无控制台宿主窗口 |
+| `Save` | PASS | 6/6：显式 `FSC_RS_OUT` 下落盘 2,794,778 B；Draw 关闭；预览恢复/前台；无控制台窗口 |
 | `Save -DefaultSavePath` | PASS | 5/5：另存为对话框可见；Esc 取消后 Draw 保留、进程存活、无新落盘文件；确认落盘分支注入不稳记 SKIP（`save.dialog-confirm`） |
-| `EscapeClose` / `RoundTrip` / `Copy` / `CopyNoSelection` | 本单未重跑 | 沿用 #78 回签结果（见 `evidence/2026-12-12-78-shell-lifecycle/SUMMARY.md`）；关闭路径回归不在 #48 改动面内 |
+| `EscapeClose` / `RoundTrip` / `Copy` / `CopyNoSelection` | 本单未重跑 | 沿用 #78 回签结果（见 `evidence/2026-12-12-78-shell-lifecycle/SUMMARY.md`）；关闭路径回归不在 #77 改动面内 |
 
-结论：本单改动面内的保存链路通过；显式路径 `Save` 无回归，默认入口取消分支符合产品定义。其余关闭路径的回签状态以 #78 台账为准。
+结论：本单改动面内的启动子系统与保存链路通过；release 不再附带控制台窗口；显式路径 `Save` 无回归。其余关闭路径的回签状态以 #78 台账为准。
 
 ## 7. Release gate
 
 发版前至少满足：
 
+- **PE 子系统断言**：`scripts/check-release-subsystem.ps1` 读取 release exe 的 `e_lfanew` + `OptionalHeader.Subsystem`，要求 `Subsystem=2 (Windows GUI)`；门禁失败即 FAIL，不允许静默跳过。debug 构建保留 Console 子系统便于开发，不在本门禁覆盖范围。
+- **无控制台窗口**：启动后枚举本进程可见窗口，不得出现 `CASCADIA_HOSTING_WINDOW_CLASS` 等控制台宿主窗口；主面板 `FSCaptureMainPanel` 可见（`release.no-console`）。
 - `WindowFlow`、`Save`（显式路径）、`EscapeClose`、`RoundTrip`、`Copy`、`CopyNoSelection` 全部 PASS。
 - `Save -DefaultSavePath` 按产品定义 PASS：另存为对话框出现，Esc 取消后保留 Draw、进程存活、无新落盘文件；确认落盘分支注入不稳可记 SKIP，但不得静默退出或静默写临时目录。
 - `RESULT.md` 里每个 FAIL 都能映射到具体 issue 和截图/日志；不得用“手工看起来正常”覆盖脚本 FAIL。
@@ -127,4 +129,4 @@ $t = [IO.File]::ReadAllText($p, [Text.Encoding]::UTF8)
 - #10：把矩形坐标偏移做成像素级断言，而不是只截图。
 - #12：把 Select 重选的对象计数/手柄可见性做成断言。
 - #53：把 10 分钟闲置闪退纳入定时或夜间任务。
-- #77：Console 子系统窗口彻底隐藏或改 Windows 子系统后，移除脚本里的 `FindConsole` 兜底。
+- ~~#77：Console 子系统窗口彻底隐藏或改 Windows 子系统后，移除脚本里的 `FindConsole` 兜底。~~ 已闭合：release 改 Windows GUI 子系统，`FindConsole` 兜底已删除，PE 子系统断言进入 preflight。
