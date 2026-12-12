@@ -53,6 +53,7 @@ public class FscE2E
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassNameW(IntPtr h, StringBuilder s, int n);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+    [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
@@ -61,6 +62,8 @@ public class FscE2E
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
     [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+    [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
     [DllImport("user32.dll")] public static extern bool OpenClipboard(IntPtr owner);
     [DllImport("user32.dll")] public static extern bool EmptyClipboard();
     [DllImport("user32.dll")] public static extern bool CloseClipboard();
@@ -103,6 +106,28 @@ public class FscE2E
     public static RECT Rect(IntPtr h) {
         RECT r; GetWindowRect(h, out r); return r;
     }
+    public static RECT ClientRect(IntPtr h) {
+        RECT r; GetClientRect(h, out r); return r;
+    }
+    // #83：选区拖拽改走直接窗口消息（客户区坐标），不再依赖物理光标。
+    // 物理 SetCursorPos/mouse_event 在多屏 + 150% DPI 下间歇未命中预览位图；
+    // 消息直送 hwnd 携带客户区 lParam，绕开光标位置 / 前台焦点的不确定性。
+    public const uint WM_MOUSEMOVE = 0x0200;
+    public const uint WM_LBUTTONDOWN = 0x0201;
+    public const uint WM_LBUTTONUP = 0x0202;
+    public const uint MK_LBUTTON = 0x0001;
+    public static IntPtr PackLp(int x, int y) {
+        return (IntPtr)(((y & 0xFFFF) << 16) | (x & 0xFFFF));
+    }
+    public static void SelDown(IntPtr h, int x, int y) {
+        PostMessage(h, WM_LBUTTONDOWN, (IntPtr)MK_LBUTTON, PackLp(x, y));
+    }
+    public static void SelMove(IntPtr h, int x, int y) {
+        PostMessage(h, WM_MOUSEMOVE, (IntPtr)MK_LBUTTON, PackLp(x, y));
+    }
+    public static void SelUp(IntPtr h, int x, int y) {
+        PostMessage(h, WM_LBUTTONUP, IntPtr.Zero, PackLp(x, y));
+    }
     public static void Click(int x, int y) {
         SetCursorPos(x, y);
         System.Threading.Thread.Sleep(60);
@@ -125,9 +150,8 @@ public class FscE2E
         PostMessage(h, 0x0100, (IntPtr)vk, IntPtr.Zero);
         PostMessage(h, 0x0101, (IntPtr)vk, IntPtr.Zero);
     }
+    // Ctrl+C 物理键序；前台获取由 EnsureForeground 先完成，这里不再重复抢前台。
     public static void SendCtrlKey(IntPtr h, byte vk) {
-        SetForegroundWindow(h);
-        System.Threading.Thread.Sleep(160);
         keybd_event(0x11, 0, 0, UIntPtr.Zero);
         keybd_event(vk, 0, 0, UIntPtr.Zero);
         keybd_event(vk, 0, 2, UIntPtr.Zero);
@@ -461,24 +485,90 @@ function Invoke-EscapeClose {
         Add-Result 'escape.panel-visible' ($(if ([FscE2E]::IsWindowVisible($panel)) { 'PASS' } else { 'FAIL' })) '主面板应恢复' $shot
     }
 }
+# 抢前台：AttachThreadInput 挂到当前前台线程 → SetForegroundWindow(preview) →
+# 轮询最多 ~1s 直到 GetForegroundWindow()==preview；拿不到不盲发 Ctrl+C。
+function Ensure-CopyForeground {
+    param([IntPtr]$Preview)
+    $fg = [FscE2E]::GetForegroundWindow()
+    $fgThread = 0
+    [FscE2E]::GetWindowThreadProcessId($fg, [ref]$fgThread)
+    $myThread = [FscE2E]::GetCurrentThreadId()
+    [FscE2E]::AttachThreadInput($myThread, $fgThread, $true) | Out-Null
+    [FscE2E]::SetForegroundWindow($Preview)
+    $ok = $false
+    $deadline = (Get-Date).AddSeconds(1)
+    while ((Get-Date) -lt $deadline) {
+        Start-Sleep -Milliseconds 100
+        if ([FscE2E]::GetForegroundWindow() -eq $Preview) { $ok = $true; break }
+    }
+    [FscE2E]::AttachThreadInput($myThread, $fgThread, $false) | Out-Null
+    $fgTitle = [FscE2E]::Title($fg)
+    $fgClass = [FscE2E]::Class($fg)
+    $shot = Save-WindowShot $Preview '04-foreground.png'
+    return [pscustomobject]@{ ok = $ok; title = $fgTitle; class = $fgClass; shot = $shot }
+}
+
 function Invoke-Copy {
     Write-Host "`n=== Copy: Ctrl+C 复制选区并关闭预览 ==="
-    $panel = Start-App
-    $preview = Open-FullScreenPreview
-    [FscE2E]::ClearClipboard() | Out-Null
+    for ($attempt = 1; $attempt -le 2; $attempt++) {
+        $panel = Start-App
+        $preview = Open-FullScreenPreview
+        [FscE2E]::ClearClipboard() | Out-Null
 
-    $r = [FscE2E]::Rect($preview)
-    # 选预览图像内部一块区域（避开顶部工具栏）。
-    [FscE2E]::Drag($r.Left + 120, $r.Top + 170, $r.Left + 420, $r.Top + 380, 8)
-    Start-Sleep -Milliseconds 400
-    [FscE2E]::SendCtrlKey($preview, 0x43)  # Ctrl+C
-    Start-Sleep -Seconds 2
+        # #83：选区落点按客户区比例计算。预留顶部工具栏带（TOOLBAR_H=98）、
+        # 底部标签条+状态栏（TAB_H=22 + STATUS_H=20 = 42）；横向取 30%–70%，
+        # 纵向取客户区中线 ±10%（位图垂直居中，中线恒在位图内，避免落到上下灰边）。
+        $cr = [FscE2E]::ClientRect($preview)
+        $bandLeft = 8
+        $bandRight = $cr.Right - 8
+        $bandTop = 98
+        $bandBottom = $cr.Bottom - 42
+        $bw = $bandRight - $bandLeft
+        $bh = $bandBottom - $bandTop
+        $cx0 = $bandLeft + [int](0.30 * $bw)
+        $cx1 = $bandLeft + [int](0.70 * $bw)
+        $cyMid = $bandTop + [int]($bh / 2)
+        $cy0 = $cyMid - [int](0.10 * $bh)
+        $cy1 = $cyMid + [int](0.10 * $bh)
+        Write-Host ("  selection: client ({0},{1})->({2},{3}); client {4}x{5}" -f $cx0,$cy0,$cx1,$cy1,$cr.Right,$cr.Bottom)
 
-    $alive = Assert-ProcessAlive 'copy.process-alive'
-    $shot = Save-WindowShot $preview '04-after-copy.png'
-    if ($alive) {
-        Add-Result 'copy.preview-closed' ($(if (-not [FscE2E]::IsWindowVisible($preview)) { 'PASS' } else { 'FAIL' })) '预览应关闭' $shot
-        Add-Result 'copy.clipboard-image' ($(if ([FscE2E]::HasClipboardImage()) { 'PASS' } else { 'FAIL' })) '剪贴板应含位图' $shot
+        $beforeShot = Save-WindowShot $preview '04-before-copy.png'
+        $beforeVisible = [FscE2E]::IsWindowVisible($preview)
+        # 直接消息注入：WM_LBUTTONDOWN → 沿路径 WM_MOUSEMOVE → WM_LBUTTONUP。
+        [FscE2E]::SelDown($preview, $cx0, $cy0)
+        for ($i = 1; $i -le 8; $i++) {
+            $mx = $cx0 + [int](($cx1 - $cx0) * $i / 8)
+            $my = $cy0 + [int](($cy1 - $cy0) * $i / 8)
+            [FscE2E]::SelMove($preview, $mx, $my)
+            Start-Sleep -Milliseconds 20
+        }
+        [FscE2E]::SelUp($preview, $cx1, $cy1)
+        Start-Sleep -Milliseconds 400
+        $afterShot = Save-WindowShot $preview '04-after-copy.png'
+        $afterVisible = [FscE2E]::IsWindowVisible($preview)
+        Write-Host ("  visible before/after drag: {0} / {1}" -f $beforeVisible, $afterVisible)
+
+        # 前台保证：确认 GetForegroundWindow()==preview 后再发 Ctrl+C；拿不到记
+        # copy.foreground-failed（环境抢占，非产品缺陷）并重试整轮一次，不盲发。
+        $fg = Ensure-CopyForeground -Preview $preview
+        if (-not $fg.ok) {
+            $detail = "前台未获取（环境抢占，非产品缺陷）；抢占窗口: title='$($fg.title)' class='$($fg.class)'"
+            Add-Result 'copy.foreground-failed' 'FAIL' $detail $fg.shot
+            Write-Host "  attempt $attempt 前台未获取，重试整轮"
+            Stop-App
+            continue
+        }
+
+        [FscE2E]::SendCtrlKey($preview, 0x43)  # Ctrl+C
+        Start-Sleep -Seconds 2
+
+        $alive = Assert-ProcessAlive 'copy.process-alive'
+        $shot = Save-WindowShot $preview '04-after-copy-ctrlc.png'
+        if ($alive) {
+            Add-Result 'copy.preview-closed' ($(if (-not [FscE2E]::IsWindowVisible($preview)) { 'PASS' } else { 'FAIL' })) '预览应关闭' $shot
+            Add-Result 'copy.clipboard-image' ($(if ([FscE2E]::HasClipboardImage()) { 'PASS' } else { 'FAIL' })) '剪贴板应含位图' $shot
+        }
+        return
     }
 }
 

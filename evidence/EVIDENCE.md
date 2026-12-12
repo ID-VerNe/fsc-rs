@@ -31,3 +31,4 @@
 | 71 | fix(preview): 预览信息条去除无依据的对象计数（恒显示「1 个对象」） | fix | st/verify-pending · needs-live-verify | 84cd225 | 48871831812 | 269 passed / 0 failed（268 基线 + 新增 1） | evidence/EVIDENCE.d/71.md |
 | 77 | infra(win32): release 链接 Windows GUI 子系统，移除控制台兜底 | infra | st/review · needs-live-verify | 149e69d470d080f5b76ed37fa7c06cd303b76711 | 48974049232 | 278 passed / 0 failed | evidence/EVIDENCE.d/77.md |
 | 78 | fix(shell): Draw/预览关闭路径终止整个进程，Ctrl+S 不落盘、Ctrl+C 不复制（P0） | fix | st/review | 3614dfb06d53b01488f0ed143efb32c91f5ad399 | head CI run `48955482802`（build success，rustfmt/clippy/test/assets-privacy gate 全 success） | 275 passed / 0 failed（271 基线 + 新增 4） | evidence/EVIDENCE.d/78.md |
+| 83 | test(e2e): Copy 场景选区注入未落在 fitted 位图内 | test | st/review · needs-live-verify | e38078816fd09cfa2c05c2d109fba5be40ffe93b | — | 278 passed / 0 failed | evidence/EVIDENCE.d/83.md |
