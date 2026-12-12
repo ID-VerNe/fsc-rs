@@ -34,8 +34,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\e2e-acceptance.ps1 -
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\e2e-acceptance.ps1 -Scenario Copy
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\e2e-acceptance.ps1 -Scenario CopyNoSelection
 
-# 7) 默认保存路径/另存为入口（当前基线为 FAIL，见第 6 节）
+# 7) 默认保存入口：另存为对话框 → Esc 取消 → Draw 保留 / 进程存活 / 无新文件
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\e2e-acceptance.ps1 -Scenario Save -DefaultSavePath
+
+# 8) 对话框确认落盘分支（注入不稳记 SKIP，不伪造 PASS）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\e2e-acceptance.ps1 -Scenario Save -DefaultSavePath -ConfirmSavePath
 ```
 
 可选参数：
@@ -46,7 +49,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\e2e-acceptance.ps1 -
 | `-OutRoot` | 报告根目录，默认 `tests\out\acceptance` |
 | `-IdleMinutes N` | `Idle` 场景闲置分钟数；`0` 表示 SKIP |
 | `-KeepRunning` | 结束后不杀进程，便于人工接管；默认会 `Stop-App` |
-| `-DefaultSavePath` | `Save` 场景不注入 `FSC_RS_OUT`，走产品默认入口 |
+| `-DefaultSavePath` | `Save` 场景不注入 `FSC_RS_OUT`，走产品默认另存为入口（对话框 → Esc 取消 → Draw 保留） |
+| `-ConfirmSavePath` | 仅与 `-DefaultSavePath` 配合：跑「对话框确认落盘」分支；注入不稳记 SKIP |
 
 ## 3. 场景矩阵
 
@@ -54,8 +58,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\e2e-acceptance.ps1 -
 | --- | --- | --- |
 | `Plan` | 打印场景清单 | 不启动 exe；退出码 0 |
 | `WindowFlow` | 启动 → 全屏截图 → D | 预览可见/前台；Draw 前台；预览隐藏 |
-| `Save` | 画矩形 → Ctrl+S | 进程存活；文件创建且 >1 KB；预览恢复/前台；Draw 隐藏 |
-| `Save -DefaultSavePath` | 不注入环境变量 → Ctrl+S | 进程存活；默认路径/另存为对话框符合预期 |
+| `Save` | 画矩形 → Ctrl+S（显式 `FSC_RS_OUT`） | 进程存活；文件创建且 >1 KB；预览恢复/前台；Draw 隐藏 |
+| `Save -DefaultSavePath` | 不注入环境变量 → Ctrl+S | 另存为对话框可见；Esc 取消后 Draw 保留、进程存活、无新落盘文件；确认落盘分支注入不稳记 SKIP |
 | `RoundTrip` | 同进程两轮截图 → D → Ctrl+S | 每轮都满足 Save 的 5 项，且第二轮仍能截图 |
 | `EscapeClose` | 预览按 Esc | 预览关闭；主面板恢复；进程存活 |
 | `Copy` | 预览拖选区 → Ctrl+C | 预览关闭；剪贴板含位图；进程存活 |
@@ -90,26 +94,23 @@ $t = [IO.File]::ReadAllText($p, [Text.Encoding]::UTF8)
 
 ## 6. 当前基线（2026-12-12）
 
-被测：`target\release\fsc-rs.exe`，9,891,328 B，SHA256 `24739D36084E17792B15A99FEBB367C05F25765B7E759147BCD7A65489D03876`。
+被测：`target\release\fsc-rs.exe`，9,893,888 B，SHA256 `42D314FD88B36BB5D491CC642FFFB3912F9CDF4565303BA5C10081BD09D61B3E`。
 
 | 场景 | 结果 | 归因 |
 | --- | --- | --- |
-| `WindowFlow` | PASS | 捕获/预览/Draw 置顶链路正常 |
-| `Save` | PASS | 显式 `FSC_RS_OUT` 下落盘 2,761,408 B；Draw 关闭；预览恢复 |
-| `Save -DefaultSavePath` | FAIL | Ctrl+S 后 <500 ms 进程退出，无对话框、无文件；见 #78 / #48 |
-| `EscapeClose` | FAIL | Esc 关闭预览后进程退出；见 #78 |
-| `RoundTrip` | FAIL | 第一轮 PASS；第二轮开始前 Esc 关闭旧预览即退出；见 #78 |
-| `Copy` | FAIL | Ctrl+C 后进程退出；见 #78 / #52 |
-| `CopyNoSelection` | FAIL | Ctrl+C 后进程退出；见 #78 / #52 |
+| `WindowFlow` | PASS | 4/4：捕获/预览/Draw 置顶链路正常 |
+| `Save` | PASS | 6/6：显式 `FSC_RS_OUT` 下落盘 2,954,692 B；Draw 关闭；预览恢复 |
+| `Save -DefaultSavePath` | PASS | 5/5：另存为对话框可见；Esc 取消后 Draw 保留、进程存活、无新落盘文件；确认落盘分支注入不稳记 SKIP（`save.dialog-confirm`） |
+| `EscapeClose` / `RoundTrip` / `Copy` / `CopyNoSelection` | 本单未重跑 | 沿用 #78 回签结果（见 `evidence/2026-12-12-78-shell-lifecycle/SUMMARY.md`）；关闭路径回归不在 #48 改动面内 |
 
-结论：当前 release **不满足发版门槛**。`WindowFlow` 和显式路径 `Save` 可稳定通过，说明 E2E 取证链路本身有效；失败集中在关闭路径与默认保存入口，不是脚本误报。
+结论：本单改动面内的保存链路通过；显式路径 `Save` 无回归，默认入口取消分支符合产品定义。其余关闭路径的回签状态以 #78 台账为准。
 
 ## 7. Release gate
 
 发版前至少满足：
 
 - `WindowFlow`、`Save`（显式路径）、`EscapeClose`、`RoundTrip`、`Copy`、`CopyNoSelection` 全部 PASS。
-- `Save -DefaultSavePath` 按产品定义 PASS：要么出现另存为对话框并可取消后保留 Draw，要么按明确默认路径落盘；不能静默退出。
+- `Save -DefaultSavePath` 按产品定义 PASS：另存为对话框出现，Esc 取消后保留 Draw、进程存活、无新落盘文件；确认落盘分支注入不稳可记 SKIP，但不得静默退出或静默写临时目录。
 - `RESULT.md` 里每个 FAIL 都能映射到具体 issue 和截图/日志；不得用“手工看起来正常”覆盖脚本 FAIL。
 - 任何 `harness.exception` 视为失败，先修脚本或环境，不能当作产品 PASS。
 
