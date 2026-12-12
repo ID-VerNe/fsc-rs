@@ -44,3 +44,12 @@ jobs:
       - name: assets / privacy gate
         shell: pwsh
         run: pwsh -NoProfile -File scripts/check-assets.ps1 -All
+
+      # release 子系统门禁（#77）：release 必须链接 Windows GUI 子系统（Subsystem=2），
+      # 启动不再附带黑色控制台；debug 保留 Console 便于开发读日志。CI 单独出一次
+      # release 构建并跑 PE 断言，确保该门禁在合并前真正执行，而不只靠人工 E2E。
+      - name: release subsystem gate
+        shell: pwsh
+        run: |
+          cargo build --release
+          pwsh -NoProfile -File scripts/check-release-subsystem.ps1
