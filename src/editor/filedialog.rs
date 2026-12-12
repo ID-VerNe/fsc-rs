@@ -17,6 +17,18 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
     OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 
+/// Return a null pointer when the wide string buffer is empty, so a dialog
+/// field does not receive the dangling non-null address of an empty `Vec`.
+/// That address is dereferenced by the common dialog and crashes with
+/// `0xC0000005` (issue #78).
+fn null_if_empty(v: &[u16]) -> *const u16 {
+    if v.is_empty() {
+        std::ptr::null()
+    } else {
+        v.as_ptr()
+    }
+}
+
 /// The image filter shown in the dialog. The original uses ImageEn's own
 /// filter string, which covers the formats ImageEn can read; PNG is the
 /// only one this build can decode (see `Cargo.toml`), so the filter lists
@@ -45,7 +57,7 @@ pub fn open_image(initial_dir: Option<&Path>, owner: HWND) -> Option<PathBuf> {
         lpstrFilter: filter.as_ptr(),
         lpstrFile: file_buf.as_mut_ptr(),
         nMaxFile: file_buf.len() as u32,
-        lpstrInitialDir: initial.as_ptr(),
+        lpstrInitialDir: null_if_empty(&initial),
         Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY,
         ..Default::default()
     };
@@ -98,7 +110,7 @@ pub fn save_image(default_name: &str, initial_dir: Option<&Path>, owner: HWND) -
         lpstrFilter: filter.as_ptr(),
         lpstrFile: file_buf.as_mut_ptr(),
         nMaxFile: file_buf.len() as u32,
-        lpstrInitialDir: initial.as_ptr(),
+        lpstrInitialDir: null_if_empty(&initial),
         lpstrDefExt: ext.as_ptr(),
         Flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST,
         ..Default::default()
@@ -116,5 +128,24 @@ pub fn save_image(default_name: &str, initial_dir: Option<&Path>, owner: HWND) -
         None
     } else {
         Some(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Issue #78: an empty wide buffer must hand the dialog a null pointer,
+    /// not the dangling non-null address of an empty `Vec`; a non-empty
+    /// buffer keeps its real pointer.
+    #[test]
+    fn null_if_empty_returns_null_only_for_empty_buffer() {
+        let empty: Vec<u16> = Vec::new();
+        assert!(null_if_empty(&empty).is_null());
+
+        let filled = vec![u16::from(b'p'), u16::from(b'n'), u16::from(b'g'), 0];
+        let ptr = null_if_empty(&filled);
+        assert!(!ptr.is_null());
+        assert_eq!(unsafe { *ptr }, u16::from(b'p'));
     }
 }

@@ -19,11 +19,11 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExA, DefWindowProcA, DestroyMenu, DestroyWindow,
     DispatchMessageA, GetCursorPos, GetMessageA, GetSystemMetrics, GetWindowRect, LoadImageA,
-    MessageBoxW, MoveWindow, PostQuitMessage, RegisterClassExA, SetForegroundWindow, ShowWindow,
-    TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HICON, HMENU, IMAGE_ICON, LR_SHARED,
-    MB_ICONERROR, MB_ICONWARNING, MB_OK, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WM_DESTROY, WM_HOTKEY, WNDCLASSEXA, WS_EX_NOACTIVATE, WS_POPUP,
+    MessageBoxW, MoveWindow, RegisterClassExA, SetForegroundWindow, ShowWindow, TrackPopupMenu,
+    TranslateMessage, CS_HREDRAW, CS_VREDRAW, HICON, HMENU, IMAGE_ICON, LR_SHARED, MB_ICONERROR,
+    MB_ICONWARNING, MB_OK, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
+    SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DESTROY,
+    WM_HOTKEY, WNDCLASSEXA, WS_EX_NOACTIVATE, WS_POPUP,
 };
 
 use crate::config::{IconSize, ProgramSettings};
@@ -1273,7 +1273,9 @@ fn capture_active_window(
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_DESTROY => {
-            unsafe { PostQuitMessage(0) };
+            // Issue #78: a panel destroy must not post WM_QUIT. The shell loop
+            // breaks only on the explicit `CMD_EXIT` command; leaking a WM_QUIT
+            // here would terminate the process behind any close gesture.
             0
         }
         _ => unsafe { DefWindowProcA(hwnd, msg, wp, lp) },
