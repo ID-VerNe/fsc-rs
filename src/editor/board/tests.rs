@@ -1,0 +1,2282 @@
+use super::*;
+use crate::editor::model::{Style, TextSpec};
+
+fn rect_obj(l: f32, t: f32, r: f32, b: f32) -> DrawObject {
+    DrawObject {
+        id: 1,
+        kind: Kind::Rect,
+        geom: Geom::Box {
+            l,
+            t,
+            r,
+            b,
+            round: 0.0,
+            oval: false,
+        },
+        style: Style::default(),
+        text: TextSpec::default(),
+        number: 1,
+        badge: crate::editor::model::BadgeSpec::default(),
+        picture: None,
+    }
+}
+
+#[test]
+fn conversion_roundtrip_with_nonzero_canvas_origin() {
+    // Issue #10: a non-zero canvas offset (window not at origin, or a
+    // fitted image centred in the view) must round-trip through
+    // to_screen/to_image within 0.01 pt.
+    let mut b = Board::new();
+    b.zoom = 100.0;
+    b.scroll = Vec2::ZERO;
+    b.set_canvas_layout(egui::pos2(12.5, 8.25), 1.0);
+    for img in [
+        egui::pos2(0.0, 0.0),
+        egui::pos2(37.0, 59.0),
+        egui::pos2(200.0, 140.0),
+    ] {
+        let screen = b.to_screen(img);
+        let back = b.to_image(screen);
+        assert!(
+            (back.x - img.x).abs() <= 0.01 && (back.y - img.y).abs() <= 0.01,
+            "image {img:?} -> screen {screen:?} -> image {back:?}"
+        );
+    }
+}
+
+#[test]
+fn conversion_roundtrip_across_dpi_scales() {
+    for &ppp in &[1.0_f32, 1.25, 1.5] {
+        let mut b = Board::new();
+        b.zoom = 100.0;
+        b.scroll = egui::vec2(4.0, 6.0);
+        b.set_canvas_layout(egui::pos2(12.5, 8.25), ppp);
+        let img = egui::pos2(80.0, 120.0);
+        let back = b.to_image(b.to_screen(img));
+        assert!(
+            (back.x - img.x).abs() <= 0.01 && (back.y - img.y).abs() <= 0.01,
+            "ppp {ppp}: {img:?} -> {back:?}"
+        );
+    }
+}
+
+#[test]
+fn conversion_roundtrip_at_nonunit_zoom() {
+    for &zoom in &[75.0_f32, 150.0] {
+        let mut b = Board::new();
+        b.zoom = zoom;
+        b.scroll = egui::vec2(10.0, -4.0);
+        b.set_canvas_layout(egui::pos2(20.0, 12.0), 1.25);
+        let img = egui::pos2(64.0, 96.0);
+        let back = b.to_image(b.to_screen(img));
+        assert!(
+            (back.x - img.x).abs() <= 0.01 && (back.y - img.y).abs() <= 0.01,
+            "zoom {zoom}: {img:?} -> {back:?}"
+        );
+    }
+}
+
+#[test]
+fn hit_and_paint_share_one_canvas_origin() {
+    // The shared layout helper is the single source for both the paint
+    // rect and the hit origin. The recorded origin must equal the
+    // helper's offset, and the image's top-left local point must map
+    // back to image pixel (0,0).
+    let rect = Rect::from_min_size(egui::pos2(61.0, 0.0), egui::vec2(900.0, 479.0));
+    let image_size = egui::vec2(600.0, 300.0);
+    let (off, img_rect) = Board::image_layout(image_size, 100.0, rect.size(), Vec2::ZERO);
+    let mut b = Board::new();
+    b.set_canvas_layout(off.to_pos2(), 1.0);
+
+    let local_tl = off.to_pos2();
+    let hit = b.to_image(local_tl);
+    assert!(
+        hit.x.abs() <= 0.01 && hit.y.abs() <= 0.01,
+        "top-left maps to image origin: {hit:?}"
+    );
+    assert_eq!(img_rect.min, off.to_pos2());
+}
+
+#[test]
+fn centered_image_hit_maps_to_image_origin() {
+    // Behavioral green counterpart of the base-baseline red (issue #10):
+    // image smaller than the viewport, centered with a non-zero off.
+    // The pointer on the image's top-left (canvas-local) must map to image
+    // pixel (0, 0). On base 637a7f8 this returned the raw center offset
+    // ([140.0, 110.0] instead of [0.0, 0.0]).
+    let view = Vec2::new(400.0, 300.0);
+    let image_size = Vec2::new(120.0, 80.0);
+    let (off, _) = Board::image_layout(image_size, 100.0, view, Vec2::ZERO);
+    let mut b = Board::new();
+    b.set_canvas_layout(off.to_pos2(), 1.0);
+    let got = b.to_image(off.to_pos2());
+    let expected = Pos2::ZERO;
+    assert!(
+        (got.x - expected.x).abs() < 0.01 && (got.y - expected.y).abs() < 0.01,
+        "centered image top-left should map to image origin, got {got:?}, expected {expected:?}"
+    );
+}
+
+#[test]
+fn paint_and_hit_use_one_absolute_rect() {
+    // The host paints texture, 1px border, selection outline and hit-tests
+    // from one absolute rect: absolute = canvas_rect.min + helper off
+    // (host.rs draw_canvas). The Painter takes absolute screen points
+    // (egui-0.38.0/src/painter.rs:17, :212); Ui::new_child only clones
+    // the parent Painter without a local translate (ui.rs:241).
+    let rect = Rect::from_min_size(egui::pos2(61.0, 0.0), egui::vec2(900.0, 479.0));
+    let image_size = egui::vec2(600.0, 300.0);
+    let (off, img_rel) = Board::image_layout(image_size, 100.0, rect.size(), Vec2::ZERO);
+
+    // Paint-side absolute rect, exactly as the host translates the helper's
+    // relative rect before handing it to the Painter.
+    let img_abs = Rect::from_min_size(rect.min + off, img_rel.size());
+    assert_eq!(img_abs.min, rect.min + off);
+
+    // Hit-side: the recorded Board origin is the helper's relative off.
+    let mut b = Board::new();
+    b.set_canvas_layout(off.to_pos2(), 1.0);
+    // Screen point at the absolute image top-left -> local -> image px.
+    let local = img_abs.min - rect.min;
+    let hit = b.to_image(local.to_pos2());
+    assert!(
+        hit.x.abs() <= 0.01 && hit.y.abs() <= 0.01,
+        "absolute top-left must round-trip to image origin: {hit:?}"
+    );
+    // Selection outline derives the same `rect.min + off` basis.
+    let sel_abs_min = rect.min + off;
+    assert_eq!(sel_abs_min, img_abs.min);
+}
+
+#[test]
+fn overlay_image_rect_matches_layout_formula() {
+    // Issue #10: the selection outline, canvas selection and rubber band
+    // must all map image px → absolute screen through one transform.
+    // Absolute = img_rect.min + (r - scroll) * zoom/100, where img_rect is
+    // the shared layout rect. Check the Cartesian product of zoom, scroll
+    // and pixels-per-point, plus the to_screen/to_image round trip.
+    let zooms = [50.0_f32, 100.0, 250.0];
+    let scrolls = [Vec2::ZERO, Vec2::new(37.0, 53.0)];
+    let ppps = [1.0_f32, 1.25];
+    let image_size = Vec2::new(640.0, 480.0);
+    let view = Vec2::new(900.0, 600.0);
+    let rect_min = Pos2::new(61.0, 12.0);
+    let r = Rect::from_min_size(Pos2::new(40.0, 30.0), Vec2::new(120.0, 90.0));
+
+    for &zoom in &zooms {
+        for &scroll in &scrolls {
+            for &ppp in &ppps {
+                let (off, img_rel) = Board::image_layout(image_size, zoom, view, scroll);
+                let mut b = Board::new();
+                b.zoom = zoom;
+                b.scroll = scroll;
+                b.set_canvas_layout(off.to_pos2(), ppp);
+
+                let z = zoom / 100.0;
+                let off_min = Vec2::new((r.min.x - scroll.x) * z, (r.min.y - scroll.y) * z);
+                let off_max = Vec2::new((r.max.x - scroll.x) * z, (r.max.y - scroll.y) * z);
+                let expected_min = img_rel.min + off_min;
+                let expected_max = img_rel.min + off_max;
+                let got_local = b.to_screen_rect(r);
+                assert!(
+                        (got_local.min - expected_min).length() <= 0.01
+                            && (got_local.max - expected_max).length() <= 0.01,
+                        "zoom={zoom} scroll={scroll:?} ppp={ppp}: local {got_local:?} vs {expected_min:?}..{expected_max:?}"
+                    );
+
+                let got_abs = b.image_rect_to_screen(rect_min, r);
+                let exp_abs_min = rect_min + expected_min.to_vec2();
+                let exp_abs_max = rect_min + expected_max.to_vec2();
+                assert!(
+                        (got_abs.min - exp_abs_min).length() <= 0.01
+                            && (got_abs.max - exp_abs_max).length() <= 0.01,
+                        "zoom={zoom} scroll={scroll:?} ppp={ppp}: abs {got_abs:?} vs {exp_abs_min:?}..{exp_abs_max:?}"
+                    );
+
+                // Round trip: to_screen(to_image(p)) == p for the corners.
+                for p in [r.min, r.max, Pos2::new(0.0, 0.0)] {
+                    let back = b.to_image(b.to_screen(p));
+                    assert!(
+                        back.distance(p) <= 0.01,
+                        "zoom={zoom} scroll={scroll:?} ppp={ppp}: {p:?} -> {back:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rubber_band_lifts_local_start_to_absolute() {
+    // Issue #10: the rubber band mixes a canvas-local start (`rubber_from`)
+    // with an egui absolute `to`. The host lifts the local start onto the
+    // same `rect.min` absolute basis as the image rect and selection
+    // outline. Verify the lifted absolute point agrees with the Board's
+    // local ↔ image round trip.
+    let rect_min = egui::pos2(61.0, 12.0);
+    let image_size = egui::vec2(600.0, 300.0);
+    let view = egui::vec2(900.0, 479.0);
+    let (off, _) = Board::image_layout(image_size, 100.0, view, Vec2::ZERO);
+    let mut b = Board::new();
+    b.zoom = 100.0;
+    b.scroll = Vec2::ZERO;
+    b.set_canvas_layout(off.to_pos2(), 1.0);
+
+    let from_local = egui::pos2(140.0, 90.0);
+    // Host: band.min = rect.min + from (local lifted to absolute).
+    let band_min = rect_min + from_local.to_vec2();
+    // Board round trip: local -> image px -> local returns the same point.
+    let img = b.to_image(from_local);
+    let back = b.to_image(b.to_screen(img));
+    assert!(
+        back.distance(img) <= 0.01,
+        "round trip: {back:?} vs {img:?}"
+    );
+    // The image-px point re-mapped to absolute lands on the lifted band min.
+    let abs_from = b.image_point_to_screen(rect_min, img);
+    assert!(
+        (abs_from - band_min).length() <= 0.01,
+        "abs {abs_from:?} vs {band_min:?}"
+    );
+}
+
+#[test]
+fn text_tool_up_stays_in_text_editing() {
+    // The Creating branch of on_pointer_up used to clear the state
+    // unconditionally, wiping the TextEditing flag begin_text_edit had
+    // just set; the host's Enter then treated the page as finished.
+    let mut b = Board::new();
+    b.tool = Tool::Text;
+    b.on_pointer_down(egui::pos2(10.0, 10.0), false);
+    b.on_pointer_drag(egui::pos2(60.0, 40.0));
+    b.on_pointer_up(egui::pos2(60.0, 40.0));
+    assert_eq!(b.state, State::TextEditing);
+    assert!(b.text_edit.is_some());
+    b.commit_text_edit();
+    assert_eq!(b.state, State::Idle);
+    assert!(b.text_edit.is_none());
+}
+
+#[test]
+fn click_under_threshold_does_not_create() {
+    let mut b = Board::new();
+    b.tool = Tool::Rectangle1;
+    b.on_pointer_down(egui::pos2(10.0, 10.0), false);
+    b.on_pointer_drag(egui::pos2(11.0, 11.0)); // 1.4 px < 3 px
+    b.on_pointer_up(egui::pos2(11.0, 11.0));
+    assert!(
+        b.objects.is_empty(),
+        "a sub-threshold drag must not leave an object"
+    );
+    assert!(b.undo.is_empty(), "and must not leave an undo entry");
+}
+
+#[test]
+fn drag_over_threshold_creates_and_selects() {
+    let mut b = Board::new();
+    b.tool = Tool::Rectangle1;
+    b.on_pointer_down(egui::pos2(10.0, 10.0), false);
+    b.on_pointer_drag(egui::pos2(60.0, 40.0));
+    b.on_pointer_up(egui::pos2(60.0, 40.0));
+    assert_eq!(b.objects.len(), 1);
+    assert_eq!(b.selected, vec![0]);
+    let r = b.objects[0].geom.bounding();
+    assert!(r.width() > 40.0 && r.height() > 25.0);
+}
+
+#[test]
+fn escape_discards_an_in_flight_create() {
+    let mut b = Board::new();
+    b.tool = Tool::Ellipse1;
+    b.on_pointer_down(egui::pos2(5.0, 5.0), false);
+    b.on_pointer_drag(egui::pos2(50.0, 50.0));
+    assert!(b.on_escape());
+    assert!(b.objects.is_empty());
+    assert!(b.undo.is_empty());
+    assert_eq!(b.state, State::Idle);
+}
+
+#[test]
+fn escape_on_idle_returns_false_so_caller_can_close() {
+    let mut b = Board::new();
+    assert!(!b.on_escape());
+}
+
+#[test]
+fn ctrl_click_extends_selection() {
+    let mut b = Board::new();
+    b.objects.push(rect_obj(0.0, 0.0, 10.0, 10.0));
+    b.objects.push(rect_obj(50.0, 50.0, 60.0, 60.0));
+    b.select_at(egui::pos2(5.0, 5.0), false);
+    assert_eq!(b.selected, vec![0]);
+    b.select_at(egui::pos2(55.0, 55.0), true);
+    assert_eq!(b.selected, vec![0, 1]);
+    // Toggling the same object removes it.
+    b.select_at(egui::pos2(5.0, 5.0), true);
+    assert_eq!(b.selected, vec![1]);
+}
+
+#[test]
+fn plain_click_replaces_selection() {
+    let mut b = Board::new();
+    b.objects.push(rect_obj(0.0, 0.0, 10.0, 10.0));
+    b.objects.push(rect_obj(50.0, 50.0, 60.0, 60.0));
+    b.selected = vec![0, 1];
+    b.select_at(egui::pos2(55.0, 55.0), false);
+    assert_eq!(b.selected, vec![1]);
+}
+
+#[test]
+fn click_inside_object_selects_without_geometry_change() {
+    // Issue #12: a plain click inside an existing object must select it,
+    // leave its bbox untouched, and must not push an undo checkpoint
+    // (selection alone is not an undoable geometry edit).
+    let mut b = Board::new();
+    b.objects.push(rect_obj(10.0, 10.0, 60.0, 40.0));
+    let before = b.objects[0].geom.bounding();
+    b.on_pointer_down(egui::pos2(30.0, 25.0), false);
+    assert_eq!(b.selected, vec![0], "click inside an object must select it");
+    b.on_pointer_up(egui::pos2(30.0, 25.0));
+    assert_eq!(b.objects[0].geom.bounding(), before);
+    assert!(
+        b.undo.is_empty(),
+        "a pure click must not leave an undo entry"
+    );
+}
+
+#[test]
+fn sub_threshold_drag_on_object_does_not_move_or_commit() {
+    // Issue #12: below the drag threshold the gesture is a click; the
+    // object must stay put and no undo checkpoint may be recorded.
+    let mut b = Board::new();
+    b.objects.push(rect_obj(10.0, 10.0, 60.0, 40.0));
+    b.on_pointer_down(egui::pos2(30.0, 25.0), false);
+    b.on_pointer_drag(egui::pos2(31.0, 26.0)); // ~1.4 pt < 3 pt
+    let r = b.objects[0].geom.bounding();
+    assert_eq!(r, rect_obj(10.0, 10.0, 60.0, 40.0).geom.bounding());
+    b.on_pointer_up(egui::pos2(31.0, 26.0));
+    assert!(b.undo.is_empty());
+}
+
+#[test]
+fn drag_object_translates_then_undo_restores() {
+    // Issue #12: dragging the interior moves the object by the drag
+    // delta; one undo step restores the original bbox.
+    let mut b = Board::new();
+    b.objects.push(rect_obj(10.0, 10.0, 60.0, 40.0));
+    b.on_pointer_down(egui::pos2(30.0, 25.0), false);
+    b.on_pointer_drag(egui::pos2(80.0, 55.0)); // +50, +30
+    let r = b.objects[0].geom.bounding();
+    assert!((r.min.x - 60.0).abs() < 0.01, "min.x {}", r.min.x);
+    assert!((r.min.y - 40.0).abs() < 0.01, "min.y {}", r.min.y);
+    assert!((r.max.x - 110.0).abs() < 0.01, "max.x {}", r.max.x);
+    assert!((r.max.y - 70.0).abs() < 0.01, "max.y {}", r.max.y);
+    b.on_pointer_up(egui::pos2(80.0, 55.0));
+    b.undo_step();
+    let r = b.objects[0].geom.bounding();
+    assert!((r.min.x - 10.0).abs() < 0.01, "undo min.x {}", r.min.x);
+    assert!((r.max.x - 60.0).abs() < 0.01, "undo max.x {}", r.max.x);
+    assert!((r.min.y - 10.0).abs() < 0.01, "undo min.y {}", r.min.y);
+    assert!((r.max.y - 40.0).abs() < 0.01, "undo max.y {}", r.max.y);
+}
+
+#[test]
+fn drag_bottom_right_handle_resizes_then_undo_restores() {
+    // Issue #12: the bottom-right handle (id 4) resizes the bbox; one
+    // undo step restores it.
+    let mut b = Board::new();
+    b.objects.push(rect_obj(10.0, 10.0, 60.0, 40.0));
+    b.selected = vec![0];
+    // Press a couple of pt inside the bottom-right handle at (60, 40).
+    b.on_pointer_down(egui::pos2(61.0, 41.0), false);
+    assert_eq!(b.state, State::Resizing);
+    b.on_pointer_drag(egui::pos2(80.0, 55.0));
+    let r = b.objects[0].geom.bounding();
+    assert!((r.max.x - 79.0).abs() < 0.01, "max.x {}", r.max.x);
+    assert!((r.max.y - 54.0).abs() < 0.01, "max.y {}", r.max.y);
+    b.on_pointer_up(egui::pos2(80.0, 55.0));
+    b.undo_step();
+    let r = b.objects[0].geom.bounding();
+    assert!((r.max.x - 60.0).abs() < 0.01, "undo max.x {}", r.max.x);
+    assert!((r.max.y - 40.0).abs() < 0.01, "undo max.y {}", r.max.y);
+}
+
+#[test]
+fn handle_hit_tolerance_covers_the_visual_handle_box() {
+    // The host draws a 7x7 pt box centred on each handle; the hit region
+    // must cover that box, so a press at the box edge still hits.
+    let mut b = Board::new();
+    b.objects.push(rect_obj(10.0, 10.0, 60.0, 40.0));
+    b.selected = vec![0];
+    // Bottom-right handle centre (60, 40); 3.5 pt out along the diagonal.
+    let edge = egui::pos2(60.0 + 2.47, 40.0 + 2.47);
+    b.on_pointer_down(edge, false);
+    assert_eq!(
+        b.state,
+        State::Resizing,
+        "press at the drawn box edge must still grab the handle"
+    );
+}
+
+#[test]
+fn blank_click_clears_selection_and_enters_rubber_band() {
+    // Issue #12: pressing empty canvas clears the object selection and
+    // starts a rubber band; a release without drag keeps it cleared.
+    let mut b = Board::new();
+    b.objects.push(rect_obj(10.0, 10.0, 60.0, 40.0));
+    b.selected = vec![0];
+    b.on_pointer_down(egui::pos2(200.0, 200.0), false);
+    assert_eq!(b.state, State::RubberBand);
+    assert!(b.selected.is_empty(), "blank press must clear selection");
+    b.on_pointer_up(egui::pos2(200.0, 200.0));
+    assert!(b.selected.is_empty());
+}
+
+#[test]
+fn hit_test_follows_shared_layout_at_zoom_and_ppp() {
+    // Issue #12 / #10: hit-testing and painting share one origin; at
+    // zoom 150 % and ppp 1.25 the reported hit must not drift.
+    let mut b = Board::new();
+    b.zoom = 150.0;
+    b.scroll = Vec2::ZERO;
+    b.set_canvas_layout(egui::pos2(40.0, 30.0), 1.25);
+    b.objects.push(rect_obj(10.0, 10.0, 60.0, 40.0));
+    // Object centre in image px is (35, 25); screen position under the
+    // recorded origin and 1.5 scale.
+    let screen = egui::pos2(40.0 + 35.0 * 1.5, 30.0 + 25.0 * 1.5);
+    b.on_pointer_down(screen, false);
+    assert_eq!(b.selected, vec![0], "hit must not drift under zoom/ppp");
+    b.on_pointer_up(screen);
+}
+
+#[test]
+fn click_blank_click_reselects_the_same_object() {
+    // Issue #12: select → click blank to deselect → click the same object
+    // again must re-select it. Every press ends in a clean Idle state; a
+    // residual Dragging/RubberBand would make the next press a no-op.
+    let mut b = Board::new();
+    b.objects.push(rect_obj(10.0, 10.0, 60.0, 40.0));
+
+    // First click selects.
+    b.on_pointer_down(egui::pos2(30.0, 25.0), false);
+    assert_eq!(b.selected, vec![0]);
+    assert!(b.is_pointer_held());
+    b.on_pointer_up(egui::pos2(30.0, 25.0));
+    assert_eq!(b.state, State::Idle);
+    assert!(!b.is_pointer_held());
+
+    // Blank click clears the selection.
+    b.on_pointer_down(egui::pos2(200.0, 200.0), false);
+    assert!(b.selected.is_empty());
+    b.on_pointer_up(egui::pos2(200.0, 200.0));
+    assert_eq!(b.state, State::Idle);
+    assert!(!b.is_pointer_held());
+
+    // Re-click the same object selects it again.
+    b.on_pointer_down(egui::pos2(30.0, 25.0), false);
+    assert_eq!(b.selected, vec![0]);
+    b.on_pointer_up(egui::pos2(30.0, 25.0));
+    assert_eq!(b.selected, vec![0]);
+    assert_eq!(b.state, State::Idle);
+}
+
+#[test]
+fn plain_click_leaves_no_drag_state_or_undo_entry() {
+    // Issue #12: a press-and-release without movement must settle back to
+    // Idle, keep the geometry untouched, and record no undo checkpoint.
+    let mut b = Board::new();
+    b.objects.push(rect_obj(10.0, 10.0, 60.0, 40.0));
+    let before = b.objects[0].geom.bounding();
+    b.on_pointer_down(egui::pos2(30.0, 25.0), false);
+    assert!(b.is_pointer_held());
+    b.on_pointer_up(egui::pos2(30.0, 25.0));
+    assert_eq!(b.state, State::Idle);
+    assert!(!b.is_pointer_held());
+    assert_eq!(b.objects[0].geom.bounding(), before);
+    assert!(b.undo.is_empty());
+}
+
+#[test]
+fn all_eight_handles_resize_their_expected_edges() {
+    // Issue #12: each of the eight handles grabs the edge it is drawn on;
+    // a corner moves both axes, an edge midpoint one axis only. The
+    // handle hit is checked before the object body, which is checked
+    // before the rubber band.
+    use crate::editor::model::HANDLES;
+    // (moved min.x, moved max.x, moved min.y, moved max.y) per handle id.
+    let expected: [(bool, bool, bool, bool); 8] = [
+        (true, false, true, false),  // 0 top-left
+        (false, false, true, false), // 1 top
+        (false, true, true, false),  // 2 top-right
+        (false, true, false, false), // 3 right
+        (false, true, false, true),  // 4 bottom-right
+        (false, false, false, true), // 5 bottom
+        (true, false, false, true),  // 6 bottom-left
+        (true, false, false, false), // 7 left
+    ];
+    let dx = 10.0;
+    let dy = 8.0;
+    for (id, &(ml, mr, mt, mb)) in expected.iter().enumerate() {
+        let mut b = Board::new();
+        b.objects.push(rect_obj(10.0, 10.0, 60.0, 40.0));
+        b.selected = vec![0];
+        let r = b.selection_rect().unwrap();
+        let (fx, fy) = HANDLES[id];
+        let center = egui::pos2(r.min.x + fx * r.width(), r.min.y + fy * r.height());
+        b.on_pointer_down(center, false);
+        assert_eq!(b.state, State::Resizing, "handle {id} must grab on press");
+        let drag = egui::pos2(center.x + dx, center.y + dy);
+        b.on_pointer_drag(drag);
+        let after = b.objects[0].geom.bounding();
+        let before = rect_obj(10.0, 10.0, 60.0, 40.0).geom.bounding();
+        let approx = |a: f32, e: f32| (a - e).abs() < 0.01;
+        assert!(
+            approx(after.min.x, before.min.x + if ml { dx } else { 0.0 }),
+            "handle {id} min.x: {after:?}"
+        );
+        assert!(
+            approx(after.max.x, before.max.x + if mr { dx } else { 0.0 }),
+            "handle {id} max.x: {after:?}"
+        );
+        assert!(
+            approx(after.min.y, before.min.y + if mt { dy } else { 0.0 }),
+            "handle {id} min.y: {after:?}"
+        );
+        assert!(
+            approx(after.max.y, before.max.y + if mb { dy } else { 0.0 }),
+            "handle {id} max.y: {after:?}"
+        );
+        b.on_pointer_up(drag);
+        assert_eq!(b.state, State::Idle, "handle {id} release must settle Idle");
+    }
+}
+
+#[test]
+fn rubber_band_selects_what_it_covers() {
+    let mut b = Board::new();
+    b.objects.push(rect_obj(0.0, 0.0, 10.0, 10.0));
+    b.objects.push(rect_obj(500.0, 500.0, 510.0, 510.0));
+    b.on_pointer_down(egui::pos2(0.0, 0.0), false);
+    b.on_pointer_drag(egui::pos2(30.0, 30.0));
+    b.on_pointer_up(egui::pos2(30.0, 30.0));
+    assert_eq!(b.selected, vec![0]);
+}
+
+#[test]
+fn resize_delta_is_zoom_corrected() {
+    let mut b = Board::new();
+    b.objects.push(rect_obj(0.0, 0.0, 100.0, 100.0));
+    b.selected = vec![0];
+    b.zoom = 200.0;
+    // 20 screen px at 200 % is 10 image px.
+    b.resize_selection(3, egui::vec2(20.0, 0.0));
+    let r = b.objects[0].geom.bounding();
+    assert!((r.width() - 110.0).abs() < 0.01, "width {}", r.width());
+}
+
+#[test]
+fn arrow_moves_selection_and_escapes_shift_resize() {
+    let mut b = Board::new();
+    b.objects.push(rect_obj(0.0, 0.0, 10.0, 10.0));
+    b.selected = vec![0];
+    b.on_nav_key(
+        egui::Key::ArrowRight,
+        false,
+        false,
+        egui::vec2(100.0, 100.0),
+    );
+    let r = b.objects[0].geom.bounding();
+    assert!((r.min.x - 1.0).abs() < 0.01);
+    b.on_nav_key(egui::Key::ArrowDown, true, false, egui::vec2(100.0, 100.0));
+    let r = b.objects[0].geom.bounding();
+    assert!(
+        (r.height() - 11.0).abs() < 0.01,
+        "shift+arrow should resize, got {}",
+        r.height()
+    );
+}
+
+#[test]
+fn ctrl_arrow_nudges_10px_and_undo_checkpoints() {
+    let mut b = Board::new();
+    b.objects.push(rect_obj(0.0, 0.0, 10.0, 10.0));
+    b.selected = vec![0];
+
+    // Ctrl+Right moves 10 image px (independent of zoom).
+    b.zoom = 200.0;
+    b.on_nav_key(egui::Key::ArrowRight, false, true, egui::vec2(100.0, 100.0));
+    let r = b.objects[0].geom.bounding();
+    assert!(
+        (r.min.x - 10.0).abs() < 0.01 && (r.max.x - 20.0).abs() < 0.01,
+        "ctrl+right: {:?}",
+        r
+    );
+
+    // Ctrl+Down moves another 10 image px.
+    b.on_nav_key(egui::Key::ArrowDown, false, true, egui::vec2(100.0, 100.0));
+    let r = b.objects[0].geom.bounding();
+    assert!(
+        (r.min.y - 10.0).abs() < 0.01 && (r.max.y - 20.0).abs() < 0.01,
+        "ctrl+down: {:?}",
+        r
+    );
+
+    // One undo checkpoint per keypress: undo once reverts only the down move.
+    b.undo_step();
+    let r = b.objects[0].geom.bounding();
+    assert!((r.min.x - 10.0).abs() < 0.01, "x after undo: {:?}", r);
+    assert!((r.min.y - 0.0).abs() < 0.01, "y after undo: {:?}", r);
+
+    // Undo again returns to the original bbox.
+    b.undo_step();
+    let r = b.objects[0].geom.bounding();
+    assert!(
+        (r.min.x - 0.0).abs() < 0.01 && (r.min.y - 0.0).abs() < 0.01,
+        "original: {:?}",
+        r
+    );
+
+    // Ctrl+Left and Ctrl+Up also cover 10 image px from the original bbox.
+    b.on_nav_key(egui::Key::ArrowLeft, false, true, egui::vec2(100.0, 100.0));
+    let r = b.objects[0].geom.bounding();
+    assert!((r.min.x + 10.0).abs() < 0.01, "ctrl+left: {:?}", r);
+    b.on_nav_key(egui::Key::ArrowUp, false, true, egui::vec2(100.0, 100.0));
+    let r = b.objects[0].geom.bounding();
+    assert!((r.min.y + 10.0).abs() < 0.01, "ctrl+up: {:?}", r);
+}
+
+#[test]
+fn arrow_without_selection_scrolls() {
+    let mut b = Board::new();
+    b.on_nav_key(egui::Key::ArrowDown, false, false, egui::vec2(100.0, 100.0));
+    assert_eq!(b.scroll.y, 1.0);
+    // A page is a viewport height in image px: 100 widget px at 100 %.
+    b.on_nav_key(egui::Key::PageDown, false, false, egui::vec2(100.0, 100.0));
+    assert_eq!(b.scroll.y, 101.0);
+    b.on_nav_key(egui::Key::Home, false, false, egui::vec2(100.0, 100.0));
+    assert_eq!(b.scroll, egui::vec2(0.0, 0.0));
+}
+
+#[test]
+fn undo_redo_round_trips_objects() {
+    let mut b = Board::new();
+    b.tool = Tool::Rectangle1;
+    b.on_pointer_down(egui::pos2(0.0, 0.0), false);
+    b.on_pointer_drag(egui::pos2(20.0, 20.0));
+    b.on_pointer_up(egui::pos2(20.0, 20.0));
+    assert_eq!(b.objects.len(), 1);
+    b.undo_step();
+    assert!(b.objects.is_empty());
+    assert!(b.can_redo());
+    b.redo_step();
+    assert_eq!(b.objects.len(), 1);
+}
+
+#[test]
+fn shadow_blur_softens_the_edge() {
+    let mut b = Board::new();
+    b.objects.push(rect_obj(6.0, 6.0, 14.0, 14.0));
+    b.objects[0].style.shadow.on = true;
+    b.objects[0].style.shadow.blur = 6.0;
+    b.objects[0].style.shadow.opacity = 100;
+    b.objects[0].style.fill = Some(egui::Color32::WHITE);
+    let base = vec![255u8; 20 * 20 * 4];
+    let Some(font) = raster::default_font() else {
+        return;
+    };
+    let flat = b.flatten(&base, 20, 20, &font);
+    // A blurred shadow must reach outside the hard 6..14 box while the
+    // inner pixel stays the object's own colour (transparent).
+    let outside = (18 * 20 + 18) * 4;
+    assert_ne!(&flat[outside..outside + 3], &[255, 255, 255]);
+    let inside = (10 * 20 + 10) * 4;
+    assert_eq!(
+        &flat[inside..inside + 3],
+        &[255, 255, 255],
+        "shadow must stay behind the object"
+    );
+}
+
+#[test]
+fn marker_tool_creates_a_translucent_highlighter_block() {
+    let mut b = Board::new();
+    b.tool = Tool::Marker;
+    b.set_template(Tool::Marker, &{
+        let mut s = Style::default();
+        s.fill = Some(egui::Color32::YELLOW);
+        s.transparency = 50;
+        s
+    });
+    b.on_pointer_down(egui::pos2(2.0, 2.0), false);
+    b.on_pointer_drag(egui::pos2(18.0, 18.0));
+    b.on_pointer_up(egui::pos2(18.0, 18.0));
+    assert_eq!(b.objects.len(), 1);
+    assert_eq!(b.objects[0].kind, Kind::Highlighter);
+    let base = vec![255u8; 20 * 20 * 4];
+    let Some(font) = raster::default_font() else {
+        return;
+    };
+    let flat = b.flatten(&base, 20, 20, &font);
+    let i = (10 * 20 + 10) * 4;
+    assert!(flat[i + 2] < 255, "yellow must reduce the blue channel");
+    assert_ne!(&flat[i..i + 3], &[255, 255, 255]);
+}
+
+#[test]
+fn line_marker_tool_creates_a_stroke() {
+    let mut b = Board::new();
+    b.tool = Tool::LMarker;
+    b.set_template(Tool::LMarker, &{
+        let mut s = Style::default();
+        s.pen_color = egui::Color32::BLUE;
+        s.pen_width = 6.0;
+        s
+    });
+    b.on_pointer_down(egui::pos2(2.0, 10.0), false);
+    b.on_pointer_drag(egui::pos2(18.0, 10.0));
+    b.on_pointer_up(egui::pos2(18.0, 10.0));
+    assert_eq!(b.objects.len(), 1);
+    assert_eq!(b.objects[0].kind, Kind::LineMarker);
+}
+
+#[test]
+fn bracket_and_magnifier_create_objects() {
+    for tool in [Tool::Bracket, Tool::Magnifier] {
+        let mut b = Board::new();
+        b.tool = tool;
+        b.on_pointer_down(egui::pos2(2.0, 2.0), false);
+        b.on_pointer_drag(egui::pos2(30.0, 30.0));
+        b.on_pointer_up(egui::pos2(30.0, 30.0));
+        assert_eq!(b.objects.len(), 1, "{tool:?} did not create");
+        assert!(tool.implemented());
+    }
+}
+
+#[test]
+fn cursor_sheet_is_the_dfm_resource() {
+    let sheet = crate::editor::raster::cursor_sheet().expect("RCMOUSECURSORS decodes");
+    assert_eq!(sheet.width(), 981);
+    assert_eq!(sheet.height(), 116);
+}
+
+#[test]
+fn emoji_and_cursor_insert_at_the_requested_centre() {
+    let mut b = Board::new();
+    b.insert_emoji('🎯', 50.0, 40.0);
+    b.insert_cursor(1, 80.0, 60.0);
+    assert_eq!(b.objects.len(), 2);
+    assert_eq!(b.objects[0].kind, Kind::Emoji);
+    assert_eq!(b.objects[1].kind, Kind::Cursor);
+    assert_eq!(
+        b.objects[0].geom.bounding().center(),
+        egui::pos2(50.0, 40.0)
+    );
+    assert_eq!(
+        b.objects[1].geom.bounding().center(),
+        egui::pos2(80.0, 60.0)
+    );
+}
+
+#[test]
+fn flatten_produces_the_same_bytes_as_paint() {
+    let mut b = Board::new();
+    b.objects.push(rect_obj(2.0, 2.0, 8.0, 8.0));
+    b.objects[0].style.fill = Some(egui::Color32::from_rgb(255, 0, 0));
+    let base = vec![0u8; 20 * 20 * 4];
+    let Some(font) = raster::default_font() else {
+        return;
+    };
+    let flat = b.flatten(&base, 20, 20, &font);
+    let mut canvas = Canvas::from_rgba(20, 20, base);
+    b.paint(&mut canvas, &font);
+    assert_eq!(
+        flat, canvas.data,
+        "flatten and paint must agree byte for byte"
+    );
+    // The fill landed.
+    let i = (5 * 20 + 5) * 4;
+    assert_eq!(&flat[i..i + 3], &[255, 0, 0]);
+}
+
+#[test]
+fn number_badge_flattens_visible_pixels() {
+    let mut b = Board::new();
+    b.objects.push(DrawObject::new(
+        1,
+        Kind::Number,
+        Geom::Box {
+            l: 2.0,
+            t: 2.0,
+            r: 18.0,
+            b: 18.0,
+            round: 0.0,
+            oval: false,
+        },
+    ));
+    let base = vec![255u8; 40 * 40 * 4];
+    let Some(font) = raster::default_font() else {
+        return;
+    };
+    let flat = b.flatten(&base, 40, 40, &font);
+    let changed = flat
+        .chunks_exact(4)
+        .zip(base.chunks_exact(4))
+        .filter(|(a, c)| a != c)
+        .count();
+    assert!(changed > 20, "number badge painted only {changed} px");
+}
+
+#[test]
+fn tool_labels_and_tooltips_are_unique_and_nonempty() {
+    // Issue #2 (4-level #3): the two same-named Rectangle/Ellipse
+    // tools used to share one label. The e2e harness and users rely on
+    // labels being distinguishable, and every tool must have a
+    // hover tooltip.
+    let mut labels: Vec<&'static str> = Tool::ALL.iter().map(|t| t.label()).collect();
+    let before = labels.len();
+    labels.sort_unstable();
+    labels.dedup();
+    assert_eq!(labels.len(), before, "every Tool::ALL label must be unique");
+    for t in Tool::ALL {
+        assert!(
+            !t.tooltip().is_empty(),
+            "tool {} needs a tooltip",
+            t.label()
+        );
+    }
+    // The e2e scripts match the `[draw] btn Rectangle ` prefix; the
+    // outline tool keeps that exact label, the filled one is distinct.
+    assert_eq!(Tool::Rectangle1.label(), "Rectangle");
+    assert_eq!(Tool::Rectangle2.label(), "Filled Rectangle");
+}
+
+#[test]
+fn tool_labels_match_created_kind() {
+    // Issue #6 (R1): the Polyline/PLine labels both said "Polyline",
+    // even though Polyline drags out a two-point Polygon and PLine
+    // drags out a two-point Arrow. A label / short name / tooltip must
+    // name the kind the tool actually creates, in both languages, and
+    // must not swap their object words.
+    use crate::i18n::{self, Lang};
+
+    // label uniqueness / non-empty
+    for t in Tool::ALL {
+        assert!(!t.label().is_empty(), "tool {t:?} has an empty label");
+    }
+    let mut labels: Vec<&'static str> = Tool::ALL.iter().map(|t| t.label()).collect();
+    let before = labels.len();
+    labels.sort_unstable();
+    labels.dedup();
+    assert_eq!(
+        labels.len(),
+        before,
+        "every Tool::ALL label must stay unique"
+    );
+
+    // Wrong-shape nouns that must never appear next to a tool creating a
+    // different kind (checked for both EN and ZH text).
+    fn forbidden(kind: Kind) -> &'static [&'static str] {
+        match kind {
+            Kind::Arrow | Kind::Line => &["polyline", "折线", "polygon", "多边形"],
+            Kind::Rect => &["polyline", "折线", "ellipse", "椭圆", "polygon", "多边形"],
+            Kind::Ellipse => &["polyline", "折线", "rectangle", "矩形", "polygon", "多边形"],
+            Kind::Polygon => &["polyline", "折线"],
+            _ => &[],
+        }
+    }
+
+    for t in Tool::ALL {
+        let Some(kind) = t.creates() else { continue };
+        for lang in Lang::ALL {
+            let texts = [
+                t.label(),
+                i18n::tr(lang, t.short_name_key()),
+                i18n::tr(lang, t.tooltip_key()),
+            ];
+            for text in texts {
+                for bad in forbidden(kind) {
+                    assert!(
+                        !text.to_lowercase().contains(&bad.to_lowercase()),
+                        "tool {t:?} ({kind:?}) {lang:?} text {text:?} must not name {bad:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Polyline -> two-point drag polygon: label/short/tooltip name the
+    // Polygon kind in both languages.
+    assert_eq!(Tool::Polyline.creates(), Some(Kind::Polygon));
+    for lang in Lang::ALL {
+        let texts = [
+            Tool::Polyline.label(),
+            i18n::tr(lang, Tool::Polyline.short_name_key()),
+            i18n::tr(lang, Tool::Polyline.tooltip_key()),
+        ];
+        for text in texts {
+            let lower = text.to_lowercase();
+            assert!(
+                lower.contains("polygon") || text.contains("多边形"),
+                "Polyline {lang:?} text {text:?} must name Polygon"
+            );
+        }
+    }
+
+    // PLine -> two-point arrow line: label/short/tooltip name the Arrow
+    // kind in both languages.
+    assert_eq!(Tool::PLine.creates(), Some(Kind::Arrow));
+    for lang in Lang::ALL {
+        let texts = [
+            Tool::PLine.label(),
+            i18n::tr(lang, Tool::PLine.short_name_key()),
+            i18n::tr(lang, Tool::PLine.tooltip_key()),
+        ];
+        for text in texts {
+            let lower = text.to_lowercase();
+            assert!(
+                lower.contains("arrow") || text.contains("箭头"),
+                "PLine {lang:?} text {text:?} must name Arrow"
+            );
+        }
+    }
+}
+
+#[test]
+fn tool_ids_round_trip_through_settings() {
+    for t in Tool::ALL {
+        assert_eq!(Tool::from_setting_id(t.setting_id()), t);
+    }
+    // Out of range falls back to Select.
+    assert_eq!(Tool::from_setting_id(999), Tool::Select);
+    assert_eq!(Tool::from_setting_id(0), Tool::Select);
+}
+
+#[test]
+fn fit_picks_the_smaller_axis() {
+    let mut b = Board::new();
+    b.fit(200, 100, egui::vec2(100.0, 100.0));
+    // Width-limited: 100/200 = 50 %.
+    assert!((b.zoom - 50.0).abs() < 0.01, "zoom {}", b.zoom);
+    b.fit(100, 100, egui::vec2(500.0, 50.0));
+    // Height-limited: 50/100 = 50 %.
+    assert!((b.zoom - 50.0).abs() < 0.01, "zoom {}", b.zoom);
+}
+
+#[test]
+fn new_shape_clones_the_tool_template() {
+    let mut b = Board::new();
+    let mut s = Style::default();
+    s.pen_color = egui::Color32::from_rgb(0, 0, 255);
+    s.pen_width = 7.0;
+    b.set_template(Tool::Rectangle1, &s);
+    b.tool = Tool::Rectangle1;
+    b.on_pointer_down(egui::pos2(0.0, 0.0), false);
+    b.on_pointer_drag(egui::pos2(40.0, 40.0));
+    b.on_pointer_up(egui::pos2(40.0, 40.0));
+    assert_eq!(b.objects.len(), 1);
+    assert_eq!(b.objects[0].style.pen_color, s.pen_color);
+    assert_eq!(b.objects[0].style.pen_width, 7.0);
+    // The template survives the clone.
+    assert_eq!(b.template(Tool::Rectangle1).pen_width, 7.0);
+}
+
+#[test]
+fn templates_are_per_tool() {
+    let mut b = Board::new();
+    let mut s = Style::default();
+    s.pen_width = 9.0;
+    b.set_template(Tool::Rectangle2, &s);
+    assert_eq!(b.template(Tool::Rectangle2).pen_width, 9.0);
+    // A different tool keeps the default.
+    assert_eq!(b.template(Tool::Ellipse1).pen_width, 2.0);
+}
+
+/// Review B3 premise: with exactly one object selected, the option
+/// panel edits that object's style regardless of the armed tool's
+/// family. The host gates the Fill/Outline/Dash/End rows on
+/// `!selected.is_empty()` for exactly this reason -- without the
+/// selection term, a hollow rectangle selected while a non-shape
+/// tool was armed would lose its Fill/Outline rows.
+#[test]
+fn option_style_returns_selected_object_style_for_any_tool() {
+    let mut b = Board::new();
+    b.objects.push(rect_obj(0.0, 0.0, 10.0, 10.0));
+    b.selected = vec![0];
+    // A non-shape, non-line tool: Pencil (Polyline).
+    b.tool = Tool::Polyline;
+    let mut s = Style::default();
+    s.fill = Some(egui::Color32::from_rgb(0, 128, 255));
+    s.outline_width = 3;
+    b.apply_option(&s);
+    // The write landed on the selected object even though the armed
+    // tool is not a shape tool.
+    assert_eq!(b.objects[0].style.fill, s.fill);
+    assert_eq!(b.objects[0].style.outline_width, 3);
+    // And the panel reads it back for editing.
+    let shown = b.option_style();
+    assert_eq!(shown.fill, s.fill);
+    assert_eq!(shown.outline_width, 3);
+}
+
+#[test]
+fn apply_option_writes_selection_and_template() {
+    let mut b = Board::new();
+    b.objects.push(rect_obj(0.0, 0.0, 10.0, 10.0));
+    b.objects.push(rect_obj(20.0, 20.0, 30.0, 30.0));
+    b.selected = vec![0, 1];
+    b.tool = Tool::Rectangle1;
+    let mut s = Style::default();
+    s.pen_color = egui::Color32::from_rgb(0, 255, 0);
+    b.apply_option(&s);
+    assert_eq!(b.objects[0].style.pen_color, s.pen_color);
+    assert_eq!(b.objects[1].style.pen_color, s.pen_color);
+    assert_eq!(b.template(Tool::Rectangle1).pen_color, s.pen_color);
+    // One undo checkpoint for the whole change.
+    assert_eq!(b.undo.len(), 1);
+}
+
+#[test]
+fn apply_option_without_selection_only_writes_template() {
+    let mut b = Board::new();
+    b.tool = Tool::Ellipse2;
+    let mut s = Style::default();
+    s.transparency = 40;
+    b.apply_option(&s);
+    assert_eq!(b.template(Tool::Ellipse2).transparency, 40);
+    // Nothing to undo: no objects were touched.
+    assert!(b.undo.is_empty());
+}
+
+#[test]
+fn apply_option_skips_checkpoint_when_nothing_differs() {
+    let mut b = Board::new();
+    b.objects.push(rect_obj(0.0, 0.0, 10.0, 10.0));
+    b.selected = vec![0];
+    // Same style as the object already has (template starts default,
+    // which is what rect_obj carries).
+    let same = b.objects[0].style.clone();
+    b.apply_option(&same);
+    assert!(
+        b.undo.is_empty(),
+        "no-op change must not create a checkpoint"
+    );
+}
+
+#[test]
+fn selection_rect_unions_members() {
+    let mut b = Board::new();
+    b.objects.push(rect_obj(0.0, 0.0, 10.0, 10.0));
+    b.objects.push(rect_obj(40.0, 5.0, 50.0, 15.0));
+    b.selected = vec![0, 1];
+    let r = b.selection_rect().unwrap();
+    assert_eq!(r.min, egui::pos2(0.0, 0.0));
+    assert_eq!(r.max, egui::pos2(50.0, 15.0));
+}
+
+// --- text options (spec 07 §2) ----------------------------------------
+
+fn text_obj(kind: Kind) -> DrawObject {
+    let mut o = DrawObject::new(
+        0,
+        kind,
+        Geom::Box {
+            l: 0.0,
+            t: 0.0,
+            r: 40.0,
+            b: 20.0,
+            round: 0.0,
+            oval: false,
+        },
+    );
+    o.text.text = "hi".into();
+    o
+}
+
+#[test]
+fn new_text_object_clones_the_text_template() {
+    let mut b = Board::new();
+    let mut ts = TextSpec::default();
+    ts.color = egui::Color32::from_rgb(0, 0, 255);
+    ts.size = 24.0;
+    ts.bg = true;
+    b.set_text_template(Tool::TextRectBox, &ts);
+    b.tool = Tool::TextRectBox;
+    b.on_pointer_down(egui::pos2(0.0, 0.0), false);
+    b.on_pointer_drag(egui::pos2(50.0, 30.0));
+    b.on_pointer_up(egui::pos2(50.0, 30.0));
+    assert_eq!(b.objects.len(), 1);
+    assert_eq!(b.objects[0].text.color, ts.color);
+    assert_eq!(b.objects[0].text.size, 24.0);
+    assert!(b.objects[0].text.bg);
+    // The template survives the clone.
+    assert_eq!(b.text_template(Tool::TextRectBox).size, 24.0);
+}
+
+#[test]
+fn resolve_object_font_falls_back_for_unknown_family() {
+    use ab_glyph::Font;
+    let Some(fallback) = raster::default_font() else {
+        return;
+    };
+    // Unknown family -> fallback clone, never a panic.
+    let f = resolve_object_font(&fallback, "NoSuchFontFace12345");
+    assert_eq!(f.glyph_id('A'), fallback.glyph_id('A'));
+    // A resolved family must differ from the Tahoma fallback when the
+    // machine has Arial installed; if it does not, the resolve path is
+    // still exercised and the fallback is an acceptable outcome.
+    let _ = resolve_object_font(&fallback, "");
+    // Sanity: the returned face measures text.
+    assert!(raster::measure(&f, "Ag", 16.0, 0.0).x > 0.0);
+}
+
+#[test]
+fn apply_text_option_writes_selection_and_template() {
+    let mut b = Board::new();
+    b.objects.push(text_obj(Kind::TextBox));
+    b.objects.push(text_obj(Kind::Text));
+    b.selected = vec![0, 1];
+    b.tool = Tool::Text;
+    let mut ts = TextSpec::default();
+    ts.color = egui::Color32::from_rgb(0, 255, 0);
+    ts.line_spacing = 4.0;
+    b.apply_text_option(&ts);
+    assert_eq!(b.objects[0].text.color, ts.color);
+    assert_eq!(b.objects[1].text.color, ts.color);
+    assert_eq!(b.objects[0].text.line_spacing, 4.0);
+    assert_eq!(b.text_template(Tool::Text).color, ts.color);
+    // One undo checkpoint for the whole change.
+    assert_eq!(b.undo.len(), 1);
+}
+
+#[test]
+fn apply_text_option_skips_checkpoint_when_nothing_differs() {
+    let mut b = Board::new();
+    b.tool = Tool::Text;
+    b.objects.push(text_obj(Kind::Text));
+    b.selected = vec![0];
+    // Make the template match the object too, so the change is a true
+    // no-op on both write targets (object + template).
+    let obj_text = b.objects[0].text.clone();
+    b.set_text_template(Tool::Text, &obj_text);
+    let same = b.objects[0].text.clone();
+    b.apply_text_option(&same);
+    assert!(
+        b.undo.is_empty(),
+        "no-op text change must not create a checkpoint"
+    );
+}
+
+#[test]
+fn apply_text_option_ignores_non_text_objects() {
+    let mut b = Board::new();
+    b.objects.push(rect_obj(0.0, 0.0, 10.0, 10.0)); // not text
+    b.selected = vec![0];
+    b.tool = Tool::Text;
+    let mut ts = TextSpec::default();
+    ts.color = egui::Color32::from_rgb(9, 9, 9);
+    b.apply_text_option(&ts);
+    // The rectangle's style is untouched; only the template changed.
+    assert_eq!(b.objects[0].style.pen_color, Style::default().pen_color);
+    assert_eq!(b.text_template(Tool::Text).color, ts.color);
+}
+
+// --- step / number tool (spec 07 §3) -----------------------------------
+
+fn number_obj(value: u32) -> DrawObject {
+    let mut o = DrawObject::new(
+        0,
+        Kind::Number,
+        Geom::Box {
+            l: 0.0,
+            t: 0.0,
+            r: 20.0,
+            b: 20.0,
+            round: 0.0,
+            oval: false,
+        },
+    );
+    o.number = value;
+    o.badge.value = value;
+    o
+}
+
+/// Place a Number stamp through the full create gesture.
+fn place_number(b: &mut Board, at: egui::Pos2) {
+    b.set_tool(Tool::Number);
+    b.on_pointer_down(at, false);
+    b.on_pointer_drag(egui::pos2(at.x + 30.0, at.y + 30.0));
+    b.on_pointer_up(egui::pos2(at.x + 30.0, at.y + 30.0));
+}
+
+#[test]
+fn arming_number_seeds_counter_from_object_count() {
+    let mut b = Board::new();
+    // Spec 07 §3.3 step 7: seed = count + 1, clamped to 0..99.
+    b.objects.push(rect_obj(0.0, 0.0, 5.0, 5.0));
+    b.objects.push(rect_obj(0.0, 0.0, 5.0, 5.0));
+    b.set_tool(Tool::Number);
+    assert_eq!(b.number_seed, 3);
+}
+
+#[test]
+fn placed_number_carries_the_seed_and_disarms_to_select() {
+    let mut b = Board::new();
+    b.set_tool(Tool::Number);
+    assert_eq!(b.number_seed, 1);
+    place_number(&mut b, egui::pos2(10.0, 10.0));
+    assert_eq!(b.objects.len(), 1);
+    assert_eq!(b.objects[0].kind, Kind::Number);
+    assert_eq!(b.objects[0].badge.value, 1);
+    // Spec 07 §3.3: the tool disarms after placement.
+    assert_eq!(b.tool, Tool::Select);
+}
+
+#[test]
+fn separately_armed_stamps_advance_the_counter() {
+    let mut b = Board::new();
+    place_number(&mut b, egui::pos2(10.0, 10.0));
+    place_number(&mut b, egui::pos2(50.0, 10.0));
+    place_number(&mut b, egui::pos2(90.0, 10.0));
+    let values: Vec<u32> = b.objects.iter().map(|o| o.badge.value).collect();
+    assert_eq!(values, vec![1, 2, 3]);
+}
+
+#[test]
+fn renumber_all_rewrites_every_stamp_to_one_value() {
+    let mut b = Board::new();
+    place_number(&mut b, egui::pos2(10.0, 10.0));
+    place_number(&mut b, egui::pos2(50.0, 10.0));
+    b.renumber_all(7);
+    // Spec 07 §3.4 literal behaviour: every stamp gets the typed value.
+    assert!(b.objects.iter().all(|o| o.badge.value == 7));
+    assert_eq!(b.badge_template(Tool::Number).value, 7);
+    // One undo checkpoint for the whole edit.
+    assert_eq!(b.undo.len(), 3); // 2 placements + 1 renumber
+}
+
+#[test]
+fn renumber_all_clamps_to_99() {
+    let mut b = Board::new();
+    place_number(&mut b, egui::pos2(10.0, 10.0));
+    b.renumber_all(200);
+    assert_eq!(b.objects[0].badge.value, 99);
+}
+
+#[test]
+fn new_number_clones_the_badge_template() {
+    let mut b = Board::new();
+    let mut bs = BadgeSpec::default();
+    bs.round = false;
+    bs.size_level = 2;
+    bs.font = egui::Color32::from_rgb(255, 0, 0);
+    b.set_badge_template(Tool::Number, &bs);
+    place_number(&mut b, egui::pos2(10.0, 10.0));
+    assert!(!b.objects[0].badge.round);
+    assert_eq!(b.objects[0].badge.size_level, 2);
+    assert_eq!(b.objects[0].badge.font, egui::Color32::from_rgb(255, 0, 0));
+}
+
+#[test]
+fn letter_variant_renders_its_letter_instead_of_the_number() {
+    let Some(font) = crate::editor::raster::default_font() else {
+        eprintln!("no system font, skipping");
+        return;
+    };
+    let mut b = Board::new();
+    let mut o = number_obj(3);
+    o.badge.is_letter = true;
+    o.badge.letter = 'Q';
+    b.objects.push(o);
+    // White board; the badge face is the default blue. Only the glyph
+    // (white) can deviate from it, so any non-blue pixel is glyph ink.
+    let mut canvas = raster::Canvas::from_rgba(12, 12, vec![255u8; 12 * 12 * 4]);
+    b.paint(&mut canvas, &font);
+    // The badge face is the default blue, so any pixel that is not
+    // blue is glyph ink.
+    let blue = [0, 0, 255];
+    let ink = canvas.data.chunks(4).any(|p| [p[0], p[1], p[2]] != blue);
+    assert!(ink, "the letter glyph must paint on the badge face");
+    // The glyph is the letter, not the number: the numeric face for
+    // value 3 must render to something different.
+    let mut num = raster::Canvas::from_rgba(12, 12, vec![255u8; 12 * 12 * 4]);
+    let mut o2 = number_obj(3);
+    o2.badge.is_letter = false;
+    b.objects[0] = o2;
+    b.paint(&mut num, &font);
+    assert_ne!(
+        canvas.data, num.data,
+        "letter and numeric faces must differ"
+    );
+}
+
+#[test]
+fn apply_badge_option_writes_selection_and_template() {
+    let mut b = Board::new();
+    b.objects.push(number_obj(1));
+    b.objects.push(number_obj(2));
+    b.selected = vec![0, 1];
+    let mut bs = b.option_badge();
+    bs.value = 5;
+    bs.round = false;
+    b.apply_badge_option(&bs);
+    assert_eq!(b.objects[0].badge.value, 5);
+    assert_eq!(b.objects[1].badge.value, 5);
+    assert_eq!(b.objects[0].number, 5);
+    assert!(!b.objects[0].badge.round);
+    assert_eq!(b.badge_template(Tool::Number).value, 5);
+    assert_eq!(b.undo.len(), 1);
+}
+
+#[test]
+fn apply_badge_option_skips_checkpoint_when_nothing_differs() {
+    let mut b = Board::new();
+    b.objects.push(number_obj(3));
+    b.selected = vec![0];
+    let same = b.objects[0].badge.clone();
+    b.set_badge_template(Tool::Number, &same);
+    b.apply_badge_option(&same);
+    assert!(
+        b.undo.is_empty(),
+        "no-op badge change must not create a checkpoint"
+    );
+}
+
+// --- eraser (spec 07 §6) ------------------------------------------------
+
+/// A 10x10 pixel layer filled with a known colour.
+fn pixel_board() -> Board {
+    let mut b = Board::new();
+    let base = vec![120u8; 10 * 10 * 4]; // grey, alpha 0
+                                         // Give it an opaque alpha so erase_disc has something to average.
+    let mut base = base;
+    for p in base.chunks_mut(4) {
+        p[3] = 255;
+    }
+    b.init_pixel_layer(&base, 10, 10);
+    b
+}
+
+#[test]
+fn eraser_stroke_records_an_object_and_edits_pixels() {
+    let mut b = pixel_board();
+    b.set_tool(Tool::Eraser);
+    b.on_pointer_down(egui::pos2(2.0, 2.0), false);
+    b.on_pointer_drag(egui::pos2(6.0, 2.0));
+    b.on_pointer_up(egui::pos2(6.0, 2.0));
+    // The stroke is recorded as an eraser object.
+    assert_eq!(b.objects.len(), 1);
+    assert_eq!(b.objects[0].kind, Kind::Eraser);
+    // The pixel layer changed along the stroke.
+    let pixels = b.pixels.as_ref().unwrap();
+    let before = vec![120u8; 10 * 10 * 4];
+    assert_ne!(pixels, &before, "eraser must alter the pixel layer");
+}
+
+#[test]
+fn eraser_click_without_drag_creates_nothing() {
+    let mut b = pixel_board();
+    b.set_tool(Tool::Eraser);
+    b.on_pointer_down(egui::pos2(5.0, 5.0), false);
+    b.on_pointer_up(egui::pos2(5.0, 5.0));
+    // A < 3 px drag is a click: no object, no undo entry.
+    assert!(b.objects.is_empty());
+    assert!(b.undo.is_empty());
+}
+
+#[test]
+fn eraser_undo_restores_objects_and_pixels() {
+    let mut b = pixel_board();
+    let pixels_before = b.pixels.clone().unwrap();
+    b.set_tool(Tool::Eraser);
+    b.on_pointer_down(egui::pos2(2.0, 2.0), false);
+    b.on_pointer_drag(egui::pos2(6.0, 2.0));
+    b.on_pointer_up(egui::pos2(6.0, 2.0));
+    assert!(!b.objects.is_empty());
+    b.undo_step();
+    assert!(b.objects.is_empty(), "undo must remove the stroke object");
+    assert_eq!(b.pixels.as_ref().unwrap(), &pixels_before);
+}
+
+#[test]
+fn erase_disc_blur_smooths_a_uniform_region() {
+    let mut c = Canvas::from_rgba(10, 10, vec![0u8; 10 * 10 * 4]);
+    // Paint a hard edge: left half black, right half white.
+    for y in 0..10 {
+        for x in 0..10 {
+            let v = if x < 5 { 0 } else { 255 };
+            let i = (y * 10 + x) * 4;
+            c.data[i] = v;
+            c.data[i + 1] = v;
+            c.data[i + 2] = v;
+            c.data[i + 3] = 255;
+        }
+    }
+    c.erase_disc(5, 5, 4, true);
+    // After a box blur the edge pixel is no longer pure black/white.
+    let i = (5 * 10 + 5) * 4;
+    let v = c.data[i];
+    assert!(v > 0 && v < 255, "blur must soften the edge, got {v}");
+}
+
+#[test]
+fn erase_disc_pixelate_produces_block_averages() {
+    let mut c = Canvas::from_rgba(12, 12, vec![0u8; 12 * 12 * 4]);
+    for y in 0..12 {
+        for x in 0..12 {
+            let v = if x < 6 { 0 } else { 255 };
+            let i = (y * 12 + x) * 4;
+            c.data[i] = v;
+            c.data[i + 1] = v;
+            c.data[i + 2] = v;
+            c.data[i + 3] = 255;
+        }
+    }
+    // Centre the disc off the edge so a block straddles it: with
+    // radius 4 the region origin is x=4 and blocks land on 4, 8, 12,
+    // so the block [4, 8) mixes black (4, 5) with white (6, 7).
+    c.erase_disc(8, 6, 4, false);
+    let mixed = c.data[(6 * 12 + 5) * 4];
+    assert!(
+        mixed > 0 && mixed < 255,
+        "pixelate must average a straddling block, got {mixed}"
+    );
+    // Pixels outside the disc are untouched.
+    let outside = c.data[(6 * 12) * 4];
+    assert_eq!(outside, 0);
+}
+
+// --- flood fill (spec 07 §7) --------------------------------------------
+
+#[test]
+fn flood_fill_replaces_a_connected_region() {
+    let mut b = pixel_board();
+    b.fill_color = egui::Color32::from_rgb(0, 255, 0);
+    b.fill_tolerance = 0;
+    // The whole layer is one uniform grey region; fill from the centre.
+    assert!(b.flood_fill(5, 5));
+    let pixels = b.pixels.as_ref().unwrap();
+    let i = (5 * 10 + 5) * 4;
+    assert_eq!(&pixels[i..i + 3], &[0, 255, 0]);
+    // Every pixel was uniform, so the whole layer changed.
+    assert!(pixels.chunks(4).all(|p| p[1] == 255));
+}
+
+#[test]
+fn flood_fill_respects_tolerance() {
+    let mut b = Board::new();
+    // Left half near-grey, right half far-away; a 200 seed colour.
+    let mut base = vec![0u8; 10 * 10 * 4];
+    for y in 0..10 {
+        for x in 0..10 {
+            let v = if x < 5 { 100 } else { 200 };
+            let i = (y * 10 + x) * 4;
+            base[i] = v;
+            base[i + 1] = v;
+            base[i + 2] = v;
+            base[i + 3] = 255;
+        }
+    }
+    b.init_pixel_layer(&base, 10, 10);
+    b.fill_color = egui::Color32::from_rgb(0, 0, 0);
+    b.fill_tolerance = 20;
+    // Seed at (2, 5) is 100; the 200 half is 100 away, outside tol 20.
+    assert!(b.flood_fill(2, 5));
+    let pixels = b.pixels.as_ref().unwrap();
+    assert_eq!(pixels[(5 * 10 + 2) * 4], 0, "seed side fills");
+    assert_eq!(pixels[(5 * 10 + 7) * 4], 200, "far side stays");
+}
+
+#[test]
+fn flood_fill_no_op_when_seed_is_already_fill_colour() {
+    let mut b = pixel_board();
+    // pixel_board is uniform grey 120; fill with the same colour.
+    b.fill_color = egui::Color32::from_gray(120);
+    assert!(!b.flood_fill(5, 5));
+    assert!(b.undo.is_empty(), "no-op fill must not create a checkpoint");
+}
+
+#[test]
+fn flood_fill_undo_restores_pixels() {
+    let mut b = pixel_board();
+    let before = b.pixels.clone().unwrap();
+    b.fill_color = egui::Color32::from_rgb(0, 255, 0);
+    b.fill_tolerance = 0;
+    b.flood_fill(5, 5);
+    b.undo_step();
+    assert_eq!(b.pixels.as_ref().unwrap(), &before);
+}
+
+// --- blur region (spec 07 §8) ------------------------------------------
+
+/// A pixel board with a hard vertical edge: left half grey 0, right
+/// half grey 255. Blur across the edge must smear the boundary.
+fn edge_board() -> Board {
+    let mut b = Board::new();
+    let mut base = vec![0u8; 12 * 12 * 4];
+    for y in 0..12 {
+        for x in 0..12 {
+            let v = if x < 6 { 0 } else { 255 };
+            let i = (y * 12 + x) * 4;
+            base[i] = v;
+            base[i + 1] = v;
+            base[i + 2] = v;
+            base[i + 3] = 255;
+        }
+    }
+    b.init_pixel_layer(&base, 12, 12);
+    b
+}
+
+/// The blur region records a Blur object with a box geometry.
+#[allow(dead_code)]
+fn place_blur(b: &mut Board) {
+    b.set_tool(Tool::Blur);
+    b.on_pointer_down(egui::pos2(2.0, 2.0), false);
+    b.on_pointer_drag(egui::pos2(10.0, 10.0));
+    b.on_pointer_up(egui::pos2(10.0, 10.0));
+}
+
+#[test]
+fn blur_drag_creates_object_and_blurs_pixels() {
+    let mut b = edge_board();
+    let before = b.pixels.clone().unwrap();
+    // Sanity: the create gesture itself works for the blur tool.
+    b.set_tool(Tool::Blur);
+    b.on_pointer_down(egui::pos2(2.0, 2.0), false);
+    b.on_pointer_drag(egui::pos2(10.0, 10.0));
+    assert_eq!(b.objects.len(), 1, "down+drag must create the blur object");
+    assert_eq!(b.objects[0].kind, Kind::Blur);
+    b.on_pointer_up(egui::pos2(10.0, 10.0));
+    assert_ne!(b.pixels.as_ref().unwrap(), &before, "the region must blur");
+    // The hard edge at x=6 must be smoothed: the pixel just left of it
+    // is no longer 0.
+    let pixels = b.pixels.as_ref().unwrap();
+    let mid = pixels[(6 * 12 + 5) * 4];
+    assert!(mid > 0, "edge pixel must smear, got {}", mid);
+}
+
+#[test]
+fn blur_undo_restores_pixels_and_object() {
+    let mut b = edge_board();
+    let before = b.pixels.clone().unwrap();
+    place_blur(&mut b);
+    assert!(!b.objects.is_empty());
+    b.undo_step();
+    assert!(b.objects.is_empty(), "undo must remove the blur object");
+    assert_eq!(
+        b.pixels.as_ref().unwrap(),
+        &before,
+        "undo must restore pixels"
+    );
+}
+
+#[test]
+fn blur_click_is_a_no_op() {
+    let mut b = edge_board();
+    b.set_tool(Tool::Blur);
+    b.on_pointer_down(egui::pos2(5.0, 5.0), false);
+    b.on_pointer_drag(egui::pos2(5.5, 5.5)); // sub-threshold
+    b.on_pointer_up(egui::pos2(5.5, 5.5));
+    assert!(
+        b.objects.is_empty(),
+        "a click must not create a blur object"
+    );
+    assert!(b.undo.is_empty(), "and must not leave an undo entry");
+}
+
+#[test]
+fn blur_style_toggle_restyles_every_region() {
+    let mut b = edge_board();
+    place_blur(&mut b);
+    // A second region, placed away from the first so the gesture is a
+    // create (not a handle-resize of the selected first region).
+    b.set_tool(Tool::Blur);
+    b.on_pointer_down(egui::pos2(30.0, 30.0), false);
+    b.on_pointer_drag(egui::pos2(38.0, 38.0));
+    b.on_pointer_up(egui::pos2(38.0, 38.0));
+    assert_eq!(b.objects.len(), 2);
+    // Toggle the style: every blur object flips.
+    b.apply_blur_style(false);
+    assert!(b
+        .objects
+        .iter()
+        .all(|o| o.kind != Kind::Blur || !o.style.blur_style));
+    // And the template follows.
+    assert!(!b.template(Tool::Blur).blur_style);
+}
+
+#[test]
+fn blur_region_shape_oval_leaves_corners() {
+    // Half black, half white, split at x=6. An oval blur of the whole
+    // canvas must leave the corners black while the centre smears.
+    let mut data = vec![0u8; 12 * 12 * 4];
+    for y in 0..12 {
+        for x in 0..12 {
+            let v = if x >= 6 { 255 } else { 0 };
+            let i = (y * 12 + x) * 4;
+            data[i] = v;
+            data[i + 1] = v;
+            data[i + 2] = v;
+            data[i + 3] = 255;
+        }
+    }
+    let mut c = raster::Canvas::from_rgba(12, 12, data);
+    c.blur_region(0, 0, 11, 11, 4, true, 2, None);
+    let corner = c.data[0];
+    assert_eq!(corner, 0, "oval shape must leave the corner alone");
+    let centre = c.data[(6 * 12 + 6) * 4];
+    assert!(
+        centre > 0 && centre < 255,
+        "centre must smear, got {}",
+        centre
+    );
+}
+
+#[test]
+fn blur_strength_maps_to_kernel_widths() {
+    // Strength 0..3 -> k 2/4/6/8; a larger k smears further. Use a
+    // 1-px white dot on black: k=2 must change the dot's neighbours.
+    let mut c = raster::Canvas::from_rgba(8, 8, vec![0u8; 8 * 8 * 4]);
+    let i = (3 * 8 + 3) * 4;
+    c.data[i] = 255;
+    c.data[i + 1] = 255;
+    c.data[i + 2] = 255;
+    for alpha in c.data.chunks_mut(4) {
+        alpha[3] = 255;
+    }
+    c.blur_region(0, 0, 7, 7, 2, true, 0, None);
+    let nb = c.data[(4 * 8 + 3) * 4];
+    assert!(nb > 0, "neighbour must pick up the dot's light, got {}", nb);
+}
+
+// --- spotlight (spec 07 §9) ---------------------------------------------
+
+/// A uniform grey board, opaque, for spotlight tests.
+fn grey_board() -> Board {
+    let mut b = Board::new();
+    let mut base = vec![120u8; 12 * 12 * 4];
+    for p in base.chunks_mut(4) {
+        p[3] = 255;
+    }
+    b.init_pixel_layer(&base, 12, 12);
+    b
+}
+
+#[test]
+fn spotlight_darkens_outside_the_selection() {
+    let mut b = grey_board();
+    b.canvas_selection = Some(vec![SelRegion::new_rect(egui::Rect::from_two_pos(
+        egui::pos2(3.0, 3.0),
+        egui::pos2(8.0, 8.0),
+    ))]);
+    b.spotlight_dark = 100; // fully black outside
+    assert!(b.spotlight());
+    let pixels = b.pixels.as_ref().unwrap();
+    // Inside stays lit.
+    assert_eq!(pixels[(5 * 12 + 5) * 4], 120);
+    // Outside is darkened to black. 角点 (row 0, col 0) 的 R 通道即字节 0。
+    assert_eq!(pixels[0], 0);
+    assert_eq!(pixels[(11 * 12 + 11) * 4], 0);
+}
+
+#[test]
+fn spotlight_greyscale_option_desaturates() {
+    let mut b = grey_board();
+    // Give it some colour to desaturate.
+    let pixels = b.pixels.as_mut().unwrap();
+    // 角点 (row 0, col 0) 的 R 通道即字节 0。
+    let i = 0;
+    pixels[i] = 255; // pure red corner
+    b.canvas_selection = Some(vec![SelRegion::new_rect(egui::Rect::from_two_pos(
+        egui::pos2(3.0, 3.0),
+        egui::pos2(8.0, 8.0),
+    ))]);
+    b.spotlight_dark = 0; // no darkening, only greyscale
+    b.spotlight_gray = true;
+    assert!(b.spotlight());
+    let pixels = b.pixels.as_ref().unwrap();
+    // Red 255 greyscales to ~76 (0.299 * 255), not 255. 角点 R 通道即字节 0。
+    let v = pixels[0];
+    assert!(v < 200, "red must desaturate, got {}", v);
+}
+
+#[test]
+fn spotlight_undo_restores_pixels() {
+    let mut b = grey_board();
+    let before = b.pixels.clone().unwrap();
+    b.canvas_selection = Some(vec![SelRegion::new_rect(egui::Rect::from_two_pos(
+        egui::pos2(3.0, 3.0),
+        egui::pos2(8.0, 8.0),
+    ))]);
+    b.spotlight();
+    b.undo_step();
+    assert_eq!(b.pixels.as_ref().unwrap(), &before);
+}
+
+#[test]
+fn spotlight_edge_feather_darkens_near_the_selection_edge() {
+    let mut b = grey_board();
+    b.canvas_selection = Some(vec![SelRegion::new_rect(egui::Rect::from_two_pos(
+        egui::pos2(3.0, 3.0),
+        egui::pos2(8.0, 8.0),
+    ))]);
+    // The feather bends the *inside* edge toward the darkened
+    // background, so a real darkness is needed to make it observable
+    // (with dark = 0 the inside blend interpolates toward 1.0 = no
+    // change).
+    b.spotlight_dark = 100;
+    b.spotlight_edge = 100; // max feather band
+    assert!(b.spotlight());
+    let pixels = b.pixels.as_ref().unwrap();
+    let px = |x: usize, y: usize| pixels[(y * 12 + x) * 4];
+    // Feather gradient inside the selection: the edge pixel (dist 0)
+    // is fully darkened, and brightness grows monotonically toward
+    // the centre (dist 1, then 2). With the 12 px band a 6x6
+    // selection's centre still sits at dist 2, so it is not fully
+    // lit — that is the linear blend, not a bug.
+    assert_eq!(px(3, 3), 0, "selection edge is fully feathered dark");
+    assert!(px(4, 4) > px(3, 3), "dist 1 brighter than the edge");
+    assert!(px(5, 5) > px(4, 4), "dist 2 brighter still");
+    // Far outside is fully black as usual.
+    assert_eq!(px(0, 0), 0);
+}
+
+#[test]
+fn spotlight_without_selection_is_a_no_op() {
+    let mut b = grey_board();
+    assert!(!b.spotlight(), "no selection must refuse");
+    assert!(b.undo.is_empty(), "and must not create a checkpoint");
+}
+
+// --- canvas selection (spec 07 §10) ------------------------------------
+
+/// Drag a rectangle selection on a grey board.
+fn drag_rect_selection(b: &mut Board, from: Pos2, to: Pos2) {
+    b.tool = Tool::SelectImage;
+    b.on_pointer_down(from, false);
+    b.on_pointer_drag(to);
+    b.on_pointer_up(to);
+}
+
+#[test]
+fn rectangle_selection_captures_the_band() {
+    let mut b = grey_board();
+    drag_rect_selection(&mut b, egui::pos2(2.0, 2.0), egui::pos2(8.0, 8.0));
+    let regions = b.canvas_selection.as_ref().unwrap();
+    assert_eq!(regions.len(), 1);
+    assert_eq!(regions[0].shape, SelShape::Rectangle);
+    assert!(regions[0].rect.contains(egui::pos2(5.0, 5.0)));
+    assert!(!regions[0].rect.contains(egui::pos2(0.0, 0.0)));
+}
+
+#[test]
+fn shift_extends_the_selection() {
+    let mut b = grey_board();
+    drag_rect_selection(&mut b, egui::pos2(2.0, 2.0), egui::pos2(5.0, 5.0));
+    // Shift-drag a second, disjoint region.
+    b.tool = Tool::SelectImage;
+    b.on_pointer_down(egui::pos2(7.0, 7.0), true);
+    b.on_pointer_drag(egui::pos2(10.0, 10.0));
+    b.on_pointer_up(egui::pos2(10.0, 10.0));
+    let regions = b.canvas_selection.as_ref().unwrap();
+    assert_eq!(regions.len(), 2, "shift must keep both regions");
+    assert!(regions
+        .iter()
+        .any(|r| r.rect.contains(egui::pos2(3.0, 3.0))));
+    assert!(regions
+        .iter()
+        .any(|r| r.rect.contains(egui::pos2(9.0, 9.0))));
+}
+
+#[test]
+fn shift_on_an_existing_region_toggles_it_off() {
+    let mut b = grey_board();
+    drag_rect_selection(&mut b, egui::pos2(2.0, 2.0), egui::pos2(5.0, 5.0));
+    b.tool = Tool::SelectImage;
+    b.on_pointer_down(egui::pos2(2.0, 2.0), true);
+    b.on_pointer_drag(egui::pos2(5.0, 5.0));
+    b.on_pointer_up(egui::pos2(5.0, 5.0));
+    assert!(b.canvas_selection.as_ref().unwrap().is_empty());
+}
+
+#[test]
+fn oval_selection_mask_excludes_the_corners() {
+    let mut b = grey_board();
+    b.sel_shape = SelShape::Oval;
+    drag_rect_selection(&mut b, egui::pos2(1.0, 1.0), egui::pos2(10.0, 10.0));
+    let mask = b.selection_mask();
+    // Centre inside, corner outside.
+    assert!(mask[5 * 12 + 5]);
+    assert!(!mask[12 + 1]);
+}
+
+#[test]
+fn freehand_selection_captures_the_lasso() {
+    let mut b = grey_board();
+    b.sel_shape = SelShape::Freehand;
+    b.tool = Tool::SelectImage;
+    b.on_pointer_down(egui::pos2(2.0, 2.0), false);
+    b.on_pointer_drag(egui::pos2(6.0, 2.0));
+    b.on_pointer_drag(egui::pos2(6.0, 6.0));
+    b.on_pointer_drag(egui::pos2(2.0, 6.0));
+    b.on_pointer_up(egui::pos2(2.0, 6.0));
+    let regions = b.canvas_selection.as_ref().unwrap();
+    assert_eq!(regions.len(), 1);
+    assert_eq!(regions[0].shape, SelShape::Freehand);
+    // The lasso covers the square-ish region.
+    let mask = b.selection_mask();
+    assert!(mask[4 * 12 + 4]);
+    assert!(!mask[0]); // 角点 (row 0, col 0)
+}
+
+#[test]
+fn polygon_selection_is_refused_by_crop_and_spotlight() {
+    let mut b = grey_board();
+    b.sel_shape = SelShape::Polygon;
+    b.tool = Tool::SelectImage;
+    b.on_pointer_down(egui::pos2(2.0, 2.0), false);
+    b.on_pointer_drag(egui::pos2(6.0, 2.0));
+    b.on_pointer_drag(egui::pos2(6.0, 6.0));
+    b.on_pointer_up(egui::pos2(2.0, 2.0));
+    assert!(!b.crop_selection(), "polygon must refuse the crop");
+    assert!(!b.spotlight(), "polygon must refuse the spotlight");
+}
+
+#[test]
+fn crop_keeps_the_selection_and_drops_the_rest() {
+    let mut b = grey_board();
+    drag_rect_selection(&mut b, egui::pos2(3.0, 3.0), egui::pos2(8.0, 8.0));
+    assert!(b.crop_selection());
+    assert_eq!((b.pixel_w, b.pixel_h), (6, 6), "crop to the 6x6 selection");
+    assert!(b.canvas_selection.is_none());
+    // The kept region is still grey.
+    let pixels = b.pixels.as_ref().unwrap();
+    assert_eq!(pixels[(2 * 6 + 2) * 4], 120);
+}
+
+#[test]
+fn crop_moves_objects_with_the_canvas() {
+    let mut b = grey_board();
+    // Place an object inside the selection.
+    let mut o = DrawObject::new(
+        0,
+        Kind::Rect,
+        Geom::Box {
+            l: 4.0,
+            t: 4.0,
+            r: 6.0,
+            b: 6.0,
+            round: 0.0,
+            oval: false,
+        },
+    );
+    o.style = Style::default();
+    b.objects.push(o);
+    drag_rect_selection(&mut b, egui::pos2(3.0, 3.0), egui::pos2(8.0, 8.0));
+    assert!(b.crop_selection());
+    // The object moved by the crop origin (3, 3).
+    if let Geom::Box { l, t, .. } = b.objects[0].geom {
+        assert_eq!((l, t), (1.0, 1.0));
+    } else {
+        panic!("expected a box");
+    }
+}
+
+#[test]
+fn clear_selection_erases_to_transparent() {
+    let mut b = grey_board();
+    drag_rect_selection(&mut b, egui::pos2(3.0, 3.0), egui::pos2(8.0, 8.0));
+    assert!(b.clear_selection());
+    let pixels = b.pixels.as_ref().unwrap();
+    // Inside is transparent, outside keeps its grey.
+    assert_eq!(pixels[(5 * 12 + 5) * 4 + 3], 0);
+    assert_eq!(pixels[3], 255); // 角点 (row 0, col 0) 的 A 通道即字节 3
+}
+
+#[test]
+fn fill_selection_paints_the_region() {
+    let mut b = grey_board();
+    drag_rect_selection(&mut b, egui::pos2(3.0, 3.0), egui::pos2(8.0, 8.0));
+    let red = Color32::from_rgb(255, 0, 0);
+    assert!(b.fill_selection(red));
+    let pixels = b.pixels.as_ref().unwrap();
+    let i = (5 * 12 + 5) * 4;
+    assert_eq!(&pixels[i..i + 3], &[255, 0, 0]);
+    // Outside untouched. 角点 R 通道即字节 0。
+    let j = 0;
+    assert_eq!(pixels[j], 120);
+}
+
+#[test]
+fn selection_operations_need_a_selection() {
+    let mut b = grey_board();
+    assert!(!b.clear_selection());
+    assert!(!b.fill_selection(Color32::RED));
+    assert!(!b.crop_selection());
+    assert!(b.undo.is_empty());
+}
+
+#[test]
+fn crop_undo_restores_pixels() {
+    let mut b = grey_board();
+    let before = b.pixels.clone().unwrap();
+    drag_rect_selection(&mut b, egui::pos2(3.0, 3.0), egui::pos2(8.0, 8.0));
+    b.crop_selection();
+    b.undo_step();
+    assert_eq!(b.pixels.as_ref().unwrap(), &before);
+    assert_eq!((b.pixel_w, b.pixel_h), (12, 12));
+}
+
+// --- selection clipboard + flatten (spec 07 §10.2) ---------------------
+
+#[test]
+fn copy_selection_extracts_the_bbox() {
+    let mut b = grey_board();
+    drag_rect_selection(&mut b, egui::pos2(3.0, 3.0), egui::pos2(8.0, 8.0));
+    let ((l, t, r, bb), rgba) = b.selection_bbox_rgba().unwrap();
+    assert_eq!((l, t, r, bb), (3, 3, 8, 8));
+    assert_eq!(rgba.len(), 6 * 6 * 4);
+    // Grey 120 preserved.
+    assert_eq!(rgba[(2 * 6 + 2) * 4], 120);
+}
+
+#[test]
+fn paste_overlays_at_the_position() {
+    let mut b = grey_board();
+    let mut rgba = Vec::new();
+    for _ in 0..16 {
+        rgba.extend_from_slice(&[255, 0, 0, 255]);
+    }
+    let img = crate::editor::clipboard::ClipImage {
+        width: 4,
+        height: 4,
+        rgba,
+    };
+    assert!(b.paste_at(&img, 2, 2));
+    let pixels = b.pixels.as_ref().unwrap();
+    // Pasted red at (2, 2)..(5, 5).
+    let i = (3 * 12 + 3) * 4;
+    assert_eq!(&pixels[i..i + 3], &[255, 0, 0]);
+    // Outside untouched. 角点 R 通道即字节 0。
+    let j = 0;
+    assert_eq!(pixels[j], 120);
+}
+
+#[test]
+fn paste_blends_transparency() {
+    let mut b = grey_board();
+    let img = crate::editor::clipboard::ClipImage {
+        width: 2,
+        height: 2,
+        // 50 % red over the grey.
+        rgba: vec![
+            255, 0, 0, 128, 255, 0, 0, 128, 255, 0, 0, 128, 255, 0, 0, 128,
+        ],
+    };
+    assert!(b.paste_at(&img, 0, 0));
+    let pixels = b.pixels.as_ref().unwrap();
+    let i = 0;
+    // Red channel rises toward 255, green falls toward 0.
+    assert!(pixels[i] > 120, "red must rise, got {}", pixels[i]);
+    assert!(
+        pixels[i + 1] < 120,
+        "green must fall, got {}",
+        pixels[i + 1]
+    );
+}
+
+#[test]
+fn paste_undo_restores_pixels() {
+    let mut b = grey_board();
+    let before = b.pixels.clone().unwrap();
+    let img = crate::editor::clipboard::ClipImage {
+        width: 2,
+        height: 2,
+        rgba: vec![
+            255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255,
+        ],
+    };
+    b.paste_at(&img, 0, 0);
+    b.undo_step();
+    assert_eq!(b.pixels.as_ref().unwrap(), &before);
+}
+
+#[test]
+fn flatten_all_rasterises_and_removes_objects() {
+    let mut b = grey_board();
+    // A red rectangle object over the grey.
+    let mut o = DrawObject::new(
+        0,
+        Kind::Rect,
+        Geom::Box {
+            l: 2.0,
+            t: 2.0,
+            r: 6.0,
+            b: 6.0,
+            round: 0.0,
+            oval: false,
+        },
+    );
+    o.style = Style::default();
+    o.style.pen_color = Color32::from_rgb(255, 0, 0);
+    o.style.pen_width = 2.0;
+    b.objects.push(o);
+    let font = raster::default_font().unwrap();
+    assert!(b.flatten_objects(&font, None));
+    assert!(b.objects.is_empty(), "flattened objects are removed");
+    let pixels = b.pixels.as_ref().unwrap();
+    // The rectangle's top edge is now pixels around (2, 2).
+    let i = (2 * 12 + 2) * 4;
+    assert!(pixels[i] > 200, "red edge must land, got {}", pixels[i]);
+}
+
+#[test]
+fn flatten_undo_restores_objects_and_pixels() {
+    let mut b = grey_board();
+    let mut o = DrawObject::new(
+        0,
+        Kind::Rect,
+        Geom::Box {
+            l: 2.0,
+            t: 2.0,
+            r: 6.0,
+            b: 6.0,
+            round: 0.0,
+            oval: false,
+        },
+    );
+    o.style = Style::default();
+    b.objects.push(o);
+    let before_pixels = b.pixels.clone().unwrap();
+    let font = raster::default_font().unwrap();
+    b.flatten_objects(&font, None);
+    b.undo_step();
+    assert_eq!(b.objects.len(), 1, "undo restores the object");
+    assert_eq!(b.pixels.as_ref().unwrap(), &before_pixels);
+}
+
+#[test]
+fn flatten_without_objects_is_a_no_op() {
+    let mut b = grey_board();
+    let font = raster::default_font().unwrap();
+    assert!(!b.flatten_objects(&font, None));
+    assert!(b.undo.is_empty());
+}
+
+// --- insert image (spec 07 §11.1) --------------------------------------
+
+/// A 4x4 picture with a known RGBA pattern: red top-left quadrant,
+/// blue top-right, green bottom-left, transparent bottom-right.
+fn test_picture() -> Picture {
+    let mut rgba = vec![0u8; 4 * 4 * 4];
+    for (i, c) in [
+        [255, 0, 0, 255],
+        [0, 0, 255, 255],
+        [0, 255, 0, 255],
+        [0, 0, 0, 0],
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (qx, qy) = (i % 2, i / 2);
+        for y in 0..2 {
+            for x in 0..2 {
+                let idx = ((qy * 2 + y) * 4 + (qx * 2 + x)) * 4;
+                rgba[idx..idx + 4].copy_from_slice(c);
+            }
+        }
+    }
+    Picture::new(4, 4, rgba)
+}
+
+#[test]
+fn insert_picture_places_the_object_at_the_canvas_centre() {
+    let mut b = Board::new();
+    b.pixel_w = 20;
+    b.pixel_h = 20;
+    let idx = b.insert_picture(test_picture(), 10.0, 10.0);
+    assert_eq!(idx, 0);
+    assert_eq!(b.objects.len(), 1);
+    let o = &b.objects[0];
+    assert_eq!(o.kind, Kind::Picture);
+    // The geom box is centred on (10, 10) at the natural size.
+    let r = o.geom.bounding();
+    assert!((r.min.x - 8.0).abs() < 0.01 && (r.min.y - 8.0).abs() < 0.01);
+    assert!((r.max.x - 12.0).abs() < 0.01 && (r.max.y - 12.0).abs() < 0.01);
+    assert!(o.picture.is_some());
+    // One undo checkpoint.
+    assert_eq!(b.undo.len(), 1);
+}
+
+#[test]
+fn picture_paints_its_bitmap_and_matte() {
+    let mut b = Board::new();
+    b.pixel_w = 20;
+    b.pixel_h = 20;
+    b.insert_picture(test_picture(), 10.0, 10.0);
+    // White matte, no shadow.
+    b.objects[0].style.fill = Some(Color32::from_rgb(255, 255, 255));
+    let font = raster::default_font().unwrap();
+    let mut canvas = Canvas::from_rgba(20, 20, vec![0u8; 20 * 20 * 4]);
+    b.paint(&mut canvas, &font);
+    // The bitmap's red quadrant lands at the object's top-left.
+    let i = (8 * 20 + 8) * 4;
+    assert_eq!(&canvas.data[i..i + 3], &[255, 0, 0]);
+    // The transparent quadrant leaves the matte white.
+    let j = (11 * 20 + 11) * 4;
+    assert_eq!(&canvas.data[j..j + 3], &[255, 255, 255]);
+    assert_eq!(canvas.data[j + 3], 255, "matte is opaque");
+}
+
+#[test]
+fn picture_transparency_blends_with_the_matte() {
+    let mut b = Board::new();
+    b.pixel_w = 20;
+    b.pixel_h = 20;
+    b.insert_picture(test_picture(), 10.0, 10.0);
+    // A black matte, 50 % transparent object.
+    b.objects[0].style.fill = Some(Color32::from_rgb(0, 0, 0));
+    b.objects[0].style.transparency = 50;
+    let font = raster::default_font().unwrap();
+    let mut canvas = Canvas::from_rgba(20, 20, vec![0u8; 20 * 20 * 4]);
+    b.paint(&mut canvas, &font);
+    // Red over a black matte at 50 % coverage is a dark red.
+    let i = (8 * 20 + 8) * 4;
+    assert!(
+        canvas.data[i] > 100 && canvas.data[i] < 160,
+        "got {}",
+        canvas.data[i]
+    );
+    // The transparent quadrant is pure matte black.
+    let j = (11 * 20 + 11) * 4;
+    assert_eq!(&canvas.data[j..j + 3], &[0, 0, 0]);
+}
+
+#[test]
+fn picture_shadow_lands_behind_the_object() {
+    let mut b = Board::new();
+    b.pixel_w = 20;
+    b.pixel_h = 20;
+    b.insert_picture(test_picture(), 10.0, 10.0);
+    b.objects[0].style.shadow.on = true;
+    b.objects[0].style.shadow.dx = 1.0;
+    b.objects[0].style.shadow.dy = 1.0;
+    let font = raster::default_font().unwrap();
+    let mut canvas = Canvas::from_rgba(20, 20, vec![0u8; 20 * 20 * 4]);
+    b.paint(&mut canvas, &font);
+    // The shadow is an offset copy: pixel (9, 9) is inside the object
+    // but also covered by the shadow shifted by (1, 1). The matte at
+    // the shadow position (9, 9) is white-ish, and (13, 13) is the
+    // bottom-right shadow corner.
+    let i = (9 * 20 + 9) * 4;
+    assert_eq!(canvas.data[i + 3], 255, "shadow must be opaque");
+    // Outside the shadow's reach stays transparent.
+    let j = (15 * 20 + 15) * 4;
+    assert_eq!(canvas.data[j + 3], 0);
+}
+
+#[test]
+fn picture_undo_removes_the_object() {
+    let mut b = Board::new();
+    b.pixel_w = 20;
+    b.pixel_h = 20;
+    b.insert_picture(test_picture(), 10.0, 10.0);
+    b.undo_step();
+    assert!(b.objects.is_empty());
+    assert!(b.can_redo());
+    b.redo_step();
+    assert_eq!(b.objects.len(), 1);
+}
+
+// --- expand canvas (spec 07 §12) ---------------------------------------
+
+/// A board with a 12x12 grey pixel layer and one red object.
+fn expand_board() -> Board {
+    let mut b = grey_board();
+    let mut o = DrawObject::new(
+        0,
+        Kind::Rect,
+        Geom::Box {
+            l: 2.0,
+            t: 2.0,
+            r: 6.0,
+            b: 6.0,
+            round: 0.0,
+            oval: false,
+        },
+    );
+    o.style.fill = Some(Color32::from_rgb(255, 0, 0));
+    b.objects.push(o);
+    b
+}
+
+#[test]
+fn expand_grows_the_canvas_and_fills_the_new_area() {
+    let mut b = expand_board();
+    // Grow by 4x4 anchored top-left: the new area is on the right / bottom.
+    assert!(b.expand_canvas(4, 4, 0, Color32::from_rgb(0, 255, 0)));
+    assert_eq!(b.pixel_w, 16);
+    assert_eq!(b.pixel_h, 16);
+    let pixels = b.pixels.as_ref().unwrap();
+    // The old image stays at (0, 0): pixel (5, 5) is still grey.
+    let i = (5 * 16 + 5) * 4;
+    assert_eq!(pixels[i], 120, "old image must stay put");
+    // The new area is filled green: pixel (13, 13).
+    let j = (13 * 16 + 13) * 4;
+    assert_eq!(&pixels[j..j + 3], &[0, 255, 0]);
+}
+
+#[test]
+fn expand_anchor_moves_the_old_image() {
+    let mut b = expand_board();
+    // Grow by 4x4 anchored bottom-right: the old image lands at (4, 4).
+    assert!(b.expand_canvas(4, 4, 8, Color32::from_rgb(0, 0, 0)));
+    assert_eq!(b.pixel_w, 16);
+    assert_eq!(b.pixel_h, 16);
+    let pixels = b.pixels.as_ref().unwrap();
+    // The old image's top-left is now at (4, 4): grey.
+    let i = (4 * 16 + 4) * 4;
+    assert_eq!(pixels[i], 120);
+    // The new area at (0, 0) is black.
+    let j = 0;
+    assert_eq!(&pixels[j..j + 3], &[0, 0, 0]);
+    // The object moved with the canvas.
+    let r = b.objects[0].geom.bounding();
+    assert!((r.min.x - 6.0).abs() < 0.01 && (r.min.y - 6.0).abs() < 0.01);
+}
+
+#[test]
+fn expand_undo_restores_pixels_dimensions_and_objects() {
+    let mut b = expand_board();
+    let before_pixels = b.pixels.clone().unwrap();
+    let before_objects = b.objects.clone();
+    b.expand_canvas(4, 4, 4, Color32::WHITE);
+    b.undo_step();
+    assert_eq!(b.pixels.as_ref().unwrap(), &before_pixels);
+    assert_eq!(b.pixel_w, 12);
+    assert_eq!(b.pixel_h, 12);
+    assert_eq!(b.objects.len(), before_objects.len());
+}
+
+#[test]
+fn expand_to_zero_is_refused() {
+    let mut b = expand_board();
+    assert!(!b.expand_canvas(-12, -12, 4, Color32::WHITE));
+    assert_eq!(b.pixel_w, 12);
+    assert!(b.undo.is_empty());
+}
+
+#[test]
+fn shrink_clips_the_old_image() {
+    let mut b = expand_board();
+    // Shrink by 4x4 anchored top-left: the old image keeps its
+    // top-left 8x8, the rest is cropped.
+    assert!(b.expand_canvas(-4, -4, 0, Color32::WHITE));
+    assert_eq!(b.pixel_w, 8);
+    assert_eq!(b.pixel_h, 8);
+    let pixels = b.pixels.as_ref().unwrap();
+    // Pixel (3, 3) is still the old grey.
+    let i = (3 * 8 + 3) * 4;
+    assert_eq!(pixels[i], 120);
+    // The object moved out of the way: nothing to assert beyond no panic.
+}
