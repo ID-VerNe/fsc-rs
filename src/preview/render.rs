@@ -606,36 +606,9 @@ impl Preview {
 
 /// Returns `(hbmp, bits)`; `hbmp` is null on failure.
 pub(super) unsafe fn make_dib(mem_dc: HDC, w: i32, h: i32) -> (HBITMAP, *mut u8) {
-    let bmi = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w.max(1),
-            // Negative height = top-down, which matches the RGBA buffer and
-            // removes a flip from every blit.
-            biHeight: -(h.max(1)),
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB,
-            ..Default::default()
-        },
-        bmiColors: [windows_sys::Win32::Graphics::Gdi::RGBQUAD::default(); 1],
-    };
-    let mut bits: *mut u8 = std::ptr::null_mut();
-    let hdc_ref = windows_sys::Win32::Graphics::Gdi::GetDC(std::ptr::null_mut());
-    let hbmp = CreateDIBSection(
-        hdc_ref,
-        &bmi,
-        DIB_RGB_COLORS,
-        &mut bits as *mut *mut u8 as *mut *mut std::ffi::c_void,
-        std::ptr::null_mut(),
-        0,
-    );
-    if !hdc_ref.is_null() {
-        ReleaseDC(std::ptr::null_mut(), hdc_ref);
-    }
-    if hbmp.is_null() {
+    let Some((hbmp, bits)) = crate::win32_gdi::create_top_down_dib(w, h, 32) else {
         return (std::ptr::null_mut(), std::ptr::null_mut());
-    }
+    };
     SelectObject(mem_dc, hbmp as *mut std::ffi::c_void);
     (hbmp, bits)
 }

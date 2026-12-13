@@ -24,9 +24,8 @@ use std::mem;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontA, CreatePen, CreateSolidBrush,
-    DeleteDC, DeleteObject, FrameRgn, GetDC, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, DEFAULT_CHARSET, DIB_RGB_COLORS, PS_SOLID, SRCCOPY,
+    BitBlt, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, FrameRgn, GetDC, ReleaseDC,
+    SelectObject, PS_SOLID, SRCCOPY,
 };
 use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
@@ -156,76 +155,22 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
         }
     };
     let desktop = frozen.rect;
-    let w = desktop.width as usize;
-    let h = desktop.height as usize;
+    let _w = desktop.width as usize;
+    let _h = desktop.height as usize;
 
     unsafe {
-        let stride = (w * 3 + 3) & !3;
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: desktop.width,
-                biHeight: -(desktop.height),
-                biPlanes: 1,
-                biBitCount: 24,
-                biCompression: BI_RGB,
-                ..Default::default()
-            },
-            bmiColors: [windows_sys::Win32::Graphics::Gdi::RGBQUAD::default(); 1],
-        };
-        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-        let hdc_ref = GetDC(std::ptr::null_mut());
-        let hbmp = CreateDIBSection(
-            hdc_ref,
-            &bmi,
-            DIB_RGB_COLORS,
-            &mut bits,
-            std::ptr::null_mut(),
-            0,
-        );
-        if !hdc_ref.is_null() {
-            ReleaseDC(std::ptr::null_mut(), hdc_ref);
-        }
-        if hbmp.is_null() || bits.is_null() {
-            if !hbmp.is_null() {
-                DeleteObject(hbmp as _);
-            }
+        let Some(work_dib) =
+            crate::win32_gdi::DibSection::new_24_top_down(desktop.width, desktop.height)
+        else {
             crate::capture::note_capture_failure("create scroll overlay DIB section failed");
             return None;
-        }
-        let work_bits = bits as *mut u8;
-        for y in 0..h {
-            std::ptr::copy_nonoverlapping(
-                frozen.bits.add(y * frozen.stride),
-                work_bits.add(y * stride),
-                w * 3,
-            );
-        }
-        let work_dc = CreateCompatibleDC(std::ptr::null_mut());
-        if work_dc.is_null() {
-            DeleteObject(hbmp as _);
-            crate::capture::note_capture_failure("create scroll overlay compatible DC failed");
-            return None;
-        }
-        SelectObject(work_dc, hbmp as _);
+        };
+        let _stride = work_dib.stride();
+        work_dib.copy_rows_from(frozen.bits, frozen.stride);
+        let (hbmp, work_dc, _work_bits) = work_dib.into_raw();
 
         let dpi = screen_dpi();
-        let tips_font = CreateFontA(
-            -scale(11, dpi),
-            0,
-            0,
-            0,
-            400,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET as u32,
-            0,
-            0,
-            0,
-            0,
-            b"Tahoma\0".as_ptr() as *const u8,
-        );
+        let tips_font = crate::win32_gdi::create_dpi_font(dpi, 11, 400, b"Tahoma\0");
 
         let ov = Box::new(Overlay {
             desktop,
@@ -1233,47 +1178,12 @@ unsafe fn grab_region_into(
     }
     // Blit into a temporary DIB, then copy the rows out (the caller's
     // buffer may have a different stride than the DIB's).
-    let bmi = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w,
-            biHeight: -h,
-            biPlanes: 1,
-            biBitCount: 24,
-            biCompression: BI_RGB,
-            ..Default::default()
-        },
-        bmiColors: [windows_sys::Win32::Graphics::Gdi::RGBQUAD::default(); 1],
+    let Some(tmp_dib) = crate::win32_gdi::DibSection::new_24_top_down(w, h) else {
+        windows_sys::Win32::Graphics::Gdi::ReleaseDC(desktop_hwnd, hdc);
+        return false;
     };
-    let mut tmp_bits: *mut std::ffi::c_void = std::ptr::null_mut();
-    let hdc_ref = GetDC(std::ptr::null_mut());
-    let hbmp = CreateDIBSection(
-        hdc_ref,
-        &bmi,
-        DIB_RGB_COLORS,
-        &mut tmp_bits,
-        std::ptr::null_mut(),
-        0,
-    );
-    if !hdc_ref.is_null() {
-        ReleaseDC(std::ptr::null_mut(), hdc_ref);
-    }
-    if hbmp.is_null() || tmp_bits.is_null() {
-        if !hbmp.is_null() {
-            DeleteObject(hbmp as _);
-        }
-        windows_sys::Win32::Graphics::Gdi::ReleaseDC(desktop_hwnd, hdc);
-        return false;
-    }
-    let tdc = CreateCompatibleDC(std::ptr::null_mut());
-    if tdc.is_null() {
-        DeleteObject(hbmp as _);
-        windows_sys::Win32::Graphics::Gdi::ReleaseDC(desktop_hwnd, hdc);
-        return false;
-    }
-    let old = SelectObject(tdc, hbmp as _);
     let ok = BitBlt(
-        tdc,
+        tmp_dib.dc(),
         0,
         0,
         w,
@@ -1284,19 +1194,16 @@ unsafe fn grab_region_into(
         SRCCOPY,
     ) != 0;
     // Copy rows out.
-    let tmp_stride = (w as usize * 3 + 3) & !3;
+    let tmp_stride = tmp_dib.stride();
     if ok {
         for row in 0..h as usize {
             std::ptr::copy_nonoverlapping(
-                (tmp_bits as *mut u8).add(row * tmp_stride),
+                tmp_dib.bits().add(row * tmp_stride),
                 bits.as_mut_ptr().add(row * stride),
                 w as usize * 3,
             );
         }
     }
-    SelectObject(tdc, old);
-    DeleteDC(tdc);
-    DeleteObject(hbmp as _);
     windows_sys::Win32::Graphics::Gdi::ReleaseDC(desktop_hwnd, hdc);
     ok
 }

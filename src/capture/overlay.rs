@@ -22,9 +22,7 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 /// Short alias so the window procedure reads like the original's C.
 type HdcAlias = windows_sys::Win32::Graphics::Gdi::HDC;
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontA, DeleteDC, DeleteObject,
-    EndPaint, GetDC, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    DEFAULT_CHARSET, DIB_RGB_COLORS, R2_XORPEN, SRCCOPY,
+    BeginPaint, BitBlt, DeleteObject, EndPaint, R2_XORPEN, SRCCOPY,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_DOWN, VK_ESCAPE, VK_F1, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
@@ -38,8 +36,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::capture::freeze::{DesktopRect, FrozenDesktop};
 use crate::capture::tips::{
-    draw_tips, make_tips_fonts, monitor_at, place_tips_panels, scale, screen_dpi,
-    update_tips_visibility,
+    draw_tips, make_tips_fonts, monitor_at, place_tips_panels, screen_dpi, update_tips_visibility,
 };
 use crate::config::ProgramSettings;
 
@@ -178,170 +175,47 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
     let t_freeze = t0.elapsed();
 
     let desktop = frozen.rect;
-    let w = desktop.width as usize;
-    let h = desktop.height as usize;
 
     unsafe {
-        let master_stride = (w * 3 + 3) & !3;
-
+        let t_master = std::time::Instant::now();
         // Master: a clean DIB section holding the frozen desktop. Kept as
         // a DIB (not a Vec) so the tips loupe can StretchBlt straight out
         // of it, and so cropping reads through one pointer.
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: desktop.width,
-                biHeight: -desktop.height,
-                biPlanes: 1,
-                biBitCount: 24,
-                biCompression: BI_RGB,
-                ..Default::default()
-            },
-            bmiColors: [windows_sys::Win32::Graphics::Gdi::RGBQUAD::default(); 1],
-        };
-        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-        let hdc_ref = GetDC(std::ptr::null_mut());
-        let master_hbmp = CreateDIBSection(
-            hdc_ref,
-            &bmi,
-            DIB_RGB_COLORS,
-            &mut bits,
-            std::ptr::null_mut(),
-            0,
-        );
-        if hdc_ref.is_null() {
-            ReleaseDC(std::ptr::null_mut(), hdc_ref);
-        } else {
-            ReleaseDC(std::ptr::null_mut(), hdc_ref);
-        }
-        if master_hbmp.is_null() || bits.is_null() {
-            if !master_hbmp.is_null() {
-                DeleteObject(master_hbmp as _);
-            }
+        let Some(master_dib) =
+            crate::win32_gdi::DibSection::new_24_top_down(desktop.width, desktop.height)
+        else {
             crate::capture::note_capture_failure("create master DIB section failed");
             return None;
-        }
-        let master_bits = bits as *mut u8;
-        let t_master = std::time::Instant::now();
-        // Copy the frozen grab into the master DIB, row by row (the frozen
-        // DIB's stride may differ if the virtual screen width changes).
-        for y in 0..h {
-            std::ptr::copy_nonoverlapping(
-                frozen.bits.add(y * frozen.stride),
-                master_bits.add(y * master_stride),
-                w * 3,
-            );
-        }
-        let master_dc = CreateCompatibleDC(std::ptr::null_mut());
-        if master_dc.is_null() {
-            DeleteObject(master_hbmp as _);
-            crate::capture::note_capture_failure("create master compatible DC failed");
-            return None;
-        }
-        SelectObject(master_dc, master_hbmp as _);
+        };
+        let master_stride = master_dib.stride();
+        master_dib.copy_rows_from(frozen.bits, frozen.stride);
         eprintln!(
             "[bench] master dib+copy {} us",
             t_master.elapsed().as_micros()
         );
 
-        // DIB for the work bitmap so the window can blit from it.
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: desktop.width,
-                biHeight: -desktop.height,
-                biPlanes: 1,
-                biBitCount: 24,
-                biCompression: BI_RGB,
-                ..Default::default()
-            },
-            bmiColors: [windows_sys::Win32::Graphics::Gdi::RGBQUAD::default(); 1],
-        };
-        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-        let hdc_ref = GetDC(std::ptr::null_mut());
-        let work_hbmp = CreateDIBSection(
-            hdc_ref,
-            &bmi,
-            DIB_RGB_COLORS,
-            &mut bits,
-            std::ptr::null_mut(),
-            0,
-        );
-        ReleaseDC(std::ptr::null_mut(), hdc_ref);
-        if work_hbmp.is_null() || bits.is_null() {
-            if !work_hbmp.is_null() {
-                DeleteObject(work_hbmp as _);
-            }
-            crate::capture::note_capture_failure("create work DIB section failed");
-            return None;
-        }
         // Work DIB: a second copy of the master that we XOR-draw onto.
         // Two bitmaps is what the original keeps (master + work); the
         // crop always reads the master so a stray XOR can never leak into
         // the delivered image (spec 01 §11.8).
-        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-        let hdc_ref = GetDC(std::ptr::null_mut());
-        let work_hbmp = CreateDIBSection(
-            hdc_ref,
-            &bmi,
-            DIB_RGB_COLORS,
-            &mut bits,
-            std::ptr::null_mut(),
-            0,
-        );
-        if !hdc_ref.is_null() {
-            ReleaseDC(std::ptr::null_mut(), hdc_ref);
-        }
-        if work_hbmp.is_null() || bits.is_null() {
-            if !work_hbmp.is_null() {
-                DeleteObject(work_hbmp as _);
-            }
-            DeleteObject(master_hbmp as _);
-            DeleteDC(master_dc);
+        let Some(work_dib) =
+            crate::win32_gdi::DibSection::new_24_top_down(desktop.width, desktop.height)
+        else {
             crate::capture::note_capture_failure("create work DIB section failed");
             return None;
-        }
-        let work_bits = bits as *mut u8;
-        for y in 0..h {
-            std::ptr::copy_nonoverlapping(
-                master_bits.add(y * master_stride),
-                work_bits.add(y * master_stride),
-                w * 3,
-            );
-        }
-        let work_dc = CreateCompatibleDC(std::ptr::null_mut());
-        if work_dc.is_null() {
-            DeleteObject(work_hbmp as _);
-            DeleteObject(master_hbmp as _);
-            DeleteDC(master_dc);
-            crate::capture::note_capture_failure("create work compatible DC failed");
-            return None;
-        }
-        SelectObject(work_dc, work_hbmp as _);
+        };
+        work_dib.copy_rows_from(master_dib.bits(), master_stride);
         eprintln!(
             "[bench] work dib+copy {} us",
             t_master.elapsed().as_micros()
         );
+        let (master_hbmp, master_dc, master_bits) = master_dib.into_raw();
+        let (work_hbmp, work_dc, work_bits) = work_dib.into_raw();
 
         // Fonts: DFM authored at 96 dpi with Font.Height=-11 (Tahoma 8pt);
         // every metric is MulDiv'd by PixelsPerInch/96 (spec 01 §2.5).
         let dpi = screen_dpi();
-        let font = CreateFontA(
-            -scale(11, dpi),
-            0,
-            0,
-            0,
-            400,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET as u32,
-            0,
-            0,
-            0,
-            0,
-            b"Tahoma\0".as_ptr() as *const u8,
-        );
+        let font = crate::win32_gdi::create_dpi_font(dpi, 11, 400, b"Tahoma\0");
         let (hint_font, _readout_font) = make_tips_fonts(dpi);
 
         let mut ov = Box::new(Overlay {
@@ -896,22 +770,13 @@ unsafe fn draw_crosshair(ov: &Overlay, x: i32, y: i32, dirty: &mut Rect) {
         return;
     }
     let pw = pen_width(ov);
-    let dc = ov.work_dc;
     let yellow = 0x00FFFFu32; // COLORREF: yellow = R255 G255 B0
-    let pen = windows_sys::Win32::Graphics::Gdi::CreatePen(0, pw, yellow);
-    let old_pen = windows_sys::Win32::Graphics::Gdi::SelectObject(dc, pen as _);
-    let old_rop = windows_sys::Win32::Graphics::Gdi::SetROP2(dc, R2_XORPEN);
-    let old_bk = windows_sys::Win32::Graphics::Gdi::SetBkMode(dc, 1 /* TRANSPARENT */);
-
-    windows_sys::Win32::Graphics::Gdi::MoveToEx(dc, 0, y, std::ptr::null_mut());
-    windows_sys::Win32::Graphics::Gdi::LineTo(dc, ov.desktop.width - 1, y);
-    windows_sys::Win32::Graphics::Gdi::MoveToEx(dc, x, 0, std::ptr::null_mut());
-    windows_sys::Win32::Graphics::Gdi::LineTo(dc, x, ov.desktop.height - 1);
-
-    windows_sys::Win32::Graphics::Gdi::SetROP2(dc, old_rop);
-    windows_sys::Win32::Graphics::Gdi::SetBkMode(dc, old_bk);
-    windows_sys::Win32::Graphics::Gdi::SelectObject(dc, old_pen);
-    windows_sys::Win32::Graphics::Gdi::DeleteObject(pen as _);
+    crate::win32_gdi::with_xor_pen(ov.work_dc, pw, yellow, |dc| {
+        windows_sys::Win32::Graphics::Gdi::MoveToEx(dc, 0, y, std::ptr::null_mut());
+        windows_sys::Win32::Graphics::Gdi::LineTo(dc, ov.desktop.width - 1, y);
+        windows_sys::Win32::Graphics::Gdi::MoveToEx(dc, x, 0, std::ptr::null_mut());
+        windows_sys::Win32::Graphics::Gdi::LineTo(dc, x, ov.desktop.height - 1);
+    });
 
     dirty.union(crosshair_rect(
         x,
@@ -928,23 +793,14 @@ unsafe fn draw_band_rect(ov: &Overlay, l: i32, t: i32, r: i32, b: i32) {
     if l == NOT_SET {
         return;
     }
-    let dc = ov.work_dc;
     let yellow = 0x00FFFFu32;
-    let pen = windows_sys::Win32::Graphics::Gdi::CreatePen(0, pen_width(ov), yellow);
-    let old_pen = windows_sys::Win32::Graphics::Gdi::SelectObject(dc, pen as _);
-    let old_rop = windows_sys::Win32::Graphics::Gdi::SetROP2(dc, R2_XORPEN);
-    let old_bk = windows_sys::Win32::Graphics::Gdi::SetBkMode(dc, 1 /* TRANSPARENT */);
-
-    windows_sys::Win32::Graphics::Gdi::MoveToEx(dc, l, t, std::ptr::null_mut());
-    windows_sys::Win32::Graphics::Gdi::LineTo(dc, r, t);
-    windows_sys::Win32::Graphics::Gdi::LineTo(dc, r, b);
-    windows_sys::Win32::Graphics::Gdi::LineTo(dc, l, b);
-    windows_sys::Win32::Graphics::Gdi::LineTo(dc, l, t);
-
-    windows_sys::Win32::Graphics::Gdi::SetROP2(dc, old_rop);
-    windows_sys::Win32::Graphics::Gdi::SetBkMode(dc, old_bk);
-    windows_sys::Win32::Graphics::Gdi::SelectObject(dc, old_pen);
-    windows_sys::Win32::Graphics::Gdi::DeleteObject(pen as _);
+    crate::win32_gdi::with_xor_pen(ov.work_dc, pen_width(ov), yellow, |dc| {
+        windows_sys::Win32::Graphics::Gdi::MoveToEx(dc, l, t, std::ptr::null_mut());
+        windows_sys::Win32::Graphics::Gdi::LineTo(dc, r, t);
+        windows_sys::Win32::Graphics::Gdi::LineTo(dc, r, b);
+        windows_sys::Win32::Graphics::Gdi::LineTo(dc, l, b);
+        windows_sys::Win32::Graphics::Gdi::LineTo(dc, l, t);
+    });
 }
 
 /// Restore the label area from the clean master.
