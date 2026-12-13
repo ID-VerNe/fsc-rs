@@ -48,6 +48,10 @@ public class FscE2E
     public delegate bool EnumWindowsProc(IntPtr h, IntPtr l);
     [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
     [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc cb, IntPtr l);
+    [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr hParent, EnumWindowsProc cb, IntPtr l);
+    [DllImport("user32.dll")] public static extern int GetDlgCtrlID(IntPtr h);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr SendMessageW(IntPtr h, uint msg, IntPtr w, string l);
+    [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr h, StringBuilder s, int n);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassNameW(IntPtr h, StringBuilder s, int n);
@@ -108,6 +112,14 @@ public class FscE2E
     }
     public static RECT ClientRect(IntPtr h) {
         RECT r; GetClientRect(h, out r); return r;
+    }
+    public static IntPtr FindDlgChild(IntPtr dlg, int ctrlId, string cls) {
+        IntPtr found = IntPtr.Zero;
+        EnumChildWindows(dlg, delegate(IntPtr h, IntPtr l) {
+            if (GetDlgCtrlID(h) == ctrlId && Class(h) == cls) { found = h; return false; }
+            return true;
+        }, IntPtr.Zero);
+        return found;
     }
     // #83：选区拖拽改走直接窗口消息（客户区坐标），不再依赖物理光标。
     // 物理 SetCursorPos/mouse_event 在多屏 + 150% DPI 下间歇未命中预览位图；
@@ -220,10 +232,15 @@ function Start-App {
 
     $panel = Wait-Window { [FscE2E]::FindByClass([uint32]$script:Proc.Id, 'FSCaptureMainPanel', $true) } 8
     if ($panel -eq [IntPtr]::Zero) { throw 'main panel did not appear' }
-    # GUI 子系统下不应附带控制台宿主窗口（issue #77）；枚举本进程可见窗口按类断言。
+    # GUI 子系统下不应附带控制台宿主窗口（issue #77 / #88）：同时检查
+    # 1) 被测进程派生的 conhost.exe / OpenConsole.exe 子进程；
+    # 2) 被测 PID 自身持有的 CASCADIA_HOSTING_WINDOW_CLASS 窗口。
     $consoleHost = [FscE2E]::FindByClass([uint32]$script:Proc.Id, 'CASCADIA_HOSTING_WINDOW_CLASS', $true)
+    $consoleChildren = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($script:Proc.Id)" -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -in 'conhost.exe', 'OpenConsole.exe' })
+    $noConsole = ($consoleHost -eq [IntPtr]::Zero) -and ($consoleChildren.Count -eq 0)
     $panelShot = Save-WindowShot $panel '00-panel.png'
-    Add-Result 'release.no-console' ($(if ($consoleHost -eq [IntPtr]::Zero) { 'PASS' } else { 'FAIL' })) '无控制台宿主窗口' $panelShot
+    Add-Result 'release.no-console' ($(if ($noConsole) { 'PASS' } else { 'FAIL' })) $(if ($noConsole) { '无控制台宿主窗口/conhost子进程' } else { "发现控制台宿主: host=$consoleHost children=$($consoleChildren.Count)" }) $panelShot
     # 固定面板位置，避免与桌面上的原版 FastStone Capture/其他工具条重叠。
     [FscE2E]::SetWindowPos($panel, [IntPtr]::Zero, 100, 100, 0, 0, 0x0041) | Out-Null
     Start-Sleep -Milliseconds 200
@@ -404,24 +421,33 @@ function Invoke-Save {
     }
 }
 
-# 尽力完成「对话框确认落盘」分支：前置对话框 → Alt+N 聚焦文件名框 → 输入完整路径 → 回车。
-# 本 harness 对 Common Dialog 编辑框的注入不稳定；未检测到落盘文件时记 SKIP，不伪造 PASS（issue #48）。
+# 通过枚举 Common Dialog 子控件（Edit id=1001 写入完整路径 WM_SETTEXT +
+# Save 按钮 id=1 BM_CLICK）完成「对话框确认落盘」分支（issue #86）。
 function Confirm-SaveDialog {
     param([IntPtr]$Dialog)
     $target = Join-Path $runDir 'confirm-saved.png'
     Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
     try {
-        [FscE2E]::SetForegroundWindow($Dialog)
-        Start-Sleep -Milliseconds 250
-        Add-Type -AssemblyName System.Windows.Forms
-        [System.Windows.Forms.SendKeys]::SendWait('%n')
-        Start-Sleep -Milliseconds 150
-        [System.Windows.Forms.SendKeys]::SendWait($target)
-        Start-Sleep -Milliseconds 150
-        [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
-        Start-Sleep -Seconds 2
+        [FscE2E]::SetForegroundWindow($Dialog) | Out-Null
+        Start-Sleep -Milliseconds 200
+        $edit = [FscE2E]::FindDlgChild($Dialog, 1001, 'Edit')
+        $saveBtn = [FscE2E]::FindDlgChild($Dialog, 1, 'Button')
+        if ($edit -ne [IntPtr]::Zero -and $saveBtn -ne [IntPtr]::Zero) {
+            [FscE2E]::SendMessageW($edit, 0x000C, [IntPtr]::Zero, $target) | Out-Null
+            Start-Sleep -Milliseconds 120
+            [FscE2E]::SendMessage($saveBtn, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+            Start-Sleep -Seconds 2
+        } else {
+            Add-Type -AssemblyName System.Windows.Forms
+            [System.Windows.Forms.SendKeys]::SendWait('%n')
+            Start-Sleep -Milliseconds 150
+            [System.Windows.Forms.SendKeys]::SendWait($target)
+            Start-Sleep -Milliseconds 150
+            [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+            Start-Sleep -Seconds 2
+        }
     } catch {
-        Add-Result 'save.dialog-confirm' 'SKIP' ("SendKeys 注入异常: " + $_.Exception.Message) ''
+        Add-Result 'save.dialog-confirm' 'SKIP' ("对话框注入异常: " + $_.Exception.Message) ''
         return
     }
     if (Test-Path -LiteralPath $target) {

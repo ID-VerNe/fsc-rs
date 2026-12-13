@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 
 <#
 .SYNOPSIS
@@ -34,6 +34,9 @@
 [CmdletBinding()]
 param(
     [string]$CiRunId,
+    [string]$BaseListPath,
+    [string]$CurrentListPath,
+    [switch]$AllowAdditions,
     [switch]$CountOnly
 )
 
@@ -52,53 +55,30 @@ function Fail-Tool([string]$msg) {
     exit 2
 }
 
-# --- 1. 本机清单（与 CI 同一口径 --all-targets） -----------------------------
-$env:RUSTC_WRAPPER = ''
-$env:CARGO_INCREMENTAL = '0'
-
-$localList = & cargo test --offline --all-targets -- --list 2>&1
-if ($LASTEXITCODE -ne 0) {
-    Fail-Tool "cargo test --list 本机构建/列举失败（exit $LASTEXITCODE）"
-}
-
+# --- 1. 本机/当前清单（与 CI 同一口径 --all-targets） -------------------------
 $localNames = New-Object System.Collections.Generic.List[string]
 $rxList = [regex]'^(\S+): test$'
-foreach ($line in $localList) {
-    $m = $rxList.Match([string]$line)
-    if ($m.Success) { $localNames.Add($m.Groups[1].Value) }
+if ($CurrentListPath) {
+    if (-not (Test-Path -LiteralPath $CurrentListPath)) { Fail-Tool "找不到 CurrentListPath: $CurrentListPath" }
+    foreach ($line in (Get-Content -LiteralPath $CurrentListPath)) {
+        $m = $rxList.Match([string]$line)
+        if ($m.Success) { $localNames.Add($m.Groups[1].Value) }
+    }
+} else {
+    $env:RUSTC_WRAPPER = ''
+    $env:CARGO_INCREMENTAL = '0'
+    $localList = & cargo test --offline --all-targets -- --list 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        Fail-Tool "cargo test --list 本机构建/列举失败（exit $LASTEXITCODE）"
+    }
+    foreach ($line in $localList) {
+        $m = $rxList.Match([string]$line)
+        if ($m.Success) { $localNames.Add($m.Groups[1].Value) }
+    }
 }
 $localCount = $localNames.Count
 
-# --- 2. 选取 CI run ----------------------------------------------------------
-$gh = Get-Command gh -ErrorAction SilentlyContinue
-if (-not $gh) { Fail-Tool "找不到 gh CLI（请确认 GitHub CLI 在 PATH 中）" }
-
-if (-not $CiRunId) {
-    $runsJson = & gh run list --workflow ci.yml --limit 20 --json databaseId,headSha,status,conclusion,event,createdAt 2>&1
-    if ($LASTEXITCODE -ne 0) { Fail-Tool "gh run list 失败（exit $LASTEXITCODE）" }
-    $runs = $runsJson | ConvertFrom-Json
-    $localSha = (& git rev-parse HEAD).Trim()
-
-    $matched = $runs |
-        Where-Object { $_.status -eq 'completed' -and $_.conclusion -eq 'success' -and $_.headSha -eq $localSha } |
-        Select-Object -First 1
-    if ($matched) {
-        $CiRunId = [string]$matched.databaseId
-    }
-    else {
-        $latest = $runs |
-            Where-Object { $_.status -eq 'completed' -and $_.conclusion -eq 'success' } |
-            Select-Object -First 1
-        if (-not $latest) { Fail-Tool "没有可比对的 completed/success CI run" }
-        $CiRunId = [string]$latest.databaseId
-        Write-Output "PARITY WARN: 未找到 head 匹配 $localSha 的 run，回退到最近 success run $CiRunId"
-    }
-}
-
-$ciLog = & gh run view $CiRunId --log 2>&1
-if ($LASTEXITCODE -ne 0) { Fail-Tool "gh run view $CiRunId 取日志失败（exit $LASTEXITCODE）" }
-
-# --- 3. 解析 CI 日志 ----------------------------------------------------------
+# --- 2. 选取基线（显式 BaseListPath 或 CI run） -------------------------------
 $ciNames = New-Object System.Collections.Generic.List[string]
 $ciRunning = 0
 $ciPassed = 0
@@ -106,26 +86,62 @@ $ciFailed = 0
 $ciIgnored = 0
 $ciFiltered = 0
 
-# 早期 run 第二列为 `UNKNOWN STEP`，字段按宽松匹配；正则依赖上述日志列结构，
-# 格式变更时会解析出空名单并 FAIL（方向安全，不会误报 PASS，见 N4）。
-$rxRun = [regex]'^\S+\s+.+?\s+[\dT:\.\-Z]+\s+running (\d+) tests'
-$rxName = [regex]'^\S+\s+.+?\s+[\dT:\.\-Z]+\s+test (\S+) \.\.\.'
-# 结果行同时匹配 `ok.` 与 `FAILED.` 两种收尾（harness 失败时以 `FAILED.` 结束），
-# 并累加 passed / failed / ignored / filtered 各字段，避免 FAILED 结果行漏计失败数。
-$rxResult = [regex]'^\S+\s+.+?\s+[\dT:\.\-Z]+\s+test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; \d+ measured; (\d+) filtered'
+if ($BaseListPath) {
+    if (-not (Test-Path -LiteralPath $BaseListPath)) { Fail-Tool "找不到 BaseListPath: $BaseListPath" }
+    foreach ($line in (Get-Content -LiteralPath $BaseListPath)) {
+        $m = $rxList.Match([string]$line)
+        if ($m.Success) { $ciNames.Add($m.Groups[1].Value) }
+    }
+    $ciRunning = $ciNames.Count
+    $ciPassed = $ciRunning
+    $CiRunId = "file:$BaseListPath"
+} else {
+    $gh = Get-Command gh -ErrorAction SilentlyContinue
+    if (-not $gh) { Fail-Tool "找不到 gh CLI（请确认 GitHub CLI 在 PATH 中）" }
 
-foreach ($line in $ciLog) {
-    $s = [string]$line
-    $mr = $rxRun.Match($s)
-    if ($mr.Success) { $ciRunning += [int]$mr.Groups[1].Value }
-    $mn = $rxName.Match($s)
-    if ($mn.Success) { $ciNames.Add($mn.Groups[1].Value) }
-    $mt = $rxResult.Match($s)
-    if ($mt.Success) {
-        $ciPassed += [int]$mt.Groups[1].Value
-        $ciFailed += [int]$mt.Groups[2].Value
-        $ciIgnored += [int]$mt.Groups[3].Value
-        $ciFiltered += [int]$mt.Groups[4].Value
+    if (-not $CiRunId) {
+        $runsJson = & gh run list --workflow ci.yml --limit 20 --json databaseId,headSha,status,conclusion,event,createdAt 2>&1
+        if ($LASTEXITCODE -ne 0) { Fail-Tool "gh run list 失败（exit $LASTEXITCODE）" }
+        $runs = $runsJson | ConvertFrom-Json
+        $localSha = (& git rev-parse HEAD).Trim()
+
+        $matched = $runs |
+            Where-Object { $_.status -eq 'completed' -and $_.conclusion -eq 'success' -and $_.headSha -eq $localSha } |
+            Select-Object -First 1
+        if ($matched) {
+            $CiRunId = [string]$matched.databaseId
+        }
+        else {
+            $latest = $runs |
+                Where-Object { $_.status -eq 'completed' -and $_.conclusion -eq 'success' } |
+                Select-Object -First 1
+            if (-not $latest) { Fail-Tool "没有可比对的 completed/success CI run" }
+            $CiRunId = [string]$latest.databaseId
+            Write-Output "PARITY WARN: 未找到 head 匹配 $localSha 的 run，回退到最近 success run $CiRunId"
+        }
+    }
+
+    $ciLog = & gh run view $CiRunId --log 2>&1
+    if ($LASTEXITCODE -ne 0) { Fail-Tool "gh run view $CiRunId 取日志失败（exit $LASTEXITCODE）" }
+
+    # --- 3. 解析 CI 日志 ------------------------------------------------------
+    $rxRun = [regex]'^\S+\s+.+?\s+[\dT:\.\-Z]+\s+running (\d+) tests'
+    $rxName = [regex]'^\S+\s+.+?\s+[\dT:\.\-Z]+\s+test (\S+) \.\.\.'
+    $rxResult = [regex]'^\S+\s+.+?\s+[\dT:\.\-Z]+\s+test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; \d+ measured; (\d+) filtered'
+
+    foreach ($line in $ciLog) {
+        $s = [string]$line
+        $mr = $rxRun.Match($s)
+        if ($mr.Success) { $ciRunning += [int]$mr.Groups[1].Value }
+        $mn = $rxName.Match($s)
+        if ($mn.Success) { $ciNames.Add($mn.Groups[1].Value) }
+        $mt = $rxResult.Match($s)
+        if ($mt.Success) {
+            $ciPassed += [int]$mt.Groups[1].Value
+            $ciFailed += [int]$mt.Groups[2].Value
+            $ciIgnored += [int]$mt.Groups[3].Value
+            $ciFiltered += [int]$mt.Groups[4].Value
+        }
     }
 }
 
@@ -149,6 +165,12 @@ if ($ciFailed -gt 0) {
 if ($countMatch -and ($CountOnly -or $nameMatch)) {
     Write-Output "PARITY PASS: local=$localCount ci=$ciRunning run=$CiRunId"
     if (-not $CountOnly) { Write-Output "PARITY INFO: 用例名集合完全一致（$localCount 条）" }
+    exit 0
+}
+
+if ($AllowAdditions -and -not $CountOnly -and $onlyCi.Count -eq 0 -and $onlyLocal.Count -gt 0) {
+    Write-Output "PARITY PASS (additions only): local=$localCount base=$ciRunning (+$($onlyLocal.Count)) run=$CiRunId"
+    $onlyLocal | ForEach-Object { Write-Output "  + $_" }
     exit 0
 }
 
