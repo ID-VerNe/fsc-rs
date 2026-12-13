@@ -12,18 +12,19 @@
 use std::mem;
 
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
 use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconA, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_MODIFY, NOTIFYICONDATAA,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExA, DefWindowProcA, DestroyMenu, DestroyWindow,
-    DispatchMessageA, GetCursorPos, GetMessageA, GetSystemMetrics, GetWindowRect, LoadImageA,
+    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExA, DefWindowProcA, DestroyMenu,
+    DestroyWindow, DispatchMessageA, GetCursorPos, GetMessageA, GetSystemMetrics, GetWindowRect,
     MessageBoxW, MoveWindow, RegisterClassExA, SetForegroundWindow, ShowWindow, TrackPopupMenu,
-    TranslateMessage, CS_HREDRAW, CS_VREDRAW, HICON, HMENU, IMAGE_ICON, LR_SHARED, MB_ICONERROR,
-    MB_ICONWARNING, MB_OK, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
-    SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DESTROY,
-    WM_HOTKEY, WNDCLASSEXA, WS_EX_NOACTIVATE, WS_POPUP,
+    TranslateMessage, CS_HREDRAW, CS_VREDRAW, HICON, HMENU, ICONINFO, MB_ICONERROR, MB_ICONWARNING,
+    MB_OK, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, SM_CXSCREEN,
+    SM_CYSCREEN, SW_HIDE, SW_SHOW, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DESTROY, WM_HOTKEY,
+    WNDCLASSEXA, WS_EX_NOACTIVATE, WS_POPUP,
 };
 
 use crate::config::{IconSize, ProgramSettings};
@@ -317,40 +318,79 @@ fn show_messagebox(text: &str, icon: u32) {
     }
 }
 
-/// Stock placeholder icon reused until distinct multi-size `.ico` assets are
-/// checked into `assets/` (issue #47).
-const TRAY_PLACEHOLDER_RESOURCE: u16 = 32512; // IDI_APPLICATION
-
-/// Which notification icon the tray shows for a tier (issue #47). Per-tier
-/// `.ico` assets are not yet in the repo; the placeholder loads the shared
-/// application stock icon at the tier's logical edge. The pure
-/// tier→resource/size mapping stays free of Win32 handles so it can be
-/// asserted headless.
+/// Which notification icon the tray shows for a tier (issue #47 / #74).
+/// Each tier renders a dedicated `size`×`size` BGRA bitmap rather than scaling
+/// a single stock `IDI_APPLICATION` icon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TrayIconSpec {
-    resource: u16,
     size: i32,
 }
 
 fn tray_icon_for(tier: IconSize) -> TrayIconSpec {
     TrayIconSpec {
-        resource: TRAY_PLACEHOLDER_RESOURCE,
         size: tier.pixels(),
     }
 }
 
-/// Load the stock icon at the tier-requested edge. `LoadImageA` asks for a
-/// `size`×`size` icon; when distinct multi-size `.ico` assets land in
-/// `assets/`, `TrayIconSpec.resource` switches to their resource id.
+/// Render a crisp `size`×`size` BGRA viewfinder icon for the system tray
+/// (issue #74): blue rounded frame, white inner aperture, and red capture dot.
+fn render_tray_bgra(size: i32) -> Vec<u8> {
+    let s = size.max(1) as usize;
+    let mut buf = vec![0u8; s * s * 4];
+    let pad = (s / 8).max(1);
+    let border = (s / 8).max(1);
+    let cx = s as f32 / 2.0 - 0.5;
+    let r2 = ((s as f32 * 0.22).max(1.5)).powi(2);
+
+    for y in 0..s {
+        for x in 0..s {
+            let idx = (y * s + x) * 4;
+            let in_outer = x >= pad && x < s - pad && y >= pad && y < s - pad;
+            if !in_outer {
+                continue;
+            }
+            let on_frame = x < pad + border
+                || x >= s - pad - border
+                || y < pad + border
+                || y >= s - pad - border;
+            let dx = x as f32 - cx;
+            let dy = y as f32 - cx;
+            let in_dot = dx * dx + dy * dy <= r2;
+            let (b, g, r, a) = if in_dot {
+                (0x33u8, 0x44u8, 0xE8u8, 0xFFu8)
+            } else if on_frame {
+                (0xD7u8, 0x78u8, 0x00u8, 0xFFu8)
+            } else {
+                (0xFAu8, 0xFAu8, 0xFAu8, 0xFFu8)
+            };
+            buf[idx] = b;
+            buf[idx + 1] = g;
+            buf[idx + 2] = r;
+            buf[idx + 3] = a;
+        }
+    }
+    buf
+}
+
+/// Build a native `size`×`size` `HICON` from `render_tray_bgra`.
 unsafe fn load_tray_icon(spec: TrayIconSpec) -> HICON {
-    LoadImageA(
-        std::ptr::null_mut(),
-        spec.resource as *const u8,
-        IMAGE_ICON,
-        spec.size,
-        spec.size,
-        LR_SHARED,
-    ) as HICON
+    let bgra = render_tray_bgra(spec.size);
+    let color = CreateBitmap(spec.size, spec.size, 1, 32, bgra.as_ptr() as *const _);
+    if color.is_null() {
+        return std::ptr::null_mut();
+    }
+    let mask_bytes = vec![0u8; ((spec.size as usize + 15) / 16 * 2) * spec.size as usize];
+    let mask = CreateBitmap(spec.size, spec.size, 1, 1, mask_bytes.as_ptr() as *const _);
+    let mut ii: ICONINFO = mem::zeroed();
+    ii.fIcon = 1;
+    ii.hbmMask = mask;
+    ii.hbmColor = color;
+    let hicon = CreateIconIndirect(&ii);
+    if !mask.is_null() {
+        DeleteObject(mask as _);
+    }
+    DeleteObject(color as _);
+    hicon
 }
 
 fn add_tray(hwnd: HWND, tier: IconSize) {
@@ -1612,8 +1652,10 @@ mod tests {
         }
         for tier in IconSize::ALL {
             let spec = tray_icon_for(tier);
-            assert_eq!(spec.resource, TRAY_PLACEHOLDER_RESOURCE);
-            assert!(spec.size > 0);
+            assert_eq!(spec.size, tier.pixels());
+            let bgra = render_tray_bgra(spec.size);
+            assert_eq!(bgra.len(), (spec.size * spec.size * 4) as usize);
+            assert!(bgra.chunks_exact(4).any(|px| px[3] == 0xFF));
         }
     }
 

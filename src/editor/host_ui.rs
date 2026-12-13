@@ -26,17 +26,33 @@ use crate::editor::board::Tool;
 use crate::editor::model::{Align, Kind, SelShape, DASH_ORDER};
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
 
-/// Rail button edge for a tier. Capped so all 17 rows still fit the minimum
-/// 560 px viewport (issue #14); the rail glyphs themselves are not redrawn.
+/// Rail button edge for a tier. `Small`/`Medium`/`Large` stay in 2 columns
+/// (26/27/28 px); `XL` widens to 3 columns so 34 px buttons still fit the
+/// minimum 560 px viewport height without clamping (issue #14 / #22).
 pub(super) fn rail_button(icon: IconSize) -> f32 {
-    (icon.pixels() as f32 + 10.0).min(28.0)
+    match icon {
+        IconSize::Small => 26.0,
+        IconSize::Medium => 27.0,
+        IconSize::Large => 28.0,
+        IconSize::XL => 34.0,
+    }
 }
 
-/// Rail width for a tier: two button columns plus 3 px side margins and a
-/// 2 px inter-column gap. `Small` reproduces the DFM 60 px rail.
+/// Number of button columns in the left tool rail for a tier.
+pub(super) fn rail_columns(icon: IconSize) -> usize {
+    if matches!(icon, IconSize::XL) {
+        3
+    } else {
+        2
+    }
+}
+
+/// Rail width for a tier: `cols` button columns plus 3 px side margins and
+/// 2 px inter-column gaps. `Small` reproduces the DFM 60 px rail.
 pub(super) fn rail_width(icon: IconSize) -> f32 {
     let btn = rail_button(icon);
-    3.0 * 2.0 + 2.0 * btn + 2.0
+    let cols = rail_columns(icon);
+    3.0 * 2.0 + cols as f32 * btn + (cols - 1) as f32 * 2.0
 }
 pub(super) const ACTION_W: f32 = 205.0;
 pub(super) const PAGES_H: f32 = 80.0;
@@ -884,16 +900,20 @@ impl Page {
         );
 
         let btn = rail_button(self.icon_size);
+        let cols = rail_columns(self.icon_size);
         let gap = 2.0;
-        let rail_w = rail_width(self.icon_size);
-        let col_x = [rect.min.x + 3.0, rect.min.x + rail_w - 3.0 - btn];
         let mut y = rect.min.y + 5.0;
         let mut idx = 0usize;
         for group in RAIL {
-            let rows = (group.len() + 1) / 2;
+            let rows = (group.len() + cols - 1) / cols;
             for (i, item) in group.iter().enumerate() {
+                let col = i % cols;
+                let row = i / cols;
                 let r = Rect::from_min_size(
-                    egui::pos2(col_x[i % 2], y + (i / 2) as f32 * (btn + gap)),
+                    egui::pos2(
+                        rect.min.x + 3.0 + col as f32 * (btn + gap),
+                        y + row as f32 * (btn + gap),
+                    ),
                     egui::vec2(btn, btn),
                 );
                 if r.max.y > rect.max.y - 4.0 {
@@ -3220,22 +3240,30 @@ mod tests {
     }
 
     #[test]
+    fn rail_button_strictly_increases_across_tiers() {
+        let btns: Vec<f32> = IconSize::ALL.iter().map(|t| rail_button(*t)).collect();
+        for w in btns.windows(2) {
+            assert!(w[1] > w[0], "rail_button must grow per tier: {btns:?}");
+        }
+    }
+
+    #[test]
     fn rail_keeps_seventeen_rows_for_small_and_xl() {
-        // 17 tool/action rows must paint fully inside the rail at both ends
-        // of the tier range; the minimum Draw viewport is 560 px high.
-        for tier in [IconSize::Small, IconSize::XL] {
+        // Every tool/action row must paint fully inside the rail across all
+        // tiers; the minimum Draw viewport is 560 px high.
+        for tier in IconSize::ALL {
             let btn = rail_button(tier);
+            let cols = rail_columns(tier);
             let gap = 2.0;
             let mut y = 5.0;
             for group in RAIL {
-                let rows = (group.len() + 1) / 2;
+                let rows = (group.len() + cols - 1) / cols;
                 y += rows as f32 * (btn + gap);
                 y += 5.0;
             }
             let used = y - 5.0;
             assert!(used <= 560.0 - 4.0, "tier {tier:?} rail overflows: {used}");
-            // Both columns stay inside the derived rail width.
-            let right_col = 3.0 + btn + gap + btn;
+            let right_col = 3.0 + (cols as f32) * btn + (cols as f32 - 1.0) * gap;
             assert!(
                 right_col <= rail_width(tier) - 3.0,
                 "tier {tier:?} rail clips a column"
