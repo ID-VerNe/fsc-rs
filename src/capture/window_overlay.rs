@@ -21,10 +21,9 @@ use std::mem;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontA, CreatePen, CreateSolidBrush,
-    DeleteDC, DeleteObject, FrameRgn, GetDC, OffsetRgn, ReleaseDC, SelectClipRgn, SelectObject,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DEFAULT_CHARSET, DIB_RGB_COLORS, NOTSRCCOPY, PS_SOLID,
-    SRCCOPY,
+    BitBlt, CreateCompatibleDC, CreateDIBSection, CreatePen, CreateSolidBrush, DeleteDC,
+    DeleteObject, FrameRgn, GetDC, OffsetRgn, ReleaseDC, SelectClipRgn, SelectObject, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, NOTSRCCOPY, PS_SOLID, SRCCOPY,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_CONTROL, VK_ESCAPE, VK_F1, VK_RETURN, VK_SHIFT, VK_SPACE,
@@ -151,78 +150,23 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
         }
     };
     let desktop = frozen.rect;
-    let w = desktop.width as usize;
-    let h = desktop.height as usize;
+    let _w = desktop.width as usize;
+    let _h = desktop.height as usize;
 
     unsafe {
-        let stride = (w * 3 + 3) & !3;
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: desktop.width,
-                biHeight: -(desktop.height),
-                biPlanes: 1,
-                biBitCount: 24,
-                biCompression: BI_RGB,
-                ..Default::default()
-            },
-            bmiColors: [windows_sys::Win32::Graphics::Gdi::RGBQUAD::default(); 1],
-        };
-        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-        let hdc_ref = GetDC(std::ptr::null_mut());
-        let hbmp = CreateDIBSection(
-            hdc_ref,
-            &bmi,
-            DIB_RGB_COLORS,
-            &mut bits,
-            std::ptr::null_mut(),
-            0,
-        );
-        if !hdc_ref.is_null() {
-            ReleaseDC(std::ptr::null_mut(), hdc_ref);
-        }
-        if hbmp.is_null() || bits.is_null() {
-            if !hbmp.is_null() {
-                DeleteObject(hbmp as _);
-            }
+        let Some(work_dib) =
+            crate::win32_gdi::DibSection::new_24_top_down(desktop.width, desktop.height)
+        else {
             crate::capture::note_capture_failure("create overlay DIB section failed");
             return None;
-        }
-        let work_bits = bits as *mut u8;
-        // Row-by-row copy out of the frozen DIB (strides may differ).
-        for y in 0..h {
-            std::ptr::copy_nonoverlapping(
-                frozen.bits.add(y * frozen.stride),
-                work_bits.add(y * stride),
-                w * 3,
-            );
-        }
-        let work_dc = CreateCompatibleDC(std::ptr::null_mut());
-        if work_dc.is_null() {
-            DeleteObject(hbmp as _);
-            crate::capture::note_capture_failure("create overlay compatible DC failed");
-            return None;
-        }
-        SelectObject(work_dc, hbmp as _);
+        };
+        let stride = work_dib.stride();
+        work_dib.copy_rows_from(frozen.bits, frozen.stride);
+        let (hbmp, work_dc, work_bits) = work_dib.into_raw();
 
         let dpi = screen_dpi();
         let frame_extra = if dpi >= 144 { 1 } else { 0 };
-        let tips_font = CreateFontA(
-            -scale(11, dpi),
-            0,
-            0,
-            0,
-            400,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET as u32,
-            0,
-            0,
-            0,
-            0,
-            b"Tahoma\0".as_ptr() as *const u8,
-        );
+        let tips_font = crate::win32_gdi::create_dpi_font(dpi, 11, 400, b"Tahoma\0");
         let prev_foreground = windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
 
         let mut ov = Box::new(Overlay {
@@ -899,56 +843,13 @@ pub fn capture_at(pt: POINT, hwnd: HWND, settings: &ProgramSettings) -> Option<C
     let include_cursor = settings.display_mouse_cursor.unwrap_or(false);
     let frozen = FrozenDesktop::grab(include_cursor)?;
     let desktop = frozen.rect;
-    let w = desktop.width as usize;
-    let h = desktop.height as usize;
 
     unsafe {
-        let stride = (w * 3 + 3) & !3;
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: desktop.width,
-                biHeight: -(desktop.height),
-                biPlanes: 1,
-                biBitCount: 24,
-                biCompression: BI_RGB,
-                ..Default::default()
-            },
-            bmiColors: [windows_sys::Win32::Graphics::Gdi::RGBQUAD::default(); 1],
-        };
-        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-        let hdc_ref = GetDC(std::ptr::null_mut());
-        let hbmp = CreateDIBSection(
-            hdc_ref,
-            &bmi,
-            DIB_RGB_COLORS,
-            &mut bits,
-            std::ptr::null_mut(),
-            0,
-        );
-        if !hdc_ref.is_null() {
-            ReleaseDC(std::ptr::null_mut(), hdc_ref);
-        }
-        if hbmp.is_null() || bits.is_null() {
-            if !hbmp.is_null() {
-                DeleteObject(hbmp as _);
-            }
-            return None;
-        }
-        let work_bits = bits as *mut u8;
-        for y in 0..h {
-            std::ptr::copy_nonoverlapping(
-                frozen.bits.add(y * frozen.stride),
-                work_bits.add(y * stride),
-                w * 3,
-            );
-        }
-        let work_dc = CreateCompatibleDC(std::ptr::null_mut());
-        if work_dc.is_null() {
-            DeleteObject(hbmp as _);
-            return None;
-        }
-        SelectObject(work_dc, hbmp as _);
+        let work_dib =
+            crate::win32_gdi::DibSection::new_24_top_down(desktop.width, desktop.height)?;
+        let stride = work_dib.stride();
+        work_dib.copy_rows_from(frozen.bits, frozen.stride);
+        let (hbmp, work_dc, work_bits) = work_dib.into_raw();
 
         let item = if hwnd.is_null() {
             hit::pick(pt)?

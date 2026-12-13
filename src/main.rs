@@ -12,6 +12,7 @@ mod main_panel;
 mod preview;
 mod probe;
 mod shell;
+mod win32_gdi;
 mod winvis;
 
 use std::panic::PanicHookInfo;

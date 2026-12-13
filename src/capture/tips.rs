@@ -19,9 +19,9 @@
 
 use windows_sys::Win32::Foundation::{POINT, RECT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateFontA, CreateSolidBrush, DeleteObject, FillRect, GetDeviceCaps, GetMonitorInfoA,
-    MonitorFromPoint, SelectObject, SetBkMode, SetTextColor, StretchBlt, TextOutA, DEFAULT_CHARSET,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY,
+    CreateSolidBrush, DeleteObject, FillRect, GetDeviceCaps, GetMonitorInfoA, MonitorFromPoint,
+    SelectObject, SetBkMode, SetTextColor, StretchBlt, TextOutA, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, SRCCOPY,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
@@ -474,26 +474,10 @@ unsafe fn draw_wrapped(
 
 /// Build the two fonts the panels need (hint text + readout). Call once.
 pub unsafe fn make_tips_fonts(dpi: i32) -> (HFONT, HFONT) {
-    let h = -scale(11, dpi);
-    let mk = |weight: i32, face: &[u8]| -> HFONT {
-        CreateFontA(
-            h,
-            0,
-            0,
-            0,
-            weight,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET as u32,
-            0,
-            0,
-            0,
-            0,
-            face.as_ptr() as *const u8,
-        )
-    };
-    (mk(400, b"Tahoma\0"), mk(700, b"Tahoma\0"))
+    (
+        crate::win32_gdi::create_dpi_font(dpi, 11, 400, b"Tahoma\0"),
+        crate::win32_gdi::create_dpi_font(dpi, 11, 700, b"Tahoma\0"),
+    )
 }
 
 type HDC = *mut std::ffi::c_void;

@@ -40,8 +40,8 @@ use std::mem;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BitBlt, CreatePen, CreateSolidBrush, DeleteObject, FrameRect, GetDC, Rectangle, ReleaseDC,
-    SelectObject, SetROP2, StretchBlt, SRCCOPY,
+    BitBlt, CreateSolidBrush, DeleteObject, FrameRect, GetDC, Rectangle, ReleaseDC, StretchBlt,
+    SRCCOPY,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_MENU};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -515,10 +515,7 @@ fn repaint(m: &mut Magnifier) {
                 let cx = (panel.left + panel.right) / 2 - m.desktop.left;
                 let cy = (panel.top + panel.bottom) / 2 - m.desktop.top;
                 let width = if m.hair_thin { 1 } else { 2 };
-                let pen = CreatePen(0, width, HAIR_COLOR);
-                if !pen.is_null() {
-                    let old = SelectObject(hdc_win, pen as _);
-                    SetROP2(hdc_win, 6); // R2_XORPEN
+                crate::win32_gdi::with_xor_pen(hdc_win, width, HAIR_COLOR, |hdc_win| {
                     match m.hair_type {
                         1 => {
                             // horizontal only
@@ -557,10 +554,7 @@ fn repaint(m: &mut Magnifier) {
                             Rectangle(hdc_win, r.left, r.top, r.right, r.bottom);
                         }
                     }
-                    SetROP2(hdc_win, 15); // R2_COPYPEN
-                    SelectObject(hdc_win, old as _);
-                    DeleteObject(pen as _);
-                }
+                });
             }
 
             // Panel frame: 1-px $808080 border (spec 01 §5.3), shaped by
