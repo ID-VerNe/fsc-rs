@@ -38,7 +38,7 @@ use crate::editor::raster;
 use crate::image::RgbaImage;
 use egui::{Color32, ColorImage, Rect, TextureOptions, Vec2};
 
-#[path = "host_ui.rs"]
+#[path = "host_ui/mod.rs"]
 mod host_ui;
 pub use host_ui::Theme;
 use host_ui::{rail_width, ACTION_W, PAGES_H};

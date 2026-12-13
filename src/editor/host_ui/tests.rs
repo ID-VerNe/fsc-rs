@@ -1,0 +1,534 @@
+use super::pages::{CURSOR_KEYS, EMOJI};
+use super::rail::{shortcut_tool, SHORTCUT_BINDINGS};
+use super::*;
+use crate::editor::model::{DrawObject, Style};
+
+fn obj(kind: Kind) -> DrawObject {
+    DrawObject::new(
+        0,
+        kind,
+        Geom::Box {
+            l: 0.0,
+            t: 0.0,
+            r: 10.0,
+            b: 10.0,
+            round: 0.0,
+            oval: false,
+        },
+    )
+}
+
+#[test]
+fn panel_layout_matches_the_dfm_rectangles() {
+    let vp = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1182.0, 572.0));
+    let (rail, action, page, canvas) = panel_layout(vp, IconSize::Small);
+    assert_eq!(rail.width(), 60.0);
+    assert_eq!(canvas.left(), 61.0);
+    assert_eq!(canvas.right(), 977.0, "ImageEnV right edge");
+    assert_eq!(canvas.top(), 0.0);
+    assert_eq!(canvas.bottom(), 479.0, "ImageEnV bottom edge");
+    assert_eq!(page.left(), 61.0);
+    assert_eq!(page.right(), 1180.0, "PagesPanel right edge");
+    assert_eq!(page.top(), 482.0, "3 px gap below the canvas");
+    assert_eq!(page.bottom(), 562.0, "10 px bottom margin");
+    assert_eq!(
+        action.bottom(),
+        canvas.bottom(),
+        "action column ends at 479"
+    );
+}
+
+#[test]
+fn action_column_buttons_match_the_dfm_rectangles() {
+    // Issue #9 NIT-1: DFM `BntOK` 73×30 @ (997,38), `BntCancel`
+    // 73×25 @ (997,73). The action column left edge is x=977, so the
+    // inner left inset is 20 px; OK top 38, OK→Cancel gap 5.
+    let vp = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1182.0, 572.0));
+    let (_rail, action, _page, _canvas) = panel_layout(vp, IconSize::Small);
+    assert_eq!(ACTION_BTN_W, 73.0);
+    assert_eq!(OK_H, 30.0);
+    assert_eq!(CANCEL_H, 25.0);
+    assert_eq!(
+        action.left() + ACTION_INSET_X,
+        997.0,
+        "button left edge aligns to DFM x=997"
+    );
+    // DFM absolute stacks: OK 38..68, Cancel 73..98.
+    assert_eq!(OK_TOP + OK_H, 68.0);
+    assert_eq!(OK_TOP + OK_H + OK_CANCEL_GAP, 73.0);
+    assert_eq!(OK_TOP + OK_H + OK_CANCEL_GAP + CANCEL_H, 98.0);
+}
+
+#[test]
+fn rail_width_small_matches_dfm() {
+    // Small reproduces the DFM 60 px rail; the derived width is the
+    // single source for the rail background and canvas split.
+    assert_eq!(rail_width(IconSize::Small), 60.0);
+    assert_eq!(rail_button(IconSize::Small), 26.0);
+}
+
+#[test]
+fn panel_layout_and_canvas_view_share_the_rail_width_source() {
+    // Issue #22: rail background, canvas split and canvas viewport width
+    // must all derive from the one `rail_width(tier)` value, not a fixed
+    // 60 px constant.
+    let vp = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1182.0, 572.0));
+    for tier in IconSize::ALL {
+        let (rail, _action, _page, _canvas) = panel_layout(vp, tier);
+        assert_eq!(
+            rail.width(),
+            rail_width(tier),
+            "rail background must follow rail_width({tier:?})"
+        );
+        let view = canvas_view_size(vp, tier);
+        assert_eq!(
+            view.x,
+            vp.width() - rail_width(tier) - ACTION_W,
+            "canvas view width must subtract rail_width({tier:?})"
+        );
+    }
+}
+
+#[test]
+fn xl_rail_button_right_edge_stays_inside_the_rail() {
+    // Issue #22 geometry defect: XL right column right edge was
+    // min.x + 61 against a 60 px rail background. The derived rail
+    // width must cover the right-column button with its 3 px margin.
+    for tier in IconSize::ALL {
+        let btn = rail_button(tier);
+        let right_edge = rail_width(tier) - 3.0;
+        assert!(
+            right_edge >= btn,
+            "tier {tier:?} button right edge {right_edge} overflows rail {:.1}",
+            rail_width(tier)
+        );
+    }
+}
+
+#[test]
+fn rail_button_strictly_increases_across_tiers() {
+    let btns: Vec<f32> = IconSize::ALL.iter().map(|t| rail_button(*t)).collect();
+    for w in btns.windows(2) {
+        assert!(w[1] > w[0], "rail_button must grow per tier: {btns:?}");
+    }
+}
+
+#[test]
+fn rail_keeps_seventeen_rows_for_small_and_xl() {
+    // Every tool/action row must paint fully inside the rail across all
+    // tiers; the minimum Draw viewport is 560 px high.
+    for tier in IconSize::ALL {
+        let btn = rail_button(tier);
+        let cols = rail_columns(tier);
+        let gap = 2.0;
+        let mut y = 5.0;
+        for group in RAIL {
+            let rows = group.len().div_ceil(cols);
+            y += rows as f32 * (btn + gap);
+            y += 5.0;
+        }
+        let used = y - 5.0;
+        assert!(used <= 560.0 - 4.0, "tier {tier:?} rail overflows: {used}");
+        let right_col = 3.0 + (cols as f32) * btn + (cols as f32 - 1.0) * gap;
+        assert!(
+            right_col <= rail_width(tier) - 3.0,
+            "tier {tier:?} rail clips a column"
+        );
+    }
+    assert_eq!(RAIL.iter().map(|g| g.len().div_ceil(2)).sum::<usize>(), 17);
+}
+
+#[test]
+fn emoji_palette_matches_the_dfm_count() {
+    assert_eq!(EMOJI.len(), 61);
+    assert_eq!(CURSOR_KEYS.len(), 19);
+}
+
+#[test]
+fn every_tool_selects_a_titled_page() {
+    assert_eq!(PageId::ALL.len(), 27, "TTEXTBOARD has 27 Pages tabs");
+    for p in PageId::ALL {
+        assert!(!p.title().is_empty(), "{p:?} has no page title");
+    }
+    for t in Tool::ALL {
+        let p = PageId::from_tool(t);
+        assert!(!p.title().is_empty(), "{t:?} has no page title");
+    }
+    // Issue #6 (R1): the PLine tool's page title must name the Arrow it
+    // creates, in both languages, and must not carry the legacy "Polyline"
+    // / "折线" wording.
+    for lang in crate::i18n::Lang::ALL {
+        let pl = PageId::from_tool(Tool::PLine);
+        let title = crate::i18n::tr(lang, pl.title_key());
+        assert!(
+            title.to_lowercase().contains("arrow") || title.contains("箭头"),
+            "PLine page title {title:?} ({lang:?}) must name Arrow"
+        );
+        assert!(
+            !title.to_lowercase().contains("polyline") && !title.contains("折线"),
+            "PLine page title {title:?} must not name Polyline"
+        );
+    }
+    assert_eq!(PageId::from_tool(Tool::Rectangle1), PageId::Rect);
+    assert_eq!(PageId::from_tool(Tool::Rectangle2), PageId::RectFill);
+    assert_eq!(PageId::from_tool(Tool::Ellipse1), PageId::Oval);
+    assert_eq!(PageId::from_tool(Tool::Ellipse2), PageId::OvalFill);
+    assert_eq!(PageId::from_tool(Tool::Number), PageId::Step);
+    assert_eq!(PageId::from_tool(Tool::TextRectBox), PageId::TextBox);
+    assert_eq!(PageId::from_tool(Tool::TextOvalBox), PageId::TextOval);
+}
+
+#[test]
+fn selected_object_switches_to_its_own_page() {
+    // spec 06 §1.5: the object's own face wins over the armed tool.
+    let mut hollow = obj(Kind::Rect);
+    assert_eq!(PageId::from_object(&hollow), PageId::Rect);
+    hollow.style.fill = Some(Color32::RED);
+    assert_eq!(PageId::from_object(&hollow), PageId::RectFill);
+
+    let mut oval = obj(Kind::Ellipse);
+    assert_eq!(PageId::from_object(&oval), PageId::Oval);
+    oval.geom = Geom::Box {
+        l: 0.0,
+        t: 0.0,
+        r: 10.0,
+        b: 10.0,
+        round: 0.0,
+        oval: true,
+    };
+    assert_eq!(PageId::from_object(&oval), PageId::Oval);
+
+    assert_eq!(PageId::from_object(&obj(Kind::Text)), PageId::TextPlain);
+    assert_eq!(PageId::from_object(&obj(Kind::Number)), PageId::Step);
+    let mut letter = obj(Kind::Number);
+    letter.badge.is_letter = true;
+    assert_eq!(PageId::from_object(&letter), PageId::StepABC);
+    assert_eq!(PageId::from_object(&obj(Kind::Picture)), PageId::Image);
+    let mut boxed = obj(Kind::TextBox);
+    boxed.geom = Geom::Box {
+        l: 0.0,
+        t: 0.0,
+        r: 10.0,
+        b: 10.0,
+        round: 0.0,
+        oval: true,
+    };
+    assert_eq!(PageId::from_object(&boxed), PageId::TextOval);
+    let mut rect_box = obj(Kind::TextBox);
+    rect_box.style = Style::default();
+    assert_eq!(PageId::from_object(&rect_box), PageId::TextBox);
+}
+
+#[test]
+fn tooltip_sits_above_the_icon_when_there_is_room() {
+    let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1182.0, 572.0));
+    let icon = Rect::from_min_size(egui::pos2(10.0, 100.0), egui::vec2(26.0, 26.0));
+    let (anchor, align) = tooltip_placement(icon, screen, 220.0, 40.0);
+
+    assert_eq!(align, egui::RectAlign::TOP);
+    let tip = tooltip_rect(anchor, align, egui::vec2(220.0, 40.0));
+    // Tooltip bottom edge sits TIP_GAP above the icon top.
+    assert!((tip.bottom() - (icon.top() - TIP_GAP)).abs() < 1e-3);
+    assert!(tip.top() >= screen.top() - 1e-3);
+}
+
+#[test]
+fn tooltip_placement_uses_real_headless_galley_metrics() {
+    // Headless egui pass: no GUI window is opened, but fonts are loaded and
+    // the text goes through the same `LayoutJob` -> `layout_job` -> galley
+    // path the production tooltip uses. The real galley size (not a
+    // synthetic stub) drives the placement assertion.
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1182.0, 572.0));
+    let long_text = "This is a deliberately long tooltip sentence so the wrapped galley spans more than one line inside the popup content width.";
+
+    let mut galley_size = egui::vec2(0.0, 0.0);
+    let output = ctx.run_pass(egui::RawInput::default(), |ctx| {
+        let ui = egui::Ui::new(
+            ctx.clone(),
+            egui::Id::unique("tooltip-galley-test"),
+            egui::UiBuilder::new(),
+        );
+        let font_id = ui
+            .style()
+            .text_styles
+            .get(&egui::TextStyle::Body)
+            .cloned()
+            .unwrap_or_else(|| FontId::proportional(11.0));
+        let mut job =
+            egui::epaint::text::LayoutJob::simple_singleline(long_text.to_owned(), font_id, INK);
+        job.wrap = egui::epaint::text::TextWrapping::wrap_at_width(TIP_CONTENT_WIDTH);
+        galley_size = ui.fonts_mut(|fonts| fonts.layout_job(job)).size();
+    });
+    // Headless test: no backend to apply texture deltas to.
+    output.drop_without_applying_deltas();
+
+    // The long text really wraps to multiple lines; otherwise this test
+    // would not exercise the multi-line reserved-room path.
+    assert!(
+        galley_size.y > 20.0,
+        "expected a multi-line galley, got {galley_size:?}"
+    );
+
+    let icon = Rect::from_min_size(egui::pos2(10.0, 100.0), egui::vec2(26.0, 26.0));
+    let (anchor, align) = tooltip_placement(icon, screen, galley_size.x, galley_size.y);
+
+    assert_eq!(align, egui::RectAlign::TOP);
+    let tip = tooltip_rect(anchor, align, galley_size);
+    assert!(tip.top() >= screen.top() - 1e-3);
+    assert!(tip.bottom() <= icon.top() - TIP_GAP + 1e-3);
+
+    // The tooltip must not cover the pointer hotspot on the icon.
+    let hotspot = Rect::from_center_size(icon.center(), egui::vec2(4.0, 4.0));
+    assert!(!tip.intersects(hotspot));
+}
+
+#[test]
+fn tooltip_flips_below_when_the_top_edge_has_no_room() {
+    let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1182.0, 572.0));
+    // Icon flush with the top edge; a 40px tooltip cannot fit above it.
+    let icon = Rect::from_min_size(egui::pos2(10.0, 0.0), egui::vec2(26.0, 26.0));
+    let (anchor, align) = tooltip_placement(icon, screen, 220.0, 40.0);
+
+    assert_eq!(align, egui::RectAlign::BOTTOM);
+    let tip = tooltip_rect(anchor, align, egui::vec2(220.0, 40.0));
+    assert!(tip.top() >= icon.bottom() + TIP_GAP - 1e-3);
+    assert!(tip.bottom() <= screen.bottom() + 1e-3);
+}
+
+#[test]
+fn tooltip_clamps_near_the_left_and_right_screen_edges() {
+    let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1182.0, 572.0));
+
+    // Icon near the left edge: a 220px tooltip would overflow left.
+    let left = Rect::from_min_size(egui::pos2(0.0, 100.0), egui::vec2(26.0, 26.0));
+    let (anchor, align) = tooltip_placement(left, screen, 220.0, 40.0);
+    let tip = tooltip_rect(anchor, align, egui::vec2(220.0, 40.0));
+    assert!(tip.left() >= screen.left() - 1e-3);
+
+    // Icon near the right edge: tooltip clamped to the right edge.
+    let right = Rect::from_min_size(egui::pos2(1156.0, 100.0), egui::vec2(26.0, 26.0));
+    let (anchor, align) = tooltip_placement(right, screen, 220.0, 40.0);
+    let tip = tooltip_rect(anchor, align, egui::vec2(220.0, 40.0));
+    assert!(tip.right() <= screen.right() + 1e-3);
+}
+
+#[test]
+fn tooltip_height_fits_a_wrapped_two_line_text() {
+    let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1182.0, 572.0));
+    let icon = Rect::from_min_size(egui::pos2(10.0, 100.0), egui::vec2(26.0, 26.0));
+    // Two wrapped lines: the placement must reserve this much vertical
+    // room instead of assuming a single-line tooltip.
+    let (anchor, align) = tooltip_placement(icon, screen, 200.0, 32.0);
+
+    assert_eq!(align, egui::RectAlign::TOP);
+    let tip = tooltip_rect(anchor, align, egui::vec2(200.0, 32.0));
+    assert!((tip.height() - 32.0).abs() < 1e-3);
+    assert!(tip.bottom() <= icon.top() - TIP_GAP + 1e-3);
+}
+
+#[test]
+fn tooltip_never_covers_the_pointer_hotspot() {
+    let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1182.0, 572.0));
+    let icons = [
+        Rect::from_min_size(egui::pos2(10.0, 100.0), egui::vec2(26.0, 26.0)),
+        Rect::from_min_size(egui::pos2(10.0, 0.0), egui::vec2(26.0, 26.0)),
+        Rect::from_min_size(egui::pos2(10.0, 546.0), egui::vec2(26.0, 26.0)),
+        Rect::from_min_size(egui::pos2(950.0, 200.0), egui::vec2(26.0, 26.0)),
+    ];
+    for icon in icons {
+        let (anchor, align) = tooltip_placement(icon, screen, 220.0, 40.0);
+        let tip = tooltip_rect(anchor, align, egui::vec2(220.0, 40.0));
+        // Pointer hotspot centered on the icon (issue acceptance: the
+        // tooltip must not cover the pointer hotspot).
+        let hotspot = Rect::from_center_size(icon.center(), egui::vec2(4.0, 4.0));
+        assert!(
+            !tip.intersects(hotspot),
+            "tooltip {tip:?} covers hotspot {hotspot:?} for icon {icon:?}"
+        );
+        assert!(tip.left() >= screen.left() - 1e-3);
+        assert!(tip.right() <= screen.right() + 1e-3);
+        assert!(tip.top() >= screen.top() - 1e-3);
+        assert!(tip.bottom() <= screen.bottom() + 1e-3);
+    }
+}
+
+#[test]
+fn swatch_tooltip_uses_the_same_placement_strategy_as_other_widgets() {
+    // The colour swatch (32×24, `host.rs::color_swatch`) routes its RGB
+    // hover tip through `widget_tooltip` -> `tooltip_placement`. Pin the
+    // swatch-sized rect to the same above / edge-flip / horizontal-clamp
+    // contract as the rail icons, so a bespoke swatch placement cannot
+    // slip back in (issue #49, follow-up to #26).
+    let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1182.0, 572.0));
+
+    // Room above: tooltip sits above the swatch, clear of the hotspot.
+    let swatch = Rect::from_min_size(egui::pos2(200.0, 200.0), egui::vec2(32.0, 24.0));
+    let (anchor, align) = tooltip_placement(swatch, screen, 120.0, 24.0);
+    assert_eq!(align, egui::RectAlign::TOP);
+    let tip = tooltip_rect(anchor, align, egui::vec2(120.0, 24.0));
+    assert!(tip.bottom() <= swatch.top() - TIP_GAP + 1e-3);
+    let hotspot = Rect::from_center_size(swatch.center(), egui::vec2(4.0, 4.0));
+    assert!(!tip.intersects(hotspot));
+
+    // Flush to the top edge: flips below and stays on screen.
+    let top = Rect::from_min_size(egui::pos2(200.0, 0.0), egui::vec2(32.0, 24.0));
+    let (anchor, align) = tooltip_placement(top, screen, 120.0, 24.0);
+    assert_eq!(align, egui::RectAlign::BOTTOM);
+    let tip = tooltip_rect(anchor, align, egui::vec2(120.0, 24.0));
+    assert!(tip.top() >= top.bottom() + TIP_GAP - 1e-3);
+    assert!(tip.bottom() <= screen.bottom() + 1e-3);
+
+    // Near the left edge: horizontal clamp keeps the tip on screen.
+    let left = Rect::from_min_size(egui::pos2(0.0, 200.0), egui::vec2(32.0, 24.0));
+    let (anchor, align) = tooltip_placement(left, screen, 120.0, 24.0);
+    let tip = tooltip_rect(anchor, align, egui::vec2(120.0, 24.0));
+    assert!(tip.left() >= screen.left() - 1e-3);
+    assert!(tip.right() <= screen.right() + 1e-3);
+}
+
+/// Every F-key × Ctrl slot that `shortcut_tool` binds.
+fn shortcut_bindings() -> &'static [(egui::Key, bool, Tool)] {
+    &SHORTCUT_BINDINGS
+}
+
+#[test]
+fn shortcut_combinations_are_unique() {
+    // Issue #54: no physical key may carry two tool bindings, so a
+    // repeated (key, ctrl) pair would silently shadow the first arm.
+    let bindings = shortcut_bindings();
+    let mut pairs: Vec<(egui::Key, bool)> = bindings
+        .iter()
+        .map(|(key, ctrl, _)| (*key, *ctrl))
+        .collect();
+    let before = pairs.len();
+    pairs.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+    pairs.dedup();
+    assert_eq!(
+        pairs.len(),
+        before,
+        "duplicate (key, ctrl) shortcut combination detected"
+    );
+}
+
+#[test]
+fn every_tool_is_reachable_from_a_shortcut() {
+    // Issue #54: all 22 persisted tools plus Select (id 0) must map to a
+    // bound slot; adding a tool without a shortcut arm fails here.
+    let bindings = shortcut_bindings();
+    for tool in Tool::ALL {
+        assert!(
+            bindings.iter().any(|(_, _, bound)| *bound == tool),
+            "{tool:?} has no shortcut binding"
+        );
+    }
+    assert_eq!(
+        shortcut_tool(egui::Key::F1, false),
+        Some(Tool::Select),
+        "Select (id 0) must stay on plain F1"
+    );
+}
+
+#[test]
+fn cjk_probe_chars_have_nonempty_outlines_in_system_fonts() {
+    use ab_glyph::{point, Font, FontRef, PxScale};
+
+    // Draw-page labels exercised by the zh-CN UI: 中 (U+4E2D),
+    // 绘 (U+7ED8), 对 (U+5BF9).
+    const CJK_PROBE: [char; 3] = ['中', '绘', '对'];
+    let scale = PxScale::from(16.0);
+    let mut loaded = 0;
+    for face in CJK_FACES {
+        let Some(bytes) = load_system_font(face.path) else {
+            continue;
+        };
+        let font = FontRef::try_from_slice(&bytes).expect("parse gate already passed");
+        for ch in CJK_PROBE {
+            let id = font.glyph_id(ch);
+            assert_ne!(id.0, 0, "{} missing (notdef) in {}", ch, face.name);
+            let glyph = id.with_scale_and_position(scale, point(0.0, 0.0));
+            let Some(outline) = font.outline_glyph(glyph) else {
+                panic!("{} has an empty outline in {}", ch, face.name);
+            };
+            let bounds = outline.px_bounds();
+            assert!(
+                bounds.width() > 0.0 && bounds.height() > 0.0,
+                "{} outline bounds are empty in {}",
+                ch,
+                face.name
+            );
+        }
+        loaded += 1;
+    }
+    // This dev machine ships the standard Windows CJK fonts; guard against
+    // a silent skip on the Windows CI runner.
+    assert!(loaded > 0, "no system CJK font was readable");
+}
+
+#[test]
+fn missing_cjk_faces_leave_builtin_chain_intact() {
+    // Simulate every CJK file absent: the loader yields no names, so no
+    // CJK face is appended and no missing `font_data` entry is referenced.
+    let mut fonts = egui::FontDefinitions::default();
+    attach_cjk_fallback(&mut fonts, &[]);
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        let chain = fonts.families.get(&family).expect("family bound");
+        assert!(!chain.is_empty(), "builtin chain must survive");
+        assert!(
+            chain
+                .iter()
+                .all(|n| n != "msyh" && n != "simhei" && n != "simsun"),
+            "missing faces must not be referenced: {chain:?}"
+        );
+    }
+}
+
+#[test]
+fn loaded_cjk_faces_appended_in_order_to_both_families() {
+    let mut fonts = egui::FontDefinitions::default();
+    let names: Vec<String> = CJK_FACES.iter().map(|f| f.name.to_owned()).collect();
+    for n in &names {
+        fonts
+            .font_data
+            .insert(n.clone(), egui::FontData::from_owned(Vec::new()).into());
+    }
+    attach_cjk_fallback(&mut fonts, &names);
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        let chain = fonts.families.get(&family).expect("family bound");
+        let tail: Vec<&String> = chain.iter().rev().take(names.len()).rev().collect();
+        assert_eq!(
+            tail,
+            names.iter().collect::<Vec<_>>(),
+            "CJK faces must keep their priority order"
+        );
+    }
+}
+
+#[test]
+fn cjk_faces_are_in_the_built_fallback_chain() {
+    let fonts = build_font_definitions();
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        let chain = fonts.families.get(&family).expect("family bound");
+        // On this machine at least one CJK face loaded and sits after the
+        // Latin primary in fallback order.
+        let cjk_in_chain: Vec<&String> = chain
+            .iter()
+            .filter(|n| CJK_FACES.iter().any(|f| f.name == n.as_str()))
+            .collect();
+        assert!(
+            !cjk_in_chain.is_empty(),
+            "no CJK face in {family:?} chain: {chain:?}"
+        );
+        // Proportional keeps Tahoma as its Latin primary.
+        if family == egui::FontFamily::Proportional {
+            assert_eq!(chain.first(), Some(&"tahoma".to_owned()));
+        }
+        // Every chain entry resolves to a loaded `font_data` face.
+        for name in chain {
+            assert!(
+                fonts.font_data.contains_key(name),
+                "chain references missing face {name}"
+            );
+        }
+    }
+}
