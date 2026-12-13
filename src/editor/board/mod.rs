@@ -1,0 +1,823 @@
+//! The Draw canvas: tool state machine, interaction, rendering.
+//!
+//! Port of spec 05 §3 (interaction) and §6 (zoom/view). The original drives
+//! all of this through `TImageEnVect`'s closed-source kernel, so this is a
+//! reimplementation against the spec's observable contract, not a
+//! transcription.
+//!
+//! **Rendering model.** Every annotation is rasterised on the CPU into one
+//! RGBA buffer at *image* resolution (`raster::Canvas`), which is then
+//! uploaded to egui as a texture. Zoom and scroll are applied by egui when
+//! the texture is displayed, so the canvas never needs re-rasterising when
+//! the view changes — that is what keeps `D` under its 100 ms budget.
+//!
+//! The cost of that choice: at zoom > 100 % the texture is interpolated, so
+//! annotation edges (and glyph shapes) soften. The original re-rasterises
+//! vectors at the current zoom and stays crisp. Recorded as a known gap for
+//! the user rather than silently accepted — see spec 05 §6.
+
+use crate::editor::model::{
+    handle_at, BadgeSpec, DrawObject, Geom, Kind, Picture, SelShape, Style, TextSpec,
+};
+pub(super) use crate::editor::raster::{self, Canvas};
+use ab_glyph::FontArc;
+use egui::{Color32, Pos2, Rect, Vec2};
+
+mod paint;
+mod pixel_ops;
+mod selection;
+#[cfg(test)]
+mod tests;
+mod tool;
+
+use paint::{apply_create, paint_object, rects_intersect, resolve_object_font};
+pub use tool::{egui_key_to_char, Tool};
+
+/// Interaction state (spec 05 §3.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Idle,
+    Creating,
+    Dragging,
+    Resizing,
+    RubberBand,
+    TextEditing,
+    /// Drawing a canvas selection (spec 07 §10, Select Canvas).
+    SelDraw,
+}
+
+/// A text object mid-edit.
+#[derive(Clone, Debug)]
+pub struct TextEdit {
+    pub object_id: u64,
+    pub before: Box<DrawObject>,
+    pub draft: String,
+}
+
+/// Drag threshold in screen px (spec 05 §3.2: "< 3 px movement is a click").
+pub const DRAG_THRESHOLD: f32 = 3.0;
+/// Handle visual box edge length in logical points. The host draws the same
+/// 7x7 box around each handle (host.rs `draw_canvas`); the hit region covers
+/// the whole box plus [`HANDLE_GRAB`] so the nine drawn points are all
+/// clickable instead of a fixed 5 px spot (issue #12).
+pub const HANDLE_BOX: f32 = 7.0;
+/// Extra grab margin beyond the drawn handle box, points.
+pub const HANDLE_GRAB: f32 = 1.0;
+/// Object hit tolerance, screen px.
+pub const OBJECT_TOL: f32 = 4.0;
+
+/// One disjoint region of the canvas selection (spec 07 §10). Shapes 0/1/4
+/// carry a `Rect`; shapes 2/3 carry their lasso `pts` (pixel coords). The
+/// mask is derived on demand from `SelShape`, so it is not stored here.
+#[derive(Clone, Debug)]
+pub struct SelRegion {
+    pub shape: SelShape,
+    pub rect: Rect,
+    pub pts: Vec<Pos2>,
+}
+
+impl SelRegion {
+    pub fn new_rect(rect: Rect) -> Self {
+        SelRegion {
+            shape: SelShape::Rectangle,
+            rect,
+            pts: Vec::new(),
+        }
+    }
+
+    pub fn new_lasso(shape: SelShape, pts: Vec<Pos2>, rect: Rect) -> Self {
+        SelRegion { shape, rect, pts }
+    }
+}
+
+pub struct Board {
+    pub objects: Vec<DrawObject>,
+    /// Indices into `objects`, ascending. Selection is independent of
+    /// z-order (spec 05 §2.2).
+    pub selected: Vec<usize>,
+    pub tool: Tool,
+    /// The "template object" of spec 06 §1.2 (object `-1`): the current
+    /// tool state. Option-panel changes write it, and every new shape
+    /// clones it, so a style set once is inherited by all following
+    /// shapes. One template per tool: switching tools swaps it for that
+    /// tool's own, which is what the original's per-tool template blocks
+    /// in `FUN_007a08d8` do.
+    pub templates: [Style; Tool::COUNT],
+    /// Per-tool text template (spec 07 §2.3/§13.5): the text options the
+    /// panel edits for text-family tools. Created text objects clone it,
+    /// the same way shapes clone `templates` (spec 06 §1.2).
+    pub text_templates: [TextSpec; Tool::COUNT],
+    /// Per-tool badge template (spec 07 §3.7): the Number tool's stamp
+    /// appearance the panel edits; new Number objects clone it.
+    pub badge_templates: [BadgeSpec; Tool::COUNT],
+    /// Step counter seed (spec 07 §3.3): re-seeded to `count + 1` every
+    /// time the Number tool is armed, so separately armed stamps advance
+    /// 1, 2, 3 … without any per-object increment.
+    pub number_seed: u32,
+    /// The editable pixel layer (spec 07 §6-§9): a copy of the base grab
+    /// that pixel tools (eraser, fill, blur, spotlight) edit in place.
+    /// `None` until the first pixel edit; the base grab stays untouched so
+    /// the layer can be re-created from it.
+    pub pixels: Option<Vec<u8>>,
+    /// Pixel-layer dimensions, set by `init_pixel_layer`.
+    pub pixel_w: usize,
+    pub pixel_h: usize,
+    /// Flood-fill colour (spec 07 §7.2 `FillWithColor`, default clRed).
+    pub fill_color: Color32,
+    /// Flood-fill match tolerance 0..255 (spec 07 §7.2 `FillWithTolerance`,
+    /// default 32).
+    pub fill_tolerance: u8,
+    /// The canvas selection, in image px (spec 07 §10, Select Canvas).
+    /// `None` = no selection. The original keeps a full selection shape
+    /// (rectangle / oval / freehand / polygon / rounded) in a global
+    /// `+0x15ac`; the regions are the disjoint Shift-multi-selection set.
+    pub canvas_selection: Option<Vec<SelRegion>>,
+    /// Current selection shape (spec 07 §10.1 `SelectionMenu` tag). The
+    /// original stores it in a global; the board owns it here.
+    pub sel_shape: SelShape,
+    /// Spotlight parameters (spec 07 §9 `TSpotlightOptions`): background
+    /// darkness 0..100, background blur 0..100, edge feather 0..100,
+    /// greyscale flag. The original's filter maths is ImageEn's; the
+    /// values here drive a behavioural reimplementation.
+    pub spotlight_dark: u8,
+    pub spotlight_blur: u8,
+    pub spotlight_edge: u8,
+    pub spotlight_gray: bool,
+    pub state: State,
+    /// Zoom percent; 100 = 100 % (spec 05 §6, `ImageEnV+0x3F8`).
+    pub zoom: f32,
+    /// View origin in image px.
+    pub scroll: Vec2,
+    /// Canvas-local offset of image pixel (0,0), recorded from the host's
+    /// shared layout each frame. Painting and hit-testing must share this
+    /// origin (issue #10). Default `ZERO` keeps the pre-fix behaviour for
+    /// any caller that does not set it.
+    origin: Pos2,
+    /// Display scale in pixels per logical point. Pointer positions and
+    /// widget rects already arrive in logical points; this is recorded
+    /// explicitly so the conversion boundary does not guess a scale.
+    pub pixels_per_point: f32,
+    next_id: u64,
+
+    pub undo: Vec<UndoSnapshot>,
+    pub redo: Vec<UndoSnapshot>,
+    pub modified: bool,
+
+    // --- interaction scratch ---
+    drag_origin_screen: Pos2,
+    drag_last_screen: Pos2,
+    drag_origin_image: Pos2,
+    threshold_passed: bool,
+    resize_handle: usize,
+    /// Selection bbox in image px captured when a resize gesture starts, so
+    /// the anchor / snap-back has a stable reference to work from.
+    resize_start_bbox: Option<Rect>,
+    rubber_from: Option<Pos2>,
+    pub text_edit: Option<TextEdit>,
+    creating_index: Option<usize>,
+    /// Canvas-selection drag scratch (spec 07 §10): the drag start in
+    /// image px, and the lasso points collected so far for freehand /
+    /// polygon shapes.
+    sel_draw_start: Pos2,
+    sel_draw_pts: Vec<Pos2>,
+    /// Live dimensions while dragging, for the size readout (spec 05 §3.2
+    /// "size buttons pop up near the cursor").
+    pub size_readout: Option<(i32, i32)>,
+    /// Whether a pointer gesture this Board services is in flight. Set on
+    /// the press, cleared on the release, so the host can close the gesture
+    /// on the release frame even when egui never raises `drag_stopped()`
+    /// for a plain click (issue #12). Without this the Board stayed in
+    /// `Dragging` / `RubberBand` and the next press was swallowed by the
+    /// in-flight guard below.
+    pointer_held: bool,
+    /// Canvas-local position recorded at the press; the release fallback when
+    /// the pointer has left the widget rect by the time it lifts.
+    press_local: Pos2,
+}
+
+/// One history entry. Vector edits snapshot the object list (cheap, and it
+/// makes undo trivially correct); pixel edits snapshot the RGBA buffer.
+#[derive(Clone)]
+pub enum UndoSnapshot {
+    Objects(Vec<DrawObject>),
+    Pixels(Vec<u8>),
+    Text {
+        before: Box<DrawObject>,
+        after: Box<DrawObject>,
+    },
+    /// A pixel-tool stroke (spec 07 §6): the object list *and* the pixel
+    /// layer both change, and one undo step must restore both.
+    Composite {
+        objects: Vec<DrawObject>,
+        pixels: Vec<u8>,
+    },
+    /// A crop (spec 07 §10.2): pixels, canvas dimensions and the object
+    /// list all change; one undo step must restore all three.
+    Crop {
+        pixels: Vec<u8>,
+        w: usize,
+        h: usize,
+        objects: Vec<DrawObject>,
+    },
+}
+
+impl std::fmt::Debug for UndoSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            UndoSnapshot::Objects(v) => write!(f, "Objects({})", v.len()),
+            UndoSnapshot::Pixels(_) => f.write_str("Pixels"),
+            UndoSnapshot::Text { .. } => f.write_str("Text"),
+            UndoSnapshot::Composite { objects, .. } => {
+                write!(f, "Composite({})", objects.len())
+            }
+            UndoSnapshot::Crop { .. } => f.write_str("Crop"),
+        }
+    }
+}
+
+impl Board {
+    pub fn new() -> Self {
+        Board {
+            objects: Vec::new(),
+            selected: Vec::new(),
+            tool: Tool::Select,
+            templates: std::array::from_fn(|_| Style::default()),
+            text_templates: std::array::from_fn(|_| TextSpec::default()),
+            badge_templates: std::array::from_fn(|_| BadgeSpec::default()),
+            number_seed: 1,
+            pixels: None,
+            pixel_w: 0,
+            pixel_h: 0,
+            fill_color: Color32::from_rgb(255, 0, 0),
+            fill_tolerance: 32,
+            canvas_selection: None,
+            sel_shape: SelShape::default(),
+            // Spec 07 §9: the DFM's slider defaults are not published; the
+            // behavioural contract is "background darkened, inside lit".
+            // These are placeholder defaults, flagged [U] for verification.
+            spotlight_dark: 50,
+            spotlight_blur: 0,
+            spotlight_edge: 0,
+            spotlight_gray: false,
+            state: State::Idle,
+            zoom: 100.0,
+            scroll: Vec2::ZERO,
+            origin: Pos2::ZERO,
+            pixels_per_point: 1.0,
+            next_id: 1,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            modified: false,
+            drag_origin_screen: egui::pos2(0.0, 0.0),
+            drag_last_screen: egui::pos2(0.0, 0.0),
+            drag_origin_image: Pos2::ZERO,
+            threshold_passed: false,
+            resize_handle: 0,
+            resize_start_bbox: None,
+            rubber_from: None,
+            text_edit: None,
+            creating_index: None,
+            sel_draw_start: Pos2::ZERO,
+            sel_draw_pts: Vec::new(),
+            size_readout: None,
+            pointer_held: false,
+            press_local: Pos2::ZERO,
+        }
+    }
+
+    // --- coordinate conversion -------------------------------------------
+
+    /// Image px → canvas-local points, using the shared canvas origin.
+    pub fn to_screen(&self, p: Pos2) -> Pos2 {
+        let z = self.zoom / 100.0;
+        Pos2::new(
+            self.origin.x + (p.x - self.scroll.x) * z,
+            self.origin.y + (p.y - self.scroll.y) * z,
+        )
+    }
+
+    /// Canvas-local points → image px, inverse of [`Self::to_screen`].
+    pub fn to_image(&self, p: Pos2) -> Pos2 {
+        let z = self.zoom / 100.0;
+        Pos2::new(
+            (p.x - self.origin.x) / z + self.scroll.x,
+            (p.y - self.origin.y) / z + self.scroll.y,
+        )
+    }
+
+    /// Record the canvas layout computed by the host this frame: where image
+    /// pixel (0,0) lands in canvas-local points, and the display scale.
+    /// Painting and hit-testing must share this origin (issue #10).
+    pub fn set_canvas_layout(&mut self, origin: Pos2, pixels_per_point: f32) {
+        self.origin = origin;
+        self.pixels_per_point = pixels_per_point;
+    }
+
+    /// Placement of the base image inside the canvas viewport, in
+    /// canvas-local points. Returns the offset of image pixel (0,0) and the
+    /// placed image rect (relative to the canvas rect top-left). This is the
+    /// single source the renderer and the hit-test path both derive from; the
+    /// centering and scroll/clamp rules mirror the original renderer exactly.
+    pub fn image_layout(image_size: Vec2, zoom: f32, view: Vec2, scroll: Vec2) -> (Vec2, Rect) {
+        let z = zoom / 100.0;
+        let iw = image_size.x * z;
+        let ih = image_size.y * z;
+        let max_off_x = (iw - view.x).max(0.0);
+        let max_off_y = (ih - view.y).max(0.0);
+        let off = if iw <= view.x {
+            Vec2::new((view.x - iw) / 2.0, -scroll.y * z)
+        } else {
+            Vec2::new(
+                (-scroll.x * z).clamp(-max_off_x + 1.0, max_off_x - 1.0),
+                -scroll.y * z,
+            )
+        };
+        let off = Vec2::new(
+            off.x,
+            if ih <= view.y {
+                (view.y - ih) / 2.0
+            } else {
+                off.y.clamp(-max_off_y + 1.0, max_off_y - 1.0)
+            },
+        );
+        let img_rect = Rect::from_min_size(off.to_pos2(), Vec2::new(iw, ih));
+        (off, img_rect)
+    }
+
+    /// Image-px rect → canvas-local screen rect, on the shared recorded
+    /// origin. This is the single image→screen transform the host's overlay
+    /// painters (selection outline, canvas selection, rubber band) must use
+    /// so they never fall back to treating image px as screen px (issue #10).
+    pub fn to_screen_rect(&self, r: Rect) -> Rect {
+        Rect::from_two_pos(self.to_screen(r.min), self.to_screen(r.max))
+    }
+
+    /// Image-px point → absolute screen point for the host Painter:
+    /// `canvas_min + self.to_screen(p)`. The Painter has no translate
+    /// transform; `canvas_min` is the canvas rect's top-left (issue #10).
+    pub fn image_point_to_screen(&self, canvas_min: Pos2, p: Pos2) -> Pos2 {
+        canvas_min + self.to_screen(p).to_vec2()
+    }
+
+    /// Image-px rect → absolute screen rect. This is the conversion every
+    /// overlay painter in the host must use, instead of adding image px
+    /// straight onto `rect.min + off` (issue #10).
+    pub fn image_rect_to_screen(&self, canvas_min: Pos2, r: Rect) -> Rect {
+        Rect::from_two_pos(
+            self.image_point_to_screen(canvas_min, r.min),
+            self.image_point_to_screen(canvas_min, r.max),
+        )
+    }
+
+    // --- history ----------------------------------------------------------
+
+    fn push_undo(&mut self, entry: UndoSnapshot) {
+        self.undo.push(entry);
+        self.redo.clear();
+        self.modified = true;
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    pub fn undo_step(&mut self) {
+        let Some(entry) = self.undo.pop() else { return };
+        match entry {
+            UndoSnapshot::Objects(next) => {
+                let now = self.objects.clone();
+                self.objects = next;
+                self.redo.push(UndoSnapshot::Objects(now));
+            }
+            UndoSnapshot::Pixels(next) => {
+                let now = self.pixels.take();
+                self.pixels = Some(next);
+                self.redo
+                    .push(UndoSnapshot::Pixels(now.unwrap_or_default()));
+            }
+            UndoSnapshot::Text { before, after } => {
+                let id = before.id;
+                if let Some(o) = self.objects.iter_mut().find(|o| o.id == id) {
+                    *o = (*before).clone();
+                }
+                self.redo.push(UndoSnapshot::Text { before, after });
+            }
+            UndoSnapshot::Composite { objects, pixels } => {
+                let now_objects = self.objects.clone();
+                let now_pixels = self.pixels.take();
+                self.objects = objects;
+                self.pixels = Some(pixels);
+                self.redo.push(UndoSnapshot::Composite {
+                    objects: now_objects,
+                    pixels: now_pixels.unwrap_or_default(),
+                });
+            }
+            UndoSnapshot::Crop {
+                pixels,
+                w,
+                h,
+                objects,
+            } => {
+                let now_objects = self.objects.clone();
+                let now_pixels = self.pixels.take();
+                let (nw, nh) = (self.pixel_w, self.pixel_h);
+                self.objects = objects;
+                self.pixels = Some(pixels);
+                self.pixel_w = w;
+                self.pixel_h = h;
+                self.redo.push(UndoSnapshot::Crop {
+                    pixels: now_pixels.unwrap_or_default(),
+                    w: nw,
+                    h: nh,
+                    objects: now_objects,
+                });
+            }
+        }
+        self.clamp_selection();
+        self.modified = !self.objects.is_empty();
+    }
+
+    pub fn redo_step(&mut self) {
+        let Some(entry) = self.redo.pop() else { return };
+        match entry {
+            UndoSnapshot::Objects(next) => {
+                let now = self.objects.clone();
+                self.objects = next;
+                self.undo.push(UndoSnapshot::Objects(now));
+            }
+            UndoSnapshot::Pixels(next) => {
+                let now = self.pixels.take();
+                self.pixels = Some(next);
+                self.undo
+                    .push(UndoSnapshot::Pixels(now.unwrap_or_default()));
+            }
+            UndoSnapshot::Text { before, after } => {
+                let id = after.id;
+                if let Some(o) = self.objects.iter_mut().find(|o| o.id == id) {
+                    *o = (*after).clone();
+                }
+                self.undo.push(UndoSnapshot::Text { before, after });
+            }
+            UndoSnapshot::Composite { objects, pixels } => {
+                let now_objects = self.objects.clone();
+                let now_pixels = self.pixels.take();
+                self.objects = objects;
+                self.pixels = Some(pixels);
+                self.undo.push(UndoSnapshot::Composite {
+                    objects: now_objects,
+                    pixels: now_pixels.unwrap_or_default(),
+                });
+            }
+            UndoSnapshot::Crop {
+                pixels,
+                w,
+                h,
+                objects,
+            } => {
+                let now_objects = self.objects.clone();
+                let now_pixels = self.pixels.take();
+                let (nw, nh) = (self.pixel_w, self.pixel_h);
+                self.objects = objects;
+                self.pixels = Some(pixels);
+                self.pixel_w = w;
+                self.pixel_h = h;
+                self.undo.push(UndoSnapshot::Crop {
+                    pixels: now_pixels.unwrap_or_default(),
+                    w: nw,
+                    h: nh,
+                    objects: now_objects,
+                });
+            }
+        }
+        self.clamp_selection();
+        self.modified = !self.objects.is_empty();
+    }
+
+    fn clamp_selection(&mut self) {
+        self.selected.retain(|i| *i < self.objects.len());
+        self.selected.sort_unstable();
+        self.selected.dedup();
+    }
+
+    // --- template / options (spec 06 §1.2, §10.1) --------------------------
+
+    /// The template style of tool `t`.
+    pub fn template(&self, t: Tool) -> Style {
+        self.templates[t as usize].clone()
+    }
+
+    /// Write `s` as the template of tool `t` (the original writes object
+    /// `-1`; Select gets its own slot so switching away never touches it).
+    pub fn set_template(&mut self, t: Tool, s: &Style) {
+        self.templates[t as usize] = s.clone();
+    }
+
+    /// Spec 06 §10.1 skeleton: an option change is written to the selected
+    /// objects (one undo checkpoint, only when something actually changes)
+    /// **and** to the current tool's template. The live object (`-2`) is the
+    /// in-flight create, which already carries the template's style, so it
+    /// needs no separate write here.
+    pub fn apply_option(&mut self, s: &Style) {
+        if !self.option_dirty(s) {
+            return;
+        }
+        if !self.selected.is_empty() {
+            // One checkpoint only when at least one selected object differs
+            // (spec 06 §10.3: "creates one undo checkpoint only if any differ").
+            self.push_undo(UndoSnapshot::Objects(self.objects.clone()));
+            for i in &self.selected {
+                if let Some(o) = self.objects.get_mut(*i) {
+                    o.style = s.clone();
+                }
+            }
+        }
+        self.set_template(self.tool, s);
+        self.modified = true;
+    }
+
+    /// The style the option panel should show and edit: the single
+    /// selected object's style when there is exactly one, otherwise the
+    /// current tool's template.
+    pub fn option_style(&self) -> Style {
+        if self.selected.len() == 1 {
+            if let Some(o) = self.objects.get(self.selected[0]) {
+                return o.style.clone();
+            }
+        }
+        self.template(self.tool)
+    }
+
+    /// Does an option change actually alter anything? Mirrors the original's
+    /// "no checkpoint when nothing differs" rule (spec 06 §10.1/§10.3).
+    pub fn option_dirty(&self, s: &Style) -> bool {
+        if self.selected.is_empty() {
+            return &self.template(self.tool) != s;
+        }
+        self.selected
+            .iter()
+            .any(|i| self.objects.get(*i).map(|o| &o.style != s).unwrap_or(true))
+            || &self.template(self.tool) != s
+    }
+
+    // --- text options (spec 07 §2.3/§2.4/§13.5) ---------------------------
+
+    /// The text template of tool `t`.
+    pub fn text_template(&self, t: Tool) -> TextSpec {
+        self.text_templates[t as usize].clone()
+    }
+
+    /// Write `t` as the text template of tool `t`.
+    pub fn set_text_template(&mut self, t: Tool, s: &TextSpec) {
+        self.text_templates[t as usize] = s.clone();
+    }
+
+    /// The text spec the option panel should show and edit: the single
+    /// selected text object's spec when there is exactly one, otherwise the
+    /// current tool's text template.
+    pub fn option_text(&self) -> TextSpec {
+        if self.selected.len() == 1 {
+            if let Some(o) = self.objects.get(self.selected[0]) {
+                if matches!(o.kind, Kind::Text | Kind::TextBox) {
+                    return o.text.clone();
+                }
+            }
+        }
+        self.text_template(self.tool)
+    }
+
+    /// Spec 07 §1.3 pattern for text options: write the selected text
+    /// objects (one undo checkpoint, only when something differs) **and**
+    /// the current tool's text template. Only text-family objects are
+    /// touched; a selection mixing text and non-text still gets the
+    /// template write (the original applies to the page's objects).
+    pub fn apply_text_option(&mut self, s: &TextSpec) {
+        if !self.option_text_dirty(s) {
+            return;
+        }
+        if !self.selected.is_empty() {
+            self.push_undo(UndoSnapshot::Objects(self.objects.clone()));
+            for i in &self.selected {
+                if let Some(o) = self.objects.get_mut(*i) {
+                    if matches!(o.kind, Kind::Text | Kind::TextBox) {
+                        o.text = s.clone();
+                    }
+                }
+            }
+        }
+        self.set_text_template(self.tool, s);
+        self.modified = true;
+    }
+
+    /// Re-style every blur object on the page (spec 07 §8.2
+    /// `BlurStyle1Click`: "applies to **all** objects of the page", not
+    /// just the selection) and rewrite the blur objects' pixel effect in
+    /// place. One undo checkpoint for the whole edit.
+    ///
+    /// The original's exact re-application semantics (whether an existing
+    /// region blurs from the original pixels or the already-blurred ones)
+    /// is ImageEn's; here each region re-blurs from the current pixels —
+    /// the simplest behaviour, flagged [U].
+    pub fn apply_blur_style(&mut self, smooth: bool) {
+        if self.objects.iter().all(|o| o.kind != Kind::Blur) {
+            return;
+        }
+        self.push_undo(UndoSnapshot::Composite {
+            objects: self.objects.clone(),
+            pixels: self.pixels.clone().unwrap_or_default(),
+        });
+        let mut style = self.template(self.tool);
+        style.blur_style = smooth;
+        for i in 0..self.objects.len() {
+            if self.objects[i].kind == Kind::Blur {
+                self.objects[i].style = style.clone();
+                if let Geom::Box { l, t, r, b, .. } = self.objects[i].geom {
+                    self.blur_rect(
+                        (l.floor() as i64).max(0),
+                        (t.floor() as i64).max(0),
+                        (r.ceil() as i64).min(self.pixel_w as i64 - 1),
+                        (b.ceil() as i64).min(self.pixel_h as i64 - 1),
+                        &style,
+                    );
+                }
+            }
+        }
+        self.templates[Tool::Blur as usize] = style;
+        self.modified = true;
+    }
+
+    /// The blur options the panel shows: the single selected blur object's
+    /// style when there is exactly one, otherwise the blur template.
+    /// (Spec 07 §8.2/§8.3: style and shape are per-object, strength is
+    /// read from the page's template.)
+    pub fn option_blur(&self) -> Style {
+        if self.selected.len() == 1 {
+            if let Some(o) = self.objects.get(self.selected[0]) {
+                if o.kind == Kind::Blur {
+                    return o.style.clone();
+                }
+            }
+        }
+        self.template(Tool::Blur)
+    }
+
+    /// Does a text-option change actually alter anything?
+    pub fn option_text_dirty(&self, s: &TextSpec) -> bool {
+        if self.selected.is_empty() {
+            return &self.text_template(self.tool) != s;
+        }
+        self.selected.iter().any(|i| {
+            self.objects
+                .get(*i)
+                .map(|o| matches!(o.kind, Kind::Text | Kind::TextBox) && &o.text != s)
+                .unwrap_or(false)
+        }) || &self.text_template(self.tool) != s
+    }
+
+    // --- step / number tool (spec 07 §3) -----------------------------------
+
+    /// The badge template of tool `t`.
+    pub fn badge_template(&self, t: Tool) -> BadgeSpec {
+        self.badge_templates[t as usize].clone()
+    }
+
+    /// Write the badge template of tool `t`.
+    pub fn set_badge_template(&mut self, t: Tool, s: &BadgeSpec) {
+        self.badge_templates[t as usize] = s.clone();
+    }
+
+    /// Create the pixel layer from the base grab (spec 07 §6). Idempotent:
+    /// once a layer exists, pixel tools edit it in place and the base grab
+    /// is never touched.
+    pub fn init_pixel_layer(&mut self, base_rgba: &[u8], w: usize, h: usize) {
+        if self.pixels.is_none() {
+            self.pixels = Some(base_rgba.to_vec());
+            self.pixel_w = w;
+            self.pixel_h = h;
+        }
+    }
+
+    /// Flood fill the pixel layer from `(x, y)` (spec 07 §7.1). 4-connected
+    /// region of pixels within `fill_tolerance` colour distance of the
+    /// seed's colour, replaced with `fill_color`. The original's flood
+    /// algorithm (connectivity, tolerance metric, anti-aliasing) is
+    /// ImageEn's closed-source kernel; this is a behavioural
+    /// reimplementation, flagged for human verification.
+    ///
+    /// Returns false when there is no pixel layer or the seed colour is
+    /// already the fill colour.
+    pub fn flood_fill(&mut self, x: i64, y: i64) -> bool {
+        let (w, h) = (self.pixel_w as i64, self.pixel_h as i64);
+        if x < 0 || y < 0 || x >= w || y >= h {
+            return false;
+        }
+        let seed_i = ((y as usize) * self.pixel_w + (x as usize)) * 4;
+        let seed = match self.pixels.as_ref() {
+            Some(pixels) => [
+                pixels[seed_i],
+                pixels[seed_i + 1],
+                pixels[seed_i + 2],
+                pixels[seed_i + 3],
+            ],
+            None => return false,
+        };
+        let fill = [
+            self.fill_color.r(),
+            self.fill_color.g(),
+            self.fill_color.b(),
+            self.fill_color.a(),
+        ];
+        if seed == fill {
+            return false;
+        }
+        let tol = self.fill_tolerance as i32;
+        let before = self.pixels.clone().unwrap();
+        self.push_undo(UndoSnapshot::Pixels(before));
+        let Some(pixels) = self.pixels.as_mut() else {
+            return false;
+        };
+        // Iterative 4-connected flood fill.
+        let mut stack = vec![(x, y)];
+        let mut visited = vec![false; self.pixel_w * self.pixel_h];
+        while let Some((cx, cy)) = stack.pop() {
+            if cx < 0 || cy < 0 || cx >= w || cy >= h {
+                continue;
+            }
+            let vi = (cy as usize) * self.pixel_w + (cx as usize);
+            if visited[vi] {
+                continue;
+            }
+            visited[vi] = true;
+            let i = vi * 4;
+            let d = (pixels[i] as i32 - seed[0] as i32).abs()
+                + (pixels[i + 1] as i32 - seed[1] as i32).abs()
+                + (pixels[i + 2] as i32 - seed[2] as i32).abs();
+            if d > tol {
+                continue;
+            }
+            pixels[i..i + 4].copy_from_slice(&fill);
+            stack.push((cx + 1, cy));
+            stack.push((cx - 1, cy));
+            stack.push((cx, cy + 1));
+            stack.push((cx, cy - 1));
+        }
+        self.modified = true;
+        true
+    }
+
+    /// Blur (or pixelate) a rectangle of the pixel layer per the object
+    /// style (spec 07 §8): `blur_style` picks smooth vs pixelated,
+    /// `blur_strength` 0..3 maps to kernel widths 2/4/6/8, `blur_shape`
+    /// picks rectangle / rounded / oval. No-op without a pixel layer.
+    ///
+    /// The kernel maths is ImageEn's closed-source code (spec 07 §8.5);
+    /// this mapping is a behavioural reimplementation, flagged [U].
+    pub fn blur_rect(&mut self, l: i64, t: i64, r: i64, b: i64, style: &Style) {
+        if r < l || b < t {
+            return;
+        }
+        let Some(pixels) = self.pixels.as_mut() else {
+            return;
+        };
+        let k = match style.blur_strength.min(3) {
+            0 => 2,
+            1 => 4,
+            2 => 6,
+            _ => 8,
+        };
+        let mut c = raster::Canvas::from_rgba(self.pixel_w, self.pixel_h, std::mem::take(pixels));
+        c.blur_region(l, t, r, b, k, style.blur_style, style.blur_shape, None);
+        *pixels = c.data;
+        self.modified = true;
+    }
+
+    // --- zoom / view (spec 05 §6) ----------------------------------------
+
+    pub fn zoom_to(&mut self, percent: f32) {
+        self.zoom = percent.clamp(1.0, 1600.0);
+    }
+
+    pub fn fit(&mut self, iw: u32, ih: u32, viewport: Vec2) {
+        if iw == 0 || ih == 0 || viewport.x <= 0.0 || viewport.y <= 0.0 {
+            return;
+        }
+        let z = (viewport.x / iw as f32).min(viewport.y / ih as f32) * 100.0;
+        self.zoom = z.clamp(1.0, 1600.0);
+        self.scroll = Vec2::ZERO;
+    }
+
+    /// Ctrl+wheel toggles Fit <-> 100 % (spec 05 §6).
+    pub fn toggle_fit_100(&mut self, iw: u32, ih: u32, viewport: Vec2) {
+        if (self.zoom - 100.0).abs() < 0.5 {
+            self.fit(iw, ih, viewport);
+        } else {
+            self.zoom_to(100.0);
+        }
+    }
+
+    pub fn wheel_scroll(&mut self, lines: f32) {
+        self.scroll.y += lines * 40.0 / (self.zoom / 100.0);
+    }
+}
