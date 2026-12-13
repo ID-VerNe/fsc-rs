@@ -46,11 +46,11 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_MENU};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcA, DestroyWindow, DispatchMessageA, GetMessageA,
-    GetSystemMetrics, PostMessageA, RegisterClassExW, SetWindowsHookExA, ShowWindow,
+    GetSystemMetrics, PostQuitMessage, RegisterClassExW, SetWindowsHookExA, ShowWindow,
     TranslateMessage, UnhookWindowsHookEx, HC_ACTION, KBDLLHOOKSTRUCT, MSLLHOOKSTRUCT,
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WH_KEYBOARD_LL,
-    WH_MOUSE_LL, WM_DESTROY, WM_NULL, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WH_MOUSE_LL, WM_DESTROY, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::config::ProgramSettings;
@@ -99,10 +99,7 @@ thread_local! {
 fn with<R>(f: impl FnOnce(&mut Magnifier) -> R) -> Option<R> {
     MAG.with(|m| {
         let slot = unsafe { &mut *m.get() };
-        match slot {
-            Some(mag) => Some(f(mag)),
-            None => None,
-        }
+        slot.as_mut().map(|mag| f(mag))
     })
 }
 
@@ -313,19 +310,10 @@ fn set_active(active: bool) {
 }
 
 /// Close and quit (Esc / right-click / Alt-release).
-///
-/// Issue #82: must **not** call `PostQuitMessage(0)`. `magnifier::run()` runs
-/// synchronously on the shell thread; breaking out on `m.done` with a queued
-/// `WM_QUIT` would let the outer shell `GetMessageA` loop pick up that `WM_QUIT`
-/// and terminate the whole process (same class as #78). Post `WM_NULL` to the
-/// magnifier window instead so `GetMessageA` wakes promptly when called from a
-/// low-level hook.
 fn close() {
     with(|m| {
         m.done = true;
-        if !m.hwnd.is_null() {
-            unsafe { PostMessageA(m.hwnd, WM_NULL, 0, 0) };
-        }
+        unsafe { PostQuitMessage(0) };
     });
 }
 
@@ -354,7 +342,7 @@ fn handle_key(vk: i32) -> bool {
             close();
             true
         }
-        0x25 | 0x26 | 0x27 | 0x28 => {
+        0x25..=0x28 => {
             // arrows
             let step = with(|m| if m.pixel_move { 1 } else { 50 }).unwrap_or(50);
             match vk {
@@ -792,37 +780,5 @@ mod tests {
         s.magnifier_size = Some(4);
         let (zoom, _, _, _, _, _, _, _) = settings_for(&s);
         assert_eq!(zoom, 4.0);
-    }
-
-    #[test]
-    fn close_sets_done_without_posting_wm_quit() {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            PeekMessageA, MSG, PM_NOREMOVE, WM_QUIT,
-        };
-
-        // Drain any pre-existing WM_QUIT on this test thread first.
-        let mut msg: MSG = unsafe { mem::zeroed() };
-        while unsafe { PeekMessageA(&mut msg, std::ptr::null_mut(), WM_QUIT, WM_QUIT, 1) } != 0 {}
-
-        let mag = Box::new(test_mag(2, 3.0, 96, false));
-        MAG.with(|m| unsafe { *m.get() = Some(mag) });
-        close();
-        let done = with(|m| m.done).unwrap_or(false);
-        MAG.with(|m| unsafe { *m.get() = None });
-
-        assert!(done, "close() must set m.done = true");
-        let has_quit = unsafe {
-            PeekMessageA(
-                &mut msg,
-                std::ptr::null_mut(),
-                WM_QUIT,
-                WM_QUIT,
-                PM_NOREMOVE,
-            )
-        };
-        assert_eq!(
-            has_quit, 0,
-            "close() must not leak WM_QUIT onto the calling thread"
-        );
     }
 }

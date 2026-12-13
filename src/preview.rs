@@ -318,6 +318,9 @@ pub struct Preview {
     /// panel / capture lifecycle; this instance tracks the preview ↔ Draw
     /// handoff on this thread.
     vis: VisState,
+    /// First-frame latency probe (issue #73): armed in `open()`, consumed on
+    /// the first `WM_PAINT` under `FSC_RS_TRACE`.
+    opened_at: Option<std::time::Instant>,
 }
 
 /// Build the 40-byte `BITMAPINFOHEADER` for a CF_DIB. Pure so the header
@@ -455,6 +458,7 @@ impl Preview {
                 editor,
                 last_saved: None,
                 vis: VisState::new(),
+                opened_at: None,
             })
         }
     }
@@ -486,6 +490,7 @@ impl Preview {
             self.fit = true;
             self.zoom = 100.0;
             self.scroll = (0, 0);
+            self.opened_at = Some(std::time::Instant::now());
             if IsWindowVisible(self.hwnd) == FALSE {
                 ShowWindow(self.hwnd, SW_SHOW);
             }
@@ -769,20 +774,16 @@ impl Preview {
             SelMode::RoundRect => {
                 RoundRect(hdc, l, t, r, b, 14, 14);
             }
-            SelMode::Freehand | SelMode::Freehand2 => {
-                if self.freehand.len() >= 2 {
-                    let pts: Vec<_> = self
-                        .freehand
-                        .iter()
-                        .map(|&(x, y)| {
-                            let (px, py) = map(x, y);
-                            windows_sys::Win32::Foundation::POINT { x: px, y: py }
-                        })
-                        .collect();
-                    Polyline(hdc, pts.as_ptr(), pts.len() as i32);
-                } else {
-                    Rectangle(hdc, l, t, r, b);
-                }
+            SelMode::Freehand | SelMode::Freehand2 if self.freehand.len() >= 2 => {
+                let pts: Vec<_> = self
+                    .freehand
+                    .iter()
+                    .map(|&(x, y)| {
+                        let (px, py) = map(x, y);
+                        windows_sys::Win32::Foundation::POINT { x: px, y: py }
+                    })
+                    .collect();
+                Polyline(hdc, pts.as_ptr(), pts.len() as i32);
             }
             _ => {
                 Rectangle(hdc, l, t, r, b);
@@ -1878,7 +1879,7 @@ fn report_last_error(what: &str) {
 /// Allocate a 32-bit top-down DIB section and select it into `mem_dc`.
 /// Returns `(hbmp, bits)`; `hbmp` is null on failure.
 unsafe fn make_dib(mem_dc: HDC, w: i32, h: i32) -> (HBITMAP, *mut u8) {
-    let mut bmi = BITMAPINFO {
+    let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
             biWidth: w.max(1),
@@ -1896,7 +1897,7 @@ unsafe fn make_dib(mem_dc: HDC, w: i32, h: i32) -> (HBITMAP, *mut u8) {
     let hdc_ref = windows_sys::Win32::Graphics::Gdi::GetDC(std::ptr::null_mut());
     let hbmp = CreateDIBSection(
         hdc_ref,
-        &mut bmi,
+        &bmi,
         DIB_RGB_COLORS,
         &mut bits as *mut *mut u8 as *mut *mut std::ffi::c_void,
         std::ptr::null_mut(),
@@ -1949,7 +1950,24 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     }
     match msg {
         WM_PAINT => {
-            let _ = with_live(|p| unsafe { p.paint() });
+            let _ = with_live(|p| unsafe {
+                p.paint();
+                if let Some(t0) = p.opened_at.take() {
+                    if std::env::var_os("FSC_RS_TRACE").is_some() {
+                        let (w, h) = p
+                            .image
+                            .as_ref()
+                            .map(|img| (img.width, img.height))
+                            .unwrap_or((0, 0));
+                        eprintln!(
+                            "[preview] first_paint_ms={:.2} size={}x{}",
+                            t0.elapsed().as_secs_f64() * 1000.0,
+                            w,
+                            h
+                        );
+                    }
+                }
+            });
             // The paint above used GetDC/ReleaseDC, so the update region is
             // still valid; EndPaint clears it.
             let mut ps = std::mem::zeroed();
@@ -2122,7 +2140,7 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             0
         }
         WM_TIMER => {
-            if wp as usize == POLL_TIMER {
+            if wp == POLL_TIMER {
                 let _ = with_live(|p| p.poll_draw());
             }
             0
@@ -2292,6 +2310,7 @@ mod tests {
             editor: None,
             last_saved: None,
             vis: VisState::new(),
+            opened_at: None,
         };
         // Without a real window GetClientRect fails, so exercise the maths
         // through a fake rect by checking the pure part: zoom selection.
@@ -2529,6 +2548,7 @@ mod tests {
             editor: None,
             last_saved: None,
             vis: VisState::new(),
+            opened_at: None,
         };
 
         assert!(p.last_saved.is_none());
@@ -2565,6 +2585,7 @@ mod tests {
             editor: None,
             last_saved: None,
             vis: VisState::new(),
+            opened_at: None,
         }
     }
 

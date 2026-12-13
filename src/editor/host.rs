@@ -972,7 +972,7 @@ fn color_swatch(ui: &mut egui::Ui, color: &mut Color32, name: &str) -> egui::Res
                         .button_released(egui::PointerButton::Primary)
                         .then(|| i.pointer.interact_pos())
                         .flatten()
-                        .map_or(false, |p| r.contains(p))
+                        .is_some_and(|p| r.contains(p))
                 });
                 if clicked_here {
                     *color = *c;
@@ -1353,6 +1353,26 @@ mod tests {
         assert!(!gesture.take_pending_close());
         assert!(!gesture.finish(true));
         assert!(!gesture.take_pending_close());
+    }
+
+    /// Issue #68: call-site contract verifying `color_swatch` actually routes
+    /// its RGB tooltip through `host_ui::widget_tooltip` (and `tooltip_placement`)
+    /// rather than bypassing it with `on_hover_text`.
+    #[test]
+    fn color_swatch_routes_tooltip_through_widget_tooltip() {
+        let _ = super::host_ui::take_tooltip_calls();
+        let ctx = egui::Context::default();
+        let mut color = egui::Color32::from_rgb(12, 34, 56);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            super::color_swatch(ui, &mut color, "test");
+        });
+        out.textures_delta.clear();
+        let calls = super::host_ui::take_tooltip_calls();
+        let expected = format!("{}({}, {}, {})", crate::i18n::t("fld.rgb"), 12, 34, 56);
+        assert!(
+            calls.iter().any(|(text, _, _)| text == &expected),
+            "color_swatch must route {expected:?} through widget_tooltip, got {calls:?}"
+        );
     }
 
     /// Issue #85: drive the production `SaveTarget::Cancelled` branch via

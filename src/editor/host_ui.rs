@@ -564,6 +564,8 @@ pub(super) fn widget_tooltip(ui: &Ui, resp: &egui::Response, text: &str, widget_
     let tip_h = galley.size().y;
 
     let (anchor, align) = tooltip_placement(widget_rect, screen, tip_w, tip_h);
+    #[cfg(test)]
+    TOOLTIP_CALLS.with(|c| c.borrow_mut().push((text.to_owned(), anchor, align)));
 
     let mut tooltip = egui::Tooltip::for_enabled(resp);
     tooltip.popup = tooltip
@@ -905,7 +907,7 @@ impl Page {
         let mut y = rect.min.y + 5.0;
         let mut idx = 0usize;
         for group in RAIL {
-            let rows = (group.len() + cols - 1) / cols;
+            let rows = group.len().div_ceil(cols);
             for (i, item) in group.iter().enumerate() {
                 let col = i % cols;
                 let row = i / cols;
@@ -1493,7 +1495,7 @@ impl Page {
         field(ui, crate::i18n::t("fld.color"));
         color_swatch(
             ui,
-            &mut st.fill.get_or_insert(Color32::YELLOW),
+            st.fill.get_or_insert(Color32::YELLOW),
             "opt highlighter color",
         );
         field(ui, crate::i18n::t("fld.opacity"));
@@ -3077,7 +3079,7 @@ fn paint_icon(p: &egui::Painter, rect: Rect, item: RailItem, c: Color32) {
             poly(p, &pts, c, w, false);
             let tip = ctr + Vec2::new(-6.0 * flip, 4.0);
             line(p, tip, tip + Vec2::new(4.0 * flip, -1.0), c, w);
-            line(p, tip, tip + Vec2::new(-1.0 * flip, -4.0), c, w);
+            line(p, tip, tip + Vec2::new(-flip, -4.0), c, w);
         }
         ZoomIn => {
             p.circle_stroke(Pos2::new(l + 7.0, t + 6.0), 5.0, Stroke::new(w, c));
@@ -3130,6 +3132,17 @@ fn paint_icon(p: &egui::Painter, rect: Rect, item: RailItem, c: Color32) {
             );
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TOOLTIP_CALLS: std::cell::RefCell<Vec<(String, egui::Pos2, egui::RectAlign)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(super) fn take_tooltip_calls() -> Vec<(String, egui::Pos2, egui::RectAlign)> {
+    TOOLTIP_CALLS.with(|c| std::mem::take(&mut *c.borrow_mut()))
 }
 
 #[cfg(test)]
@@ -3257,7 +3270,7 @@ mod tests {
             let gap = 2.0;
             let mut y = 5.0;
             for group in RAIL {
-                let rows = (group.len() + cols - 1) / cols;
+                let rows = group.len().div_ceil(cols);
                 y += rows as f32 * (btn + gap);
                 y += 5.0;
             }
@@ -3269,7 +3282,7 @@ mod tests {
                 "tier {tier:?} rail clips a column"
             );
         }
-        assert_eq!(RAIL.iter().map(|g| (g.len() + 1) / 2).sum::<usize>(), 17);
+        assert_eq!(RAIL.iter().map(|g| g.len().div_ceil(2)).sum::<usize>(), 17);
     }
 
     #[test]

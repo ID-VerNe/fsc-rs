@@ -78,7 +78,7 @@ impl eframe::App for App {
         match self.phase {
             Phase::Warmup => {
                 if self.frames == 1 {
-                    log(format!("first ui (window + GL + fonts built)"));
+                    log("first ui (window + GL + fonts built)".to_string());
                 }
                 if self.frames >= 20 {
                     ui.ctx()

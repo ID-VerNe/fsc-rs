@@ -135,7 +135,7 @@ pub(crate) fn decode_slots(settings: &ProgramSettings) -> Vec<Slot> {
 
 /// Resolve a `WM_HOTKEY` wParam to its slot. Shared by the shell loop and the
 /// `--hotkey-probe` dispatch check so the routing rule lives in one place.
-pub(crate) fn resolve_hotkey<'a>(slots: &'a [Slot], id: i32) -> Option<&'a Slot> {
+pub(crate) fn resolve_hotkey(slots: &[Slot], id: i32) -> Option<&Slot> {
     slots.iter().find(|s| s.id == id)
 }
 
@@ -804,7 +804,7 @@ fn tray_menu(owner: HWND, panel: HWND, settings: &ProgramSettings) -> Option<i32
                 if CAPTURE_DEST.load(std::sync::atomic::Ordering::Relaxed) == i as i32 {
                     flags |= MF_CHECKED;
                 }
-                if matches!(i, 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11) {
+                if matches!(i, 4..=11) {
                     flags |= MF_GRAYED;
                 }
                 item(m, flags, id, crate::i18n::t(key));

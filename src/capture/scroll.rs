@@ -161,7 +161,7 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
 
     unsafe {
         let stride = (w * 3 + 3) & !3;
-        let mut bmi = BITMAPINFO {
+        let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: mem::size_of::<BITMAPINFOHEADER>() as u32,
                 biWidth: desktop.width,
@@ -177,7 +177,7 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
         let hdc_ref = GetDC(std::ptr::null_mut());
         let hbmp = CreateDIBSection(
             hdc_ref,
-            &mut bmi,
+            &bmi,
             DIB_RGB_COLORS,
             &mut bits,
             std::ptr::null_mut(),
@@ -728,7 +728,7 @@ unsafe fn handle_left_up(ov: &mut Overlay, sx: i32, sy: i32) {
                 return;
             };
             let (l, t, r, b) = item.inclusive();
-            if r - l + 1 <= 1 || b - t + 1 <= 1 {
+            if r - l < 1 || b - t < 1 {
                 return;
             }
             let ax = (r - 10).max(l + 1);
@@ -800,15 +800,14 @@ unsafe fn handle_key_down(ov: &mut Overlay, vk: u16) {
                 repaint(ov);
             }
         }
-        VK_ESCAPE => {
+        VK_ESCAPE
             // Idle ESC cancels (spec 02 §11 S6). During the run the
             // global hotkey handles it instead.
-            if !ov.stop_requested {
+            if !ov.stop_requested => {
                 ov.cancelled = true;
                 ov.done = true;
                 DestroyWindow(ov.hwnd);
             }
-        }
         _ => {}
     }
 }
@@ -1234,7 +1233,7 @@ unsafe fn grab_region_into(
     }
     // Blit into a temporary DIB, then copy the rows out (the caller's
     // buffer may have a different stride than the DIB's).
-    let mut bmi = BITMAPINFO {
+    let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: mem::size_of::<BITMAPINFOHEADER>() as u32,
             biWidth: w,
@@ -1250,7 +1249,7 @@ unsafe fn grab_region_into(
     let hdc_ref = GetDC(std::ptr::null_mut());
     let hbmp = CreateDIBSection(
         hdc_ref,
-        &mut bmi,
+        &bmi,
         DIB_RGB_COLORS,
         &mut tmp_bits,
         std::ptr::null_mut(),

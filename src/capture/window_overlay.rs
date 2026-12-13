@@ -156,7 +156,7 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
 
     unsafe {
         let stride = (w * 3 + 3) & !3;
-        let mut bmi = BITMAPINFO {
+        let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: mem::size_of::<BITMAPINFOHEADER>() as u32,
                 biWidth: desktop.width,
@@ -172,7 +172,7 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
         let hdc_ref = GetDC(std::ptr::null_mut());
         let hbmp = CreateDIBSection(
             hdc_ref,
-            &mut bmi,
+            &bmi,
             DIB_RGB_COLORS,
             &mut bits,
             std::ptr::null_mut(),
@@ -790,7 +790,7 @@ unsafe fn accept_single(ov: &mut Overlay, backdrop: u32) {
     // Irregular region: render into a temp DIB pre-filled with the
     // backdrop, clipped to the region (spec 03 §8.1 step 7).
     let mut pixels = vec![0u8; (w as usize) * (h as usize) * 3];
-    let mut bmi = BITMAPINFO {
+    let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: mem::size_of::<BITMAPINFOHEADER>() as u32,
             biWidth: w,
@@ -806,7 +806,7 @@ unsafe fn accept_single(ov: &mut Overlay, backdrop: u32) {
     let hdc_ref = GetDC(std::ptr::null_mut());
     let hbmp = CreateDIBSection(
         hdc_ref,
-        &mut bmi,
+        &bmi,
         DIB_RGB_COLORS,
         &mut bits,
         std::ptr::null_mut(),
@@ -904,7 +904,7 @@ pub fn capture_at(pt: POINT, hwnd: HWND, settings: &ProgramSettings) -> Option<C
 
     unsafe {
         let stride = (w * 3 + 3) & !3;
-        let mut bmi = BITMAPINFO {
+        let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: mem::size_of::<BITMAPINFOHEADER>() as u32,
                 biWidth: desktop.width,
@@ -920,7 +920,7 @@ pub fn capture_at(pt: POINT, hwnd: HWND, settings: &ProgramSettings) -> Option<C
         let hdc_ref = GetDC(std::ptr::null_mut());
         let hbmp = CreateDIBSection(
             hdc_ref,
-            &mut bmi,
+            &bmi,
             DIB_RGB_COLORS,
             &mut bits,
             std::ptr::null_mut(),
@@ -1046,7 +1046,7 @@ unsafe fn accept_multi(ov: &mut Overlay) {
     }
 
     // Temp DIB at the union size; clip each region and blit.
-    let mut bmi = BITMAPINFO {
+    let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: mem::size_of::<BITMAPINFOHEADER>() as u32,
             biWidth: w,
@@ -1062,7 +1062,7 @@ unsafe fn accept_multi(ov: &mut Overlay) {
     let hdc_ref = GetDC(std::ptr::null_mut());
     let hbmp = CreateDIBSection(
         hdc_ref,
-        &mut bmi,
+        &bmi,
         DIB_RGB_COLORS,
         &mut bits,
         std::ptr::null_mut(),
@@ -1283,16 +1283,15 @@ unsafe fn handle_key_down(ov: &mut Overlay, vk: u16) {
             place_panel(ov, sx, sy);
             repaint(ov);
         }
-        VK_SHIFT => {
+        VK_SHIFT
             // Shift preview on (spec 03 §6): suppress input, hide panels.
-            if !ov.shift_preview {
+            if !ov.shift_preview => {
                 ov.shift_preview = true;
                 ov.panel_before_shift = ov.panel;
                 ov.panel = Panel::None;
                 ov.panel_rect = None;
                 repaint(ov);
             }
-        }
         _ => {}
     }
 }

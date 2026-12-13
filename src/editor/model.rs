@@ -225,19 +225,14 @@ impl Geom {
 /// every selection operation (crop / fill / spotlight) interprets the
 /// region. `Polygon` refuses the crop and spotlight operations in the
 /// original, matched here.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum SelShape {
+    #[default]
     Rectangle,
     Oval,
     Freehand,
     Polygon,
     RoundRect,
-}
-
-impl Default for SelShape {
-    fn default() -> Self {
-        SelShape::Rectangle
-    }
 }
 
 /// The eight resize handles, in the order the original numbers them

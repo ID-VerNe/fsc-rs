@@ -177,7 +177,7 @@ mod tests {
         dib[1] = 0; // G
         dib[2] = 255; // R
                       // DIB row 1 (top of the image) = pixel (0,0) green.
-        dib[stride + 0] = 0;
+        dib[stride] = 0;
         dib[stride + 1] = 255;
         dib[stride + 2] = 0;
 

@@ -818,7 +818,7 @@ impl Canvas {
                                 continue;
                             }
                             let i = ny as usize * w as usize + nx as usize;
-                            ring[i] = ring[i].max(255);
+                            ring[i] = 255;
                         }
                     }
                 }
@@ -1147,7 +1147,7 @@ mod tests {
     fn blend_is_opaque_then_translucent() {
         let mut c = Canvas::new(4, 4);
         c.blend(1, 1, [255, 0, 0, 255], 1.0);
-        let i = (1 * 4 + 1) * 4;
+        let i = (4 + 1) * 4;
         assert_eq!(&c.data[i..i + 4], &[255, 0, 0, 255]);
 
         // A 50 % white pass over red lands near the midpoint.

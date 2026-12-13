@@ -135,7 +135,7 @@ impl FrozenDesktop {
 
         unsafe {
             // 24-bit top-down DIB covering the virtual screen.
-            let mut bmi = BITMAPINFO {
+            let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
                     biWidth: rect.width,
@@ -154,7 +154,7 @@ impl FrozenDesktop {
             }
             let hbmp = CreateDIBSection(
                 hdc_ref,
-                &mut bmi,
+                &bmi,
                 DIB_RGB_COLORS,
                 &mut bits,
                 std::ptr::null_mut(),

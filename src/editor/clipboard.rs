@@ -103,7 +103,7 @@ unsafe fn set_image_inner(rgba: &[u8], width: usize, height: usize) -> bool {
     }
     std::ptr::copy_nonoverlapping(dib.as_ptr(), ptr, dib.len());
     GlobalUnlock(h);
-    SetClipboardData(CF_DIB, h as HANDLE).is_null() == false
+    !SetClipboardData(CF_DIB, h as HANDLE).is_null()
 }
 
 /// Read a CF_DIB / CF_DIBV5 image from the clipboard, converted to
