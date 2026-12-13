@@ -592,21 +592,22 @@ impl Board {
     // --- coordinate conversion -------------------------------------------
 
     /// Image px → canvas-local points, using the shared canvas origin.
+    ///
+    /// The recorded `origin` is the placement offset returned by
+    /// [`Self::image_layout`], which already folds the pan `scroll` into the
+    /// offset in the pan branch (`off = -scroll * z`). Subtracting `scroll` a
+    /// second time here doubled the pan and pushed every annotation right/down
+    /// after maximise (issue #10): the texture renderer maps image pixel `p`
+    /// to `origin + p * z`, so this transform must match that basis.
     pub fn to_screen(&self, p: Pos2) -> Pos2 {
         let z = self.zoom / 100.0;
-        Pos2::new(
-            self.origin.x + (p.x - self.scroll.x) * z,
-            self.origin.y + (p.y - self.scroll.y) * z,
-        )
+        Pos2::new(self.origin.x + p.x * z, self.origin.y + p.y * z)
     }
 
     /// Canvas-local points → image px, inverse of [`Self::to_screen`].
     pub fn to_image(&self, p: Pos2) -> Pos2 {
         let z = self.zoom / 100.0;
-        Pos2::new(
-            (p.x - self.origin.x) / z + self.scroll.x,
-            (p.y - self.origin.y) / z + self.scroll.y,
-        )
+        Pos2::new((p.x - self.origin.x) / z, (p.y - self.origin.y) / z)
     }
 
     /// Record the canvas layout computed by the host this frame: where image
@@ -3816,9 +3817,11 @@ mod tests {
     fn overlay_image_rect_matches_layout_formula() {
         // Issue #10: the selection outline, canvas selection and rubber band
         // must all map image px → absolute screen through one transform.
-        // Absolute = img_rect.min + (r - scroll) * zoom/100, where img_rect is
-        // the shared layout rect. Check the Cartesian product of zoom, scroll
-        // and pixels-per-point, plus the to_screen/to_image round trip.
+        // The recorded origin is the shared layout offset (which already folds
+        // the pan scroll in the pan branch), so absolute = img_rect.min +
+        // r * zoom/100 — the scroll is not subtracted a second time. Check the
+        // Cartesian product of zoom, scroll and pixels-per-point, plus the
+        // to_screen/to_image round trip.
         let zooms = [50.0_f32, 100.0, 250.0];
         let scrolls = [Vec2::ZERO, Vec2::new(37.0, 53.0)];
         let ppps = [1.0_f32, 1.25];
@@ -3837,8 +3840,8 @@ mod tests {
                     b.set_canvas_layout(off.to_pos2(), ppp);
 
                     let z = zoom / 100.0;
-                    let off_min = Vec2::new((r.min.x - scroll.x) * z, (r.min.y - scroll.y) * z);
-                    let off_max = Vec2::new((r.max.x - scroll.x) * z, (r.max.y - scroll.y) * z);
+                    let off_min = Vec2::new(r.min.x * z, r.min.y * z);
+                    let off_max = Vec2::new(r.max.x * z, r.max.y * z);
                     let expected_min = img_rel.min + off_min;
                     let expected_max = img_rel.min + off_max;
                     let got_local = b.to_screen_rect(r);
@@ -3946,6 +3949,35 @@ mod tests {
         assert_eq!(b.selected, vec![0]);
         let r = b.objects[0].geom.bounding();
         assert!(r.width() > 40.0 && r.height() > 25.0);
+    }
+
+    #[test]
+    fn maximized_pan_paint_lands_at_pointer_image_coords() {
+        // Issue #10: maximized, image larger than the viewport (panned /
+        // centred). Verifier trace on 2aa5481: canvas view 1778.00 x 987.81,
+        // base 2560x1440, zoom 100, ppp 1.25; img off (-716.00,-451.19),
+        // pointer down local (533,247), up local (1102,593). The raster must
+        // land at image px (1249,698)-(1818,1044): the pan scroll belongs to
+        // the placement offset, not a second subtraction in the point mapping.
+        let view = Vec2::new(1778.0, 987.81);
+        let image_size = Vec2::new(2560.0, 1440.0);
+        let scroll = Vec2::new(716.0, 451.19);
+        let (off, _) = Board::image_layout(image_size, 100.0, view, scroll);
+        let mut b = Board::new();
+        b.zoom = 100.0;
+        b.scroll = scroll;
+        b.set_canvas_layout(off.to_pos2(), 1.25);
+        b.tool = Tool::Rectangle1;
+        b.on_pointer_down(Pos2::new(533.0, 247.0), false);
+        b.on_pointer_drag(Pos2::new(1102.0, 593.0));
+        b.on_pointer_up(Pos2::new(1102.0, 593.0));
+        assert_eq!(b.objects.len(), 1);
+        let r = b.objects[0].geom.bounding();
+        let expected = Rect::from_min_max(Pos2::new(1249.0, 698.19), Pos2::new(1818.0, 1044.19));
+        assert!(
+            (r.min - expected.min).length() <= 0.5 && (r.max - expected.max).length() <= 0.5,
+            "maximized pan raster {r:?} expected {expected:?}"
+        );
     }
 
     #[test]
