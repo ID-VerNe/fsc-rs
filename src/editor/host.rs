@@ -340,6 +340,8 @@ struct Page {
     /// Ctrl+S "save then close" state (issue #51): armed on the keypress,
     /// closed only after a successful `Saved` reply; a failed save disarms.
     save_then_close: SaveThenClose,
+    /// Last UI language applied to the viewport title (issue #49).
+    last_lang: crate::i18n::Lang,
 }
 
 /// The Expand Canvas panel's live state (spec 07 §12).
@@ -429,6 +431,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Result>, handle: EditorHandle, theme: Theme
                 cursor_picker: false,
                 show_shadow: false,
                 save_then_close: SaveThenClose::default(),
+                last_lang: crate::i18n::current(),
             };
             Ok(Box::new(page) as Box<dyn eframe::App>)
         }),
@@ -1079,6 +1082,13 @@ fn upload(ctx: &egui::Context, name: &'static str, img: &RgbaImage) -> egui::Tex
 
 impl eframe::App for Page {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let lang = crate::i18n::current();
+        if lang != self.last_lang {
+            self.last_lang = lang;
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(
+                crate::i18n::t("tb.draw").to_string(),
+            ));
+        }
         // The whole Draw-page shell lives in `host_ui`; this impl only
         // keeps eframe's entry point next to the channel plumbing.
         self.page_ui(ui);

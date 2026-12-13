@@ -937,7 +937,7 @@ impl Page {
 
         let p = ui.painter();
         if active {
-            p.rect_filled(rect, 2.0, ACCENT);
+            p.rect_filled(rect, 2.0, ui.visuals().selection.bg_fill);
         } else if pressed {
             p.rect_filled(rect, 2.0, PRESSED);
         } else if hovered {
@@ -1439,8 +1439,7 @@ impl Page {
     fn page_body(&mut self, ui: &mut Ui, page: PageId, canvas_size: Vec2) {
         match page {
             PageId::Ready => {
-                let txt = "This tool allows you to add annotation objects such as Text, Lines, \
-                     Rectangles, Ovals and Highlights to the image.";
+                let txt = crate::i18n::t("draw.ready_hint");
                 ui.label(RichText::new(txt).size(10.5).color(MUTED));
             }
             PageId::TextBox | PageId::TextOval | PageId::TextPlain => self.text_page(ui, page),

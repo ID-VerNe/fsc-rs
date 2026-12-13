@@ -835,7 +835,7 @@ fn tray_menu(owner: HWND, panel: HWND, settings: &ProgramSettings) -> Option<i32
                         m,
                         flags,
                         TRAY_ICON_BASE + tier.as_i8() as usize,
-                        tier.label(),
+                        crate::i18n::t(tier.i18n_key()),
                     );
                 }
             });
