@@ -552,15 +552,13 @@ impl Page {
                 std::ptr::null_mut(),
             )
         };
-        match resolve_save_target(env.as_deref(), pick) {
-            SaveTarget::Direct(path) => self.handle.save(path),
-            SaveTarget::Cancelled => {
-                // The user backed out of the dialog: do not arm-close behind
-                // them, and say so in the status strip.
-                self.save_then_close.disarm();
-                self.status = crate::i18n::t("status.save_cancelled").into();
-            }
-        }
+        let target = resolve_save_target(env.as_deref(), pick);
+        apply_save_target_with(
+            &self.handle,
+            &mut self.save_then_close,
+            &mut self.status,
+            target,
+        );
     }
 
     fn flatten_current(&self) -> Option<(Vec<u8>, u32, u32)> {
@@ -1355,5 +1353,49 @@ mod tests {
         assert!(!gesture.take_pending_close());
         assert!(!gesture.finish(true));
         assert!(!gesture.take_pending_close());
+    }
+
+    /// Issue #85: drive the production `SaveTarget::Cancelled` branch via
+    /// `apply_save_target_with`, verifying it disarms `SaveThenClose`, queues
+    /// no `Cmd::Save`, and sets the cancelled status string.
+    #[test]
+    fn request_save_cancelled_disarms_close_and_sends_no_command() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (_rtx, rrx) = std::sync::mpsc::channel();
+        let handle = EditorHandle {
+            tx,
+            out: std::sync::Arc::new(std::sync::Mutex::new(rrx)),
+        };
+        let mut gesture = SaveThenClose::default();
+        gesture.arm();
+        let mut status = String::new();
+
+        let target = resolve_save_target(None, None);
+        super::apply_save_target_with(&handle, &mut gesture, &mut status, target);
+
+        assert!(!gesture.finish(true));
+        assert!(!gesture.take_pending_close());
+        assert!(
+            rx.try_recv().is_err(),
+            "Cancelled must not enqueue Cmd::Save"
+        );
+        assert_eq!(status, crate::i18n::t("status.save_cancelled"));
+    }
+}
+
+fn apply_save_target_with(
+    handle: &EditorHandle,
+    save_then_close: &mut SaveThenClose,
+    status: &mut String,
+    target: SaveTarget,
+) {
+    match target {
+        SaveTarget::Direct(path) => handle.save(path),
+        SaveTarget::Cancelled => {
+            // The user backed out of the dialog: do not arm-close behind
+            // them, and say so in the status strip.
+            save_then_close.disarm();
+            *status = crate::i18n::t("status.save_cancelled").into();
+        }
     }
 }

@@ -53,6 +53,25 @@ jobs:
           name: test-case-list
           path: test-case-list.txt
 
+      # parity 门禁（#92）：与最近一次 master 绿 run 的 test-case-list 比对，
+      # 只允许新增、不允许静默减少。
+      - name: test-parity gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $baseId = (gh run list --repo ${{ github.repository }} --branch master --workflow ci.yml --status completed --json databaseId,conclusion --jq '[.[] | select(.conclusion=="success")][0].databaseId' 2>$null)
+          if ($baseId) {
+            New-Item -ItemType Directory -Force -Path base-list | Out-Null
+            if (gh run download $baseId --repo ${{ github.repository }} -n test-case-list -D base-list 2>$null) {
+              pwsh -NoProfile -File scripts/test-parity.ps1 -CurrentListPath test-case-list.txt -BaseListPath base-list/test-case-list.txt -AllowAdditions
+            } else {
+              Write-Host "No test-case-list artifact on base run $baseId; skipping parity diff."
+            }
+          } else {
+            Write-Host "No prior success master run; skipping parity diff."
+          }
+
       # 资产 / 隐私门（PIPE-CI-005）：拒绝二进制/签名/日志/截图、超大文件与隐私模式命中。
       - name: assets / privacy gate
         shell: pwsh
