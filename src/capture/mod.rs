@@ -64,7 +64,7 @@ pub fn run_full_screen(_settings: &ProgramSettings) -> Option<overlay::CaptureRe
     }
     let mut pixels = vec![0u8; (d.width as usize) * (d.height as usize) * 3];
     for row in 0..d.height as usize {
-        let src = row * frozen.stride + 0;
+        let src = row * frozen.stride;
         let dst = row * d.width as usize * 3;
         unsafe {
             std::ptr::copy_nonoverlapping(

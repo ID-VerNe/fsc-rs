@@ -187,7 +187,7 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
         // Master: a clean DIB section holding the frozen desktop. Kept as
         // a DIB (not a Vec) so the tips loupe can StretchBlt straight out
         // of it, and so cropping reads through one pointer.
-        let mut bmi = BITMAPINFO {
+        let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: mem::size_of::<BITMAPINFOHEADER>() as u32,
                 biWidth: desktop.width,
@@ -203,7 +203,7 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
         let hdc_ref = GetDC(std::ptr::null_mut());
         let master_hbmp = CreateDIBSection(
             hdc_ref,
-            &mut bmi,
+            &bmi,
             DIB_RGB_COLORS,
             &mut bits,
             std::ptr::null_mut(),
@@ -245,7 +245,7 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
         );
 
         // DIB for the work bitmap so the window can blit from it.
-        let mut bmi = BITMAPINFO {
+        let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: mem::size_of::<BITMAPINFOHEADER>() as u32,
                 biWidth: desktop.width,
@@ -261,7 +261,7 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
         let hdc_ref = GetDC(std::ptr::null_mut());
         let work_hbmp = CreateDIBSection(
             hdc_ref,
-            &mut bmi,
+            &bmi,
             DIB_RGB_COLORS,
             &mut bits,
             std::ptr::null_mut(),
@@ -283,7 +283,7 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
         let hdc_ref = GetDC(std::ptr::null_mut());
         let work_hbmp = CreateDIBSection(
             hdc_ref,
-            &mut bmi,
+            &bmi,
             DIB_RGB_COLORS,
             &mut bits,
             std::ptr::null_mut(),
@@ -698,18 +698,17 @@ unsafe fn finish_selection(ov: &mut Overlay) {
     }
     // Crop from the CLEAN master, not the XOR-edited work copy
     // (spec 01 §11.8: a rewrite should crop from a clean master).
-    match crop_rect(ov.master_slice(), ov.master_stride, ax, ay, bx, by) {
-        Some((left, top, w, h, pixels)) => {
-            ov.result = Some(CaptureResult {
-                left: ov.desktop.left + left,
-                top: ov.desktop.top + top,
-                width: w,
-                height: h,
-                pixels,
-            });
-            ov.state = State::Done;
-        }
-        None => {}
+    if let Some((left, top, w, h, pixels)) =
+        crop_rect(ov.master_slice(), ov.master_stride, ax, ay, bx, by)
+    {
+        ov.result = Some(CaptureResult {
+            left: ov.desktop.left + left,
+            top: ov.desktop.top + top,
+            width: w,
+            height: h,
+            pixels,
+        });
+        ov.state = State::Done;
     }
 }
 
@@ -1172,9 +1171,7 @@ unsafe fn handle_key_down(ov: &mut Overlay, vk: u16) {
         VK_TAB => {
             // Swap anchor/corner2 mid-selection (spec 01 §4).
             if ov.anchor.0 != NOT_SET && ov.corner2.0 != NOT_SET && ov.anchor != ov.corner2 {
-                let a = ov.anchor;
-                ov.anchor = ov.corner2;
-                ov.corner2 = a;
+                std::mem::swap(&mut ov.anchor, &mut ov.corner2);
                 // Warp the mouse to the new anchor.
                 let wx = ov.desktop.left + ov.anchor.0;
                 let wy = ov.desktop.top + ov.anchor.1;
