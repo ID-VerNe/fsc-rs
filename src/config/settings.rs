@@ -50,12 +50,12 @@ impl IconSize {
         self as i8
     }
 
-    pub fn label(self) -> &'static str {
+    pub fn i18n_key(self) -> &'static str {
         match self {
-            Self::Small => "Small (16)",
-            Self::Medium => "Medium (20)",
-            Self::Large => "Large (24)",
-            Self::XL => "XL (32)",
+            Self::Small => "tray.icon_small",
+            Self::Medium => "tray.icon_medium",
+            Self::Large => "tray.icon_large",
+            Self::XL => "tray.icon_xl",
         }
     }
 }
