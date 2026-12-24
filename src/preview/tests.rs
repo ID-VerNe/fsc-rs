@@ -1,5 +1,6 @@
+use super::ops;
 use super::render::dib_header;
-use super::selection::SelBox;
+use super::selection::{point_in_selection, DragMode, SelBox, SelHandle, Tab};
 use super::*;
 
 /// The view rect must never upscale a small image when fitted, and must
@@ -13,8 +14,10 @@ fn fitted_view_is_centred_and_not_upscaled() {
         active_tab: 0,
         sel: None,
         sel_mode: SelMode::Rect,
-        drag_origin: None,
+        drag_mode: DragMode::None,
         freehand: Vec::new(),
+        undo: Vec::new(),
+        redo: Vec::new(),
         hbmp: std::ptr::null_mut(),
         mem_dc: std::ptr::null_mut(),
         bits: std::ptr::null_mut(),
@@ -251,8 +254,10 @@ fn saved_result_is_consumed_and_recorded() {
         active_tab: 0,
         sel: None,
         sel_mode: SelMode::Rect,
-        drag_origin: None,
+        drag_mode: DragMode::None,
         freehand: Vec::new(),
+        undo: Vec::new(),
+        redo: Vec::new(),
         hbmp: std::ptr::null_mut(),
         mem_dc: std::ptr::null_mut(),
         bits: std::ptr::null_mut(),
@@ -288,8 +293,10 @@ fn preview_for_test(image: Option<RgbaImage>) -> Preview {
         active_tab: 0,
         sel: None,
         sel_mode: SelMode::Rect,
-        drag_origin: None,
+        drag_mode: DragMode::None,
         freehand: Vec::new(),
+        undo: Vec::new(),
+        redo: Vec::new(),
         hbmp: std::ptr::null_mut(),
         mem_dc: std::ptr::null_mut(),
         bits: std::ptr::null_mut(),
@@ -426,4 +433,299 @@ fn info_line_carries_dimensions_only_without_object_count() {
         assert!(!line.contains("对象"));
         assert!(!line.contains(" 1 "));
     }
+}
+
+// --- E-P0-2: WM_APP_ADD_TAB payload handoff -------------------------------
+
+#[test]
+fn tab_payload_packs_into_lparam_and_unpacks_losslessly() {
+    let mut img = RgbaImage::new(3, 2);
+    img.put(1, 1, [11, 22, 33, 255]);
+    let lp = pack_tab_payload(img.clone());
+    assert_ne!(lp, 0);
+    let unpacked = take_tab_payload(lp).expect("valid lParam must unpack");
+    assert_eq!(unpacked, img);
+    assert!(take_tab_payload(0).is_none());
+}
+
+// --- Undo / Redo (per-tab) ------------------------------------------------
+
+#[test]
+fn per_tab_undo_redo_tracks_edits_independently() {
+    let mut img1 = RgbaImage::new(4, 4);
+    img1.put(0, 0, [100, 50, 25, 255]);
+    let mut img2 = RgbaImage::new(6, 4);
+    img2.put(0, 0, [10, 20, 30, 255]);
+
+    let mut p = preview_for_test(Some(img1.clone()));
+    p.tabs = vec![
+        Tab::new("Tab1".into(), img1.clone()),
+        Tab::new("Tab2".into(), img2.clone()),
+    ];
+    p.active_tab = 0;
+
+    // Edit tab 0: invert, then rotate CW.
+    p.effect_invert();
+    assert!(p.can_undo());
+    assert!(!p.can_redo());
+    assert_eq!(p.image.as_ref().unwrap().get(0, 0), [155, 205, 230, 255]);
+
+    p.rotate_cw();
+    assert_eq!(p.undo.len(), 2);
+
+    // Switch to tab 1: its undo stack is independent and empty.
+    p.switch_tab(1);
+    assert!(!p.can_undo());
+    p.flip_h();
+    assert!(p.can_undo());
+
+    // Switch back to tab 0: both edits are still undoable and redoable.
+    p.switch_tab(0);
+    assert_eq!(p.undo.len(), 2);
+    assert!(p.undo());
+    assert!(p.can_redo());
+    assert_eq!(p.image.as_ref().unwrap().get(0, 0), [155, 205, 230, 255]);
+    assert!(p.undo());
+    assert_eq!(p.image.as_ref().unwrap().get(0, 0), [100, 50, 25, 255]);
+    assert!(!p.undo());
+
+    assert!(p.redo());
+    assert_eq!(p.image.as_ref().unwrap().get(0, 0), [155, 205, 230, 255]);
+}
+
+// --- Image Transforms -----------------------------------------------------
+
+#[test]
+fn rotate_and_flip_transforms_are_exact_and_invertible() {
+    let mut img = RgbaImage::new(3, 2);
+    img.put(0, 0, [1, 0, 0, 255]);
+    img.put(2, 0, [2, 0, 0, 255]);
+    img.put(0, 1, [3, 0, 0, 255]);
+    img.put(2, 1, [4, 0, 0, 255]);
+
+    let cw = ops::rotate_90_cw(&img);
+    assert_eq!((cw.width, cw.height), (2, 3));
+    assert_eq!(cw.get(1, 0), [1, 0, 0, 255]);
+    assert_eq!(cw.get(0, 0), [3, 0, 0, 255]);
+    assert_eq!(ops::rotate_90_ccw(&cw), img);
+
+    let r180 = ops::rotate_180(&img);
+    assert_eq!(ops::rotate_180(&r180), img);
+    assert_eq!(ops::rotate_90_cw(&cw), r180);
+
+    let fh = ops::flip_horizontal(&img);
+    assert_eq!(fh.get(0, 0), [2, 0, 0, 255]);
+    assert_eq!(ops::flip_horizontal(&fh), img);
+
+    let fv = ops::flip_vertical(&img);
+    assert_eq!(fv.get(0, 0), [3, 0, 0, 255]);
+    assert_eq!(ops::flip_vertical(&fv), img);
+}
+
+#[test]
+fn resize_bilinear_scales_dimensions_and_preserves_solid_color() {
+    let mut img = RgbaImage::new(10, 6);
+    for y in 0..6 {
+        for x in 0..10 {
+            img.put(x, y, [80, 120, 200, 255]);
+        }
+    }
+    let half = ops::scale_percent(&img, 50);
+    assert_eq!((half.width, half.height), (5, 3));
+    assert_eq!(half.get(2, 1), [80, 120, 200, 255]);
+
+    let dbl = ops::resize_bilinear(&img, 20, 12);
+    assert_eq!((dbl.width, dbl.height), (20, 12));
+    assert_eq!(dbl.get(15, 9), [80, 120, 200, 255]);
+}
+
+// --- Color & Pixel Effects ------------------------------------------------
+
+#[test]
+fn color_and_effect_operations_transform_pixels_correctly() {
+    let mut img = RgbaImage::new(8, 8);
+    for y in 0..8 {
+        for x in 0..8 {
+            img.put(x, y, [100, 150, 200, 255]);
+        }
+    }
+
+    let g = ops::grayscale(&img, |_, _| true);
+    let gp = g.get(0, 0);
+    assert_eq!(gp[0], gp[1]);
+    assert_eq!(gp[1], gp[2]);
+
+    let inv = ops::invert(&img, |x, _| x < 4);
+    assert_eq!(inv.get(0, 0), [155, 105, 55, 255]);
+    assert_eq!(
+        inv.get(6, 0),
+        [100, 150, 200, 255],
+        "unmasked pixel untouched"
+    );
+
+    let sep = ops::sepia(&img, |_, _| true);
+    assert!(sep.get(0, 0)[0] >= sep.get(0, 0)[2], "sepia shifts warm");
+
+    let bright = ops::brightness_contrast(&img, 20, 0, |_, _| true);
+    assert!(bright.get(0, 0)[0] > 100);
+
+    let spot = ops::spotlight(&img, 0.5, |x, y| x < 4 && y < 4);
+    assert_eq!(spot.get(1, 1), [100, 150, 200, 255]);
+    assert_eq!(spot.get(6, 6), [50, 75, 100, 255]);
+
+    let bordered = ops::add_border(&img, 3, [0, 0, 0, 255]);
+    assert_eq!((bordered.width, bordered.height), (14, 14));
+    assert_eq!(bordered.get(0, 0), [0, 0, 0, 255]);
+    assert_eq!(bordered.get(3, 3), [100, 150, 200, 255]);
+
+    let shadowed = ops::add_drop_shadow(&img, 6, [255, 255, 255, 255]);
+    assert!(shadowed.width > img.width && shadowed.height > img.height);
+
+    let captioned = ops::add_caption_banner(&img, "TEST", [240, 240, 240, 255], [0, 0, 0, 255]);
+    assert_eq!(captioned.width, img.width);
+    assert_eq!(captioned.height, img.height + 32);
+}
+
+// --- Selection Handles, Move, Pan, Shape Masks & Zoom ---------------------
+
+#[test]
+fn selection_handles_resize_move_and_shape_masks_work() {
+    let sel = SelBox {
+        l: 10,
+        t: 10,
+        r: 50,
+        b: 40,
+    };
+    let r1 = sel.resized(SelHandle::Se, 70, 60, 100, 100);
+    assert_eq!(
+        r1,
+        SelBox {
+            l: 10,
+            t: 10,
+            r: 70,
+            b: 60
+        }
+    );
+    // Inversion across opposite edge normalizes cleanly.
+    let r2 = sel.resized(SelHandle::Nw, 80, 70, 100, 100);
+    assert_eq!(
+        r2,
+        SelBox {
+            l: 50,
+            t: 40,
+            r: 80,
+            b: 70
+        }
+    );
+
+    let moved = sel.translated(100, 100, 100, 100);
+    assert_eq!((moved.width(), moved.height()), (40, 30));
+    assert_eq!((moved.r, moved.b), (100, 100));
+
+    // Oval mask excludes corners of the bounding box but includes center.
+    assert!(point_in_selection(30, 25, sel, SelMode::Oval, &[]));
+    assert!(!point_in_selection(10, 10, sel, SelMode::Oval, &[]));
+}
+
+#[test]
+fn pan_and_zoom_selection_update_view_state() {
+    let mut p = preview_for_test(Some(RgbaImage::new(200, 100)));
+    p.pan_by(30, -15);
+    assert!(!p.fit);
+    assert_eq!(p.scroll, (30, -15));
+
+    // Zoom selection without a selection toggles fit <-> 100%.
+    p.fit = true;
+    p.zoom_selection();
+    assert!(!p.fit);
+    assert!((p.zoom - 100.0).abs() < 0.01);
+
+    // With a selection, zoom_selection leaves fit mode and centers scroll.
+    p.sel = Some(SelBox {
+        l: 50,
+        t: 25,
+        r: 150,
+        b: 75,
+    });
+    p.zoom_selection();
+    assert!(!p.fit);
+    assert_eq!(p.scroll, (0, 0));
+}
+
+// --- Clipboard CF_DIB & CF_DIBV5 Decode -----------------------------------
+
+#[test]
+fn decode_dib_handles_bottom_up_top_down_and_dibv5() {
+    // 1. 32bpp bottom-up BITMAPINFOHEADER
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&dib_header(2, 2, 8));
+    // Bottom row (y=1): (0,1)=blue, (1,1)=green
+    buf.extend_from_slice(&[255, 0, 0, 255, 0, 255, 0, 255]);
+    // Top row (y=0): (0,0)=red, (1,0)=white
+    buf.extend_from_slice(&[0, 0, 255, 255, 255, 255, 255, 255]);
+    let img = ops::decode_dib(&buf).expect("valid 32bpp bottom-up DIB");
+    assert_eq!(img.get(0, 0), [255, 0, 0, 255]);
+    assert_eq!(img.get(0, 1), [0, 0, 255, 255]);
+
+    // 2. CF_DIBV5 (124-byte header, BI_BITFIELDS = 3, top-down bh = -1)
+    let mut v5 = vec![0u8; 124 + 4];
+    v5[0..4].copy_from_slice(&124u32.to_le_bytes());
+    v5[4..8].copy_from_slice(&1i32.to_le_bytes());
+    v5[8..12].copy_from_slice(&(-1i32).to_le_bytes());
+    v5[12..14].copy_from_slice(&1u16.to_le_bytes());
+    v5[14..16].copy_from_slice(&32u16.to_le_bytes());
+    v5[16..20].copy_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS
+    v5[124..128].copy_from_slice(&[10, 20, 30, 255]); // BGR -> RGB(30,20,10)
+    let img5 = ops::decode_dib(&v5).expect("valid CF_DIBV5");
+    assert_eq!(img5.get(0, 0), [30, 20, 10, 255]);
+}
+
+// --- Save All, CJK Tab Truncation & Status Bar ----------------------------
+
+#[test]
+fn cjk_tab_name_truncation_counts_chars_not_bytes() {
+    let short_cjk = "屏幕截图一二三四.png"; // 12 chars, 28 bytes
+    assert_eq!(ops::truncate_tab_name(short_cjk, 16), short_cjk);
+
+    let long_cjk = "这是一个非常非常长的中文截图文件名.png";
+    let t = ops::truncate_tab_name(long_cjk, 10);
+    assert_eq!(t.chars().count(), 10);
+    assert!(t.ends_with('…'));
+}
+
+#[test]
+fn status_bar_shows_tab_counter_dims_zoom_and_selection() {
+    let s1 = ops::format_status_bar(0, 3, 1920, 1080, "Fit (50%)", None);
+    assert!(s1.contains("[1/3]"));
+    assert!(s1.contains("1920×1080"));
+    assert!(s1.contains("Fit (50%)"));
+    assert!(!s1.contains("Sel:"));
+    assert!(!s1.contains("对象"));
+
+    let s2 = ops::format_status_bar(1, 3, 1920, 1080, "200%", Some((320, 240)));
+    assert!(s2.contains("[2/3]"));
+    assert!(s2.contains("Sel: 320×240"));
+}
+
+#[test]
+fn save_all_to_base_writes_every_tab_to_disk() {
+    let dir = std::env::temp_dir().join(format!("fsc-rs-save-all-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let base = dir.join("cap.png");
+
+    let mut p = preview_for_test(Some(RgbaImage::new(4, 4)));
+    p.tabs = vec![
+        Tab::new("T1".into(), RgbaImage::new(4, 4)),
+        Tab::new("T2".into(), RgbaImage::new(6, 4)),
+    ];
+    let written = p.save_all_to_base(&base).expect("save all tabs");
+    assert_eq!(written.len(), 2);
+    assert!(written[0].exists());
+    assert!(written[1].exists());
+    assert_eq!(written[1].file_name().unwrap(), "cap_2.png");
+
+    for f in written {
+        let _ = std::fs::remove_file(f);
+    }
+    let _ = std::fs::remove_dir(&dir);
 }
