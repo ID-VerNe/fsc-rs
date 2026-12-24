@@ -1,5 +1,8 @@
 use super::*;
 
+const CF_DIB: u32 = 8;
+const CF_DIBV5: u32 = 17;
+
 /// Build the 40-byte `BITMAPINFOHEADER` for a CF_DIB. Pure so the header
 /// layout can be unit-tested without a window or the clipboard (issue #52).
 ///
@@ -31,7 +34,8 @@ impl Preview {
         let iw = image.width.max(1) as f32;
         let ih = image.height.max(1) as f32;
         let band = (TOOLBAR_H + TAB_H + STATUS_H) as f32;
-        let vy = TOOLBAR_H as f32;
+        // Tab strip sits at the top directly below the toolbar.
+        let vy = (TOOLBAR_H + TAB_H) as f32;
         let vh = (ch - band).max(1.0);
         let z = if self.fit {
             // Fitted never enlarges: a 200x100 grab in a 2000x1000 window
@@ -59,6 +63,17 @@ impl Preview {
         ))
     }
 
+    /// Effective zoom percentage (accounting for Fit mode's actual scale).
+    pub(super) fn effective_zoom_percent(&self) -> f32 {
+        if self.fit {
+            self.view_rect()
+                .map(|(_, z)| (z * 100.0).clamp(1.0, 1600.0))
+                .unwrap_or(self.zoom)
+        } else {
+            self.zoom
+        }
+    }
+
     pub(super) unsafe fn paint(&self) {
         let hdc = windows_sys::Win32::Graphics::Gdi::GetDC(self.hwnd);
         if hdc.is_null() {
@@ -70,7 +85,6 @@ impl Preview {
         let brush = CreateSolidBrush(MAT_COLOR);
         FillRect(hdc, &rc, brush);
         DeleteObject(brush as *mut _);
-        self.paint_chrome(hdc, &rc);
 
         if let Some((dst, _z)) = self.view_rect() {
             if !self.hbmp.is_null() && !self.mem_dc.is_null() {
@@ -91,6 +105,9 @@ impl Preview {
             }
             self.paint_selection(hdc);
         }
+        // Paint chrome AFTER the image so zoomed/panned images never bleed
+        // over the toolbar, top tab strip, or bottom status bar.
+        self.paint_chrome(hdc, &rc);
         ReleaseDC(self.hwnd, hdc);
     }
 
@@ -174,9 +191,8 @@ impl Preview {
         DeleteObject(white as *mut _);
     }
 
-    /// Top action band and bottom status strip. The original's
-    /// `MainDock` carries three docked toolbars; this is the subset with
-    /// real commands here, so every button does something.
+    /// Top action band, top tab strip (directly below toolbar), and bottom
+    /// status strip.
     pub(super) unsafe fn paint_chrome(&self, hdc: HDC, rc: &RECT) {
         let tb = RECT {
             left: 0,
@@ -239,9 +255,10 @@ impl Preview {
         let info_w = wide(&info);
         TextOutW(hdc, 8, 72 + 7, info_w.as_ptr(), (info_w.len() - 1) as i32);
 
-        // Tab strip (TIMGFRAME.PageControl1): every open capture has a
-        // tab, an explicit close box, and a `+` for another file.
-        let tab_top = rc.bottom - STATUS_H - TAB_H;
+        // Tab strip (TIMGFRAME.PageControl1) at the top directly below the
+        // toolbar: every open capture has a tab, an explicit close box, and a
+        // `+` for opening another file.
+        let tab_top = TOOLBAR_H;
         let tabs = RECT {
             left: 0,
             top: tab_top,
@@ -251,6 +268,16 @@ impl Preview {
         let brush = CreateSolidBrush(TOOLBAR_BG);
         FillRect(hdc, &tabs, brush);
         DeleteObject(brush as *mut _);
+        let tab_edge = RECT {
+            left: 0,
+            top: tab_top + TAB_H - 1,
+            right: rc.right,
+            bottom: tab_top + TAB_H,
+        };
+        let brush = CreateSolidBrush(TOOLBAR_EDGE);
+        FillRect(hdc, &tab_edge, brush);
+        DeleteObject(brush as *mut _);
+
         let mut left = 6;
         for (i, tab) in self.tabs.iter().enumerate() {
             let w = 128;
@@ -261,7 +288,7 @@ impl Preview {
                 left,
                 top: tab_top + 2,
                 right: left + w,
-                bottom: tab_top + TAB_H,
+                bottom: tab_top + TAB_H - 1,
             };
             let bg = if i == self.active_tab {
                 0x00FFFFFF
@@ -278,18 +305,19 @@ impl Preview {
                 let accent = CreateSolidBrush(0x00D77800);
                 let ar = RECT {
                     left: tr.left,
-                    top: tr.bottom - 2,
+                    top: tr.top,
                     right: tr.right,
-                    bottom: tr.bottom,
+                    bottom: tr.top + 2,
                 };
                 FillRect(hdc, &ar, accent);
                 DeleteObject(accent as *mut _);
             }
-            let name = wide(&tab.name);
+            let display_name = ops::truncate_tab_name(&tab.name, 14);
+            let name = wide(&display_name);
             TextOutW(
                 hdc,
                 tr.left + 6,
-                tab_top + 5,
+                tab_top + 4,
                 name.as_ptr(),
                 (name.len() - 1) as i32,
             );
@@ -305,7 +333,7 @@ impl Preview {
             left: left.max(6),
             top: tab_top + 2,
             right: left.max(6) + 22,
-            bottom: tab_top + TAB_H,
+            bottom: tab_top + TAB_H - 1,
         };
         let brush = CreateSolidBrush(0x00FFFFFF);
         FillRect(hdc, &plus, brush);
@@ -314,8 +342,9 @@ impl Preview {
         windows_sys::Win32::Graphics::Gdi::FrameRect(hdc, &plus, brush);
         DeleteObject(brush as *mut _);
         let plus_w = wide("+");
-        TextOutW(hdc, plus.left + 6, tab_top + 4, plus_w.as_ptr(), 1);
+        TextOutW(hdc, plus.left + 6, tab_top + 3, plus_w.as_ptr(), 1);
 
+        // Bottom status bar with `1/N` tab counter, dimensions, zoom %, and selection W×H.
         let sb = RECT {
             left: 0,
             top: rc.bottom - STATUS_H,
@@ -325,49 +354,103 @@ impl Preview {
         let brush = CreateSolidBrush(TOOLBAR_BG);
         FillRect(hdc, &sb, brush);
         DeleteObject(brush as *mut _);
-        let zoom = if self.fit {
-            crate::i18n::t("tb.fit").to_string()
+        let sb_edge = RECT {
+            left: 0,
+            top: rc.bottom - STATUS_H,
+            right: rc.right,
+            bottom: rc.bottom - STATUS_H + 1,
+        };
+        let brush = CreateSolidBrush(TOOLBAR_EDGE);
+        FillRect(hdc, &sb_edge, brush);
+        DeleteObject(brush as *mut _);
+
+        let zoom_label = if self.fit {
+            format!(
+                "{} ({:.0}%)",
+                crate::i18n::t("tb.fit"),
+                self.effective_zoom_percent()
+            )
         } else {
             format!("{:.0}%", self.zoom)
         };
-        let status = format!(
-            "  {zoom}   |   D {}   Ctrl+S {}   Ctrl+C/X/V   Del   X {}   F {}   W {}   Esc {}",
-            crate::i18n::t("prev.status_draw"),
-            crate::i18n::t("prev.status_save"),
-            crate::i18n::t("tb.crop"),
-            crate::i18n::t("tb.fit"),
-            crate::i18n::t("tb.width"),
-            crate::i18n::t("prev.status_close"),
+        let sel_size = self
+            .sel
+            .filter(|s| !s.is_empty())
+            .map(|s| (s.width(), s.height()));
+        let status = ops::format_status_bar(
+            self.active_tab,
+            self.tabs.len(),
+            self.image_width(),
+            self.image_height(),
+            &zoom_label,
+            sel_size,
         );
         let status_w = wide(&status);
         TextOutW(
             hdc,
             6,
-            rc.bottom - STATUS_H + 2,
+            rc.bottom - STATUS_H + 3,
             status_w.as_ptr(),
             (status_w.len() - 1) as i32,
         );
         SelectObject(hdc, old);
     }
 
-    /// 16 toolbar slots; the first field is an i18n resource key (the "-" /
-    /// "+" zoom glyphs stay literal). The third field is the row top; button
-    /// edge / gap come from [`toolbar_metrics`] for the active tier.
-
+    /// Copy the active selection (used by `Ctrl+C` / `Ctrl+X`).
+    ///
+    /// Issue #78: without an explicit selection there is nothing to copy, so
+    /// `Ctrl+C` returns `false` and keeps the preview open instead of closing
+    /// behind an unselected shortcut.
     pub(super) fn copy_selection(&mut self, cut: bool) -> bool {
-        let Some(img) = self.image.as_ref() else {
+        let Some(sel) = self.sel else {
             return false;
         };
-        // Issue #78: without an explicit selection there is nothing to copy.
-        // Falling back to the whole image would close the preview behind a
-        // Ctrl+C that never picked a region; the preview stays open and shows
-        // the copy-failed prompt instead.
-        let Some(sel) = self.sel.as_ref() else {
+        let Some(img) = self.image.as_ref() else {
             return false;
         };
         let (w, h) = (img.width as i32, img.height as i32);
         let (x0, y0) = (sel.l.max(0), sel.t.max(0));
         let (x1, y1) = (sel.r.min(w), sel.b.min(h));
+        if x1 - x0 <= 0 || y1 - y0 <= 0 {
+            return false;
+        }
+        let ok = self.copy_rect_to_clipboard(x0, y0, x1, y1, Some(sel));
+        if ok && cut {
+            self.delete_selection();
+        }
+        ok
+    }
+
+    /// Copy the selection if one is active, or the whole image if no selection
+    /// exists (used by toolbar `Copy`, context menu `Copy`, and menu bar).
+    pub(super) fn copy_image_or_selection(&mut self, cut: bool) -> bool {
+        if self.sel.filter(|s| !s.is_empty()).is_some() {
+            return self.copy_selection(cut);
+        }
+        if cut {
+            return false;
+        }
+        let Some(img) = self.image.as_ref() else {
+            return false;
+        };
+        let (w, h) = (img.width as i32, img.height as i32);
+        if w <= 0 || h <= 0 {
+            return false;
+        }
+        self.copy_rect_to_clipboard(0, 0, w, h, None)
+    }
+
+    fn copy_rect_to_clipboard(
+        &self,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        mask_sel: Option<SelBox>,
+    ) -> bool {
+        let Some(img) = self.image.as_ref() else {
+            return false;
+        };
         let (sw, sh) = (x1 - x0, y1 - y0);
         if sw <= 0 || sh <= 0 {
             return false;
@@ -390,7 +473,21 @@ impl Preview {
                 let sy = (y0 as usize) + (sh as usize - 1 - row);
                 let dy = row * stride;
                 for col in 0..sw as usize {
-                    let p = img.get((x0 as usize + col) as u32, sy as u32);
+                    let sx = x0 as usize + col;
+                    let p = match mask_sel {
+                        Some(sel)
+                            if !selection::point_in_selection(
+                                sx as i32,
+                                sy as i32,
+                                sel,
+                                self.sel_mode,
+                                &self.freehand,
+                            ) =>
+                        {
+                            [255, 255, 255, 255]
+                        }
+                        _ => img.get(sx as u32, sy as u32),
+                    };
                     let o = dy + col * 4;
                     pixels[o] = p[2];
                     pixels[o + 1] = p[1];
@@ -403,16 +500,10 @@ impl Preview {
                 return false;
             }
             EmptyClipboard();
-            let stored = SetClipboardData(8, handle); // CF_DIB
+            let stored = SetClipboardData(CF_DIB, handle);
             CloseClipboard();
-            if stored.is_null() {
-                return false;
-            }
+            !stored.is_null()
         }
-        if cut {
-            self.delete_selection();
-        }
-        true
     }
 
     /// Issue #52: after a Ctrl+C copy, close the preview only when the DIB
@@ -444,14 +535,22 @@ impl Preview {
         }
     }
 
-    /// Paste a CF_DIB as a new tab. When the clipboard has no bitmap, the
-    /// original shows a user-visible error (spec 04 §11), not a no-op.
+    /// Paste a `CF_DIB` or `CF_DIBV5` as a new tab. When the clipboard has no
+    /// bitmap, the original shows a user-visible error (spec 04 §11), not a
+    /// no-op.
     pub(super) fn paste_clipboard(&mut self) {
         unsafe {
             if OpenClipboard(self.hwnd) == 0 {
                 return;
             }
-            let handle = GetClipboardData(8);
+            let handle = {
+                let h = GetClipboardData(CF_DIBV5);
+                if h.is_null() {
+                    GetClipboardData(CF_DIB)
+                } else {
+                    h
+                }
+            };
             if handle.is_null() {
                 CloseClipboard();
                 let msg = wide(crate::i18n::t("err.clipboard_empty"));
@@ -467,37 +566,18 @@ impl Preview {
             let size = GlobalSize(handle);
             let base = GlobalLock(handle) as *const u8;
             if base.is_null() || size < 40 {
+                if !base.is_null() {
+                    GlobalUnlock(handle);
+                }
                 CloseClipboard();
                 return;
             }
-            let rd_u32 = |o: usize| {
-                u32::from_le_bytes(
-                    std::slice::from_raw_parts(base.add(o), 4)
-                        .try_into()
-                        .unwrap(),
-                )
-            };
-            let rd_i32 = |o: usize| {
-                i32::from_le_bytes(
-                    std::slice::from_raw_parts(base.add(o), 4)
-                        .try_into()
-                        .unwrap(),
-                )
-            };
-            let rd_u16 = |o: usize| {
-                u16::from_le_bytes(
-                    std::slice::from_raw_parts(base.add(o), 2)
-                        .try_into()
-                        .unwrap(),
-                )
-            };
-            let header = rd_u32(0);
-            let bw = rd_i32(4);
-            let bh = rd_i32(8);
-            let bpp = rd_u16(14);
-            let comp = rd_u32(16);
-            if bw <= 0 || bh == 0 || comp != 0 || !(bpp == 24 || bpp == 32) {
-                CloseClipboard();
+            let bytes = std::slice::from_raw_parts(base, size);
+            let decoded = ops::decode_dib(bytes);
+            GlobalUnlock(handle);
+            CloseClipboard();
+
+            let Some(img) = decoded else {
                 let msg = wide(crate::i18n::t("err.clipboard_format"));
                 let caption = wide("FastStone Editor");
                 MessageBoxW(
@@ -507,40 +587,14 @@ impl Preview {
                     MB_OK | MB_ICONERROR,
                 );
                 return;
-            }
-            let w = bw as usize;
-            let h = bh.unsigned_abs() as usize;
-            let top_down = bh < 0;
-            let src_stride = ((w * bpp as usize / 8) + 3) & !3;
-            if size < header as usize + src_stride * h {
-                CloseClipboard();
-                return;
-            }
-            let mut img = RgbaImage::new(w, h);
-            for y in 0..h {
-                let sy = if top_down { y } else { h - 1 - y };
-                for x in 0..w {
-                    let o = header as usize + sy * src_stride + x * (bpp as usize / 8);
-                    let b = *base.add(o);
-                    let g = *base.add(o + 1);
-                    let r = *base.add(o + 2);
-                    let a = if bpp == 32 { 255 } else { 255 };
-                    img.put(x as u32, y as u32, [r, g, b, a]);
-                }
-            }
-            GlobalUnlock(handle);
-            CloseClipboard();
+            };
             self.sync_active_tab();
             let n = self.tabs.len() + 1;
-            self.tabs.push(Tab {
-                name: crate::i18n::t("prev.tab_clipboard").replace("{n}", &n.to_string()),
-                image: img.clone(),
-            });
-            self.active_tab = self.tabs.len() - 1;
-            self.image = Some(img.clone());
-            self.reload_dib(&img);
-            self.sel = None;
-            self.invalidate();
+            self.tabs.push(Tab::new(
+                crate::i18n::t("prev.tab_clipboard").replace("{n}", &n.to_string()),
+                img.clone(),
+            ));
+            self.load_tab_state(self.tabs.len() - 1);
         }
     }
 
@@ -601,6 +655,64 @@ impl Preview {
                 );
             }
         }
+    }
+
+    /// Save all open tabs to a chosen base path (`<stem>.png`, `<stem>_2.png`, ...).
+    pub(super) fn save_all_tabs(&mut self) {
+        self.sync_active_tab();
+        if self.tabs.len() <= 1 {
+            self.save_png();
+            return;
+        }
+        let target = std::env::var_os("FSC_RS_OUT")
+            .map(std::path::PathBuf::from)
+            .or_else(|| crate::editor::filedialog::save_image("Screenshot.png", None, self.hwnd));
+        let Some(base_path) = target else {
+            return;
+        };
+        if self.save_all_to_base(&base_path).is_err() {
+            unsafe {
+                let msg = wide(crate::i18n::t("err.save"));
+                let caption = wide("FastStone Editor");
+                MessageBoxW(
+                    self.hwnd,
+                    msg.as_ptr(),
+                    caption.as_ptr(),
+                    MB_OK | MB_ICONERROR,
+                );
+            }
+        }
+    }
+
+    /// Pure-disk helper for Save All: writes tab 0 to `base_path` and tab `i`
+    /// (`i >= 1`) to `<stem>_<i+1>.<ext>` in the same directory.
+    pub(super) fn save_all_to_base(
+        &self,
+        base_path: &std::path::Path,
+    ) -> std::io::Result<Vec<std::path::PathBuf>> {
+        let parent = base_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let stem = base_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Screenshot");
+        let ext = base_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("png");
+        let mut written = Vec::with_capacity(self.tabs.len());
+        for (i, tab) in self.tabs.iter().enumerate() {
+            let p = if i == 0 {
+                base_path.to_path_buf()
+            } else {
+                parent.join(format!("{stem}_{}.{ext}", i + 1))
+            };
+            tab.image.save_png(&p)?;
+            written.push(p);
+        }
+        Ok(written)
     }
 }
 

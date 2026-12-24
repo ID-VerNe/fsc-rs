@@ -34,7 +34,8 @@ use windows_sys::Win32::System::DataExchange::{
 use windows_sys::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
+use windows_sys::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, AppendMenuW, CreatePopupMenu, CreateWindowExA, DestroyMenu, DestroyWindow,
     DispatchMessageA, GetClientRect, GetCursorPos, GetMessageA, GetSystemMetrics, IsWindowVisible,
@@ -124,6 +125,7 @@ fn tracing() -> bool {
     std::env::var_os("FSC_RS_TRACE").is_some()
 }
 
+mod ops;
 mod render;
 mod selection;
 #[cfg(test)]
@@ -131,7 +133,7 @@ mod tests;
 mod toolbar;
 
 use render::make_dib;
-use selection::{SelBox, SelMode, Tab};
+use selection::{DragMode, SelBox, SelMode, Tab};
 pub use toolbar::toolbar_metrics;
 use toolbar::{active_tier, toolbar_layout};
 
@@ -169,8 +171,11 @@ pub struct Preview {
     /// Current selection in image pixels, and the mode that created it.
     sel: Option<SelBox>,
     sel_mode: SelMode,
-    drag_origin: Option<(i32, i32)>,
+    drag_mode: DragMode,
     freehand: Vec<(i32, i32)>,
+    /// Per-tab undo/redo stacks (synced into `Tab` on tab switch).
+    undo: Vec<RgbaImage>,
+    redo: Vec<RgbaImage>,
     /// DIB section + memory DC wrapping `image`, so painting is one blit.
     hbmp: HBITMAP,
     mem_dc: HDC,
@@ -290,6 +295,8 @@ impl Preview {
                 return None;
             }
 
+            toolbar::install_menu_bar(hwnd);
+
             Some(Preview {
                 hwnd,
                 image: None,
@@ -297,8 +304,10 @@ impl Preview {
                 active_tab: 0,
                 sel: None,
                 sel_mode: SelMode::Rect,
-                drag_origin: None,
+                drag_mode: DragMode::None,
                 freehand: Vec::new(),
+                undo: Vec::new(),
+                redo: Vec::new(),
                 hbmp: hbmp.0,
                 mem_dc,
                 bits: hbmp.1,
@@ -324,18 +333,21 @@ impl Preview {
             if self.image.is_some() && !self.tabs.is_empty() {
                 self.sync_active_tab();
                 let n = self.tabs.len() + 1;
-                self.tabs.push(Tab {
-                    name: crate::i18n::t("prev.tab_capture").replace("{n}", &n.to_string()),
-                    image: image.clone(),
-                });
+                self.tabs.push(Tab::new(
+                    crate::i18n::t("prev.tab_capture").replace("{n}", &n.to_string()),
+                    image.clone(),
+                ));
                 self.active_tab = self.tabs.len() - 1;
             } else {
-                self.tabs = vec![Tab {
-                    name: crate::i18n::t("prev.tab_capture").replace("{n}", "1"),
-                    image: image.clone(),
-                }];
+                self.tabs = vec![Tab::new(
+                    crate::i18n::t("prev.tab_capture").replace("{n}", "1"),
+                    image.clone(),
+                )];
                 self.active_tab = 0;
             }
+            self.undo.clear();
+            self.redo.clear();
+            self.drag_mode = DragMode::None;
             self.sel = None;
             self.image = Some(image.clone());
             self.reload_dib(&image);
@@ -519,6 +531,7 @@ impl Preview {
                     {
                         Some(img) => {
                             println!("[preview] draw accepted {}x{}", img.width, img.height);
+                            self.push_undo();
                             self.reload_image(img);
                         }
                         None => eprintln!("[preview] draw returned a bad buffer"),
@@ -566,6 +579,7 @@ impl Preview {
         unsafe {
             self.image = Some(image.clone());
             self.reload_dib(&image);
+            self.sync_active_tab();
             self.fit = true;
             self.zoom = 100.0;
             self.scroll = (0, 0);
@@ -684,9 +698,40 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         WM_ERASEBKGND => 1,
         // A capture finished while this editor was open: add it as a tab.
         WM_APP_ADD_TAB => {
-            if lp != 0 {
-                let image = *unsafe { Box::from_raw(lp as *mut RgbaImage) };
+            if let Some(image) = take_tab_payload(lp) {
                 let _ = with_live(|p| p.open(image));
+            }
+            0
+        }
+        WM_COMMAND => {
+            let cmd = wp & 0xFFFF;
+            if cmd != 0 {
+                let _ = with_live(|p| p.execute_command(cmd));
+            }
+            0
+        }
+        // WM_DROPFILES: open dropped image file(s) as new tabs.
+        0x0233 => {
+            let hdrop = wp as HDROP;
+            if !hdrop.is_null() {
+                let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, std::ptr::null_mut(), 0);
+                for i in 0..count {
+                    let len = DragQueryFileW(hdrop, i, std::ptr::null_mut(), 0);
+                    if len == 0 {
+                        continue;
+                    }
+                    let mut buf = vec![0u16; (len + 1) as usize];
+                    let got = DragQueryFileW(hdrop, i, buf.as_mut_ptr(), len + 1);
+                    if got > 0 {
+                        let path = std::path::PathBuf::from(String::from_utf16_lossy(
+                            &buf[..got as usize],
+                        ));
+                        let _ = with_live(|p| {
+                            let _ = p.open_path_as_tab(&path);
+                        });
+                    }
+                }
+                DragFinish(hdrop);
             }
             0
         }
@@ -694,10 +739,12 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             let x = (lp & 0xFFFF) as i16 as i32;
             let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
             let _ = with_live(|p| {
-                if !p.tab_click(x, y) && y >= TOOLBAR_H {
-                    p.start_selection(x, y);
-                } else if y < TOOLBAR_H {
+                if y < TOOLBAR_H {
                     p.toolbar_click(x, y);
+                } else if y < TOOLBAR_H + TAB_H {
+                    p.tab_click(x, y);
+                } else {
+                    p.start_selection(x, y);
                 }
             });
             0
@@ -706,7 +753,7 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             let x = (lp & 0xFFFF) as i16 as i32;
             let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
             let _ = with_live(|p| {
-                if p.drag_origin.is_some() {
+                if p.is_dragging() {
                     p.update_selection(x, y);
                 }
             });
@@ -714,7 +761,7 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         }
         WM_LBUTTONUP => {
             let _ = with_live(|p| {
-                if p.drag_origin.is_some() {
+                if p.is_dragging() {
                     p.finish_selection();
                 }
             });
@@ -735,6 +782,7 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 );
             }
             let ctrl = GetKeyState(VK_CONTROL as i32) as u32 & 0x8000 != 0;
+            let shift = GetKeyState(VK_SHIFT as i32) as u32 & 0x8000 != 0;
             // windows-sys exposes the VK codes as `i32` consts, which Rust
             // does not allow in patterns; the literal values are stable and
             // documented in winuser.h.
@@ -746,6 +794,26 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             const VK_DELETE_U8: u8 = 0x2E;
             const VK_TAB_U8: u8 = 0x09;
             let handled = with_live(|p| match vk as u8 {
+                b'Z' | b'z' if ctrl && shift => {
+                    p.redo();
+                    true
+                }
+                b'Z' | b'z' if ctrl => {
+                    p.undo();
+                    true
+                }
+                b'Y' | b'y' if ctrl => {
+                    p.redo();
+                    true
+                }
+                b'A' | b'a' if ctrl => {
+                    p.select_all();
+                    true
+                }
+                b'R' | b'r' if ctrl => {
+                    p.resize_menu();
+                    true
+                }
                 b'C' | b'c' if ctrl => {
                     let copied = p.copy_selection(false);
                     if !copied {
@@ -780,9 +848,7 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     p.cycle_tab();
                     true
                 }
-                // `D` opens the Draw page. Spec 04 §6 notes the original
-                // routes this through a menu ShortCut rather than a key
-                // handler; the preview host has no menu, so it lands here.
+                // `D` opens the Draw page.
                 b'D' | b'd' => {
                     p.open_draw();
                     true
@@ -797,6 +863,30 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 }
                 b'W' | b'w' => {
                     p.fit_to_width();
+                    true
+                }
+                b'A' | b'a' => {
+                    p.actual_size();
+                    true
+                }
+                b'Z' | b'z' => {
+                    p.zoom_selection();
+                    true
+                }
+                b'R' | b'r' => {
+                    p.rotate_cw();
+                    true
+                }
+                b'L' | b'l' => {
+                    p.rotate_ccw();
+                    true
+                }
+                b'J' | b'j' => {
+                    p.flip_h();
+                    true
+                }
+                b'V' | b'v' => {
+                    p.flip_v();
                     true
                 }
                 b'1'..=b'9' => {
@@ -840,7 +930,8 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             let delta = ((wp >> 16) & 0xFFFF) as i16 as f32;
             let _ = with_live(|p| {
                 let factor = if delta > 0.0 { 1.25 } else { 0.8 };
-                p.zoom_to(p.zoom * factor);
+                let z = p.effective_zoom_percent();
+                p.zoom_to(z * factor);
             });
             0
         }
@@ -946,6 +1037,19 @@ pub fn hwnd() -> Option<HWND> {
     }
 }
 
+/// Box `image` into an `LPARAM` for `WM_APP_ADD_TAB`.
+pub(super) fn pack_tab_payload(image: RgbaImage) -> LPARAM {
+    Box::into_raw(Box::new(image)) as LPARAM
+}
+
+/// Reclaim a boxed `RgbaImage` from `WM_APP_ADD_TAB`'s `lParam`.
+pub(super) fn take_tab_payload(lp: LPARAM) -> Option<RgbaImage> {
+    if lp == 0 {
+        return None;
+    }
+    Some(*unsafe { Box::from_raw(lp as *mut RgbaImage) })
+}
+
 /// Add a capture to the live preview as a new tab. Returns false when no
 /// preview is open, so the caller can fall back to `run_preview`.
 pub fn add_capture(image: RgbaImage) -> bool {
@@ -954,13 +1058,12 @@ pub fn add_capture(image: RgbaImage) -> bool {
         return false;
     }
     let hwnd = unsafe { (*ptr).hwnd };
-    let payload = Box::into_raw(Box::new(image));
-    let posted = unsafe { PostMessageW(hwnd, WM_APP_ADD_TAB, payload as usize, 0) } != 0;
+    // E-P0-2: pass payload in `lParam` to match `WM_APP_ADD_TAB` in `dispatch()`.
+    let payload = pack_tab_payload(image);
+    let posted = unsafe { PostMessageW(hwnd, WM_APP_ADD_TAB, 0, payload) } != 0;
     if !posted {
         // The target died between the check and the post; reclaim the image.
-        unsafe {
-            drop(Box::from_raw(payload));
-        }
+        let _ = take_tab_payload(payload);
         return false;
     }
     true
