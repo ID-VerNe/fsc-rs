@@ -1,4 +1,4 @@
-use super::pages::{CURSOR_KEYS, EMOJI};
+use super::pages::{step_index_to_letter, step_letter_to_index, CURSOR_KEYS, EMOJI};
 use super::rail::{shortcut_tool, SHORTCUT_BINDINGS};
 use super::*;
 use crate::editor::model::{DrawObject, Style};
@@ -531,4 +531,197 @@ fn cjk_faces_are_in_the_built_fallback_chain() {
             );
         }
     }
+}
+
+#[test]
+fn step_letter_mapping_roundtrips_a_through_z() {
+    for (idx, ch) in ('A'..='Z').enumerate() {
+        let i = idx as u32;
+        assert_eq!(step_letter_to_index(ch), i, "letter {ch}");
+        assert_eq!(
+            step_letter_to_index(ch.to_ascii_lowercase()),
+            i,
+            "lowercase {ch}"
+        );
+        assert_eq!(step_index_to_letter(i), ch, "index {i}");
+    }
+    // Out-of-range clamps cleanly without panicking.
+    assert_eq!(step_letter_to_index('?'), 0);
+    assert_eq!(step_index_to_letter(99), 'Z');
+}
+
+#[test]
+fn handle_cursor_and_hover_cursor_cover_resize_and_move() {
+    assert_eq!(handle_cursor(0), egui::CursorIcon::ResizeNwSe);
+    assert_eq!(handle_cursor(4), egui::CursorIcon::ResizeNwSe);
+    assert_eq!(handle_cursor(2), egui::CursorIcon::ResizeNeSw);
+    assert_eq!(handle_cursor(6), egui::CursorIcon::ResizeNeSw);
+    assert_eq!(handle_cursor(1), egui::CursorIcon::ResizeVertical);
+    assert_eq!(handle_cursor(5), egui::CursorIcon::ResizeVertical);
+    assert_eq!(handle_cursor(3), egui::CursorIcon::ResizeHorizontal);
+    assert_eq!(handle_cursor(7), egui::CursorIcon::ResizeHorizontal);
+
+    let mut board = Board::new();
+    let mut rect_obj = obj(Kind::Rect);
+    rect_obj.id = 1;
+    rect_obj.geom = Geom::Box {
+        l: 10.0,
+        t: 20.0,
+        r: 110.0,
+        b: 120.0,
+        round: 0.0,
+        oval: false,
+    };
+    board.objects.push(rect_obj);
+    board.selected = vec![0];
+
+    // Hovering top-left handle (10, 20) -> NwSe resize cursor.
+    assert_eq!(
+        canvas_hover_cursor(&board, egui::pos2(10.0, 20.0)),
+        Some(egui::CursorIcon::ResizeNwSe)
+    );
+    // Hovering interior of object in Select mode -> Move cursor.
+    assert_eq!(
+        canvas_hover_cursor(&board, egui::pos2(60.0, 70.0)),
+        Some(egui::CursorIcon::Move)
+    );
+    // Hovering empty canvas in Select mode -> None (default arrow).
+    assert_eq!(canvas_hover_cursor(&board, egui::pos2(300.0, 300.0)), None);
+    // Text tool -> Text cursor.
+    board.set_tool(Tool::Text);
+    assert_eq!(
+        canvas_hover_cursor(&board, egui::pos2(300.0, 300.0)),
+        Some(egui::CursorIcon::Text)
+    );
+    // Shape tool -> Crosshair cursor.
+    board.set_tool(Tool::Rectangle1);
+    assert_eq!(
+        canvas_hover_cursor(&board, egui::pos2(300.0, 300.0)),
+        Some(egui::CursorIcon::Crosshair)
+    );
+}
+
+#[test]
+fn object_paste_and_z_order_operations_preserve_ids_and_undo() {
+    let mut board = Board::new();
+    for id in 1..=3 {
+        let mut o = obj(Kind::Rect);
+        o.id = id;
+        board.objects.push(o);
+    }
+    board.selected = vec![0]; // object id=1 at bottom
+
+    // Bring id=1 to front: order becomes [2, 3, 1], selected = [2].
+    assert!(bring_to_front_objects(&mut board));
+    let ids: Vec<u64> = board.objects.iter().map(|o| o.id).collect();
+    assert_eq!(ids, vec![2, 3, 1]);
+    assert_eq!(board.selected, vec![2]);
+
+    // Send id=1 back to bottom: order becomes [1, 2, 3], selected = [0].
+    assert!(send_to_back_objects(&mut board));
+    let ids: Vec<u64> = board.objects.iter().map(|o| o.id).collect();
+    assert_eq!(ids, vec![1, 2, 3]);
+    assert_eq!(board.selected, vec![0]);
+
+    // Paste copy of id=1 with offset (12, 12): new id=4, translated, selected = [3].
+    let clip = vec![board.objects[0].clone()];
+    assert!(paste_objects_into_board(
+        &mut board,
+        &clip,
+        Vec2::new(12.0, 12.0)
+    ));
+    assert_eq!(board.objects.len(), 4);
+    assert_eq!(board.objects[3].id, 4);
+    assert_eq!(board.selected, vec![3]);
+    let pasted_box = board.objects[3].geom.bounding();
+    assert_eq!(pasted_box.min, egui::pos2(12.0, 12.0));
+    assert_eq!(pasted_box.max, egui::pos2(22.0, 22.0));
+
+    // Undo restores the 3-object list.
+    board.undo_step();
+    assert_eq!(board.objects.len(), 3);
+}
+
+#[test]
+fn sync_base_dimensions_tracks_crop_and_undo_redo() {
+    use std::sync::{mpsc, Arc, Mutex};
+
+    let (tx, rx) = mpsc::channel();
+    let (out_tx, out_rx) = mpsc::channel();
+    let handle = EditorHandle {
+        tx,
+        out: Arc::new(Mutex::new(out_rx)),
+    };
+    let mut page = Page {
+        rx,
+        tx: out_tx,
+        handle,
+        board: Board::new(),
+        base: Some(RgbaImage::new(20, 10)),
+        base_tex: None,
+        annot_tex: None,
+        font: None,
+        opened_at: None,
+        reported_first_paint: false,
+        visible: true,
+        dirty: false,
+        log_once: false,
+        trace_ui: false,
+        trace_io: false,
+        countered_show: true,
+        last_image_dir: None,
+        last_save_dir: None,
+        expand: ExpandState::default(),
+        show_expand: false,
+        status: String::new(),
+        theme: Theme::default(),
+        icon_size: IconSize::Small,
+        themed: true,
+        canvas_size: Vec2::new(200.0, 200.0),
+        emoji_picker: false,
+        cursor_picker: false,
+        show_shadow: false,
+        save_then_close: SaveThenClose::default(),
+        last_lang: crate::i18n::Lang::EnUs,
+        object_clipboard: Vec::new(),
+    };
+
+    assert_eq!(page.active_size(), Some((20, 10)));
+
+    // Simulate a Crop via pixel layer + canvas_selection.
+    let base = page.base.as_ref().unwrap().clone();
+    page.board
+        .init_pixel_layer(&base.data, base.width, base.height);
+    page.board.canvas_selection = Some(vec![board::SelRegion::new_rect(Rect::from_min_max(
+        egui::pos2(2.0, 2.0),
+        egui::pos2(10.0, 8.0),
+    ))]);
+    assert!(page.board.crop_selection());
+    page.sync_base_dimensions();
+    let cropped_w = page.board.pixel_w;
+    let cropped_h = page.board.pixel_h;
+    assert!(cropped_w < 20 && cropped_h < 10);
+    assert_eq!(page.active_size(), Some((cropped_w, cropped_h)));
+    assert_eq!(
+        page.base.as_ref().map(|b| (b.width, b.height)),
+        Some((cropped_w, cropped_h))
+    );
+
+    // Undo crop restores original 20x10 dimensions on both board and base.
+    page.board.undo_step();
+    page.sync_base_dimensions();
+    assert_eq!(page.active_size(), Some((20, 10)));
+    assert_eq!(
+        page.base.as_ref().map(|b| (b.width, b.height)),
+        Some((20, 10))
+    );
+
+    // Redo crop re-applies the cropped dimensions.
+    page.board.redo_step();
+    page.sync_base_dimensions();
+    assert_eq!(page.active_size(), Some((cropped_w, cropped_h)));
+    assert_eq!(
+        page.base.as_ref().map(|b| (b.width, b.height)),
+        Some((cropped_w, cropped_h))
+    );
 }

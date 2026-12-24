@@ -754,48 +754,70 @@ impl Page {
         let events: Vec<egui::Event> = ctx.input(|i| i.events.clone());
         let editing = self.board.text_edit.is_some();
 
-        // Character input into the in-progress text edit (spec 05 §4.1):
-        // egui has no built-in editor, so the board owns the draft and the
-        // host appends printable keys to it.
+        // Character / IME / multi-line input into the in-progress text edit
+        // (spec 05 §4.1): consume `Event::Text` (handles IME, CJK, Shift,
+        // symbols) and `Event::Paste`, with `Enter` = newline, `Ctrl+Enter` =
+        // commit, `Esc` = cancel.
         if editing {
             let mut typed = false;
             for ev in &events {
-                if let egui::Event::Key {
-                    key,
-                    pressed: true,
-                    modifiers,
-                    ..
-                } = ev
-                {
-                    let ctrl = modifiers.command || modifiers.ctrl;
-                    match key {
-                        egui::Key::Backspace => {
+                match ev {
+                    egui::Event::Text(s) => {
+                        let filtered: String = s.chars().filter(|&c| !c.is_control()).collect();
+                        if !filtered.is_empty() {
                             if let Some(edit) = self.board.text_edit.as_mut() {
-                                edit.draft.pop();
-                                typed = true;
-                            }
-                        }
-                        egui::Key::Enter | egui::Key::Escape | egui::Key::Tab => {}
-                        _ if ctrl => {}
-                        egui::Key::ArrowLeft
-                        | egui::Key::ArrowRight
-                        | egui::Key::ArrowUp
-                        | egui::Key::ArrowDown => {}
-                        k => {
-                            let Some(c) = board::egui_key_to_char(*k) else {
-                                continue;
-                            };
-                            if let Some(edit) = self.board.text_edit.as_mut() {
-                                edit.draft.push(c);
+                                edit.draft.push_str(&filtered);
                                 typed = true;
                             }
                         }
                     }
+                    egui::Event::Paste(s) => {
+                        let normalized = s.replace("\r\n", "\n").replace('\r', "\n");
+                        if !normalized.is_empty() {
+                            if let Some(edit) = self.board.text_edit.as_mut() {
+                                edit.draft.push_str(&normalized);
+                                typed = true;
+                            }
+                        }
+                    }
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } => {
+                        let ctrl = modifiers.command || modifiers.ctrl;
+                        match key {
+                            egui::Key::Backspace => {
+                                if let Some(edit) = self.board.text_edit.as_mut() {
+                                    edit.draft.pop();
+                                    typed = true;
+                                }
+                            }
+                            egui::Key::Enter => {
+                                if ctrl {
+                                    self.board.commit_text_edit();
+                                    typed = true;
+                                } else if let Some(edit) = self.board.text_edit.as_mut() {
+                                    edit.draft.push('\n');
+                                    typed = true;
+                                }
+                            }
+                            egui::Key::Escape => {
+                                self.board.cancel_text_edit();
+                                typed = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
                 }
             }
             if typed {
                 self.dirty = true;
             }
+            let _ = ui;
+            return;
         }
 
         let canvas_view = {
@@ -816,39 +838,72 @@ impl Page {
                 match key {
                     egui::Key::Z if ctrl => {
                         self.board.undo_step();
+                        self.sync_base_dimensions();
                         self.dirty = true;
                     }
                     egui::Key::Y if ctrl => {
                         self.board.redo_step();
+                        self.sync_base_dimensions();
                         self.dirty = true;
                     }
-                    egui::Key::S if ctrl => {
-                        if !editing {
-                            // Arm "save then close" (issue #51): the page
-                            // closes only after the save replies `Saved`;
-                            // a failed save keeps the window open.
-                            self.save_then_close.arm();
-                            self.request_save();
+                    egui::Key::C if ctrl => {
+                        if !self.board.selected.is_empty() {
+                            self.copy_selected_objects();
+                        } else if self.board.canvas_selection.is_some()
+                            && self.board.copy_selection()
+                        {
+                            self.status = crate::i18n::t("status.copied").into();
+                        } else {
+                            self.copy_to_clipboard();
                         }
                     }
+                    egui::Key::X if ctrl => {
+                        if !self.board.selected.is_empty() {
+                            self.cut_selected_objects();
+                        } else if self.board.canvas_selection.is_some() {
+                            if let Some(b) = self.base.as_ref() {
+                                self.board.init_pixel_layer(&b.data, b.width, b.height);
+                            }
+                            if self.board.cut_selection() {
+                                self.dirty = true;
+                                self.status = crate::i18n::t("status.cut").into();
+                            }
+                        }
+                    }
+                    egui::Key::V if ctrl => {
+                        if !self.object_clipboard.is_empty() {
+                            self.paste_objects();
+                        } else if crate::editor::clipboard::has_image() {
+                            if let Some(img) = crate::editor::clipboard::get_image() {
+                                if let Some(b) = self.base.as_ref() {
+                                    self.board.init_pixel_layer(&b.data, b.width, b.height);
+                                }
+                                let x = (self.board.pixel_w as i64 - img.width as i64) / 2;
+                                let y = (self.board.pixel_h as i64 - img.height as i64) / 2;
+                                if self.board.paste_at(&img, x.max(0), y.max(0)) {
+                                    self.dirty = true;
+                                    self.status = crate::i18n::t("status.pasted").into();
+                                }
+                            }
+                        }
+                    }
+                    egui::Key::S if ctrl => {
+                        // Arm "save then close" (issue #51): the page
+                        // closes only after the save replies `Saved`;
+                        // a failed save keeps the window open.
+                        self.save_then_close.arm();
+                        self.request_save();
+                    }
                     egui::Key::Escape => {
-                        if editing {
-                            self.board.cancel_text_edit();
-                            self.dirty = true;
-                        } else if !self.board.on_escape() {
+                        if !self.board.on_escape() {
                             *cancel = true;
                         }
                     }
                     egui::Key::Enter => {
-                        if editing {
-                            self.board.commit_text_edit();
-                            self.dirty = true;
-                        } else {
-                            *accepted = true;
-                        }
+                        *accepted = true;
                     }
                     egui::Key::Delete | egui::Key::Backspace => {
-                        if !editing && !self.board.selected.is_empty() {
+                        if !self.board.selected.is_empty() {
                             self.board.delete_selected();
                             self.dirty = true;
                         }
@@ -872,19 +927,15 @@ impl Page {
                     | egui::Key::End) => {
                         // With a selection these nudge / resize it; with none
                         // they scroll the view (Board `on_nav_key` branches).
-                        if !editing {
-                            self.board.on_nav_key(*k, shift, ctrl, canvas_view);
-                        }
+                        self.board.on_nav_key(*k, shift, ctrl, canvas_view);
                     }
                     k => {
-                        if !editing {
-                            if let Some(t) = shortcut_tool(*k, ctrl) {
-                                if t.implemented() {
-                                    if self.trace_io {
-                                        eprintln!("[draw] tool -> {}", t.label());
-                                    }
-                                    self.board.set_tool(t);
+                        if let Some(t) = shortcut_tool(*k, ctrl) {
+                            if t.implemented() {
+                                if self.trace_io {
+                                    eprintln!("[draw] tool -> {}", t.label());
                                 }
+                                self.board.set_tool(t);
                             }
                         }
                     }
@@ -932,9 +983,8 @@ impl Page {
         // places the image once, and the Board records the same origin so the
         // paint rect and the hit rect never drift apart (issue #10).
         let image_size = self
-            .base
-            .as_ref()
-            .map(|b| egui::vec2(b.width as f32, b.height as f32))
+            .active_size()
+            .map(|(w, h)| egui::vec2(w as f32, h as f32))
             .unwrap_or_default();
         let (off, _) =
             Board::image_layout(image_size, self.board.zoom, rect.size(), self.board.scroll);
@@ -952,6 +1002,101 @@ impl Page {
         let (canvas_rect, c_resp) =
             canvas_ui.allocate_exact_size(rect.size(), Sense::click_and_drag());
 
+        // Hover cursor: resize handles, move over objects, text/crosshair for tools.
+        if c_resp.hovered() {
+            if let Some(p) = ctx.input(|i| i.pointer.hover_pos()) {
+                let local = (p - canvas_rect.min).to_pos2();
+                if let Some(icon) = canvas_hover_cursor(&self.board, local) {
+                    ctx.set_cursor_icon(icon);
+                }
+            }
+        }
+
+        // Right-clicking an unselected object selects it before opening the
+        // object context menu.
+        if ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Secondary)) {
+            if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
+                if canvas_rect.contains(p) {
+                    let local = (p - canvas_rect.min).to_pos2();
+                    if let Some(hit) = self.board.object_at(local) {
+                        if !self.board.selected.contains(&hit) {
+                            self.board.selected = vec![hit];
+                            self.dirty = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Right-click object context menu (Bring to Front / Send to Back /
+        // Duplicate / Copy / Cut / Paste / Delete).
+        c_resp.context_menu(|ui| {
+            let has_sel = !self.board.selected.is_empty();
+            let has_clip = !self.object_clipboard.is_empty();
+            if ui
+                .add_enabled(
+                    has_sel,
+                    egui::Button::new(ctx_label("Bring to Front", "置于顶层")),
+                )
+                .clicked()
+            {
+                self.bring_selected_to_front();
+                ui.close();
+            }
+            if ui
+                .add_enabled(
+                    has_sel,
+                    egui::Button::new(ctx_label("Send to Back", "置于底层")),
+                )
+                .clicked()
+            {
+                self.send_selected_to_back();
+                ui.close();
+            }
+            ui.separator();
+            if ui
+                .add_enabled(
+                    has_sel,
+                    egui::Button::new(ctx_label("Duplicate", "复制对象")),
+                )
+                .clicked()
+            {
+                self.duplicate_selected_objects();
+                ui.close();
+            }
+            if ui
+                .add_enabled(has_sel, egui::Button::new(crate::i18n::t("tb.copy")))
+                .clicked()
+            {
+                self.copy_selected_objects();
+                ui.close();
+            }
+            if ui
+                .add_enabled(has_sel, egui::Button::new(crate::i18n::t("tb.cut")))
+                .clicked()
+            {
+                self.cut_selected_objects();
+                ui.close();
+            }
+            if ui
+                .add_enabled(has_clip, egui::Button::new(crate::i18n::t("tb.paste")))
+                .clicked()
+            {
+                self.paste_objects();
+                ui.close();
+            }
+            ui.separator();
+            if ui
+                .add_enabled(has_sel, egui::Button::new(crate::i18n::t("menu.delete")))
+                .clicked()
+            {
+                self.board.delete_selected();
+                self.dirty = true;
+                ui.close();
+            }
+        });
+
+        let mut cropped_by_dblclick = false;
         if self.board.tool == Tool::SelectImage
             && self.board.canvas_selection.is_some()
             && c_resp.double_clicked()
@@ -960,7 +1105,9 @@ impl Page {
                 self.board.init_pixel_layer(&b.data, b.width, b.height);
             }
             if self.board.crop_selection() {
+                self.sync_base_dimensions();
                 self.dirty = true;
+                cropped_by_dblclick = true;
             }
         }
 
@@ -1041,13 +1188,31 @@ impl Page {
             }
         }
 
+        // Double-click on an existing Text / TextBox object re-enters live
+        // text editing. Checked after `released` so `on_pointer_up` does not
+        // immediately commit the newly started edit.
+        if !cropped_by_dblclick && c_resp.double_clicked() {
+            if let Some(p) = c_resp
+                .interact_pointer_pos()
+                .or_else(|| ctx.input(|i| i.pointer.latest_pos()))
+            {
+                let local = (p - canvas_rect.min).to_pos2();
+                if let Some(idx) = self.board.object_at(local) {
+                    if matches!(self.board.objects[idx].kind, Kind::Text | Kind::TextBox) {
+                        self.board.selected = vec![idx];
+                        self.board.begin_text_edit(idx);
+                        self.dirty = true;
+                    }
+                }
+            }
+        }
+
         // Wheel: plain = scroll, Ctrl = Fit <-> 100 % toggle (spec 05 §6).
         let wheel = ctx.input(|i| i.smooth_scroll_delta.y);
         if wheel != 0.0 {
             if ctrl {
-                if let Some(b) = self.base.as_ref() {
-                    self.board
-                        .toggle_fit_100(b.width as u32, b.height as u32, rect.size());
+                if let Some((aw, ah)) = self.active_size() {
+                    self.board.toggle_fit_100(aw as u32, ah as u32, rect.size());
                 }
             } else {
                 self.board.wheel_scroll(-wheel / 40.0);
@@ -1063,6 +1228,56 @@ impl Page {
     // ------------------------------------------------------------------
     // option pages (spec 06 §1.4/§1.5)
     // ------------------------------------------------------------------
+}
+
+/// Localised context-menu label for entries not yet in `src/i18n.rs`.
+fn ctx_label(en: &'static str, zh: &'static str) -> &'static str {
+    if crate::i18n::current() == crate::i18n::Lang::ZhCn {
+        zh
+    } else {
+        en
+    }
+}
+
+/// Resize cursor icon for each of the 8 selection handles (`model::HANDLES`).
+pub(super) fn handle_cursor(handle: usize) -> egui::CursorIcon {
+    match handle {
+        0 | 4 => egui::CursorIcon::ResizeNwSe,
+        2 | 6 => egui::CursorIcon::ResizeNeSw,
+        1 | 5 => egui::CursorIcon::ResizeVertical,
+        3 | 7 => egui::CursorIcon::ResizeHorizontal,
+        _ => egui::CursorIcon::Default,
+    }
+}
+
+/// Decide the hover cursor icon for the canvas at canvas-local position `local`.
+pub(super) fn canvas_hover_cursor(board: &Board, local: Pos2) -> Option<egui::CursorIcon> {
+    if board.text_edit.is_some() {
+        return Some(egui::CursorIcon::Text);
+    }
+    if board.state == State::Dragging {
+        return Some(egui::CursorIcon::Grabbing);
+    }
+    if let Some(r) = board.selection_rect() {
+        let sr = board.to_screen_rect(r);
+        let tol = board::HANDLE_BOX / 2.0 + board::HANDLE_GRAB;
+        if let Some(h) = model::handle_at(sr, local, tol) {
+            return Some(handle_cursor(h));
+        }
+    }
+    if board.tool == Tool::Select {
+        if board.object_at(local).is_some() {
+            return Some(egui::CursorIcon::Move);
+        }
+        return None;
+    }
+    if matches!(
+        board.tool,
+        Tool::Text | Tool::TextRectBox | Tool::TextOvalBox
+    ) {
+        return Some(egui::CursorIcon::Text);
+    }
+    Some(egui::CursorIcon::Crosshair)
 }
 
 #[cfg(test)]
