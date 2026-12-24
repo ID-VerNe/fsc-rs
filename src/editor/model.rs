@@ -169,6 +169,14 @@ impl Geom {
     /// "converts the pixel delta by 100/zoom"). Corner handles take both
     /// deltas, edge handles one.
     pub fn resize(&mut self, h: usize, d: Vec2) {
+        let _ = self.resize_with_flip(h, d);
+    }
+
+    /// Resize by dragging handle `h` (0..8) by `d`, returning
+    /// `(flipped_x, flipped_y)` when the dragged edge crossed the opposite
+    /// edge so the caller can mirror `resize_handle` and keep dragging
+    /// smoothly in the cursor's direction.
+    pub fn resize_with_flip(&mut self, h: usize, d: Vec2) -> (bool, bool) {
         match self {
             Geom::Box { l, t, r, b, .. } => {
                 match h {
@@ -202,21 +210,127 @@ impl Geom {
                     }
                     _ => {}
                 }
+                let mut fx = false;
+                let mut fy = false;
                 // Keep the box sane: never let min cross max.
                 if *l > *r {
                     std::mem::swap(l, r);
+                    fx = true;
                 }
                 if *t > *b {
                     std::mem::swap(t, b);
+                    fy = true;
                 }
+                (fx, fy)
             }
             Geom::Points { pts, .. } => {
-                let idx = h.min(pts.len().saturating_sub(1));
-                if let Some(p) = pts.get_mut(idx) {
-                    *p = Pos2::new(p.x + d.x, p.y + d.y);
+                if pts.is_empty() {
+                    return (false, false);
                 }
+                let old = {
+                    let mut it = pts.iter();
+                    let first = *it.next().unwrap();
+                    let mut rect = Rect::from_two_pos(first, first);
+                    for p in it {
+                        rect.extend_with(*p);
+                    }
+                    rect
+                };
+                let (mut nl, mut nt, mut nr, mut nb) = (old.min.x, old.min.y, old.max.x, old.max.y);
+                match h {
+                    0 => {
+                        nl += d.x;
+                        nt += d.y;
+                    }
+                    1 => {
+                        nt += d.y;
+                    }
+                    2 => {
+                        nr += d.x;
+                        nt += d.y;
+                    }
+                    3 => {
+                        nr += d.x;
+                    }
+                    4 => {
+                        nr += d.x;
+                        nb += d.y;
+                    }
+                    5 => {
+                        nb += d.y;
+                    }
+                    6 => {
+                        nl += d.x;
+                        nb += d.y;
+                    }
+                    7 => {
+                        nl += d.x;
+                    }
+                    _ => {}
+                }
+                let old_w = old.width();
+                let old_h = old.height();
+                let new_w = nr - nl;
+                let new_h = nb - nt;
+                let n = pts.len();
+                for (i, p) in pts.iter_mut().enumerate() {
+                    let nx = if old_w.abs() > 1e-4 {
+                        let tx = (p.x - old.min.x) / old_w;
+                        nl + tx * new_w
+                    } else if new_w.abs() > 1e-4 {
+                        let tx = if n > 1 {
+                            i as f32 / (n - 1) as f32
+                        } else {
+                            0.0
+                        };
+                        nl + tx * new_w
+                    } else {
+                        nl
+                    };
+                    let ny = if old_h.abs() > 1e-4 {
+                        let ty = (p.y - old.min.y) / old_h;
+                        nt + ty * new_h
+                    } else if new_h.abs() > 1e-4 {
+                        let ty = if n > 1 {
+                            i as f32 / (n - 1) as f32
+                        } else {
+                            0.0
+                        };
+                        nt + ty * new_h
+                    } else {
+                        nt
+                    };
+                    *p = Pos2::new(nx, ny);
+                }
+                (nr < nl, nb < nt)
             }
         }
+    }
+}
+
+/// Mirror a handle index across the vertical axis (left <-> right).
+pub fn flip_handle_x(h: usize) -> usize {
+    match h {
+        0 => 2,
+        2 => 0,
+        3 => 7,
+        7 => 3,
+        4 => 6,
+        6 => 4,
+        other => other,
+    }
+}
+
+/// Mirror a handle index across the horizontal axis (top <-> bottom).
+pub fn flip_handle_y(h: usize) -> usize {
+    match h {
+        0 => 6,
+        6 => 0,
+        1 => 5,
+        5 => 1,
+        2 => 4,
+        4 => 2,
+        other => other,
     }
 }
 

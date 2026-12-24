@@ -151,7 +151,41 @@ impl Canvas {
             }
             return;
         }
-        let _ = corner_radius;
+        if corner_radius > 0.5 {
+            let l = x0.min(x1) as f32;
+            let t = y0.min(y1) as f32;
+            let r = x0.max(x1) as f32;
+            let b = y0.max(y1) as f32;
+            let rad = corner_radius.min((r - l) / 2.0).min((b - t) / 2.0);
+            if rad > 0.5 {
+                const CORNER_SEGS: usize = 8;
+                let mut pts = Vec::with_capacity((CORNER_SEGS + 1) * 4);
+                let corners = [
+                    (r - rad, t + rad, -std::f32::consts::FRAC_PI_2, 0.0),
+                    (r - rad, b - rad, 0.0, std::f32::consts::FRAC_PI_2),
+                    (
+                        l + rad,
+                        b - rad,
+                        std::f32::consts::FRAC_PI_2,
+                        std::f32::consts::PI,
+                    ),
+                    (
+                        l + rad,
+                        t + rad,
+                        std::f32::consts::PI,
+                        std::f32::consts::PI + std::f32::consts::FRAC_PI_2,
+                    ),
+                ];
+                for (cx, cy, a0, a1) in corners {
+                    for s in 0..=CORNER_SEGS {
+                        let th = a0 + (a1 - a0) * (s as f32 / CORNER_SEGS as f32);
+                        pts.push((cx + rad * th.cos(), cy + rad * th.sin()));
+                    }
+                }
+                self.stroke_polyline(&pts, true, c, a, width, dash);
+                return;
+            }
+        }
         let pts = [
             (x0 as f32, y0 as f32),
             (x1 as f32, y0 as f32),
@@ -373,6 +407,41 @@ impl Canvas {
         outline_width: f32,
         outline_color: [u8; 4],
     ) -> f32 {
+        self.draw_text_styled(
+            font,
+            x,
+            baseline_y,
+            text,
+            size,
+            c,
+            a,
+            letter_spacing,
+            outline_width,
+            outline_color,
+            false,
+            false,
+            false,
+        )
+    }
+
+    /// Draw `text` with optional faux-bold, italic shear, and underline.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_styled(
+        &mut self,
+        font: &FontArc,
+        x: f32,
+        baseline_y: f32,
+        text: &str,
+        size: f32,
+        c: [u8; 4],
+        a: f32,
+        letter_spacing: f32,
+        outline_width: f32,
+        outline_color: [u8; 4],
+        bold: bool,
+        italic: bool,
+        underline: bool,
+    ) -> f32 {
         if text.is_empty() || size <= 0.0 {
             return 0.0;
         }
@@ -388,12 +457,28 @@ impl Canvas {
             }
             if ch != ' ' {
                 let glyph = id.with_scale_and_position(scale, point(pen, baseline_y));
-                self.blit_glyph(font, glyph, c, a, outline_width, outline_color);
+                self.blit_glyph_styled(
+                    font,
+                    glyph,
+                    c,
+                    a,
+                    outline_width,
+                    outline_color,
+                    baseline_y,
+                    bold,
+                    italic,
+                );
             }
             pen += advance + letter_spacing;
             prev = id;
         }
-        pen - x - letter_spacing.max(0.0)
+        let adv = (pen - x - letter_spacing.max(0.0)).max(0.0);
+        if underline && adv > 0.5 {
+            let uy = baseline_y + (size * 0.12).max(1.5);
+            let uw = (size * 0.07).max(1.0);
+            self.stroke_line(x, uy, x + adv, uy, c, a, uw, &[]);
+        }
+        adv
     }
 
     /// Draw a multi-line text block. Lines are split on `\n`; each line is
@@ -418,6 +503,47 @@ impl Canvas {
         outline_color: [u8; 4],
         align: crate::editor::model::Align,
         box_w: f32,
+    ) -> f32 {
+        self.draw_text_block_styled(
+            font,
+            x,
+            top_y,
+            text,
+            size,
+            c,
+            a,
+            letter_spacing,
+            line_spacing,
+            outline_width,
+            outline_color,
+            align,
+            box_w,
+            false,
+            false,
+            false,
+        )
+    }
+
+    /// Draw a multi-line text block with optional bold, italic, and underline.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_block_styled(
+        &mut self,
+        font: &FontArc,
+        x: f32,
+        top_y: f32,
+        text: &str,
+        size: f32,
+        c: [u8; 4],
+        a: f32,
+        letter_spacing: f32,
+        line_spacing: f32,
+        outline_width: f32,
+        outline_color: [u8; 4],
+        align: crate::editor::model::Align,
+        box_w: f32,
+        bold: bool,
+        italic: bool,
+        underline: bool,
     ) -> f32 {
         if text.is_empty() || size <= 0.0 {
             return 0.0;
@@ -445,7 +571,7 @@ impl Canvas {
                 crate::editor::model::Align::Center => x + (box_w - w) / 2.0,
                 crate::editor::model::Align::Right => x + box_w - w,
             };
-            self.draw_text(
+            self.draw_text_styled(
                 font,
                 lx,
                 y,
@@ -456,6 +582,9 @@ impl Canvas {
                 letter_spacing,
                 outline_width,
                 outline_color,
+                bold,
+                italic,
+                underline,
             );
             y += line_h;
         }
@@ -605,6 +734,31 @@ impl Canvas {
         sy1: f32,
         a: f32,
     ) {
+        self.blit_region_shaped(
+            l, t, r, b, rgba, src_w, src_h, sx0, sy0, sx1, sy1, a, 0.0, false,
+        );
+    }
+
+    /// Blit a sub-rectangle of `rgba` into the destination box, clipped to an
+    /// optional rounded rectangle or oval.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_region_shaped(
+        &mut self,
+        l: i64,
+        t: i64,
+        r: i64,
+        b: i64,
+        rgba: &[u8],
+        src_w: usize,
+        src_h: usize,
+        sx0: f32,
+        sy0: f32,
+        sx1: f32,
+        sy1: f32,
+        a: f32,
+        corner_radius: f32,
+        oval: bool,
+    ) {
         if src_w == 0 || src_h == 0 || r < l || b < t || a <= 0.0 {
             return;
         }
@@ -612,9 +766,33 @@ impl Canvas {
         let sh = (sy1 - sy0).max(1.0);
         let dw = (r - l + 1) as f32;
         let dh = (b - t + 1) as f32;
+        let cx = (l + r) as f32 / 2.0;
+        let cy = (t + b) as f32 / 2.0;
+        let rx = (dw / 2.0).max(0.5);
+        let ry = (dh / 2.0).max(0.5);
+        let rad = corner_radius.max(0.0);
         for y in t..=b {
             let src_y = (sy0 + (y - t) as f32 / dh * sh).clamp(0.0, src_h as f32 - 1.0);
             for x in l..=r {
+                if oval {
+                    let nx = (x as f32 + 0.5 - cx) / rx;
+                    let ny = (y as f32 + 0.5 - cy) / ry;
+                    if nx * nx + ny * ny > 1.0 {
+                        continue;
+                    }
+                } else if rad > 0.0 {
+                    let qx = (rx - rad).max(0.0);
+                    let qy = (ry - rad).max(0.0);
+                    let dx = (x as f32 + 0.5 - cx).abs();
+                    let dy = (y as f32 + 0.5 - cy).abs();
+                    if dx > qx && dy > qy {
+                        let ux = (dx - qx) / rad.max(1.0);
+                        let uy = (dy - qy) / rad.max(1.0);
+                        if ux * ux + uy * uy > 1.0 {
+                            continue;
+                        }
+                    }
+                }
                 let src_x = (sx0 + (x - l) as f32 / dw * sw).clamp(0.0, src_w as f32 - 1.0);
                 let i = (src_y as usize * src_w + src_x as usize) * 4;
                 self.blend(x, y, [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]], a);
@@ -765,8 +943,10 @@ impl Canvas {
         }
     }
 
-    /// Rasterise one glyph's outline and blend it in.
-    fn blit_glyph(
+    /// Rasterise one glyph's outline and blend it in, with optional faux-bold
+    /// horizontal thickening and italic horizontal shear.
+    #[allow(clippy::too_many_arguments)]
+    fn blit_glyph_styled(
         &mut self,
         font: &FontArc,
         glyph: ab_glyph::Glyph,
@@ -774,6 +954,9 @@ impl Canvas {
         a: f32,
         outline_width: f32,
         outline_color: [u8; 4],
+        baseline_y: f32,
+        bold: bool,
+        italic: bool,
     ) {
         let Some(outlined) = font.outline_glyph(glyph) else {
             return;
@@ -781,11 +964,12 @@ impl Canvas {
         let bounds = outlined.px_bounds();
         let min_x = bounds.min.x.floor() as i64;
         let min_y = bounds.min.y.floor() as i64;
-        let w = (bounds.max.x.ceil() - bounds.min.x.floor()).ceil() as i64;
+        let base_w = (bounds.max.x.ceil() - bounds.min.x.floor()).ceil() as i64;
         let h = (bounds.max.y.ceil() - bounds.min.y.floor()).ceil() as i64;
-        if w <= 0 || h <= 0 {
+        if base_w <= 0 || h <= 0 {
             return;
         }
+        let w = if bold { base_w + 1 } else { base_w };
         // Collect coverage per pixel. `draw` hands us coordinates relative
         // to `px_bounds.min`, so the mask index is exactly (x, y).
         let mut mask = vec![0u8; (w as usize) * (h as usize)];
@@ -798,7 +982,21 @@ impl Canvas {
             if i < mask.len() && cov > mask[i] {
                 mask[i] = cov;
             }
+            if bold {
+                let i2 = y as usize * w as usize + (x as usize + 1);
+                if i2 < mask.len() && cov > mask[i2] {
+                    mask[i2] = cov;
+                }
+            }
         });
+
+        let shear = |gy: i64| -> i64 {
+            if italic {
+                ((baseline_y - (min_y + gy) as f32) * 0.22).round() as i64
+            } else {
+                0
+            }
+        };
 
         if outline_width > 0.0 {
             // Dilate the mask by the outline width and paint that first, so
@@ -824,6 +1022,7 @@ impl Canvas {
                 }
             }
             for gy in 0..h {
+                let sx = shear(gy);
                 for gx in 0..w {
                     if ring[gy as usize * w as usize + gx as usize] == 0 {
                         continue;
@@ -833,18 +1032,19 @@ impl Canvas {
                     if mask[gy as usize * w as usize + gx as usize] > 0 {
                         continue;
                     }
-                    self.blend(min_x + gx, min_y + gy, outline_color, a);
+                    self.blend(min_x + gx + sx, min_y + gy, outline_color, a);
                 }
             }
         }
 
         for gy in 0..h {
+            let sx = shear(gy);
             for gx in 0..w {
                 let cov = mask[gy as usize * w as usize + gx as usize];
                 if cov == 0 {
                     continue;
                 }
-                self.blend(min_x + gx, min_y + gy, c, a * (cov as f32 / 255.0));
+                self.blend(min_x + gx + sx, min_y + gy, c, a * (cov as f32 / 255.0));
             }
         }
     }

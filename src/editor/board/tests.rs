@@ -173,8 +173,11 @@ fn overlay_image_rect_matches_layout_formula() {
                 b.set_canvas_layout(off.to_pos2(), ppp);
 
                 let z = zoom / 100.0;
-                let off_min = Vec2::new((r.min.x - scroll.x) * z, (r.min.y - scroll.y) * z);
-                let off_max = Vec2::new((r.max.x - scroll.x) * z, (r.max.y - scroll.y) * z);
+                // E-P0-1: `img_rel.min` (= `origin`) already incorporates
+                // centering and clamped `-scroll * z`; `to_screen` must not
+                // subtract `scroll` a second time.
+                let off_min = Vec2::new(r.min.x * z, r.min.y * z);
+                let off_max = Vec2::new(r.max.x * z, r.max.y * z);
                 let expected_min = img_rel.min + off_min;
                 let expected_max = img_rel.min + off_max;
                 let got_local = b.to_screen_rect(r);
@@ -2279,4 +2282,528 @@ fn shrink_clips_the_old_image() {
     let i = (3 * 8 + 3) * 4;
     assert_eq!(pixels[i], 120);
     // The object moved out of the way: nothing to assert beyond no panic.
+}
+
+// --- E-P0-1: No double-scroll offset on large / scrolled images -----------
+
+#[test]
+fn large_image_nonzero_scroll_has_no_double_scroll_offset() {
+    let image_size = Vec2::new(1920.0, 1080.0);
+    let view = Vec2::new(900.0, 500.0);
+    let scroll = Vec2::new(240.0, 180.0);
+    let zoom = 100.0;
+    let (off, img_rel) = Board::image_layout(image_size, zoom, view, scroll);
+
+    let mut b = Board::new();
+    b.zoom = zoom;
+    b.scroll = scroll;
+    b.set_canvas_layout(off.to_pos2(), 1.0);
+
+    // An object placed at image (400, 300)..(500, 360) must render at
+    // `img_rel.min + p * z` and hit-test at the exact same screen position.
+    b.objects.push(rect_obj(400.0, 300.0, 500.0, 360.0));
+    let center_img = Pos2::new(450.0, 330.0);
+    let expected_screen = img_rel.min + center_img.to_vec2();
+    let got_screen = b.to_screen(center_img);
+    assert!(
+        (got_screen - expected_screen).length() <= 0.01,
+        "to_screen double-scrolled: got {got_screen:?}, expected {expected_screen:?}"
+    );
+    let back_img = b.to_image(expected_screen);
+    assert!(
+        (back_img - center_img).length() <= 0.01,
+        "to_image double-scrolled: got {back_img:?}, expected {center_img:?}"
+    );
+    assert_eq!(
+        b.object_at(expected_screen),
+        Some(0),
+        "hit-testing at painted screen center must select object 0"
+    );
+}
+
+// --- E-P0-3: Magnifier samples base + objects below it --------------------
+
+#[test]
+fn paint_with_base_magnifier_samples_base_and_below_objects() {
+    let Some(font) = raster::default_font() else {
+        return;
+    };
+    let (w, h) = (40usize, 40usize);
+    // Base screenshot: solid blue.
+    let mut base = vec![0u8; w * h * 4];
+    for px in base.chunks_exact_mut(4) {
+        px.copy_from_slice(&[0, 0, 220, 255]);
+    }
+    // Put a green filled rect right at the center (18..22, 18..22) below the
+    // magnifier so we verify both base AND below-objects are magnified.
+    let mut b = Board::new();
+    let mut r = rect_obj(18.0, 18.0, 22.0, 22.0);
+    r.style.fill = Some(Color32::from_rgb(0, 240, 0));
+    r.style.pen_color = Color32::from_rgb(0, 240, 0);
+    b.objects.push(r);
+
+    let mut mag = DrawObject::new(
+        2,
+        Kind::Magnifier,
+        Geom::Box {
+            l: 10.0,
+            t: 10.0,
+            r: 30.0,
+            b: 30.0,
+            round: 8.0,
+            oval: false,
+        },
+    );
+    mag.style.pen_color = Color32::BLACK;
+    b.objects.push(mag);
+
+    // Paint onto a zeroed transparent annotation canvas, passing `Some(&base)`.
+    let mut canvas = Canvas::new(w, h);
+    b.paint_with_base(&mut canvas, &font, Some(&base));
+
+    // Inside the lens away from the green center (e.g. (14, 14)): must show
+    // magnified blue base (non-zero alpha, high blue), NOT transparent black.
+    let corner_i = (14 * w + 14) * 4;
+    assert!(
+        canvas.data[corner_i + 3] > 200 && canvas.data[corner_i + 2] > 180,
+        "magnifier lens must sample base pixels, got {:?}",
+        &canvas.data[corner_i..corner_i + 4]
+    );
+    // Center of lens (20, 20): must show magnified green object below it.
+    let mid_i = (20 * w + 20) * 4;
+    assert!(
+        canvas.data[mid_i + 1] > 180,
+        "magnifier lens must composite below objects, got {:?}",
+        &canvas.data[mid_i..mid_i + 4]
+    );
+}
+
+// --- E-P0-6: Filled polygon fills & per-tool template defaults ------------
+
+#[test]
+fn filled_polygon_renders_fill_without_text() {
+    let Some(font) = raster::default_font() else {
+        return;
+    };
+    let mut b = Board::new();
+    let mut poly = DrawObject::new(
+        1,
+        Kind::Polygon,
+        Geom::Points {
+            pts: vec![
+                Pos2::new(2.0, 2.0),
+                Pos2::new(18.0, 2.0),
+                Pos2::new(18.0, 18.0),
+                Pos2::new(2.0, 18.0),
+            ],
+            closed: true,
+        },
+    );
+    poly.style.fill = Some(Color32::from_rgb(0, 200, 50));
+    poly.style.pen_color = Color32::RED;
+    assert!(poly.text.text.is_empty());
+    b.objects.push(poly);
+
+    let mut canvas = Canvas::new(20, 20);
+    b.paint(&mut canvas, &font);
+    let mid = (10 * 20 + 10) * 4;
+    assert_eq!(
+        &canvas.data[mid..mid + 3],
+        &[0, 200, 50],
+        "closed polygon with empty text must still fill"
+    );
+}
+
+#[test]
+fn board_new_tool_template_defaults_for_filled_shapes_and_highlighters() {
+    let b = Board::new();
+    for t in [Tool::Rectangle2, Tool::Ellipse2, Tool::Polygon] {
+        assert!(
+            b.template(t).fill.is_some(),
+            "{t:?} must default to a fill color"
+        );
+    }
+    for t in [Tool::Marker, Tool::LMarker] {
+        let st = b.template(t);
+        assert_eq!(
+            st.pen_color,
+            Color32::YELLOW,
+            "{t:?} must default to yellow"
+        );
+        assert!(
+            st.transparency >= 40 && st.transparency <= 80,
+            "{t:?} must default to semi-transparent, got {}",
+            st.transparency
+        );
+    }
+}
+
+// --- E-P0-7: Click-select under other tool, Geom::Points resize & flip ----
+
+#[test]
+fn click_existing_object_under_draw_tool_switches_to_select() {
+    let mut b = Board::new();
+    b.objects.push(rect_obj(10.0, 10.0, 60.0, 40.0));
+    b.tool = Tool::Rectangle1;
+    b.selected.clear();
+
+    // Plain click (< DRAG_THRESHOLD) inside existing object.
+    b.on_pointer_down(Pos2::new(30.0, 25.0), false);
+    b.on_pointer_up(Pos2::new(30.0, 25.0));
+
+    assert_eq!(b.tool, Tool::Select);
+    assert_eq!(b.selected, vec![0]);
+    assert_eq!(b.objects.len(), 1, "must not leave a phantom 0-size object");
+    assert!(b.undo.is_empty());
+}
+
+#[test]
+fn resize_geom_points_scales_cleanly_across_all_eight_handles() {
+    use crate::editor::model::HANDLES;
+    let make_poly = || {
+        DrawObject::new(
+            1,
+            Kind::Polygon,
+            Geom::Points {
+                pts: vec![
+                    Pos2::new(10.0, 10.0),
+                    Pos2::new(60.0, 10.0),
+                    Pos2::new(60.0, 40.0),
+                    Pos2::new(10.0, 40.0),
+                ],
+                closed: true,
+            },
+        )
+    };
+    let expected: [(bool, bool, bool, bool); 8] = [
+        (true, false, true, false),  // 0 TL
+        (false, false, true, false), // 1 T
+        (false, true, true, false),  // 2 TR
+        (false, true, false, false), // 3 R
+        (false, true, false, true),  // 4 BR
+        (false, false, false, true), // 5 B
+        (true, false, false, true),  // 6 BL
+        (true, false, false, false), // 7 L
+    ];
+    let (dx, dy) = (10.0, 8.0);
+    for (id, &(ml, mr, mt, mb)) in expected.iter().enumerate() {
+        let mut b = Board::new();
+        b.objects.push(make_poly());
+        b.selected = vec![0];
+        let r = b.selection_rect().unwrap();
+        let (fx, fy) = HANDLES[id];
+        let center = Pos2::new(r.min.x + fx * r.width(), r.min.y + fy * r.height());
+        b.on_pointer_down(center, false);
+        assert_eq!(b.state, State::Resizing);
+        b.on_pointer_drag(Pos2::new(center.x + dx, center.y + dy));
+        let after = b.objects[0].geom.bounding();
+        assert!((after.min.x - (10.0 + if ml { dx } else { 0.0 })).abs() < 0.05);
+        assert!((after.max.x - (60.0 + if mr { dx } else { 0.0 })).abs() < 0.05);
+        assert!((after.min.y - (10.0 + if mt { dy } else { 0.0 })).abs() < 0.05);
+        assert!((after.max.y - (40.0 + if mb { dy } else { 0.0 })).abs() < 0.05);
+        b.on_pointer_up(Pos2::new(center.x + dx, center.y + dy));
+    }
+}
+
+#[test]
+fn resize_handle_flips_smoothly_when_dragging_past_opposite_edge() {
+    let mut b = Board::new();
+    b.objects.push(rect_obj(20.0, 20.0, 60.0, 50.0));
+    b.selected = vec![0];
+    // Grab right handle (id 3) at (60, 35).
+    b.on_pointer_down(Pos2::new(60.0, 35.0), false);
+    assert_eq!(b.state, State::Resizing);
+    // Drag past left edge (20) to x = 5, then further left to x = -10.
+    b.on_pointer_drag(Pos2::new(5.0, 35.0));
+    let mid = b.objects[0].geom.bounding();
+    assert!((mid.min.x - 5.0).abs() < 0.05 && (mid.max.x - 20.0).abs() < 0.05);
+    b.on_pointer_drag(Pos2::new(-10.0, 35.0));
+    let end = b.objects[0].geom.bounding();
+    assert!(
+        (end.min.x - (-10.0)).abs() < 0.05 && (end.max.x - 20.0).abs() < 0.05,
+        "after crossing opposite edge, anchor must stay at 20 and cursor edge move to -10, got {end:?}"
+    );
+    b.on_pointer_up(Pos2::new(-10.0, 35.0));
+}
+
+// --- E-P1-5: Rounded-rect stroke & bold/italic/underline text -------------
+
+#[test]
+fn rounded_rect_stroke_cuts_corners() {
+    let mut c = Canvas::new(30, 30);
+    c.stroke_rect(2, 2, 27, 27, [255, 0, 0, 255], 1.0, 1.0, &[], 8.0, false);
+    // Sharp corner (2, 2) must remain unpainted because of the 8px radius.
+    assert_eq!(c.data[(2 * 30 + 2) * 4 + 3], 0);
+    // Mid-top edge (15, 2) must be painted.
+    assert!(c.data[(2 * 30 + 15) * 4] > 200);
+}
+
+#[test]
+fn text_bold_italic_underline_render_distinctly() {
+    let Some(font) = raster::default_font() else {
+        return;
+    };
+    let count_lit = |c: &Canvas| c.data.chunks_exact(4).filter(|p| p[3] > 0).count();
+
+    let mut plain = Canvas::new(80, 40);
+    plain.draw_text_styled(
+        &font,
+        10.0,
+        24.0,
+        "Hi",
+        18.0,
+        [255, 0, 0, 255],
+        1.0,
+        0.0,
+        0.0,
+        [0; 4],
+        false,
+        false,
+        false,
+    );
+
+    let mut bold = Canvas::new(80, 40);
+    bold.draw_text_styled(
+        &font,
+        10.0,
+        24.0,
+        "Hi",
+        18.0,
+        [255, 0, 0, 255],
+        1.0,
+        0.0,
+        0.0,
+        [0; 4],
+        true,
+        false,
+        false,
+    );
+
+    let mut italic = Canvas::new(80, 40);
+    italic.draw_text_styled(
+        &font,
+        10.0,
+        24.0,
+        "Hi",
+        18.0,
+        [255, 0, 0, 255],
+        1.0,
+        0.0,
+        0.0,
+        [0; 4],
+        false,
+        true,
+        false,
+    );
+
+    let mut underline = Canvas::new(80, 40);
+    underline.draw_text_styled(
+        &font,
+        10.0,
+        24.0,
+        "Hi",
+        18.0,
+        [255, 0, 0, 255],
+        1.0,
+        0.0,
+        0.0,
+        [0; 4],
+        false,
+        false,
+        true,
+    );
+
+    assert!(
+        count_lit(&bold) > count_lit(&plain),
+        "bold must light more pixels than plain"
+    );
+    assert_ne!(
+        italic.data, plain.data,
+        "italic shear must differ from plain"
+    );
+    assert!(
+        count_lit(&underline) > count_lit(&plain),
+        "underline must paint below baseline"
+    );
+}
+
+// --- E-P1-6: Freehand Polyline, plain LLine, multi-point PLine/Polygon ----
+
+#[test]
+fn polyline_freehand_accumulates_points_and_lline_creates_plain_line() {
+    let mut b = Board::new();
+    b.tool = Tool::Polyline;
+    b.on_pointer_down(Pos2::new(10.0, 10.0), false);
+    b.on_pointer_drag(Pos2::new(20.0, 15.0));
+    b.on_pointer_drag(Pos2::new(35.0, 12.0));
+    b.on_pointer_drag(Pos2::new(50.0, 30.0));
+    b.on_pointer_up(Pos2::new(50.0, 30.0));
+    assert_eq!(b.objects.len(), 1);
+    match &b.objects[0].geom {
+        Geom::Points { pts, closed } => {
+            assert!(!*closed, "freehand polyline must be open");
+            assert!(pts.len() >= 4, "freehand polyline must accumulate points");
+        }
+        other => panic!("expected Geom::Points, got {other:?}"),
+    }
+
+    assert_eq!(Tool::LLine.creates(), Some(Kind::Line));
+}
+
+#[test]
+fn multipoint_polygon_and_pline_click_by_click() {
+    let mut b = Board::new();
+    b.tool = Tool::Polygon;
+    // Click 3 vertices, then click near vertex 0 to close.
+    for p in [
+        Pos2::new(10.0, 10.0),
+        Pos2::new(60.0, 10.0),
+        Pos2::new(35.0, 50.0),
+    ] {
+        b.on_pointer_down(p, false);
+        b.on_pointer_up(p);
+    }
+    assert_eq!(b.state, State::Creating);
+    // Click near first vertex to finish.
+    b.on_pointer_down(Pos2::new(11.0, 11.0), false);
+    b.on_pointer_up(Pos2::new(11.0, 11.0));
+    assert_eq!(b.state, State::Idle);
+    assert_eq!(b.objects.len(), 1);
+    assert_eq!(b.selected, vec![0]);
+    match &b.objects[0].geom {
+        Geom::Points { pts, closed } => {
+            assert!(*closed);
+            assert_eq!(pts.len(), 3);
+        }
+        other => panic!("expected closed polygon, got {other:?}"),
+    }
+}
+
+// --- E-P1-7: BringFront/SendBack, Eraser Ctrl lock, Pixel & Shadow --------
+
+#[test]
+fn bring_to_front_and_send_to_back_reorder_and_undo() {
+    let mut b = Board::new();
+    let i0 = b.add_object(rect_obj(0.0, 0.0, 10.0, 10.0));
+    let i1 = b.add_object(rect_obj(20.0, 20.0, 30.0, 30.0));
+    let i2 = b.add_object(rect_obj(40.0, 40.0, 50.0, 50.0));
+    let id0 = b.objects[i0].id;
+    let id1 = b.objects[i1].id;
+    let id2 = b.objects[i2].id;
+
+    b.selected = vec![0];
+    assert!(b.bring_to_front());
+    assert_eq!(
+        b.objects.iter().map(|o| o.id).collect::<Vec<_>>(),
+        vec![id1, id2, id0]
+    );
+    assert_eq!(b.selected, vec![2]);
+
+    assert!(b.send_to_back());
+    assert_eq!(
+        b.objects.iter().map(|o| o.id).collect::<Vec<_>>(),
+        vec![id0, id1, id2]
+    );
+    assert_eq!(b.selected, vec![0]);
+
+    b.undo_step();
+    assert_eq!(
+        b.objects.iter().map(|o| o.id).collect::<Vec<_>>(),
+        vec![id1, id2, id0]
+    );
+}
+
+#[test]
+fn eraser_ctrl_axis_lock_constrains_stroke_to_horizontal() {
+    let mut b = Board::new();
+    let base = vec![200u8; 40 * 40 * 4];
+    b.init_pixel_layer(&base, 40, 40);
+    b.tool = Tool::Eraser;
+    // Pass extend=true (Ctrl held) on pointer down, and verify explicit setter too.
+    b.set_eraser_axis_lock(false);
+    b.on_pointer_down(Pos2::new(5.0, 20.0), true);
+    b.on_pointer_drag(Pos2::new(25.0, 24.0));
+    b.on_pointer_drag(Pos2::new(35.0, 38.0));
+    b.on_pointer_up(Pos2::new(35.0, 38.0));
+
+    match &b.objects[0].geom {
+        Geom::Points { pts, .. } => {
+            assert!(pts.len() >= 2);
+            for p in pts {
+                assert!(
+                    (p.y - 20.0).abs() < 0.01,
+                    "horizontal axis lock must keep y == 20.0, got {p:?}"
+                );
+            }
+        }
+        other => panic!("expected Eraser points, got {other:?}"),
+    }
+}
+
+#[test]
+fn highlighter_pixel_bit_and_line_shadow_render() {
+    let Some(font) = raster::default_font() else {
+        return;
+    };
+    // 1. Highlighter pixel bit (0x40) pixelates base pixels.
+    let (w, h) = (24usize, 24usize);
+    let mut base = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 4;
+            let v = if (x + y) % 2 == 0 { 255 } else { 0 };
+            base[i..i + 4].copy_from_slice(&[v, v, v, 255]);
+        }
+    }
+    let mut b = Board::new();
+    let mut hl = DrawObject::new(
+        1,
+        Kind::Highlighter,
+        Geom::Box {
+            l: 4.0,
+            t: 4.0,
+            r: 20.0,
+            b: 20.0,
+            round: 0.0,
+            oval: false,
+        },
+    );
+    hl.style.style_index = 0x40;
+    hl.style.transparency = 100; // 0% tint so we purely observe pixelation
+    b.objects.push(hl);
+    let mut canvas = Canvas::new(w, h);
+    b.paint_with_base(&mut canvas, &font, Some(&base));
+    // Inside the pixelated box, adjacent checkerboard pixels should now be
+    // averaged to the same mid-grey (~127).
+    let p1 = (8 * w + 8) * 4;
+    let p2 = (8 * w + 9) * 4;
+    assert_eq!(
+        canvas.data[p1], canvas.data[p2],
+        "0x40 pixel mode must average checkerboard into uniform blocks"
+    );
+
+    // 2. Shadow on Line/Arrow renders offset pixels.
+    let mut b2 = Board::new();
+    let mut line = DrawObject::new(
+        1,
+        Kind::Line,
+        Geom::Points {
+            pts: vec![Pos2::new(4.0, 10.0), Pos2::new(20.0, 10.0)],
+            closed: false,
+        },
+    );
+    line.style.pen_color = Color32::RED;
+    line.style.shadow.on = true;
+    line.style.shadow.dx = 0.0;
+    line.style.shadow.dy = 4.0;
+    line.style.shadow.color = Color32::from_rgb(0, 0, 200);
+    b2.objects.push(line);
+    let mut c2 = Canvas::new(w, h);
+    b2.paint(&mut c2, &font);
+    let sh_px = (14 * w + 12) * 4;
+    assert!(
+        c2.data[sh_px + 2] > 150,
+        "line shadow must render at offset (dy=+4), got {:?}",
+        &c2.data[sh_px..sh_px + 4]
+    );
 }

@@ -11,9 +11,17 @@ impl Board {
     /// `FontNameList` writes the name back through the dispatcher); the
     /// per-frame cache keeps the file lookup off the hot path.
     pub fn paint(&self, canvas: &mut Canvas, font: &FontArc) {
+        self.paint_with_base(canvas, font, None);
+    }
+
+    /// Draw every object onto `canvas`, optionally sampling `base` (the
+    /// underlying screenshot/pixel layer) for objects that read pixels below
+    /// them (Magnifier, pixelated Highlighter / LineMarker) even when `canvas`
+    /// is a separate transparent annotation buffer (E-P0-3).
+    pub fn paint_with_base(&self, canvas: &mut Canvas, font: &FontArc, base: Option<&[u8]>) {
         for o in &self.objects {
             let face = resolve_object_font(font, &o.text.font);
-            paint_object(canvas, &face, o, self.text_edit.as_ref());
+            paint_object(canvas, &face, o, self.text_edit.as_ref(), base);
         }
     }
 
@@ -63,6 +71,8 @@ pub(super) fn apply_create(o: &mut DrawObject, from: Pos2, to: Pos2, tool: Tool)
                 b: from.y.max(to.y),
                 round: if o.kind == Kind::Highlighter && o.style.style_index & 0x03 == 1 {
                     8.0
+                } else if o.kind == Kind::TextBox && matches!(tool, Tool::TextRectBox) {
+                    o.text.round
                 } else {
                     0.0
                 },
@@ -121,13 +131,14 @@ pub(super) fn paint_object(
     font: &FontArc,
     o: &DrawObject,
     edit: Option<&TextEdit>,
+    base: Option<&[u8]>,
 ) {
     // Transparency is 0-100 % "transparent", so coverage is its complement.
     let alpha = (100u8.saturating_sub(o.style.transparency) as f32 / 100.0).clamp(0.0, 1.0);
     let to_ab = |c: Color32| [c.r(), c.g(), c.b(), c.a()];
 
     if o.kind == Kind::Magnifier {
-        paint_magnifier(canvas, o, alpha);
+        paint_magnifier(canvas, o, alpha, base);
         return;
     }
 
@@ -194,8 +205,52 @@ pub(super) fn paint_object(
             }
             if o.kind == Kind::Highlighter {
                 // DFM page 8: translucent block, optional border, optional
-                // indent and pixelation. The exact ImageEn matte maths is
-                // [U]; this is the behaviour the DFM exposes.
+                // indent and pixelation (bit 0x40).
+                if o.style.shadow.on {
+                    fill_soft_shadow(canvas, li, ti, ri, bi, o, alpha);
+                }
+                if o.style.style_index & 0x40 != 0 {
+                    // Pixelate the underlying image inside the highlighter box.
+                    let shape = (o.style.style_index & 0x03) as u8;
+                    if let Some(b) = base.filter(|b| b.len() == canvas.data.len()) {
+                        let cl = li.max(0);
+                        let ct = ti.max(0);
+                        let cr = ri.min(canvas.width as i64 - 1);
+                        let cb = bi.min(canvas.height as i64 - 1);
+                        if cr >= cl && cb >= ct {
+                            let comp = composite_over_base(canvas, b);
+                            let mut tmp = Canvas::from_rgba(canvas.width, canvas.height, comp);
+                            tmp.blur_region(cl, ct, cr, cb, 8, false, shape, None);
+                            canvas.blit_region_shaped(
+                                cl,
+                                ct,
+                                cr,
+                                cb,
+                                &tmp.data,
+                                tmp.width,
+                                tmp.height,
+                                cl as f32,
+                                ct as f32,
+                                (cr + 1) as f32,
+                                (cb + 1) as f32,
+                                1.0,
+                                *round,
+                                *oval,
+                            );
+                        }
+                    } else {
+                        canvas.blur_region(
+                            li.max(0),
+                            ti.max(0),
+                            ri.min(canvas.width as i64 - 1),
+                            bi.min(canvas.height as i64 - 1),
+                            8,
+                            false,
+                            shape,
+                            None,
+                        );
+                    }
+                }
                 let fill = o.style.fill.unwrap_or(o.style.pen_color);
                 canvas.fill_rect(li, ti, ri, bi, to_ab(fill), alpha, *round, *oval);
                 if o.style.style_index & 0x10 != 0 || o.style.outline_width > 0 {
@@ -232,6 +287,22 @@ pub(super) fn paint_object(
                 return;
             }
             if o.kind == Kind::Bracket {
+                if o.style.shadow.on {
+                    let sh = &o.style.shadow;
+                    let sa = alpha * (sh.opacity as f32 / 100.0);
+                    let dx = sh.dx.round() as i64;
+                    let dy = sh.dy.round() as i64;
+                    paint_bracket_color(
+                        canvas,
+                        o,
+                        li + dx,
+                        ti + dy,
+                        ri + dx,
+                        bi + dy,
+                        to_ab(sh.color),
+                        sa,
+                    );
+                }
                 paint_bracket(canvas, o, li, ti, ri, bi, alpha);
                 return;
             }
@@ -239,6 +310,25 @@ pub(super) fn paint_object(
                 let glyph = o.text.text.chars().next().unwrap_or('\u{1F642}');
                 let size = (bi - ti).min(ri - li).max(8) as f32;
                 let face = crate::editor::raster::emoji_font().unwrap_or_else(|| font.clone());
+                if o.style.shadow.on {
+                    let sh = &o.style.shadow;
+                    let sa = alpha * (sh.opacity as f32 / 100.0);
+                    canvas.draw_text_block(
+                        &face,
+                        li as f32 + sh.dx,
+                        ti as f32 + sh.dy,
+                        &glyph.to_string(),
+                        size,
+                        to_ab(sh.color),
+                        sa,
+                        0.0,
+                        0.0,
+                        0.0,
+                        to_ab(o.style.outline_color),
+                        crate::editor::model::Align::Center,
+                        (ri - li) as f32,
+                    );
+                }
                 canvas.draw_text_block(
                     &face,
                     li as f32,
@@ -257,6 +347,9 @@ pub(super) fn paint_object(
                 return;
             }
             if o.kind == Kind::Cursor {
+                if o.style.shadow.on {
+                    fill_soft_shadow(canvas, li, ti, ri, bi, o, alpha);
+                }
                 paint_cursor(
                     canvas,
                     o.style.style_index.min(18) as u8 + 1,
@@ -269,11 +362,16 @@ pub(super) fn paint_object(
                 );
                 return;
             }
+            let eff_round = if o.kind == Kind::TextBox && !*oval {
+                round.max(o.text.round)
+            } else {
+                *round
+            };
             if o.style.shadow.on {
                 fill_soft_shadow(canvas, li, ti, ri, bi, o, alpha);
             }
             if let Some(fill) = o.style.fill {
-                canvas.fill_rect(li, ti, ri, bi, to_ab(fill), alpha, *round, *oval);
+                canvas.fill_rect(li, ti, ri, bi, to_ab(fill), alpha, eff_round, *oval);
             }
             let width = o.style.effective_width();
             if width > 0.0 {
@@ -289,7 +387,7 @@ pub(super) fn paint_object(
                         alpha,
                         o.style.outline_width as f32,
                         &[],
-                        *round,
+                        eff_round,
                         *oval,
                     );
                 }
@@ -302,7 +400,7 @@ pub(super) fn paint_object(
                     alpha,
                     width,
                     o.style.dash.pattern(),
-                    *round,
+                    eff_round,
                     *oval,
                 );
             }
@@ -317,10 +415,19 @@ pub(super) fn paint_object(
                 let bw = (ri - li) as f32;
                 // Background first, then the text block on top.
                 if o.text.bg {
-                    canvas.fill_rect(li, ti, ri, bi, to_ab(o.text.bg_color), alpha, *round, *oval);
+                    canvas.fill_rect(
+                        li,
+                        ti,
+                        ri,
+                        bi,
+                        to_ab(o.text.bg_color),
+                        alpha,
+                        eff_round,
+                        *oval,
+                    );
                 }
                 let pad = 2.0;
-                canvas.draw_text_block(
+                canvas.draw_text_block_styled(
                     font,
                     li as f32 + pad,
                     ti as f32 + pad,
@@ -334,6 +441,9 @@ pub(super) fn paint_object(
                     to_ab(o.text.outline_color),
                     o.text.align,
                     bw - 2.0 * pad,
+                    o.text.bold,
+                    o.text.italic,
+                    o.text.underline,
                 );
             }
         }
@@ -344,8 +454,45 @@ pub(super) fn paint_object(
             let flat: Vec<(f32, f32)> = pts.iter().map(|p| (p.x, p.y)).collect();
             if o.kind == Kind::LineMarker {
                 // DFM page 10: translucent stroke, width 1..60, flat or
-                // round caps. Flat is the default (ANDrew "Flat" glyph).
+                // round caps, optional pixelate (bit 0x40), optional shadow.
                 let w = o.style.pen_width.max(1.0);
+                if o.style.shadow.on {
+                    let sh = &o.style.shadow;
+                    let sa = alpha * (sh.opacity as f32 / 100.0);
+                    let shifted: Vec<(f32, f32)> =
+                        flat.iter().map(|&(x, y)| (x + sh.dx, y + sh.dy)).collect();
+                    canvas.stroke_polyline(&shifted, false, to_ab(sh.color), sa, w, &[]);
+                }
+                if o.style.style_index & 0x40 != 0 {
+                    let r = o.geom.bounding().expand(w / 2.0);
+                    let cl = (r.min.x.floor() as i64).max(0);
+                    let ct = (r.min.y.floor() as i64).max(0);
+                    let cr = (r.max.x.ceil() as i64).min(canvas.width as i64 - 1);
+                    let cb = (r.max.y.ceil() as i64).min(canvas.height as i64 - 1);
+                    if cr >= cl && cb >= ct {
+                        if let Some(b) = base.filter(|b| b.len() == canvas.data.len()) {
+                            let comp = composite_over_base(canvas, b);
+                            let mut tmp = Canvas::from_rgba(canvas.width, canvas.height, comp);
+                            tmp.blur_region(cl, ct, cr, cb, 8, false, 0, None);
+                            canvas.blit_region(
+                                cl,
+                                ct,
+                                cr,
+                                cb,
+                                &tmp.data,
+                                tmp.width,
+                                tmp.height,
+                                cl as f32,
+                                ct as f32,
+                                (cr + 1) as f32,
+                                (cb + 1) as f32,
+                                1.0,
+                            );
+                        } else {
+                            canvas.blur_region(cl, ct, cr, cb, 8, false, 0, None);
+                        }
+                    }
+                }
                 canvas.stroke_polyline(&flat, false, to_ab(o.style.pen_color), alpha, w, &[]);
                 if o.style.style_index & 0x01 != 0 {
                     // Round caps: the shared cap glyph 2 is a disc.
@@ -356,13 +503,31 @@ pub(super) fn paint_object(
                 }
                 return;
             }
-            if o.kind == Kind::Polygon && !o.text.text.is_empty() {
-                // Filled polygons keep their fill if the style has one.
+            let width = o.style.effective_width();
+            if o.style.shadow.on {
+                let sh = &o.style.shadow;
+                let sa = alpha * (sh.opacity as f32 / 100.0);
+                let sc = to_ab(sh.color);
+                let shifted: Vec<(f32, f32)> =
+                    flat.iter().map(|&(x, y)| (x + sh.dx, y + sh.dy)).collect();
+                if o.kind == Kind::Polygon && *closed && o.style.fill.is_some() {
+                    canvas.fill_polygon(&shifted, sc, sa);
+                }
+                canvas.stroke_polyline(&shifted, *closed, sc, sa, width, o.style.dash.pattern());
+                if o.kind == Kind::Arrow {
+                    if let (Some(&last), Some(&prev)) =
+                        (shifted.last(), shifted.get(shifted.len().saturating_sub(2)))
+                    {
+                        canvas.stroke_arrow(prev, last, sc, sa, width);
+                    }
+                }
+            }
+            if o.kind == Kind::Polygon && *closed {
+                // Filled polygons keep their fill if the style has one (E-P0-6).
                 if let Some(fill) = o.style.fill {
                     canvas.fill_polygon(&flat, to_ab(fill), alpha);
                 }
             }
-            let width = o.style.effective_width();
             if o.style.outline_width > 0 {
                 // Outline underlay: same polyline, wider, drawn first.
                 canvas.stroke_polyline(
@@ -465,6 +630,20 @@ fn paint_bracket(canvas: &mut Canvas, o: &DrawObject, l: i64, t: i64, r: i64, b:
         o.style.pen_color.b(),
         o.style.pen_color.a(),
     ];
+    paint_bracket_color(canvas, o, l, t, r, b, c, alpha);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_bracket_color(
+    canvas: &mut Canvas,
+    o: &DrawObject,
+    l: i64,
+    t: i64,
+    r: i64,
+    b: i64,
+    c: [u8; 4],
+    alpha: f32,
+) {
     let w = o.style.effective_width();
     let arm = ((r - l).min(b - t) as f32 * 0.28).max(6.0);
     let mode = o.style.style_index & 0x07;
@@ -1049,9 +1228,33 @@ fn paint_cursor(
     }
 }
 
+/// Composite the annotation `canvas` over `base` RGBA pixels so objects that
+/// sample underlying pixels (Magnifier, pixelated Highlighter) see both the
+/// screenshot and any objects painted beneath them (E-P0-3).
+fn composite_over_base(canvas: &Canvas, base: &[u8]) -> Vec<u8> {
+    let mut comp = base.to_vec();
+    for (dst, src_px) in comp.chunks_exact_mut(4).zip(canvas.data.chunks_exact(4)) {
+        let sa = src_px[3] as f32 / 255.0;
+        if sa >= 0.999 {
+            dst.copy_from_slice(src_px);
+        } else if sa > 0.0 {
+            let inv = 1.0 - sa;
+            for k in 0..3 {
+                dst[k] = (src_px[k] as f32 * sa + dst[k] as f32 * inv)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            }
+            dst[3] = (src_px[3] as f32 + dst[3] as f32 * inv)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+        }
+    }
+    comp
+}
+
 /// Render a magnifier lens. `style_index` low nibble selects the zoom
 /// step (2.0 + 0.5 * n, capped at 4x); bit 0x10 selects an oval lens.
-fn paint_magnifier(canvas: &mut Canvas, o: &DrawObject, alpha: f32) {
+fn paint_magnifier(canvas: &mut Canvas, o: &DrawObject, alpha: f32, base: Option<&[u8]>) {
     let Geom::Box {
         l, t, r, b, oval, ..
     } = &o.geom
@@ -1062,14 +1265,21 @@ fn paint_magnifier(canvas: &mut Canvas, o: &DrawObject, alpha: f32) {
     if ri <= li || bi <= ti {
         return;
     }
+    if o.style.shadow.on {
+        fill_soft_shadow(canvas, li, ti, ri, bi, o, alpha);
+    }
     let zoom = (2.0 + (o.style.style_index & 0x0F) as f32 * 0.5).min(4.0);
     let cx = (li + ri) as f32 / 2.0;
     let cy = (ti + bi) as f32 / 2.0;
     let sw = (ri - li) as f32 / zoom;
     let sh = (bi - ti) as f32 / zoom;
-    let src = canvas.data.clone();
+    let src = if let Some(b) = base.filter(|b| b.len() == canvas.data.len()) {
+        composite_over_base(canvas, b)
+    } else {
+        canvas.data.clone()
+    };
     let (cw, ch) = (canvas.width, canvas.height);
-    canvas.blit_region(
+    canvas.blit_region_shaped(
         li,
         ti,
         ri,
@@ -1082,6 +1292,8 @@ fn paint_magnifier(canvas: &mut Canvas, o: &DrawObject, alpha: f32) {
         cx + sw / 2.0,
         cy + sh / 2.0,
         alpha,
+        8.0,
+        *oval,
     );
     let ring = [
         o.style.pen_color.r(),

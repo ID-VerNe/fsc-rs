@@ -144,8 +144,8 @@ impl Tool {
     /// The object kind this tool drags out on empty canvas.
     pub fn creates(self) -> Option<Kind> {
         match self {
-            Tool::Line | Tool::LLine | Tool::PLine => Some(Kind::Arrow),
-            Tool::Line2 => Some(Kind::Line),
+            Tool::Line | Tool::PLine => Some(Kind::Arrow),
+            Tool::Line2 | Tool::LLine => Some(Kind::Line),
             Tool::Rectangle1 | Tool::Rectangle2 => Some(Kind::Rect),
             Tool::Ellipse1 | Tool::Ellipse2 => Some(Kind::Ellipse),
             Tool::Polyline | Tool::Polygon => Some(Kind::Polygon),
