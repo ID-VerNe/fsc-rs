@@ -278,8 +278,17 @@ fn open_overlay_and_check(settings: &ProgramSettings, mode: i32, class: &'static
     let pid = unsafe { GetCurrentProcessId() };
     let settings = settings.clone();
     let handle = thread::spawn(move || {
+        let mut settings = settings;
         let mut vis = crate::winvis::VisState::new();
-        shell::dispatch_mode(mode, &settings, &None, std::ptr::null_mut(), &mut vis);
+        shell::dispatch_mode(
+            mode,
+            &mut settings,
+            None,
+            &None,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut vis,
+        );
     });
 
     let deadline = Instant::now() + Duration::from_millis(1500);
