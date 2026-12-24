@@ -400,8 +400,9 @@ function Run-Batch2 {
     Configure-ViaSettings $panel @{ DestIndex = 5 }
     Post-PanelCmd $panel 5
     $draw = Wait-Win { [FscSuite]::FindByClass([uint32]$script:Proc.Id, 'Window Class', $true) } 8
-    Add-Res 'b2.output.to-draw' ($(if ($draw -ne [IntPtr]::Zero) { 'PASS' } else { 'FAIL' })) "draw=$draw"
-    if ($draw -ne [IntPtr]::Zero) { [FscSuite]::PostKey($draw, 0x1B); Start-Sleep -Milliseconds 400 }
+    $panelHiddenDuringDraw = -not [FscSuite]::IsWindowVisible($panel)
+    Add-Res 'b2.output.to-draw' ($(if ($draw -ne [IntPtr]::Zero -and $panelHiddenDuringDraw) { 'PASS' } else { 'FAIL' })) "draw=$draw panelHiddenDuringDraw=$panelHiddenDuringDraw"
+    if ($draw -ne [IntPtr]::Zero) { [FscSuite]::PostKey($draw, 0x1B); Start-Sleep -Milliseconds 600 }
     Close-AnyPreview
 
     # 2.11 Output Routing: To Auto Save (index 3 -> CaptureDest::AutoSave)
@@ -503,12 +504,18 @@ function Run-Batch3 {
     if ($saveDlgOk) { [FscSuite]::PostKey($dlg, 0x1B); Start-Sleep -Milliseconds 300 }
     Add-Res 'b3.preview.save-as-dialog' ($(if ($saveDlgOk -and [FscSuite]::IsWindowVisible($prev)) { 'PASS' } else { 'FAIL' })) "dlg=$dlg"
 
-    # 2nd capture while preview is open (post CMD_FULL_SCREEN to panel) -> check process alive & preview visible
+    # 2nd capture while preview is open (post CMD_FULL_SCREEN to panel) -> verify tab 2 actually added
     Post-PanelCmd $panel 5
-    Start-Sleep -Milliseconds 1200
+    Start-Sleep -Milliseconds 1400
     $alive2 = (-not $script:Proc.HasExited) -and [FscSuite]::IsWindowVisible($prev)
+    $outText = if (Test-Path -LiteralPath $script:LogOut) { Get-Content -LiteralPath $script:LogOut -Raw } else { '' }
+    $tabAdded = $outText -match 'added capture as a new editor tab'
+    # Close Tab 2 -> Preview must stay open (Tab 1 remains)
+    [FscSuite]::PostCmd($prev, 1071) # CMD_CLOSE_TAB
+    Start-Sleep -Milliseconds 300
+    $stillOpenAfterCloseTab2 = [FscSuite]::IsWindowVisible($prev)
     $shotTab2 = Save-Shot $prev 'batch3-preview-tab2.png'
-    Add-Res 'b3.preview.second-capture-tab' ($(if ($alive2) { 'PASS' } else { 'FAIL' })) '2nd capture delivered to preview session' $shotTab2
+    Add-Res 'b3.preview.second-capture-tab' ($(if ($alive2 -and $tabAdded -and $stillOpenAfterCloseTab2) { 'PASS' } else { 'FAIL' })) "alive=$alive2 tabAdded=$tabAdded stillOpenAfterCloseTab2=$stillOpenAfterCloseTab2" $shotTab2
 
     Stop-Fsc
 }

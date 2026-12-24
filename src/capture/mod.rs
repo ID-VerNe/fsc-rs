@@ -56,8 +56,9 @@ pub fn run(settings: &ProgramSettings) -> Option<overlay::CaptureResult> {
 /// hand the whole bitmap to the same accept path. No overlay is needed, so
 /// this also gives the floating panel a one-click command that works without
 /// cursor injection.
-pub fn run_full_screen(_settings: &ProgramSettings) -> Option<overlay::CaptureResult> {
-    let frozen = match freeze::FrozenDesktop::grab(false) {
+pub fn run_full_screen(settings: &ProgramSettings) -> Option<overlay::CaptureResult> {
+    let include_cursor = settings.display_mouse_cursor.unwrap_or(false);
+    let frozen = match freeze::FrozenDesktop::grab(include_cursor) {
         Some(f) => f,
         None => {
             note_capture_failure("freeze desktop snapshot failed");

@@ -696,7 +696,6 @@ pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(),
     if hwnd.is_null() {
         return Err("CreateWindowExA failed".into());
     }
-    let sink = WinTraySink { hwnd };
 
     // --- Register the 15 hotkey slots from settings -----------------------
     let slots = register_hotkey_slots(hwnd, &settings);
@@ -770,139 +769,42 @@ pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(),
         }
     }
 
-    // Message loop: hotkeys and tray callbacks both arrive here.
+    // Install thread-local shell state so `shell::wnd_proc` handles WM_HOTKEY,
+    // WM_USER_FSC_PANEL, WM_USER_FSC_TRAY, and DRAW_POLL_TIMER even while a
+    // nested Preview message loop is running (enabling 2nd-capture new tabs).
+    SHELL.with(|c| {
+        *c.borrow_mut() = Some(ShellState {
+            hwnd,
+            panel,
+            db_path,
+            editor,
+            settings,
+            vis: VisState::new(),
+            in_dispatch: false,
+            direct_draw_active: false,
+            exit_requested: false,
+            preview_run_seq: 0,
+        });
+    });
+
+    // Message loop: DispatchMessageA routes all shell messages into `wnd_proc`.
     let mut msg = unsafe { mem::zeroed() };
-    let mut settings_ref = settings;
-    // Capture → preview → Draw visibility state machine. The shell owns the
-    // panel HWND; the preview HWND and the Draw page are reached through their
-    // existing handles.
-    let mut vis = VisState::new();
     loop {
         let r = unsafe { GetMessageA(&mut msg, std::ptr::null_mut(), 0, 0) };
         if r <= 0 {
             break; // WM_QUIT (0) or error (-1)
         }
-        match msg.message {
-            WM_TIMER if msg.wParam == DRAW_POLL_TIMER => {
-                poll_direct_draw(hwnd, &settings_ref, &editor, panel, &mut vis);
-            }
-            WM_HOTKEY => {
-                // wParam is the RegisterHotKey id, which we set to the
-                // slot index (1..=15). Find the slot by id, not by
-                // vector position (the vector only holds assigned slots).
-                let id = msg.wParam as i32;
-                let trace = std::env::var_os("FSC_RS_TRACE").is_some();
-                let matched = HOTKEY_SLOTS
-                    .lock()
-                    .ok()
-                    .and_then(|s| resolve_hotkey(&s, id).cloned());
-                if trace {
-                    match &matched {
-                        Some(s) => eprintln!(
-                            "[trace] WM_HOTKEY id={} mode={} registered={}",
-                            id, s.mode, s.registered
-                        ),
-                        None => eprintln!("[trace] WM_HOTKEY id={} no matching slot", id),
-                    }
-                }
-                if let Some(s) = matched {
-                    if s.registered {
-                        dispatch_mode(
-                            s.mode,
-                            &mut settings_ref,
-                            Some(&db_path),
-                            &editor,
-                            hwnd,
-                            panel,
-                            &mut vis,
-                        );
-                    }
-                }
-            }
-            WM_USER_FSC_TRAY => {
-                let event = (msg.lParam & 0xFFFF) as u32;
-                if event == 0x0202 || event == 0x0203 {
-                    // Left click / double click on the tray icon restores the
-                    // capture panel; it must not terminate the process (the
-                    // old placeholder did).
-                    if !panel.is_null() {
-                        unsafe { ShowWindow(panel, SW_SHOW) };
-                    }
-                } else if event == 0x0205 {
-                    // Right click: the TMainPanel.TrayMenu subset.
-                    if let Some(cmd) = tray_menu(hwnd, panel, &mut settings_ref, &db_path) {
-                        if cmd == crate::main_panel::CMD_EXIT {
-                            break;
-                        }
-                        if let Some(tier) = IconSize::ALL
-                            .iter()
-                            .find(|t| TRAY_ICON_BASE + t.as_i8() as usize == cmd as usize)
-                        {
-                            // Persist the tier to fsc.db, then refresh the open
-                            // panel, Draw page and tray in place (issue #22): no
-                            // restart required.
-                            settings_ref.icon_size = Some(tier.as_i8());
-                            persist_settings(Some(&db_path), &settings_ref, "icon size");
-                            apply_icon_size_change(panel, &editor, &sink, *tier);
-                            continue;
-                        }
-                        let lang_idx = (cmd as usize).wrapping_sub(TRAY_LANG_BASE);
-                        if (1..=2).contains(&lang_idx) {
-                            if let Some(lang) = crate::i18n::Lang::from_i8(lang_idx as i8) {
-                                // Switch the running UI immediately; rebuilds
-                                // (menus, egui frames) read the atomic again.
-                                crate::i18n::set_current(lang);
-                                settings_ref.language_no = Some(lang.as_i8());
-                                persist_settings(Some(&db_path), &settings_ref, "language");
-                            }
-                            continue;
-                        }
-                        run_panel_command(
-                            cmd,
-                            &mut settings_ref,
-                            Some(&db_path),
-                            &editor,
-                            hwnd,
-                            panel,
-                            &mut vis,
-                        );
-                    }
-                }
-            }
-            WM_USER_FSC_PANEL => {
-                let cmd = msg.wParam as i32;
-                if cmd == crate::main_panel::CMD_EXIT {
-                    break;
-                }
-                let keep_panel_visible = matches!(
-                    cmd,
-                    crate::main_panel::CMD_OUTPUT
-                        | crate::main_panel::CMD_DELAY
-                        | crate::main_panel::CMD_SETTINGS
-                );
-                if !keep_panel_visible && !panel.is_null() {
-                    unsafe { ShowWindow(panel, SW_HIDE) };
-                }
-                run_panel_command(
-                    cmd,
-                    &mut settings_ref,
-                    Some(&db_path),
-                    &editor,
-                    hwnd,
-                    panel,
-                    &mut vis,
-                );
-                if !keep_panel_visible && !panel.is_null() {
-                    unsafe { ShowWindow(panel, SW_SHOW) };
-                }
-            }
-            _ => {}
-        }
         unsafe {
             TranslateMessage(&msg);
             DispatchMessageA(&msg);
         }
+        if shell_exit_requested() {
+            break;
+        }
     }
+    SHELL.with(|c| {
+        *c.borrow_mut() = None;
+    });
     unsafe {
         DestroyWindow(hwnd);
     }
@@ -1885,6 +1787,311 @@ fn capture_active_window(
     }
 }
 
+struct ShellState {
+    hwnd: HWND,
+    panel: HWND,
+    db_path: PathBuf,
+    editor: Option<EditorHandle>,
+    settings: ProgramSettings,
+    vis: VisState,
+    in_dispatch: bool,
+    direct_draw_active: bool,
+    exit_requested: bool,
+    preview_run_seq: u64,
+}
+
+thread_local! {
+    static SHELL: std::cell::RefCell<Option<ShellState>> = const { std::cell::RefCell::new(None) };
+}
+
+fn shell_exit_requested() -> bool {
+    SHELL.with(|c| {
+        c.borrow()
+            .as_ref()
+            .map(|s| s.exit_requested)
+            .unwrap_or(false)
+    })
+}
+
+fn request_shell_exit() {
+    SHELL.with(|c| {
+        if let Some(st) = c.borrow_mut().as_mut() {
+            st.exit_requested = true;
+        }
+    });
+    if let Some(prev_hwnd) = crate::preview::hwnd() {
+        unsafe {
+            DestroyWindow(prev_hwnd);
+        }
+    }
+}
+
+struct DispatchGuard;
+
+impl Drop for DispatchGuard {
+    fn drop(&mut self) {
+        SHELL.with(|c| {
+            if let Some(st) = c.borrow_mut().as_mut() {
+                st.in_dispatch = false;
+            }
+        });
+    }
+}
+
+fn set_direct_draw_active(active: bool) {
+    SHELL.with(|c| {
+        if let Some(st) = c.borrow_mut().as_mut() {
+            st.direct_draw_active = active;
+        }
+    });
+}
+
+fn is_direct_draw_active() -> bool {
+    SHELL.with(|c| {
+        c.borrow()
+            .as_ref()
+            .map(|s| s.direct_draw_active)
+            .unwrap_or(false)
+    })
+}
+
+fn handle_shell_message(msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
+    match msg {
+        WM_TIMER if wp == DRAW_POLL_TIMER => {
+            let snapshot = SHELL.with(|c| {
+                let mut b = c.borrow_mut();
+                let st = b.as_mut()?;
+                if st.in_dispatch {
+                    return None;
+                }
+                st.in_dispatch = true;
+                Some((
+                    st.hwnd,
+                    st.panel,
+                    st.settings.clone(),
+                    st.editor.clone(),
+                    st.vis,
+                ))
+            });
+            let Some((hwnd, panel, settings, editor, mut vis)) = snapshot else {
+                return true;
+            };
+            let _guard = DispatchGuard;
+            poll_direct_draw(hwnd, &settings, &editor, panel, &mut vis);
+            SHELL.with(|c| {
+                if let Some(st) = c.borrow_mut().as_mut() {
+                    st.vis = vis;
+                }
+            });
+            true
+        }
+        WM_HOTKEY => {
+            let id = wp as i32;
+            let trace = std::env::var_os("FSC_RS_TRACE").is_some();
+            let matched = HOTKEY_SLOTS
+                .lock()
+                .ok()
+                .and_then(|s| resolve_hotkey(&s, id).cloned());
+            if trace {
+                match &matched {
+                    Some(s) => eprintln!(
+                        "[trace] WM_HOTKEY id={} mode={} registered={}",
+                        id, s.mode, s.registered
+                    ),
+                    None => eprintln!("[trace] WM_HOTKEY id={} no matching slot", id),
+                }
+            }
+            let Some(s) = matched else {
+                return true;
+            };
+            if !s.registered {
+                return true;
+            }
+            let snapshot = SHELL.with(|c| {
+                let mut b = c.borrow_mut();
+                let st = b.as_mut()?;
+                if st.in_dispatch {
+                    return None;
+                }
+                st.in_dispatch = true;
+                Some((
+                    st.hwnd,
+                    st.panel,
+                    st.db_path.clone(),
+                    st.editor.clone(),
+                    st.settings.clone(),
+                    st.vis,
+                    st.preview_run_seq,
+                ))
+            });
+            let Some((hwnd, panel, db_path, editor, mut settings, mut vis, seq_before)) = snapshot
+            else {
+                return true;
+            };
+            let _guard = DispatchGuard;
+            dispatch_mode(
+                s.mode,
+                &mut settings,
+                Some(&db_path),
+                &editor,
+                hwnd,
+                panel,
+                &mut vis,
+            );
+            SHELL.with(|c| {
+                if let Some(st) = c.borrow_mut().as_mut() {
+                    if st.preview_run_seq == seq_before {
+                        st.settings = settings;
+                    }
+                    st.vis = vis;
+                }
+            });
+            true
+        }
+        WM_USER_FSC_TRAY => {
+            let event = (lp & 0xFFFF) as u32;
+            if event == 0x0202 || event == 0x0203 {
+                // Left click / double click on the tray icon restores the
+                // capture panel; it must not terminate the process (the
+                // old placeholder did).
+                let panel = SHELL.with(|c| c.borrow().as_ref().map(|s| s.panel));
+                if let Some(panel) = panel {
+                    if !panel.is_null() {
+                        unsafe { ShowWindow(panel, SW_SHOW) };
+                    }
+                }
+            } else if event == 0x0205 {
+                let snapshot = SHELL.with(|c| {
+                    let mut b = c.borrow_mut();
+                    let st = b.as_mut()?;
+                    if st.in_dispatch {
+                        return None;
+                    }
+                    st.in_dispatch = true;
+                    Some((
+                        st.hwnd,
+                        st.panel,
+                        st.db_path.clone(),
+                        st.editor.clone(),
+                        st.settings.clone(),
+                        st.vis,
+                    ))
+                });
+                let Some((hwnd, panel, db_path, editor, mut settings, mut vis)) = snapshot else {
+                    return true;
+                };
+                let _guard = DispatchGuard;
+                let sink = WinTraySink { hwnd };
+                if let Some(cmd) = tray_menu(hwnd, panel, &mut settings, &db_path) {
+                    if cmd == crate::main_panel::CMD_EXIT {
+                        request_shell_exit();
+                        return true;
+                    }
+                    if let Some(tier) = IconSize::ALL
+                        .iter()
+                        .find(|t| TRAY_ICON_BASE + t.as_i8() as usize == cmd as usize)
+                    {
+                        settings.icon_size = Some(tier.as_i8());
+                        persist_settings(Some(&db_path), &settings, "icon size");
+                        apply_icon_size_change(panel, &editor, &sink, *tier);
+                    } else {
+                        let lang_idx = (cmd as usize).wrapping_sub(TRAY_LANG_BASE);
+                        if (1..=2).contains(&lang_idx) {
+                            if let Some(lang) = crate::i18n::Lang::from_i8(lang_idx as i8) {
+                                crate::i18n::set_current(lang);
+                                settings.language_no = Some(lang.as_i8());
+                                persist_settings(Some(&db_path), &settings, "language");
+                            }
+                        } else {
+                            run_panel_command(
+                                cmd,
+                                &mut settings,
+                                Some(&db_path),
+                                &editor,
+                                hwnd,
+                                panel,
+                                &mut vis,
+                            );
+                        }
+                    }
+                }
+                SHELL.with(|c| {
+                    if let Some(st) = c.borrow_mut().as_mut() {
+                        st.settings = settings;
+                        st.vis = vis;
+                    }
+                });
+            }
+            true
+        }
+        WM_USER_FSC_PANEL => {
+            let cmd = wp as i32;
+            if cmd == crate::main_panel::CMD_EXIT {
+                request_shell_exit();
+                return true;
+            }
+            let snapshot = SHELL.with(|c| {
+                let mut b = c.borrow_mut();
+                let st = b.as_mut()?;
+                if st.in_dispatch {
+                    return None;
+                }
+                st.in_dispatch = true;
+                Some((
+                    st.hwnd,
+                    st.panel,
+                    st.db_path.clone(),
+                    st.editor.clone(),
+                    st.settings.clone(),
+                    st.vis,
+                    st.preview_run_seq,
+                ))
+            });
+            let Some((hwnd, panel, db_path, editor, mut settings, mut vis, seq_before)) = snapshot
+            else {
+                return true;
+            };
+            let _guard = DispatchGuard;
+            let keep_panel_visible = matches!(
+                cmd,
+                crate::main_panel::CMD_OUTPUT
+                    | crate::main_panel::CMD_DELAY
+                    | crate::main_panel::CMD_SETTINGS
+            );
+            let preview_was_open = crate::preview::is_open();
+            if !keep_panel_visible && !preview_was_open && !panel.is_null() {
+                unsafe { ShowWindow(panel, SW_HIDE) };
+            }
+            run_panel_command(
+                cmd,
+                &mut settings,
+                Some(&db_path),
+                &editor,
+                hwnd,
+                panel,
+                &mut vis,
+            );
+            if !keep_panel_visible
+                && !panel.is_null()
+                && !crate::preview::is_open()
+                && !is_direct_draw_active()
+            {
+                unsafe { ShowWindow(panel, SW_SHOW) };
+            }
+            SHELL.with(|c| {
+                if let Some(st) = c.borrow_mut().as_mut() {
+                    if st.preview_run_seq == seq_before {
+                        st.settings = settings;
+                    }
+                    st.vis = vis;
+                }
+            });
+            true
+        }
+        _ => false,
+    }
+}
+
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_DESTROY => {
@@ -1893,7 +2100,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             // here would terminate the process behind any close gesture.
             0
         }
-        _ => unsafe { DefWindowProcA(hwnd, msg, wp, lp) },
+        _ => {
+            if handle_shell_message(msg, wp, lp) {
+                0
+            } else {
+                unsafe { DefWindowProcA(hwnd, msg, wp, lp) }
+            }
+        }
     }
 }
 
@@ -2138,13 +2351,19 @@ fn run_countdown(delay_secs: i32, show_countdown: bool) -> bool {
     let mut last_shown = delay_secs;
     let mut completed = true;
     let mut msg = unsafe { mem::zeroed() };
+    // Clear any stale "key pressed since last call" latch (bit 0) before the loop.
+    unsafe {
+        let _ = GetAsyncKeyState(VK_ESCAPE as i32);
+    }
     while Instant::now() < deadline {
         unsafe {
             while PeekMessageA(&mut msg, hwnd, 0, 0, PM_REMOVE) != 0 {
                 TranslateMessage(&msg);
                 DispatchMessageA(&msg);
             }
-            if (GetAsyncKeyState(VK_ESCAPE as i32) as u16) & 0x8000 != 0 {
+            // Check both currently-down (0x8000) and pressed-since-last-poll (0x0001)
+            // so a quick Esc tap during the 20 ms sleep is never missed.
+            if (GetAsyncKeyState(VK_ESCAPE as i32) as u16) & 0x8001 != 0 {
                 completed = false;
                 break;
             }
@@ -2510,6 +2729,7 @@ fn route_capture_output(
                     image.width, image.height
                 );
                 let _ = vis.plan(WinEvent::DrawRequested);
+                set_direct_draw_active(true);
                 ed.open(image);
                 ed.raise();
                 if !shell_hwnd.is_null() {
@@ -2622,6 +2842,7 @@ fn poll_direct_draw(
     vis: &mut VisState,
 ) {
     let Some(ed) = editor else {
+        set_direct_draw_active(false);
         unsafe {
             KillTimer(shell_hwnd, DRAW_POLL_TIMER);
         }
@@ -2634,6 +2855,7 @@ fn poll_direct_draw(
                 width,
                 height,
             } => {
+                set_direct_draw_active(false);
                 unsafe {
                     KillTimer(shell_hwnd, DRAW_POLL_TIMER);
                 }
@@ -2648,12 +2870,14 @@ fn poll_direct_draw(
                 apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
             }
             DrawResult::Cancelled => {
+                set_direct_draw_active(false);
                 unsafe {
                     KillTimer(shell_hwnd, DRAW_POLL_TIMER);
                 }
                 apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
             }
             DrawResult::Saved(path) => {
+                set_direct_draw_active(false);
                 if let Ok(mut g) = LAST_SAVED_PATH.lock() {
                     *g = Some(path);
                 }
@@ -2680,6 +2904,17 @@ fn open_preview_image(
         println!("[preview] added capture as a new editor tab");
         return;
     }
+    // Sync current settings/vis and release `in_dispatch` before entering the
+    // blocking Preview message loop so hotkeys, panel commands, and tray clicks
+    // remain responsive (e.g. taking a 2nd capture into a new tab).
+    SHELL.with(|c| {
+        if let Some(st) = c.borrow_mut().as_mut() {
+            st.settings = settings.clone();
+            st.vis = *vis;
+            st.in_dispatch = false;
+            st.preview_run_seq = st.preview_run_seq.wrapping_add(1);
+        }
+    });
     let t = Instant::now();
     match crate::preview::run_preview(settings.clone(), image, editor.clone()) {
         Some(preview) => {
@@ -2695,6 +2930,14 @@ fn open_preview_image(
         }
         None => eprintln!("[preview] no preview returned (reused tab or creation failed)"),
     }
+    // Re-acquire dispatch state and pick up any `vis` updates from nested
+    // captures that ran while Preview was open.
+    SHELL.with(|c| {
+        if let Some(st) = c.borrow_mut().as_mut() {
+            st.in_dispatch = true;
+            *vis = st.vis;
+        }
+    });
     // Rule 6: the preview loop has ended. Restore the panel and make sure no
     // orphan Draw page stays on screen.
     apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
@@ -2951,10 +3194,15 @@ fn auto_save_image(
         "{}.{ext}",
         expand_filename_template(&tpl, dt, chosen_serial)
     ));
+    let has_serial = tpl.contains('#');
     for bump in 0..10_000u32 {
         let candidate_serial = start_serial + bump;
         let stem = expand_filename_template(&tpl, dt, candidate_serial);
-        let candidate = dir.join(format!("{stem}.{ext}"));
+        let candidate = if bump == 0 || has_serial {
+            dir.join(format!("{stem}.{ext}"))
+        } else {
+            dir.join(format!("{stem}_{}.{ext}", bump + 1))
+        };
         if !candidate.exists() {
             chosen_serial = candidate_serial;
             target = candidate;

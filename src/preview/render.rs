@@ -497,10 +497,14 @@ impl Preview {
             }
             GlobalUnlock(handle);
             if !crate::editor::clipboard::open_clipboard_with_retry(self.hwnd) {
+                windows_sys::Win32::Foundation::GlobalFree(handle);
                 return false;
             }
             EmptyClipboard();
             let stored = SetClipboardData(CF_DIB, handle);
+            if stored.is_null() {
+                windows_sys::Win32::Foundation::GlobalFree(handle);
+            }
             CloseClipboard();
             !stored.is_null()
         }
@@ -635,9 +639,12 @@ impl Preview {
         }
     }
 
-    /// Save through `FSC_RS_OUT` (the shell owns the file dialog).
+    /// Save through `FSC_RS_OUT` or the native save-as dialog.
     pub(super) fn save_png(&mut self) {
         let target = std::env::var_os("FSC_RS_OUT")
+            .and_then(|s| s.into_string().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
             .map(std::path::PathBuf::from)
             .or_else(|| crate::editor::filedialog::save_image("Screenshot.png", None, self.hwnd));
         let Some(path) = target else {
@@ -665,6 +672,9 @@ impl Preview {
             return;
         }
         let target = std::env::var_os("FSC_RS_OUT")
+            .and_then(|s| s.into_string().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
             .map(std::path::PathBuf::from)
             .or_else(|| crate::editor::filedialog::save_image("Screenshot.png", None, self.hwnd));
         let Some(base_path) = target else {
@@ -709,7 +719,7 @@ impl Preview {
             } else {
                 parent.join(format!("{stem}_{}.{ext}", i + 1))
             };
-            tab.image.save_png(&p)?;
+            tab.image.save_auto(&p)?;
             written.push(p);
         }
         Ok(written)

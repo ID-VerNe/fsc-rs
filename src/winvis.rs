@@ -192,7 +192,13 @@ impl VisState {
         self.restore(Role::Panel, panel, &mut out);
         self.restore(Role::Preview, preview, &mut out);
         self.restore(Role::Draw, draw, &mut out);
-        self.stage = Stage::Idle;
+        self.stage = if draw == Vis::Shown {
+            Stage::Editing
+        } else if preview == Vis::Shown {
+            Stage::Previewing
+        } else {
+            Stage::Idle
+        };
         out
     }
 
@@ -510,5 +516,29 @@ mod tests {
         }
         assert!(has(&closed, Action::Hide(Role::Draw)));
         assert!(has(&closed, Action::Show(Role::Panel)));
+    }
+
+    #[test]
+    fn cancelling_second_capture_while_previewing_keeps_preview_stage_for_close() {
+        let mut s = VisState::new();
+        let _ = s.plan(WinEvent::CaptureStart);
+        let _ = s.plan(WinEvent::CaptureAccepted);
+        assert_eq!(s.preview, Vis::Shown);
+        assert_eq!(s.panel, Vis::Hidden);
+
+        // Trigger a 2nd capture while preview is open, then cancel it.
+        let _ = s.plan(WinEvent::CaptureStart);
+        let cancel_actions = s.plan(WinEvent::CaptureCancelled);
+        let resolved = s.resolve(&cancel_actions);
+        assert!(has(&resolved, Action::Show(Role::Preview)));
+        assert!(has(&resolved, Action::Hide(Role::Panel)));
+
+        // Closing the preview afterwards must still restore the main panel.
+        let closed = s.plan(WinEvent::PreviewClosed);
+        assert!(
+            has(&closed, Action::Show(Role::Panel)),
+            "panel must be restored when preview closes after cancelled 2nd capture: {closed:?}"
+        );
+        assert_eq!(s.panel, Vis::Shown);
     }
 }

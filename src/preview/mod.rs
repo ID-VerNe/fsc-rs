@@ -465,7 +465,8 @@ impl Preview {
         self.invalidate();
     }
 
-    /// Save the current image as PNG to `path`.
+    /// Save the current image to `path`, inferring format from the extension
+    /// (PNG / JPEG / BMP / GIF / TIFF, defaulting to PNG).
     pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
         let Some(image) = self.image.as_ref() else {
             return Err(std::io::Error::new(
@@ -473,7 +474,7 @@ impl Preview {
                 "nothing to save",
             ));
         };
-        image.save_png(path)
+        image.save_auto(path)
     }
 
     // --- the Draw page ----------------------------------------------------

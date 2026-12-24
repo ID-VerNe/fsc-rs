@@ -668,6 +668,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             EndPaint(hwnd, &ps);
             0
         }
+        m if m == WM_USER_FSC_PANEL => {
+            // Forward panel commands posted directly to the panel HWND (e.g.
+            // by automation/E2E harnesses) to the shell message window so they
+            // are still handled while a nested Preview loop is running.
+            let parent = GetWindowLongPtrA(hwnd, GWLP_USERDATA) as HWND;
+            if !parent.is_null() {
+                PostMessageA(parent, WM_USER_FSC_PANEL, wp, hwnd as isize);
+            }
+            0
+        }
         WM_LBUTTONUP => {
             let x = (lp & 0xFFFF) as i16 as i32;
             let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
