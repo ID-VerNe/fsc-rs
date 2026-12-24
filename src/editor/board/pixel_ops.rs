@@ -458,7 +458,7 @@ impl Board {
         let mut canvas = Canvas::from_rgba(self.pixel_w, self.pixel_h, std::mem::take(pixels));
         for &i in &targets {
             let face = resolve_object_font(font, &before_objects[i].text.font);
-            paint_object(&mut canvas, &face, &before_objects[i], None);
+            paint_object(&mut canvas, &face, &before_objects[i], None, None);
         }
         *pixels = canvas.data;
         // Remove the flattened objects, highest index first.
@@ -605,6 +605,9 @@ impl Board {
     /// clamp `0..99` but leaves the *semantic* (all objects vs stamp
     /// objects only) open — flagged for human verification.
     pub fn set_tool(&mut self, t: Tool) {
+        if self.multipoint_active && self.tool != t {
+            self.finish_multipoint();
+        }
         if t == Tool::Number {
             self.number_seed = (self.objects.len() as u32 + 1).min(99);
         }
@@ -799,6 +802,71 @@ impl Board {
         self.modified = true;
     }
 
+    /// Bring all selected objects to the front (end of `objects`, preserving
+    /// their relative order; spec 05 §2.2). One undo checkpoint.
+    pub fn bring_to_front(&mut self) -> bool {
+        if self.selected.is_empty() {
+            return false;
+        }
+        let n = self.objects.len();
+        let k = self.selected.len();
+        if k >= n
+            || self
+                .selected
+                .iter()
+                .enumerate()
+                .all(|(j, &idx)| idx == n - k + j)
+        {
+            return false;
+        }
+        self.push_undo(UndoSnapshot::Objects(self.objects.clone()));
+        let mut moved = Vec::with_capacity(k);
+        let mut kept = Vec::with_capacity(n - k);
+        let sel = &self.selected;
+        for (i, obj) in self.objects.drain(..).enumerate() {
+            if sel.binary_search(&i).is_ok() {
+                moved.push(obj);
+            } else {
+                kept.push(obj);
+            }
+        }
+        let start = kept.len();
+        kept.extend(moved);
+        self.objects = kept;
+        self.selected = (start..self.objects.len()).collect();
+        self.modified = true;
+        true
+    }
+
+    /// Send all selected objects to the back (start of `objects`, preserving
+    /// their relative order; spec 05 §2.2). One undo checkpoint.
+    pub fn send_to_back(&mut self) -> bool {
+        if self.selected.is_empty() {
+            return false;
+        }
+        let n = self.objects.len();
+        let k = self.selected.len();
+        if k >= n || self.selected.iter().enumerate().all(|(j, &idx)| idx == j) {
+            return false;
+        }
+        self.push_undo(UndoSnapshot::Objects(self.objects.clone()));
+        let mut moved = Vec::with_capacity(k);
+        let mut kept = Vec::with_capacity(n - k);
+        let sel = &self.selected;
+        for (i, obj) in self.objects.drain(..).enumerate() {
+            if sel.binary_search(&i).is_ok() {
+                moved.push(obj);
+            } else {
+                kept.push(obj);
+            }
+        }
+        moved.extend(kept);
+        self.objects = moved;
+        self.selected = (0..k).collect();
+        self.modified = true;
+        true
+    }
+
     pub fn move_selection(&mut self, d: Vec2) {
         let idx = self.selected.clone();
         for i in idx {
@@ -809,14 +877,30 @@ impl Board {
     }
 
     /// Resize through handle `h` by a *screen* delta. The 100/zoom
-    /// correction lives here (spec 05 §3.2).
+    /// correction lives here (spec 05 §3.2). If the dragged edge crosses
+    /// the opposite edge, `self.resize_handle` is mirrored so continued
+    /// dragging follows the cursor without reversing.
     pub fn resize_selection(&mut self, h: usize, screen_delta: Vec2) {
         let z = self.zoom / 100.0;
         let d = Vec2::new(screen_delta.x / z, screen_delta.y / z);
         let idx = self.selected.clone();
-        for i in idx {
-            if let Some(o) = self.objects.get_mut(i) {
-                o.geom.resize(h, d);
+        let mut flipped_x = false;
+        let mut flipped_y = false;
+        for (pos, i) in idx.iter().enumerate() {
+            if let Some(o) = self.objects.get_mut(*i) {
+                let (fx, fy) = o.geom.resize_with_flip(h, d);
+                if pos == 0 {
+                    flipped_x = fx;
+                    flipped_y = fy;
+                }
+            }
+        }
+        if self.state == State::Resizing && self.resize_handle == h {
+            if flipped_x {
+                self.resize_handle = flip_handle_x(self.resize_handle);
+            }
+            if flipped_y {
+                self.resize_handle = flip_handle_y(self.resize_handle);
             }
         }
     }

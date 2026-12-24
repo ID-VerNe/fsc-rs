@@ -17,7 +17,8 @@
 //! the user rather than silently accepted — see spec 05 §6.
 
 use crate::editor::model::{
-    handle_at, BadgeSpec, DrawObject, Geom, Kind, Picture, SelShape, Style, TextSpec,
+    flip_handle_x, flip_handle_y, handle_at, BadgeSpec, DrawObject, Geom, Kind, Picture, SelShape,
+    Style, TextSpec,
 };
 pub(super) use crate::editor::raster::{self, Canvas};
 use ab_glyph::FontArc;
@@ -88,6 +89,14 @@ impl SelRegion {
     pub fn new_lasso(shape: SelShape, pts: Vec<Pos2>, rect: Rect) -> Self {
         SelRegion { shape, rect, pts }
     }
+}
+
+/// Axis constraint state for Ctrl-locked Eraser strokes (spec 07 §6.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EraserAxisLock {
+    Pending,
+    Horizontal,
+    Vertical,
 }
 
 pub struct Board {
@@ -193,6 +202,10 @@ pub struct Board {
     /// Canvas-local position recorded at the press; the release fallback when
     /// the pointer has left the widget rect by the time it lifts.
     press_local: Pos2,
+    /// True while building a multi-point `PLine` or `Polygon` click-by-click.
+    multipoint_active: bool,
+    /// Optional Ctrl axis-lock for an in-flight Eraser stroke (spec 07 §6.3).
+    eraser_axis_lock: Option<EraserAxisLock>,
 }
 
 /// One history entry. Vector edits snapshot the object list (cheap, and it
@@ -237,11 +250,25 @@ impl std::fmt::Debug for UndoSnapshot {
 
 impl Board {
     pub fn new() -> Self {
+        let mut templates: [Style; Tool::COUNT] = std::array::from_fn(|_| Style::default());
+        // Filled shape tools default to a visible yellow fill (E-P0-6).
+        for t in [Tool::Rectangle2, Tool::Ellipse2, Tool::Polygon] {
+            templates[t as usize].fill = Some(Color32::YELLOW);
+        }
+        // Highlighter tools default to semi-transparent yellow instead of
+        // opaque red (E-P0-6).
+        templates[Tool::Marker as usize].pen_color = Color32::YELLOW;
+        templates[Tool::Marker as usize].fill = Some(Color32::YELLOW);
+        templates[Tool::Marker as usize].transparency = 60;
+        templates[Tool::LMarker as usize].pen_color = Color32::YELLOW;
+        templates[Tool::LMarker as usize].pen_width = 12.0;
+        templates[Tool::LMarker as usize].transparency = 60;
+
         Board {
             objects: Vec::new(),
             selected: Vec::new(),
             tool: Tool::Select,
-            templates: std::array::from_fn(|_| Style::default()),
+            templates,
             text_templates: std::array::from_fn(|_| TextSpec::default()),
             badge_templates: std::array::from_fn(|_| BadgeSpec::default()),
             number_seed: 1,
@@ -282,27 +309,25 @@ impl Board {
             size_readout: None,
             pointer_held: false,
             press_local: Pos2::ZERO,
+            multipoint_active: false,
+            eraser_axis_lock: None,
         }
     }
 
     // --- coordinate conversion -------------------------------------------
 
     /// Image px → canvas-local points, using the shared canvas origin.
+    /// `self.origin` already incorporates centering and clamped `-scroll * z`
+    /// from [`Self::image_layout`], matching `draw_canvas()` (issue #10 / #12).
     pub fn to_screen(&self, p: Pos2) -> Pos2 {
         let z = self.zoom / 100.0;
-        Pos2::new(
-            self.origin.x + (p.x - self.scroll.x) * z,
-            self.origin.y + (p.y - self.scroll.y) * z,
-        )
+        Pos2::new(self.origin.x + p.x * z, self.origin.y + p.y * z)
     }
 
     /// Canvas-local points → image px, inverse of [`Self::to_screen`].
     pub fn to_image(&self, p: Pos2) -> Pos2 {
         let z = self.zoom / 100.0;
-        Pos2::new(
-            (p.x - self.origin.x) / z + self.scroll.x,
-            (p.y - self.origin.y) / z + self.scroll.y,
-        )
+        Pos2::new((p.x - self.origin.x) / z, (p.y - self.origin.y) / z)
     }
 
     /// Record the canvas layout computed by the host this frame: where image

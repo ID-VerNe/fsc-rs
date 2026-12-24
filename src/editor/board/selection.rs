@@ -92,6 +92,49 @@ impl Board {
 
     // --- interaction ------------------------------------------------------
 
+    /// Finish an in-flight multi-point `PLine` or `Polygon` creation.
+    /// Returns true if a multi-point object was active and finalized.
+    pub fn finish_multipoint(&mut self) -> bool {
+        if !self.multipoint_active {
+            return false;
+        }
+        self.multipoint_active = false;
+        if let Some(i) = self.creating_index.take() {
+            let valid = self
+                .objects
+                .get(i)
+                .map(|o| match &o.geom {
+                    Geom::Points { pts, closed } => {
+                        let min_pts = if *closed { 3 } else { 2 };
+                        pts.len() >= min_pts
+                    }
+                    _ => false,
+                })
+                .unwrap_or(false);
+            if valid {
+                self.selected = vec![i];
+            } else if i < self.objects.len() {
+                self.objects.remove(i);
+                self.undo.pop();
+            }
+        }
+        self.state = State::Idle;
+        self.pointer_held = false;
+        self.size_readout = None;
+        true
+    }
+
+    /// Explicitly enable or disable Eraser axis-lock (spec 07 §6.3, `Ctrl`).
+    pub fn set_eraser_axis_lock(&mut self, locked: bool) {
+        if locked {
+            if self.eraser_axis_lock.is_none() {
+                self.eraser_axis_lock = Some(EraserAxisLock::Pending);
+            }
+        } else {
+            self.eraser_axis_lock = None;
+        }
+    }
+
     /// Mouse-down on the canvas, `p` in widget coordinates.
     ///
     /// The press only decides the gesture (handle / object / rubber band);
@@ -99,6 +142,52 @@ impl Board {
     /// the undo checkpoint for a move / resize is taken at that first
     /// threshold-crossing frame, not on press (issue #12).
     pub fn on_pointer_down(&mut self, p: Pos2, extend: bool) {
+        // Multi-point PLine / Polygon: subsequent clicks append vertices or
+        // close/finish the shape when clicking near the last vertex (or first
+        // vertex for Polygon with >= 3 vertices).
+        if self.multipoint_active && self.state == State::Creating {
+            let ip = self.to_image(p);
+            let close_tol = (DRAG_THRESHOLD * 2.0) / (self.zoom / 100.0).max(0.01);
+            let should_finish = self
+                .creating_index
+                .and_then(|i| self.objects.get(i))
+                .map(|o| match &o.geom {
+                    Geom::Points { pts, closed } => {
+                        let near_last = pts
+                            .last()
+                            .map(|last| (*last - ip).length() <= close_tol)
+                            .unwrap_or(false);
+                        let near_first = *closed
+                            && pts.len() >= 3
+                            && pts
+                                .first()
+                                .map(|first| (*first - ip).length() <= close_tol)
+                                .unwrap_or(false);
+                        near_last || near_first
+                    }
+                    _ => false,
+                })
+                .unwrap_or(false);
+            if should_finish {
+                self.finish_multipoint();
+                return;
+            }
+            if let Some(i) = self.creating_index {
+                if let Some(o) = self.objects.get_mut(i) {
+                    if let Geom::Points { pts, .. } = &mut o.geom {
+                        pts.push(ip);
+                    }
+                }
+            }
+            self.drag_origin_screen = p;
+            self.drag_last_screen = p;
+            self.drag_origin_image = ip;
+            self.threshold_passed = false;
+            self.pointer_held = true;
+            self.press_local = p;
+            return;
+        }
+
         // A second press while a gesture is already in flight is a stray
         // event; do not reset the active drag/resize/create state.
         if matches!(
@@ -134,6 +223,11 @@ impl Board {
         // is recorded as an object for undo / re-styling, the effect is
         // applied to the pixels as the drag proceeds.
         if self.tool == Tool::Eraser {
+            self.eraser_axis_lock = if extend {
+                Some(EraserAxisLock::Pending)
+            } else {
+                None
+            };
             let mut o = DrawObject::new(
                 0,
                 Kind::Eraser,
@@ -185,14 +279,23 @@ impl Board {
                     pixels: self.pixels.clone().unwrap_or_default(),
                 });
             }
-            let mut o = DrawObject::new(
-                0,
-                kind,
+            let initial_geom = if self.tool == Tool::Polyline {
+                Geom::Points {
+                    pts: vec![self.drag_origin_image],
+                    closed: false,
+                }
+            } else if matches!(self.tool, Tool::PLine | Tool::Polygon) {
+                Geom::Points {
+                    pts: vec![self.drag_origin_image],
+                    closed: self.tool == Tool::Polygon,
+                }
+            } else {
                 Geom::Points {
                     pts: vec![self.drag_origin_image, self.drag_origin_image],
                     closed: false,
-                },
-            );
+                }
+            };
+            let mut o = DrawObject::new(0, kind, initial_geom);
             // Spec 06 §1.2: a new shape clones the template (object -1),
             // so option-panel settings are inherited. Text-family tools
             // additionally clone the per-tool text template (spec 07 §2.3).
@@ -255,9 +358,32 @@ impl Board {
 
         match self.state {
             State::Creating => {
-                let ip = self.to_image(p);
+                let mut ip = self.to_image(p);
                 if let Some(i) = self.creating_index {
                     if self.objects.get(i).map(|o| o.kind == Kind::Eraser) == Some(true) {
+                        // Ctrl axis-lock (spec 07 §6.3): constrain stroke to
+                        // horizontal or vertical along the initial direction.
+                        if let Some(lock) = self.eraser_axis_lock {
+                            let origin = self.drag_origin_image;
+                            let resolved = match lock {
+                                EraserAxisLock::Pending => {
+                                    let chosen =
+                                        if (ip.x - origin.x).abs() >= (ip.y - origin.y).abs() {
+                                            EraserAxisLock::Horizontal
+                                        } else {
+                                            EraserAxisLock::Vertical
+                                        };
+                                    self.eraser_axis_lock = Some(chosen);
+                                    chosen
+                                }
+                                other => other,
+                            };
+                            match resolved {
+                                EraserAxisLock::Horizontal => ip.y = origin.y,
+                                EraserAxisLock::Vertical => ip.x = origin.x,
+                                EraserAxisLock::Pending => {}
+                            }
+                        }
                         // Eraser stroke: append the point, then erase a
                         // disc along the segment from the last point so
                         // fast drags do not leave gaps.
@@ -294,6 +420,35 @@ impl Board {
                                 c.erase_disc(px, py, radius, blur);
                             }
                             *pixels = c.data;
+                        }
+                    } else if self.tool == Tool::Polyline {
+                        // Freehand polyline: accumulate drag points smoothly.
+                        if let Some(o) = self.objects.get_mut(i) {
+                            if let Geom::Points { pts, .. } = &mut o.geom {
+                                if pts.last().map(|q| (*q - ip).length() >= 1.0) != Some(false) {
+                                    pts.push(ip);
+                                }
+                            }
+                        }
+                        if let Some(o) = self.objects.get(i) {
+                            let r = o.geom.bounding();
+                            self.size_readout =
+                                Some((r.width().round() as i32, r.height().round() as i32));
+                        }
+                    } else if self.multipoint_active {
+                        // Dragging after placing a multi-point vertex updates
+                        // that vertex live.
+                        if let Some(o) = self.objects.get_mut(i) {
+                            if let Geom::Points { pts, .. } = &mut o.geom {
+                                if let Some(last) = pts.last_mut() {
+                                    *last = ip;
+                                }
+                            }
+                        }
+                        if let Some(o) = self.objects.get(i) {
+                            let r = o.geom.bounding();
+                            self.size_readout =
+                                Some((r.width().round() as i32, r.height().round() as i32));
                         }
                     } else {
                         let blur = self.objects.get(i).map(|o| o.kind == Kind::Blur) == Some(true);
@@ -362,6 +517,18 @@ impl Board {
         let was_click = !self.threshold_passed;
         match self.state {
             State::Creating => {
+                self.eraser_axis_lock = None;
+                // Multi-point PLine / Polygon: a plain click enters (or stays
+                // in) click-by-click vertex mode instead of discarding the
+                // object as too small.
+                if matches!(self.tool, Tool::PLine | Tool::Polygon)
+                    && (was_click || self.multipoint_active)
+                {
+                    self.multipoint_active = true;
+                    self.pointer_held = false;
+                    self.size_readout = None;
+                    return;
+                }
                 if let Some(i) = self.creating_index {
                     // A < 3 px drag is a click, not a create (spec 05 §3.2).
                     let too_small = self
@@ -377,6 +544,15 @@ impl Board {
                         // The entry pushed at mouse-down is now stale; drop
                         // it so undo cannot resurrect a phantom object.
                         self.undo.pop();
+                        // E-P0-7 (spec 05 §3.2): clicking an existing object
+                        // (< 3 px) while another draw tool is armed switches
+                        // to Select and selects that object.
+                        if was_click && self.tool != Tool::Eraser {
+                            if let Some(hit) = self.object_at(p) {
+                                self.tool = Tool::Select;
+                                self.selected = vec![hit];
+                            }
+                        }
                     } else {
                         self.selected = vec![i];
                         if std::env::var_os("FSC_RS_TRACE").is_some() {
@@ -611,6 +787,8 @@ impl Board {
                 self.undo.pop();
             }
             self.creating_index = None;
+            self.multipoint_active = false;
+            self.eraser_axis_lock = None;
             self.rubber_from = None;
             self.state = State::Idle;
             self.pointer_held = false;
