@@ -8,12 +8,13 @@
 //! format is CF_DIB (a BITMAPINFOHEADER + bottom-up pixel data); our
 //! internal format is top-down RGBA, so both directions convert.
 
-use windows_sys::Win32::Foundation::{HANDLE, HWND};
+use windows_sys::Win32::Foundation::{GetLastError, GlobalFree, HANDLE, HWND};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     SetClipboardData,
 };
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 
 /// CF_DIB: device-independent bitmap (BITMAPINFOHEADER + pixels).
 const CF_DIB: u32 = 8;
@@ -65,25 +66,79 @@ fn retry_until_ok(
     false
 }
 
-/// Open the Windows clipboard with transient-contention retry (10 × 25 ms).
+/// Open the Windows clipboard with transient-contention retry (20 × 50 ms = 1 s).
 pub fn open_clipboard_with_retry(owner: HWND) -> bool {
-    retry_until_ok(10, std::time::Duration::from_millis(25), || unsafe {
+    retry_until_ok(20, std::time::Duration::from_millis(50), || unsafe {
         OpenClipboard(owner) != 0
     })
 }
 
-/// Copy `rgba` (top-down RGBA) onto the clipboard as CF_DIB. Returns false
-/// when the clipboard stays held by another process after retries.
-pub fn set_image(rgba: &[u8], width: usize, height: usize) -> bool {
+/// Copy `rgba` (top-down RGBA) onto the clipboard as CF_DIB, associating
+/// clipboard ownership with `owner` (per Win32 docs, `EmptyClipboard` +
+/// `SetClipboardData` require a non-NULL owner HWND to avoid spurious
+/// `SetClipboardData` failures).
+///
+/// Encodes and allocates the DIB *before* opening the clipboard so the
+/// clipboard lock is held only for `EmptyClipboard` + `SetClipboardData`.
+pub fn set_image_with_owner(owner: HWND, rgba: &[u8], width: usize, height: usize) -> bool {
+    let dib = encode_dib(rgba, width, height);
     unsafe {
-        let owner: HWND = std::ptr::null_mut();
-        if !open_clipboard_with_retry(owner) {
+        let h = GlobalAlloc(GMEM_MOVEABLE, dib.len());
+        if h.is_null() {
+            eprintln!(
+                "[clipboard] GlobalAlloc({} bytes) failed, last_error={}",
+                dib.len(),
+                GetLastError()
+            );
             return false;
         }
-        let ok = set_image_inner(rgba, width, height);
+        let ptr = GlobalLock(h) as *mut u8;
+        if ptr.is_null() {
+            eprintln!(
+                "[clipboard] GlobalLock failed, last_error={}",
+                GetLastError()
+            );
+            GlobalFree(h);
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(dib.as_ptr(), ptr, dib.len());
+        GlobalUnlock(h);
+
+        if !open_clipboard_with_retry(owner) {
+            eprintln!(
+                "[clipboard] OpenClipboard(owner={owner:?}) failed after retries, last_error={}",
+                GetLastError()
+            );
+            GlobalFree(h);
+            return false;
+        }
+        if EmptyClipboard() == 0 {
+            eprintln!(
+                "[clipboard] EmptyClipboard failed, last_error={}",
+                GetLastError()
+            );
+        }
+        let stored = SetClipboardData(CF_DIB, h as HANDLE);
+        let ok = !stored.is_null();
+        if !ok {
+            eprintln!(
+                "[clipboard] SetClipboardData(CF_DIB, {} bytes) failed, last_error={}",
+                dib.len(),
+                GetLastError()
+            );
+            GlobalFree(h);
+        }
         CloseClipboard();
         ok
     }
+}
+
+/// Copy `rgba` (top-down RGBA) onto the clipboard as CF_DIB using the
+/// current thread's active window as owner. Returns false when the
+/// clipboard stays held by another process after retries.
+pub fn set_image(rgba: &[u8], width: usize, height: usize) -> bool {
+    let owner = unsafe { GetActiveWindow() };
+    set_image_with_owner(owner, rgba, width, height)
 }
 
 /// Cheap check whether the clipboard currently holds a DIB image without
@@ -127,22 +182,6 @@ fn encode_dib(rgba: &[u8], width: usize, height: usize) -> Vec<u8> {
         }
     }
     dib
-}
-
-unsafe fn set_image_inner(rgba: &[u8], width: usize, height: usize) -> bool {
-    EmptyClipboard();
-    let dib = encode_dib(rgba, width, height);
-    let h = GlobalAlloc(GMEM_MOVEABLE, dib.len());
-    if h.is_null() {
-        return false;
-    }
-    let ptr = GlobalLock(h) as *mut u8;
-    if ptr.is_null() {
-        return false;
-    }
-    std::ptr::copy_nonoverlapping(dib.as_ptr(), ptr, dib.len());
-    GlobalUnlock(h);
-    !SetClipboardData(CF_DIB, h as HANDLE).is_null()
 }
 
 /// Read a CF_DIB / CF_DIBV5 image from the clipboard, converted to

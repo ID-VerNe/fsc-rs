@@ -2484,7 +2484,12 @@ fn route_capture_output(
     let preview_after = settings.preview_in_editor.unwrap_or(false);
 
     if auto_copy && dest != CaptureDest::Clipboard {
-        if crate::editor::clipboard::set_image(&image.data, image.width, image.height) {
+        if crate::editor::clipboard::set_image_with_owner(
+            shell_hwnd,
+            &image.data,
+            image.width,
+            image.height,
+        ) {
             println!(
                 "[output] auto-copied {}x{} to clipboard",
                 image.width, image.height
@@ -2518,7 +2523,12 @@ fn route_capture_output(
             }
         }
         CaptureDest::Clipboard => {
-            if crate::editor::clipboard::set_image(&image.data, image.width, image.height) {
+            if crate::editor::clipboard::set_image_with_owner(
+                shell_hwnd,
+                &image.data,
+                image.width,
+                image.height,
+            ) {
                 println!(
                     "[output] copied {}x{} to clipboard",
                     image.width, image.height
