@@ -40,17 +40,20 @@ use std::mem;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BitBlt, CreateSolidBrush, DeleteObject, FrameRect, GetDC, Rectangle, ReleaseDC, StretchBlt,
-    SRCCOPY,
+    BitBlt, CreateEllipticRgn, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DeleteObject,
+    Ellipse, FrameRect, GetDC, GetStockObject, Rectangle, ReleaseDC, RoundRect, SelectClipRgn,
+    SelectObject, StretchBlt, NULL_BRUSH, PS_SOLID, SRCCOPY,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_MENU};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_SHIFT,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcA, DestroyWindow, DispatchMessageA, GetMessageA,
-    GetSystemMetrics, PostQuitMessage, RegisterClassExW, SetWindowsHookExA, ShowWindow,
+    GetSystemMetrics, PostMessageA, RegisterClassExW, SetWindowsHookExA, ShowWindow,
     TranslateMessage, UnhookWindowsHookEx, HC_ACTION, KBDLLHOOKSTRUCT, MSLLHOOKSTRUCT,
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WH_KEYBOARD_LL,
-    WH_MOUSE_LL, WM_DESTROY, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    WH_MOUSE_LL, WM_DESTROY, WM_NULL, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::config::ProgramSettings;
@@ -309,12 +312,53 @@ fn set_active(active: bool) {
     });
 }
 
-/// Close and quit (Esc / right-click / Alt-release).
+/// Close and exit the magnifier loop cleanly without `PostQuitMessage` so
+/// `WM_QUIT` can never leak into the parent shell message pump.
 fn close() {
     with(|m| {
         m.done = true;
-        unsafe { PostQuitMessage(0) };
+        unsafe { PostMessageA(m.hwnd, WM_NULL, 0, 0) };
     });
+}
+
+/// Step the zoom factor in response to a mouse-wheel notch.
+pub fn step_zoom(current: f64, wheel_delta: i16) -> f64 {
+    const STEPS: [f64; 8] = [1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0];
+    if wheel_delta > 0 {
+        STEPS
+            .iter()
+            .copied()
+            .find(|&z| z > current + 0.05)
+            .unwrap_or(*STEPS.last().unwrap())
+    } else if wheel_delta < 0 {
+        STEPS
+            .iter()
+            .rev()
+            .copied()
+            .find(|&z| z < current - 0.05)
+            .unwrap_or(STEPS[0])
+    } else {
+        current
+    }
+}
+
+/// Compute `(dx, dy)` pan delta for a mouse-wheel notch when Shift or Ctrl is held.
+pub fn wheel_pan_delta(wheel_delta: i16, shift: bool, ctrl: bool, pixel_move: bool) -> (i32, i32) {
+    let step = if pixel_move { 1 } else { 50 };
+    let dir = if wheel_delta > 0 {
+        -step
+    } else if wheel_delta < 0 {
+        step
+    } else {
+        0
+    };
+    if shift {
+        (dir, 0)
+    } else if ctrl {
+        (0, dir)
+    } else {
+        (0, 0)
+    }
 }
 
 /// Move the cursor by (dx, dy), clamped to the cursor's monitor (spec 01
@@ -492,6 +536,18 @@ fn repaint(m: &mut Magnifier) {
             let dx = panel.left - m.desktop.left;
             let dy = panel.top - m.desktop.top;
 
+            // Apply shape clipping region (rounded rect / ellipse) before blitting
+            // the magnified panel so the content matches the shaped border.
+            let corner = (pw.min(ph) / 4).max(8);
+            let clip_rgn = match m.shape {
+                1 => CreateRoundRectRgn(dx, dy, dx + pw + 1, dy + ph + 1, corner, corner),
+                2 => CreateEllipticRgn(dx, dy, dx + pw + 1, dy + ph + 1),
+                _ => std::ptr::null_mut(),
+            };
+            if !clip_rgn.is_null() {
+                SelectClipRgn(hdc_win, clip_rgn);
+            }
+
             // Magnified panel: StretchBlt source -> panel. No
             // SetStretchBltMode call, so GDI's default COLORONCOLOR gives
             // the blocky nearest-neighbour look of the original (§5.5).
@@ -557,37 +613,50 @@ fn repaint(m: &mut Magnifier) {
                 });
             }
 
+            if !clip_rgn.is_null() {
+                SelectClipRgn(hdc_win, std::ptr::null_mut());
+                DeleteObject(clip_rgn as _);
+            }
+
             // Panel frame: 1-px $808080 border (spec 01 §5.3), shaped by
-            // MagnifierShape (see module doc for the shape deviation).
+            // MagnifierShape (rect / rounded rect / ellipse).
             if m.border {
-                let brush = CreateSolidBrush(BORDER_COLOR);
-                if !brush.is_null() {
-                    let r = RECT {
-                        left: dx,
-                        top: dy,
-                        right: dx + pw,
-                        bottom: dy + ph,
-                    };
-                    match m.shape {
-                        1 => {
-                            // Rounded rectangle: draw the straight edges
-                            // and approximate the corners with short
-                            // segments (the window-region rounding of the
-                            // original does not apply to a click-through
-                            // surface).
-                            FrameRect(hdc_win, &r as *const _, brush);
-                        }
-                        2 => {
-                            // Ellipse: skip the frame; the panel content
-                            // is still rectangular, and an elliptical
-                            // frame would need a path the DC cannot draw
-                            // cheaply here. Flagged [S].
-                        }
-                        _ => {
-                            FrameRect(hdc_win, &r as *const _, brush);
+                match m.shape {
+                    1 => {
+                        let pen = CreatePen(PS_SOLID as i32, 1, BORDER_COLOR);
+                        if !pen.is_null() {
+                            let old_pen = SelectObject(hdc_win, pen as _);
+                            let old_brush = SelectObject(hdc_win, GetStockObject(NULL_BRUSH));
+                            RoundRect(hdc_win, dx, dy, dx + pw, dy + ph, corner, corner);
+                            SelectObject(hdc_win, old_brush);
+                            SelectObject(hdc_win, old_pen);
+                            DeleteObject(pen as _);
                         }
                     }
-                    DeleteObject(brush as _);
+                    2 => {
+                        let pen = CreatePen(PS_SOLID as i32, 1, BORDER_COLOR);
+                        if !pen.is_null() {
+                            let old_pen = SelectObject(hdc_win, pen as _);
+                            let old_brush = SelectObject(hdc_win, GetStockObject(NULL_BRUSH));
+                            Ellipse(hdc_win, dx, dy, dx + pw, dy + ph);
+                            SelectObject(hdc_win, old_brush);
+                            SelectObject(hdc_win, old_pen);
+                            DeleteObject(pen as _);
+                        }
+                    }
+                    _ => {
+                        let brush = CreateSolidBrush(BORDER_COLOR);
+                        if !brush.is_null() {
+                            let r = RECT {
+                                left: dx,
+                                top: dy,
+                                right: dx + pw,
+                                bottom: dy + ph,
+                            };
+                            FrameRect(hdc_win, &r as *const _, brush);
+                            DeleteObject(brush as _);
+                        }
+                    }
                 }
             }
         }
@@ -621,6 +690,26 @@ unsafe extern "system" fn mouse_ll_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
                     let active = with(|m| m.active).unwrap_or(false);
                     if active {
                         close();
+                        return 1;
+                    }
+                }
+                0x020A => {
+                    // WM_MOUSEWHEEL: zoom by default; Shift/Ctrl pans cursor.
+                    let active = with(|m| m.active).unwrap_or(false);
+                    if active {
+                        let delta = (((*info).mouseData >> 16) & 0xFFFF) as u16 as i16;
+                        let shift = GetAsyncKeyState(VK_SHIFT as i32) < 0;
+                        let ctrl = GetAsyncKeyState(VK_CONTROL as i32) < 0;
+                        if shift || ctrl {
+                            let pm = with(|m| m.pixel_move).unwrap_or(false);
+                            let (dx, dy) = wheel_pan_delta(delta, shift, ctrl, pm);
+                            move_cursor_clamped(dx, dy);
+                        } else {
+                            with(|m| {
+                                m.zoom = step_zoom(m.zoom, delta);
+                            });
+                        }
+                        with(|m| repaint(m));
                         return 1;
                     }
                 }
@@ -774,5 +863,15 @@ mod tests {
         s.magnifier_size = Some(4);
         let (zoom, _, _, _, _, _, _, _) = settings_for(&s);
         assert_eq!(zoom, 4.0);
+    }
+
+    #[test]
+    fn wheel_zoom_and_pan_helpers() {
+        assert_eq!(step_zoom(3.0, 120), 4.0);
+        assert_eq!(step_zoom(3.0, -120), 2.5);
+        assert_eq!(step_zoom(8.0, 120), 8.0);
+        assert_eq!(step_zoom(1.5, -120), 1.5);
+        assert_eq!(wheel_pan_delta(120, true, false, false), (-50, 0));
+        assert_eq!(wheel_pan_delta(-120, false, true, true), (0, 1));
     }
 }
