@@ -28,10 +28,11 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_DOWN, VK_ESCAPE, VK_F1, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExA, DefWindowProcA, DestroyWindow, DispatchMessageA, GetCursorPos, GetMessageA,
-    LoadCursorA, RegisterClassExA, SetCursor, SetForegroundWindow, ShowWindow, TranslateMessage,
-    WindowFromPoint, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_PAINT, WNDCLASSEXA, WS_POPUP,
+    CreateWindowExA, DefWindowProcA, DestroyWindow, DispatchMessageA, GetCursorPos,
+    GetForegroundWindow, GetMessageA, GetWindowThreadProcessId, LoadCursorA, RegisterClassExA,
+    SetCursor, SetForegroundWindow, ShowWindow, TranslateMessage, WindowFromPoint, SW_SHOW,
+    WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
+    WNDCLASSEXA, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::capture::freeze::{DesktopRect, FrozenDesktop};
@@ -348,7 +349,7 @@ fn create_and_run_overlay(t_start: std::time::Instant) -> bool {
 
         let d = with_overlay(|o| o.desktop).expect("overlay missing");
         let hwnd = CreateWindowExA(
-            0, // not topmost ex-style; we force foreground ourselves
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             class_name.as_ptr() as *const u8,
             b"FSCaptureRect\0".as_ptr() as *const u8,
             WS_POPUP,
@@ -388,17 +389,24 @@ fn create_and_run_overlay(t_start: std::time::Instant) -> bool {
         );
 
         // Activate now: crosshair appears before the first real move.
+        // Guard against `State::Done` in case Esc/WM_CLOSE arrived during
+        // `force_foreground`'s message pump.
         with_overlay(|o| {
-            o.state = State::Hover;
-            let mut pt = POINT { x: 0, y: 0 };
-            GetCursorPos(&mut pt);
-            o.cursor = (pt.x - d.left, pt.y - d.top);
+            if o.state == State::Dormant {
+                o.state = State::Hover;
+                let mut pt = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut pt);
+                o.cursor = (pt.x - d.left, pt.y - d.top);
+            }
         })
         .expect("overlay missing");
 
         // Message loop.
         let mut msg = mem::zeroed();
         loop {
+            if with_overlay(|o| o.state == State::Done).unwrap_or(false) {
+                break;
+            }
             let r = GetMessageA(&mut msg, std::ptr::null_mut(), 0, 0);
             if r <= 0 {
                 break;
@@ -415,15 +423,26 @@ fn create_and_run_overlay(t_start: std::time::Instant) -> bool {
 }
 
 /// Force-foreground loop (spec 01 §2.1, `0x88b6d8`): poll
-/// WindowFromPoint at the window's bottom-right corner until it returns
-/// our handle, <=1000 ms, pumping messages.
+/// WindowFromPoint at the overlay's top-left corner until it returns
+/// our handle, <=1000 ms, pumping messages (attaching to the foreground
+/// thread's input queue so SetForegroundWindow succeeds).
 unsafe fn force_foreground(hwnd: HWND, d: DesktopRect) {
+    let fg = GetForegroundWindow();
+    let fg_tid = GetWindowThreadProcessId(fg, std::ptr::null_mut());
+    let my_tid = windows_sys::Win32::System::Threading::GetCurrentThreadId();
+    if fg_tid != 0 && fg_tid != my_tid {
+        windows_sys::Win32::System::Threading::AttachThreadInput(my_tid, fg_tid, 1);
+    }
+
     let start = windows_sys::Win32::System::SystemInformation::GetTickCount();
     let mut msg = mem::zeroed();
     loop {
+        if with_overlay(|o| o.state == State::Done).unwrap_or(false) {
+            break;
+        }
         let pt = POINT {
-            x: d.left + d.width - 1,
-            y: d.top + d.height - 1,
+            x: d.left + 5,
+            y: d.top + 5,
         };
         if WindowFromPoint(pt) == hwnd {
             break;
@@ -444,7 +463,12 @@ unsafe fn force_foreground(hwnd: HWND, d: DesktopRect) {
             DispatchMessageA(&msg);
         }
     }
-    SetForegroundWindow(hwnd);
+    if !with_overlay(|o| o.state == State::Done).unwrap_or(false) {
+        SetForegroundWindow(hwnd);
+    }
+    if fg_tid != 0 && fg_tid != my_tid {
+        windows_sys::Win32::System::Threading::AttachThreadInput(my_tid, fg_tid, 0);
+    }
 }
 
 // --- window procedure ---------------------------------------------------
@@ -1004,14 +1028,17 @@ unsafe fn update_tips(ov: &mut Overlay) -> Rect {
 // --- keyboard (spec 01 §4) ------------------------------------------------
 
 unsafe fn handle_key_down(ov: &mut Overlay, vk: u16) -> bool {
-    if ov.state == State::Dormant || ov.state == State::Done {
+    if ov.state == State::Done {
+        return false;
+    }
+    if vk == VK_ESCAPE {
+        ov.state = State::Done;
+        return true;
+    }
+    if ov.state == State::Dormant {
         return false;
     }
     match vk {
-        VK_ESCAPE => {
-            ov.state = State::Done;
-            return true;
-        }
         VK_RETURN | VK_SPACE => {
             // Synthesise a click at the current cursor (spec 01 §4).
             if ov.anchor.0 == NOT_SET {

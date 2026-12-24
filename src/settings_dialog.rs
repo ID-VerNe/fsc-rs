@@ -78,8 +78,9 @@ pub const DESTINATIONS: &[(i8, &str)] = &[
     (9, "To Draw"),
 ];
 
-/// Output image formats matching `AutoOutputFormat`.
-pub const FORMATS: &[(i8, &str)] = &[(0, "PNG"), (1, "JPEG"), (2, "BMP"), (3, "GIF"), (4, "TIFF")];
+/// Output image formats matching `AutoOutputFormat` in `fsc.db`
+/// (`0=BMP, 1=GIF, 2=JPEG, 4=PNG, 5=TIFF`, see `shell::auto_save_extension`).
+pub const FORMATS: &[(i8, &str)] = &[(4, "PNG"), (2, "JPEG"), (0, "BMP"), (1, "GIF"), (5, "TIFF")];
 
 /// Languages matching `LanguageNo` (`0=System`, `1=English`, `2=中文`).
 pub const LANGUAGES: &[(i8, &str)] = &[
@@ -200,19 +201,19 @@ impl SettingsDialogState {
         };
         let fmt = s
             .auto_output_format
-            .filter(|v| (0..=4).contains(v))
+            .filter(|v| FORMATS.iter().any(|&(code, _)| code == *v))
             .or_else(|| {
                 s.new_image_save_format.as_deref().map(|name| {
-                    match name.to_ascii_uppercase().as_str() {
-                        "JPG" | "JPEG" => 1,
-                        "BMP" => 2,
-                        "GIF" => 3,
-                        "TIF" | "TIFF" => 4,
-                        _ => 0,
+                    match name.trim().trim_start_matches('.').to_ascii_uppercase().as_str() {
+                        "BMP" => 0,
+                        "GIF" => 1,
+                        "JPG" | "JPEG" => 2,
+                        "TIF" | "TIFF" => 5,
+                        _ => 4,
                     }
                 })
             })
-            .unwrap_or(0);
+            .unwrap_or(4);
 
         Self {
             delay_seconds: s.delay_before_capture.unwrap_or(0).clamp(0, 30),
@@ -245,8 +246,13 @@ impl SettingsDialogState {
         s.capture_destination = Some(self.destination);
         s.last_save_as_path_w = Some(self.auto_save_dir.clone());
         s.filename_template_w = Some(self.filename_template.clone());
-        s.auto_output_format = Some(self.output_format.clamp(0, 4));
-        s.new_image_save_format = Some(format_name(self.output_format).to_string());
+        let fmt_code = if FORMATS.iter().any(|&(code, _)| code == self.output_format) {
+            self.output_format
+        } else {
+            4
+        };
+        s.auto_output_format = Some(fmt_code);
+        s.new_image_save_format = Some(format_name(fmt_code).to_string());
         s.language_no = Some(self.language_no);
         s.icon_size = Some(self.icon_size.as_i8());
         for i in 0..15 {
@@ -264,6 +270,17 @@ pub fn destination_index(dest: i8) -> usize {
 
 pub fn destination_from_index(idx: usize) -> i8 {
     DESTINATIONS.get(idx).map(|&(code, _)| code).unwrap_or(0)
+}
+
+pub fn format_index(fmt: i8) -> usize {
+    FORMATS
+        .iter()
+        .position(|&(code, _)| code == fmt)
+        .unwrap_or(0)
+}
+
+pub fn format_from_index(idx: usize) -> i8 {
+    FORMATS.get(idx).map(|&(code, _)| code).unwrap_or(4)
 }
 
 pub fn format_name(fmt: i8) -> &'static str {
@@ -829,7 +846,7 @@ pub fn show(settings: &mut ProgramSettings) -> bool {
         add_combo_items(
             cmb_format,
             &fmt_labels,
-            init.output_format.clamp(0, 4) as usize,
+            format_index(init.output_format),
         );
 
         tab_pages[1].extend([
@@ -1241,8 +1258,8 @@ fn read_controls_into_state(d: &mut DialogRuntime) {
         if !tpl.is_empty() {
             d.state.filename_template = tpl;
         }
-        let fmt_idx = SendMessageW(d.cmb_format, CB_GETCURSEL, 0, 0).clamp(0, 4) as i8;
-        d.state.output_format = fmt_idx;
+        let fmt_idx = SendMessageW(d.cmb_format, CB_GETCURSEL, 0, 0).max(0) as usize;
+        d.state.output_format = format_from_index(fmt_idx);
 
         let lang_idx = SendMessageW(d.cmb_lang, CB_GETCURSEL, 0, 0).max(0) as usize;
         d.state.language_no = language_from_index(lang_idx);
@@ -1356,7 +1373,7 @@ mod tests {
         s.capture_destination = Some(9); // Draw
         s.last_save_as_path_w = Some(r"C:\Shots".to_string());
         s.filename_template_w = Some("$Y-$M-$D_#####".to_string());
-        s.auto_output_format = Some(1); // JPEG
+        s.auto_output_format = Some(2); // JPEG
         s.language_no = Some(2); // ZhCn
         s.icon_size = Some(IconSize::Large.as_i8());
         s.hotkey_ctrl3 = Some(1); // Alt
@@ -1372,7 +1389,7 @@ mod tests {
         assert_eq!(st.destination, 9);
         assert_eq!(st.auto_save_dir, r"C:\Shots");
         assert_eq!(st.filename_template, "$Y-$M-$D_#####");
-        assert_eq!(st.output_format, 1);
+        assert_eq!(st.output_format, 2);
         assert_eq!(st.language_no, 2);
         assert_eq!(st.icon_size, IconSize::Large);
         assert_eq!(st.hotkeys[2], (1, 0x41));
@@ -1380,7 +1397,7 @@ mod tests {
         // Mutate and apply back to a fresh ProgramSettings.
         st.delay_seconds = 10;
         st.destination = 3; // AutoSave
-        st.output_format = 0; // PNG
+        st.output_format = 4; // PNG
         st.language_no = 1; // English
         st.icon_size = IconSize::XL;
         st.hotkeys[4] = (2 | 4, 0x2C); // Ctrl+Shift+PrintScreen
@@ -1389,7 +1406,7 @@ mod tests {
         st.apply_to(&mut out);
         assert_eq!(out.delay_before_capture, Some(10));
         assert_eq!(out.capture_destination, Some(3));
-        assert_eq!(out.auto_output_format, Some(0));
+        assert_eq!(out.auto_output_format, Some(4));
         assert_eq!(out.new_image_save_format.as_deref(), Some("PNG"));
         assert_eq!(out.language_no, Some(1));
         assert_eq!(out.icon_size, Some(IconSize::XL.as_i8()));
@@ -1404,6 +1421,22 @@ mod tests {
         assert_eq!(format_hotkey(1 | 2 | 4, 0x2C), "Ctrl+Alt+Shift+PrintScreen");
         assert_eq!(destination_from_index(destination_index(9)), 9);
         assert_eq!(destination_from_index(destination_index(3)), 3);
-        assert_eq!(format_name(1), "JPEG");
+        assert_eq!(format_name(2), "JPEG");
+        for &(code, name) in FORMATS {
+            assert_eq!(format_from_index(format_index(code)), code);
+            let mut s = ProgramSettings::default();
+            let mut st = SettingsDialogState::from_settings(&s);
+            st.output_format = code;
+            st.apply_to(&mut s);
+            let expected_ext = match name {
+                "PNG" => "png",
+                "JPEG" => "jpg",
+                "BMP" => "bmp",
+                "GIF" => "gif",
+                "TIFF" => "tif",
+                _ => unreachable!(),
+            };
+            assert_eq!(crate::shell::auto_save_extension(&s), expected_ext);
+        }
     }
 }

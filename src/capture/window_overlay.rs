@@ -332,6 +332,9 @@ fn create_and_run() -> bool {
 
         let mut msg = mem::zeroed();
         loop {
+            if with(|o| o.done).unwrap_or(false) {
+                break;
+            }
             let r = windows_sys::Win32::UI::WindowsAndMessaging::GetMessageA(
                 &mut msg,
                 std::ptr::null_mut(),
@@ -372,6 +375,9 @@ unsafe fn force_foreground(hwnd: HWND, d: DesktopRect) {
     let start = windows_sys::Win32::System::SystemInformation::GetTickCount();
     let mut msg = mem::zeroed();
     loop {
+        if with(|o| o.done).unwrap_or(false) {
+            break;
+        }
         let pt = POINT {
             x: d.left + 5,
             y: d.top + 5,

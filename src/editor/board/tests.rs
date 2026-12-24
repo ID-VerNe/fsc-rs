@@ -2807,3 +2807,24 @@ fn highlighter_pixel_bit_and_line_shadow_render() {
         &c2.data[sh_px..sh_px + 4]
     );
 }
+
+#[test]
+fn undo_and_redo_clear_active_text_edit_session() {
+    let mut b = Board::new();
+    b.tool = Tool::TextRectBox;
+    b.on_pointer_down(Pos2::new(10.0, 10.0), false);
+    b.on_pointer_drag(Pos2::new(120.0, 60.0));
+    b.on_pointer_up(Pos2::new(120.0, 60.0));
+    assert!(b.text_edit.is_some(), "creating a text box opens inline text_edit");
+    assert_eq!(b.state, State::TextEditing);
+
+    b.undo_step();
+    assert!(b.text_edit.is_none(), "undo_step must clear stale text_edit");
+    assert_eq!(b.state, State::Idle);
+    assert!(b.objects.is_empty());
+
+    b.redo_step();
+    assert!(b.text_edit.is_none(), "redo_step must keep text_edit cleared");
+    assert_eq!(b.state, State::Idle);
+    assert_eq!(b.objects.len(), 1);
+}

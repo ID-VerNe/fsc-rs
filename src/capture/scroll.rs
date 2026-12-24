@@ -314,6 +314,9 @@ fn create_and_run() -> bool {
 
         let mut msg = mem::zeroed();
         loop {
+            if with(|o| o.done).unwrap_or(false) {
+                break;
+            }
             let r = GetMessageA(&mut msg, std::ptr::null_mut(), 0, 0);
             if r <= 0 {
                 break;
@@ -343,6 +346,9 @@ unsafe fn force_foreground(hwnd: HWND, d: DesktopRect) {
     let start = GetTickCount();
     let mut msg = mem::zeroed();
     loop {
+        if with(|o| o.done).unwrap_or(false) {
+            break;
+        }
         let pt = POINT {
             x: d.left + 5,
             y: d.top + 5,

@@ -461,6 +461,11 @@ impl Board {
                 });
             }
         }
+        self.text_edit = None;
+        self.creating_index = None;
+        self.multipoint_active = false;
+        self.eraser_axis_lock = None;
+        self.state = State::Idle;
         self.clamp_selection();
         self.modified = !self.objects.is_empty();
     }
@@ -517,6 +522,11 @@ impl Board {
                 });
             }
         }
+        self.text_edit = None;
+        self.creating_index = None;
+        self.multipoint_active = false;
+        self.eraser_axis_lock = None;
+        self.state = State::Idle;
         self.clamp_selection();
         self.modified = !self.objects.is_empty();
     }
