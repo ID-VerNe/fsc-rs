@@ -555,6 +555,9 @@ struct WinTraySink {
 
 impl TrayIconSink for WinTraySink {
     fn set_tier(&self, tier: IconSize) {
+        if self.hwnd.is_null() {
+            return;
+        }
         let hicon = unsafe { load_tray_icon(tray_icon_for(tier)) };
         let mut nid: NOTIFYICONDATAA = unsafe { mem::zeroed() };
         nid.cbSize = mem::size_of::<NOTIFYICONDATAA>() as u32;
@@ -565,6 +568,52 @@ impl TrayIconSink for WinTraySink {
         unsafe {
             Shell_NotifyIconA(NIM_MODIFY, &nid);
         }
+    }
+}
+
+static HOTKEY_SLOTS: Mutex<Vec<Slot>> = Mutex::new(Vec::new());
+
+fn register_hotkey_slots(hwnd: HWND, settings: &ProgramSettings) -> Vec<Slot> {
+    let mut slots = decode_slots(settings);
+    if hwnd.is_null() {
+        return slots;
+    }
+    for s in slots.iter_mut() {
+        let ok = unsafe {
+            windows_sys::Win32::UI::Input::KeyboardAndMouse::RegisterHotKey(
+                hwnd, s.id, s.mods, s.vk,
+            )
+        };
+        s.registered = ok != 0;
+        s.last_error = if ok == 0 {
+            unsafe { GetLastError() }
+        } else {
+            0
+        };
+    }
+    slots
+}
+
+fn reload_hotkeys(hwnd: HWND, settings: &ProgramSettings) {
+    if hwnd.is_null() {
+        return;
+    }
+    if let Ok(prev) = HOTKEY_SLOTS.lock() {
+        for s in prev.iter() {
+            if s.registered {
+                unsafe {
+                    windows_sys::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey(hwnd, s.id);
+                }
+            }
+        }
+    }
+    let slots = register_hotkey_slots(hwnd, settings);
+    let failed: Vec<Slot> = slots.iter().filter(|s| !s.registered).cloned().collect();
+    if !failed.is_empty() {
+        eprintln!("{}", build_conflict_report(&failed));
+    }
+    if let Ok(mut guard) = HOTKEY_SLOTS.lock() {
+        *guard = slots;
     }
 }
 
@@ -650,19 +699,9 @@ pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(),
     let sink = WinTraySink { hwnd };
 
     // --- Register the 15 hotkey slots from settings -----------------------
-    let mut slots = decode_slots(&settings);
-    for s in slots.iter_mut() {
-        let ok = unsafe {
-            windows_sys::Win32::UI::Input::KeyboardAndMouse::RegisterHotKey(
-                hwnd, s.id, s.mods, s.vk,
-            )
-        };
-        s.registered = ok != 0;
-        s.last_error = if ok == 0 {
-            unsafe { GetLastError() }
-        } else {
-            0
-        };
+    let slots = register_hotkey_slots(hwnd, &settings);
+    if let Ok(mut guard) = HOTKEY_SLOTS.lock() {
+        *guard = slots.clone();
     }
 
     // Conflict visibility: build the report, always log it to stderr.
@@ -753,9 +792,12 @@ pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(),
                 // vector position (the vector only holds assigned slots).
                 let id = msg.wParam as i32;
                 let trace = std::env::var_os("FSC_RS_TRACE").is_some();
-                let matched = resolve_hotkey(&slots, id);
+                let matched = HOTKEY_SLOTS
+                    .lock()
+                    .ok()
+                    .and_then(|s| resolve_hotkey(&s, id).cloned());
                 if trace {
-                    match matched {
+                    match &matched {
                         Some(s) => eprintln!(
                             "[trace] WM_HOTKEY id={} mode={} registered={}",
                             id, s.mode, s.registered
@@ -2150,48 +2192,24 @@ fn wait_capture_delay(settings: &mut ProgramSettings, db_path: Option<&Path>) ->
 }
 
 // ---------------------------------------------------------------------------
-// Stubs for tools / capture modes owned by parallel workers
+// Settings dialog integration
 // ---------------------------------------------------------------------------
 
-fn run_freehand_stub(
-    _settings: &ProgramSettings,
-) -> Option<crate::capture::overlay::CaptureResult> {
-    // WIRE_AFTER_MERGE: capture::freehand::run
-    println!("[capture] freehand region stub (pending WP-CAP-3 merge)");
-    None
-}
-
-fn run_fixed_region_stub(
-    _settings: &ProgramSettings,
-) -> Option<crate::capture::overlay::CaptureResult> {
-    // WIRE_AFTER_MERGE: capture::fixed_region::run
-    println!("[capture] fixed-size region stub (pending WP-CAP-3 merge)");
-    None
-}
-
-fn run_color_picker_stub(_settings: &ProgramSettings) {
-    // WIRE_AFTER_MERGE: capture::color_picker::run
-    println!("[tools] color picker stub (pending WP-CAP-4 merge)");
-}
-
-fn run_crosshair_stub(_settings: &ProgramSettings) {
-    // WIRE_AFTER_MERGE: capture::crosshair::run
-    println!("[tools] crosshair stub (pending WP-CAP-4 merge)");
-}
-
-fn run_ruler_stub(_settings: &ProgramSettings) {
-    // WIRE_AFTER_MERGE: capture::ruler::run
-    println!("[tools] ruler stub (pending WP-CAP-4 merge)");
-}
-
-fn run_focus_stub(_settings: &ProgramSettings) {
-    // WIRE_AFTER_MERGE: capture::focus::run
-    println!("[tools] screen focus stub (pending WP-CAP-4 merge)");
-}
-
-fn run_settings_dialog_stub(_settings: &mut ProgramSettings, _db_path: Option<&Path>) {
-    // WIRE_AFTER_MERGE: settings_dialog::run
-    println!("[settings] settings dialog stub (pending WP-CAP-5 merge)");
+fn run_settings_dialog(
+    settings: &mut ProgramSettings,
+    db_path: Option<&Path>,
+    editor: &Option<EditorHandle>,
+    shell_hwnd: HWND,
+    panel: HWND,
+) {
+    if crate::settings_dialog::show(settings) {
+        persist_settings(db_path, settings, "settings dialog");
+        sync_atomics_from_settings(settings);
+        crate::i18n::set_current(settings.language());
+        let sink = WinTraySink { hwnd: shell_hwnd };
+        apply_icon_size_change(panel, editor, &sink, settings.icon_size());
+        reload_hotkeys(shell_hwnd, settings);
+    }
 }
 
 pub(crate) fn dispatch_mode(
@@ -2271,7 +2289,7 @@ pub(crate) fn dispatch_mode(
                 apply_actions(&vis.resolve(&raw), panel, editor);
                 return;
             }
-            let res = run_freehand_stub(settings);
+            let res = crate::capture::freehand::run(settings);
             handle_capture_result(
                 MODE_FREEHAND,
                 res,
@@ -2329,11 +2347,11 @@ pub(crate) fn dispatch_mode(
         }
         MODE_PICKER => {
             println!("[hotkey] color picker (mode 8)");
-            run_color_picker_stub(settings);
+            crate::capture::color_picker::run(settings);
         }
         MODE_RULER => {
             println!("[hotkey] screen ruler (mode 9)");
-            run_ruler_stub(settings);
+            crate::capture::ruler::run(settings);
         }
         MODE_FIXED_REGION => {
             println!("[hotkey] fixed-size region (mode 10)");
@@ -2343,7 +2361,7 @@ pub(crate) fn dispatch_mode(
                 apply_actions(&vis.resolve(&raw), panel, editor);
                 return;
             }
-            let res = run_fixed_region_stub(settings);
+            let res = crate::capture::fixed_region::run(settings);
             handle_capture_result(
                 MODE_FIXED_REGION,
                 res,
@@ -2367,15 +2385,15 @@ pub(crate) fn dispatch_mode(
         }
         MODE_CROSSHAIR => {
             println!("[hotkey] screen crosshair (mode 13)");
-            run_crosshair_stub(settings);
+            crate::capture::crosshair::run(settings);
         }
         MODE_SETTINGS => {
             println!("[hotkey] settings dialog (mode 14)");
-            run_settings_dialog_stub(settings, db_path);
+            run_settings_dialog(settings, db_path, editor, shell_hwnd, panel);
         }
         MODE_FOCUS => {
             println!("[hotkey] screen focus (mode 15)");
-            run_focus_stub(settings);
+            crate::capture::focus::run(settings);
         }
         0 => println!("[hotkey] slot registered but no handler wired yet"),
         m => println!("[hotkey] mode {m} -- not implemented"),

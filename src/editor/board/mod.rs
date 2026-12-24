@@ -32,7 +32,7 @@ mod tests;
 mod tool;
 
 use paint::{apply_create, paint_object, rects_intersect, resolve_object_font};
-pub use tool::{egui_key_to_char, Tool};
+pub use tool::Tool;
 
 /// Interaction state (spec 05 §3.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

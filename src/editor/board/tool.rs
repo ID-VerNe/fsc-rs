@@ -6,6 +6,7 @@ use crate::editor::model::Kind;
 /// (it passes the raw key here), so shifted letters come back lowercase.
 /// This covers the ASCII the inline editor accepts; IME / dead keys are
 /// out of scope for now.
+#[allow(dead_code)]
 pub fn egui_key_to_char(key: egui::Key) -> Option<char> {
     Some(match key {
         egui::Key::A => 'a',

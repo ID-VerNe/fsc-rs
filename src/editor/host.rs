@@ -788,8 +788,12 @@ impl Page {
             return;
         }
         let mut canvas = raster::Canvas::from_rgba(w, h, vec![0; w * h * 4]);
-        // WIRE_AFTER_MERGE: board.paint_with_base(&mut canvas, Some(&self.base.data))
-        self.board.paint(&mut canvas, &font);
+        let base_slice = self
+            .board
+            .pixels
+            .as_deref()
+            .or_else(|| self.base.as_ref().map(|b| b.data.as_slice()));
+        self.board.paint_with_base(&mut canvas, &font, base_slice);
         let img = ColorImage::from_rgba_unmultiplied([w, h], &canvas.data);
         self.annot_tex = Some(ctx.load_texture("annotations", img, TextureOptions::LINEAR));
         self.dirty = false;
@@ -1084,75 +1088,17 @@ pub(super) fn paste_objects_into_board(
 /// Move all currently selected objects to the top (end) of `board.objects`,
 /// preserving their relative order and updating `board.selected`.
 pub(super) fn bring_to_front_objects(board: &mut Board) -> bool {
-    if board.selected.is_empty() || board.objects.len() < 2 {
-        return false;
-    }
-    let mut sel = board.selected.clone();
-    sel.sort_unstable();
-    sel.dedup();
-    let n = board.objects.len();
-    // Already at the very front in contiguous order?
-    let already_front = sel.len() <= n
-        && sel
-            .iter()
-            .enumerate()
-            .all(|(k, &idx)| idx == n - sel.len() + k);
-    if already_front {
-        return false;
-    }
-    board
-        .undo
-        .push(board::UndoSnapshot::Objects(board.objects.clone()));
-    board.redo.clear();
-    let mut moved = Vec::with_capacity(sel.len());
-    let mut kept = Vec::with_capacity(n - sel.len());
-    for (i, obj) in board.objects.drain(..).enumerate() {
-        if sel.binary_search(&i).is_ok() {
-            moved.push(obj);
-        } else {
-            kept.push(obj);
-        }
-    }
-    let start = kept.len();
-    kept.extend(moved);
-    board.objects = kept;
-    board.selected = (start..board.objects.len()).collect();
-    board.modified = true;
-    true
+    board.selected.sort_unstable();
+    board.selected.dedup();
+    board.bring_to_front()
 }
 
 /// Move all currently selected objects to the bottom (front) of `board.objects`,
 /// preserving their relative order and updating `board.selected`.
 pub(super) fn send_to_back_objects(board: &mut Board) -> bool {
-    if board.selected.is_empty() || board.objects.len() < 2 {
-        return false;
-    }
-    let mut sel = board.selected.clone();
-    sel.sort_unstable();
-    sel.dedup();
-    let already_back = sel.iter().enumerate().all(|(k, &idx)| idx == k);
-    if already_back {
-        return false;
-    }
-    board
-        .undo
-        .push(board::UndoSnapshot::Objects(board.objects.clone()));
-    board.redo.clear();
-    let mut moved = Vec::with_capacity(sel.len());
-    let mut kept = Vec::with_capacity(board.objects.len() - sel.len());
-    for (i, obj) in board.objects.drain(..).enumerate() {
-        if sel.binary_search(&i).is_ok() {
-            moved.push(obj);
-        } else {
-            kept.push(obj);
-        }
-    }
-    let count = moved.len();
-    moved.extend(kept);
-    board.objects = moved;
-    board.selected = (0..count).collect();
-    board.modified = true;
-    true
+    board.selected.sort_unstable();
+    board.selected.dedup();
+    board.send_to_back()
 }
 
 /// button plus a 16-colour palette popup — the simplest thing that meets
