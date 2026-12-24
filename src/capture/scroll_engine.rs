@@ -350,6 +350,12 @@ fn match_offset(
 /// alignment was found. `max_search` bounds the search (the caller uses
 /// the running `maxD` plus a margin, so a big jump is still found).
 pub fn detect_delta(prev: &Frame, cur: &Frame, max_search: i32) -> i32 {
+    detect_delta_with_hint(prev, cur, max_search, 0)
+}
+
+/// Detect the vertical scroll delta between two frames, propagating
+/// `prev_delta` to the vote tie-breaker (spec 02 §8.1 step 5).
+pub fn detect_delta_with_hint(prev: &Frame, cur: &Frame, max_search: i32, prev_delta: i32) -> i32 {
     // Four bands down the frame (spec 02 §8.1 family 1: bands 0..3).
     let band_h = cur.h / 4;
     if band_h < 8 {
@@ -369,7 +375,36 @@ pub fn detect_delta(prev: &Frame, cur: &Frame, max_search: i32) -> i32 {
             candidates.push(c);
         }
     }
-    resolve_vote(&candidates, 0)
+    resolve_vote(&candidates, prev_delta)
+}
+
+/// Returns true when the frame has no horizontal texture in any of the
+/// four probe bands (e.g. blank or loading page).
+pub fn is_blank_frame(f: &Frame) -> bool {
+    let band_h = f.h / 4;
+    if band_h < 8 {
+        return true;
+    }
+    for b in 0..4 {
+        let y0 = b * band_h;
+        let y1 = if b == 3 { f.h } else { y0 + band_h };
+        let mid = (y0 + y1) / 2;
+        if structure_fraction(f, mid, 4) >= 0.125 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Stall limit for the current frame (spec 02 §9.2): 5 on normal content,
+/// relaxed to 20 on blank/loading pages so transient blank sections do not
+/// prematurely terminate scrolling.
+pub fn stall_limit_for_frame(cur: &Frame) -> u32 {
+    if is_blank_frame(cur) {
+        20
+    } else {
+        5
+    }
 }
 
 /// Majority vote over candidates (spec 02 §8.1 step 5): the value with
@@ -656,5 +691,45 @@ mod tests {
             copy_block(frame.as_ptr(), 9, 3, acc.as_mut_ptr(), 12, 4, blk);
         }
         assert_eq!(acc.len(), 48);
+    }
+
+    #[test]
+    fn blank_frame_relaxes_stall_limit_to_20() {
+        let stride = (64 * 3 + 3) & !3;
+        let blank_bits = vec![0xFFu8; stride * 100];
+        let blank = Frame {
+            bits: &blank_bits,
+            w: 64,
+            h: 100,
+            stride,
+        };
+        assert!(is_blank_frame(&blank));
+        assert_eq!(stall_limit_for_frame(&blank), 20);
+
+        let textured = striped_frame(64, 100);
+        assert!(!is_blank_frame(&textured));
+        assert_eq!(stall_limit_for_frame(&textured), 5);
+    }
+
+    #[test]
+    fn detect_delta_with_hint_matches_shift() {
+        let prev = striped_frame(64, 120);
+        let mut cur_bits = vec![0u8; prev.stride * 100];
+        for y in 0..100 {
+            for x in 0..64 {
+                let src = (y + 18) as usize * prev.stride + x as usize * 3;
+                let dst = y as usize * prev.stride + x as usize * 3;
+                cur_bits[dst] = prev.bits[src];
+                cur_bits[dst + 1] = prev.bits[src + 1];
+                cur_bits[dst + 2] = prev.bits[src + 2];
+            }
+        }
+        let cur = Frame {
+            bits: &cur_bits,
+            w: 64,
+            h: 100,
+            stride: prev.stride,
+        };
+        assert_eq!(detect_delta_with_hint(&prev, &cur, 40, 18), 18);
     }
 }

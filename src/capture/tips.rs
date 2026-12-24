@@ -119,24 +119,37 @@ pub const HINTS: [&str; 6] = [
     "- ESC key to cancel",
 ];
 
+/// Compute client-relative top-left origins for both tips panels on `mon`.
+pub fn compute_panel_positions(
+    mon: &MonitorInfo,
+    desktop: crate::capture::freeze::DesktopRect,
+    dpi: i32,
+) -> ((i32, i32), (i32, i32)) {
+    let pw = scale(PANEL_W, dpi);
+    let ph = scale(PANEL_H, dpi);
+    let max_x = (desktop.width - pw).max(0);
+    let max_y = (desktop.height - ph).max(0);
+    let p1x = (mon.left - desktop.left).clamp(0, max_x);
+    let p1y = (mon.top - desktop.top).clamp(0, max_y);
+    let p2x = (mon.right - pw - desktop.left).clamp(0, max_x);
+    let p2y = (mon.bottom - ph - desktop.top).clamp(0, max_y);
+    ((p1x, p1y), (p2x, p2y))
+}
+
 /// Place the two tips panels at the monitor corners (spec 01 §2.3, §6.1).
 pub unsafe fn place_tips_panels(ov: &mut Overlay, mon: &MonitorInfo) {
     if mon.index < 0 {
         return;
     }
-    let dpi = ov.dpi;
-    let dl = ov.desktop.left;
-    let dt = ov.desktop.top;
-    let pw = scale(PANEL_W, dpi);
-    let ph = scale(PANEL_H, dpi);
+    let ((p1x, p1y), (p2x, p2y)) = compute_panel_positions(mon, ov.desktop, ov.dpi);
     ov.tips_panel1 = TipsPanel {
-        left: mon.left - dl,
-        top: mon.top - dt,
+        left: p1x,
+        top: p1y,
         visible: ov.tips_visible,
     };
     ov.tips_panel2 = TipsPanel {
-        left: (mon.right - pw) + mon.left - dl,
-        top: (mon.bottom - ph) + mon.top - dt,
+        left: p2x,
+        top: p2y,
         visible: ov.tips_visible,
     };
 }
@@ -244,6 +257,12 @@ fn panel_rect(p: &TipsPanel, dpi: i32) -> Rect {
 unsafe fn restore_region(ov: &Overlay, left: i32, top: i32, dpi: i32) {
     let w = scale(PANEL_W, dpi);
     let h = scale(PANEL_H, dpi);
+    let x0 = left.max(0);
+    let x1 = (left + w).min(ov.desktop.width);
+    if x1 <= x0 {
+        return;
+    }
+    let copy_bytes = ((x1 - x0) as usize) * 3;
     let limit = ov.desktop.height;
     for row in 0..h {
         let sy = top + row;
@@ -251,11 +270,11 @@ unsafe fn restore_region(ov: &Overlay, left: i32, top: i32, dpi: i32) {
             continue;
         }
         let src =
-            (ov.master_bits as *const u8).add(sy as usize * ov.master_stride + (left as usize) * 3);
+            (ov.master_bits as *const u8).add(sy as usize * ov.master_stride + (x0 as usize) * 3);
         let dst = ov
             .work_bits_ptr
-            .add(sy as usize * ov.work_stride + (left as usize) * 3);
-        std::ptr::copy_nonoverlapping(src, dst, (w as usize) * 3);
+            .add(sy as usize * ov.work_stride + (x0 as usize) * 3);
+        std::ptr::copy_nonoverlapping(src, dst, copy_bytes);
     }
 }
 
@@ -507,5 +526,45 @@ mod tests {
     fn hints_are_six_lines() {
         assert_eq!(HINTS.len(), 6);
         assert!(HINTS.iter().all(|h| h.starts_with("- ")));
+    }
+
+    #[test]
+    fn panel_positions_stay_in_bounds_on_secondary_and_negative_monitors() {
+        use crate::capture::freeze::DesktopRect;
+
+        // Three-monitor virtual desktop with negative-origin left monitor:
+        // left [-1920..0, 0..1080], primary [0..1920, 0..1080], right [1920..3840, 0..1080]
+        let desktop = DesktopRect {
+            left: -1920,
+            top: 0,
+            width: 5760,
+            height: 1080,
+        };
+
+        // Left monitor (negative screen coords).
+        let left_mon = MonitorInfo {
+            index: 1,
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        let (p1, p2) = compute_panel_positions(&left_mon, desktop, 96);
+        assert_eq!(p1, (0, 0));
+        assert_eq!(p2, (1920 - PANEL_W, 1080 - PANEL_H));
+
+        // Right secondary monitor (positive non-zero origin).
+        let right_mon = MonitorInfo {
+            index: 3,
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1080,
+        };
+        let (p1, p2) = compute_panel_positions(&right_mon, desktop, 96);
+        assert_eq!(p1, (3840, 0));
+        assert_eq!(p2, (5760 - PANEL_W, 1080 - PANEL_H));
+        assert!(p2.0 + PANEL_W <= desktop.width);
+        assert!(p2.1 + PANEL_H <= desktop.height);
     }
 }

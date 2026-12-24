@@ -371,14 +371,10 @@ impl FrozenDesktop {
             let stride = (rect.width as usize * 3 + 3) & !3;
 
             // Optional cursor compositing (0x775f18). The cursor is drawn
-            // straight into the frozen DIB; its hotspot position is not read
-            // by any consumer, so the returned value is discarded.
+            // straight into the frozen DIB (`mem_dc`); its hotspot position is
+            // not read by any consumer, so the returned value is discarded.
             if include_cursor {
-                let hdc_target = GetDC(std::ptr::null_mut());
-                if !hdc_target.is_null() {
-                    let _ = composite_cursor(hdc_target, rect);
-                    ReleaseDC(std::ptr::null_mut(), hdc_target);
-                }
+                let _ = composite_cursor(mem_dc, rect);
             }
 
             let t_blt = t0.elapsed();
@@ -634,5 +630,17 @@ mod tests {
         drop(a);
         let b = FrozenDesktop::grab(false);
         assert!(b.is_some());
+    }
+
+    /// Freezing with cursor compositing enabled must succeed and target the
+    /// frozen DIB without error.
+    #[test]
+    fn freeze_with_cursor_succeeds() {
+        crate::dpi::declare_per_monitor_v2();
+        let d = DesktopRect::virtual_screen();
+        let f = FrozenDesktop::grab(true).expect("freeze with cursor failed");
+        assert_eq!(f.rect.width, d.width);
+        assert_eq!(f.rect.height, d.height);
+        assert!(!f.bits.is_null());
     }
 }
