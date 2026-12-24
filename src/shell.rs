@@ -10,42 +10,132 @@
 //! All 15 slots are read from settings; nothing is hard-coded.
 
 use std::mem;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
+use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, CreateBitmap, CreateFontW, CreateSolidBrush, DeleteDC, DeleteObject, EndPaint,
+    FillRect, GetDC, GetDeviceCaps, InvalidateRect, ReleaseDC, SelectObject, SetBkMode,
+    SetStretchBltMode, SetTextColor, StretchDIBits, TextOutW, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    DIB_RGB_COLORS, HALFTONE, HDC, HORZRES, LOGPIXELSX, SRCCOPY, TRANSPARENT, VERTRES,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
+use windows_sys::Win32::UI::Controls::Dialogs::{
+    PrintDlgW, PD_NOPAGENUMS, PD_NOSELECTION, PD_RETURNDC, PRINTDLGW,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
 use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconA, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_MODIFY, NOTIFYICONDATAA,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExA, DefWindowProcA, DestroyMenu,
-    DestroyWindow, DispatchMessageA, GetCursorPos, GetMessageA, GetSystemMetrics, GetWindowRect,
-    MessageBoxW, MoveWindow, RegisterClassExA, SetForegroundWindow, ShowWindow, TrackPopupMenu,
+    DestroyWindow, DispatchMessageA, GetClientRect, GetCursorPos, GetMessageA, GetSystemMetrics,
+    GetWindowRect, KillTimer, MessageBoxW, MoveWindow, PeekMessageA, RegisterClassExA,
+    SetForegroundWindow, SetTimer, ShowWindow, SystemParametersInfoA, TrackPopupMenu,
     TranslateMessage, CS_HREDRAW, CS_VREDRAW, HICON, HMENU, ICONINFO, MB_ICONERROR, MB_ICONWARNING,
-    MB_OK, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, SM_CXSCREEN,
-    SM_CYSCREEN, SW_HIDE, SW_SHOW, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DESTROY, WM_HOTKEY,
-    WNDCLASSEXA, WS_EX_NOACTIVATE, WS_POPUP,
+    MB_OK, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, PM_REMOVE,
+    SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, WM_DESTROY, WM_HOTKEY, WM_PAINT, WM_TIMER, WNDCLASSEXA, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::config::{IconSize, ProgramSettings};
-use crate::editor::host::EditorHandle;
+use crate::editor::host::{EditorHandle, Result as DrawResult};
 use crate::winvis::force_foreground;
 use crate::winvis::{Action, Role, VisState, WinEvent};
 
-/// Capture-mode ids (spec 04 §1.4: slot number == mode id for 1..13,15).
+/// Capture-mode ids (spec 04 §1.4: slot number == mode id for 1..=15).
+pub const MODE_ACTIVE_WINDOW: i32 = 1;
 pub const MODE_WINDOW_OBJECT: i32 = 2;
 pub const MODE_RECTANGLE: i32 = 3;
-pub const MODE_SCROLLING: i32 = 6;
-/// Standalone Screen Magnifier (spec 01 §5). The original launches it from
-/// the main panel (`FUN_00778ad8`), not a capture hotkey slot; slot 1 is
-/// claimed here as its toggle. [S] slot assignment unverified against
-/// fsc.db -- see TASK.md.
-pub const MODE_MAGNIFIER: i32 = 1;
-/// Capture the foreground window without the picker overlay; the panel's
-/// "Active" button needs a one-click path distinct from Window / Object.
-pub const MODE_ACTIVE_WINDOW: i32 = 20;
-/// Full virtual screen, no overlay (`BntFullScreen`).
+pub const MODE_FREEHAND: i32 = 4;
 pub const MODE_FULL_SCREEN: i32 = 5;
+pub const MODE_SCROLLING: i32 = 6;
+pub const MODE_MAGNIFIER: i32 = 7;
+pub const MODE_PICKER: i32 = 8;
+pub const MODE_RULER: i32 = 9;
+pub const MODE_FIXED_REGION: i32 = 10;
+pub const MODE_REPEAT: i32 = 11;
+pub const MODE_PASTE_CLIPBOARD: i32 = 12;
+pub const MODE_CROSSHAIR: i32 = 13;
+pub const MODE_SETTINGS: i32 = 14;
+pub const MODE_FOCUS: i32 = 15;
+
+/// Output destination (`CaptureDestination` in `fsc.db`, spec 04 §4.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CaptureDest {
+    Editor = 0,
+    Clipboard = 1,
+    File = 2,
+    AutoSave = 3,
+    Printer = 4,
+    Draw = 9,
+}
+
+impl CaptureDest {
+    pub(crate) fn from_setting(v: Option<i8>) -> Self {
+        match v {
+            Some(0) => Self::Editor,
+            Some(1) => Self::Clipboard,
+            Some(2) => Self::File,
+            Some(3) => Self::AutoSave,
+            Some(4) => Self::Printer,
+            Some(9) => Self::Draw,
+            _ => Self::Editor,
+        }
+    }
+
+    pub(crate) const fn as_setting(self) -> i8 {
+        self as i8
+    }
+
+    /// Map the Output submenu index (0..=5) to the persisted `CaptureDestination` enum.
+    pub(crate) fn from_menu_index(idx: usize) -> Option<Self> {
+        Some(match idx {
+            0 => Self::Editor,
+            1 => Self::Draw,
+            2 => Self::Clipboard,
+            3 => Self::File,
+            4 => Self::AutoSave,
+            5 => Self::Printer,
+            _ => return None,
+        })
+    }
+
+    /// Inverse of [`Self::from_menu_index`]: which Output submenu row should be checked.
+    pub(crate) const fn menu_index(self) -> usize {
+        match self {
+            Self::Editor => 0,
+            Self::Draw => 1,
+            Self::Clipboard => 2,
+            Self::File => 3,
+            Self::AutoSave => 4,
+            Self::Printer => 5,
+        }
+    }
+}
+
+/// Map a Delay submenu row index to delay seconds (`0 => 0`, `2..=10 => 1..=9`).
+/// Row 1 is the separator between "No Delay" and "1 second".
+pub(crate) fn delay_secs_from_menu_index(idx: usize) -> Option<i32> {
+    match idx {
+        0 => Some(0),
+        2..=10 => Some((idx - 1) as i32),
+        _ => None,
+    }
+}
+
+/// Inverse of [`delay_secs_from_menu_index`]: which Delay submenu row gets `MF_CHECKED`.
+pub(crate) fn delay_menu_index(secs: i32) -> usize {
+    if secs <= 0 {
+        0
+    } else {
+        (secs.clamp(1, 9) + 1) as usize
+    }
+}
 
 /// One hotkey slot. RegisterHotKey id = slot index (the original uses
 /// GlobalAddAtom ids, an implementation detail unobservable to us).
@@ -164,22 +254,38 @@ fn mods_to_win32(ctrl: u32) -> u32 {
 ///
 /// | slot | mode id | action |
 /// |------|---------|--------|
-/// | 1    | 1  (`MODE_MAGNIFIER`)        | screen magnifier toggle |
-/// | 2    | 2  (`MODE_WINDOW_OBJECT`)     | window / object picker overlay |
-/// | 3    | 3  (`MODE_RECTANGLE`)         | rectangular region overlay |
-/// | 6    | 6  (`MODE_SCROLLING`)         | scrolling-window stitch overlay |
-/// | other| 0                             | registered so a conflict surfaces, but no handler wired yet |
-///
-/// Slots 4 (freehand), 5 (active/full screen), 7–15 map to panel/tray
-/// commands rather than a global-hotkey capture mode; their hotkey combos
-/// are still registered so an OS-level conflict is reported instead of
-/// silently dropping the key.
+/// | 1    | 1  (`MODE_ACTIVE_WINDOW`)    | capture active window |
+/// | 2    | 2  (`MODE_WINDOW_OBJECT`)    | window / object picker overlay |
+/// | 3    | 3  (`MODE_RECTANGLE`)        | rectangular region overlay |
+/// | 4    | 4  (`MODE_FREEHAND`)         | freehand region overlay |
+/// | 5    | 5  (`MODE_FULL_SCREEN`)      | full virtual screen capture |
+/// | 6    | 6  (`MODE_SCROLLING`)        | scrolling-window stitch overlay |
+/// | 7    | 7  (`MODE_MAGNIFIER`)        | screen magnifier toggle |
+/// | 8    | 8  (`MODE_PICKER`)           | screen color picker |
+/// | 9    | 9  (`MODE_RULER`)            | screen ruler |
+/// | 10   | 10 (`MODE_FIXED_REGION`)     | fixed-size region overlay |
+/// | 11   | 11 (`MODE_REPEAT`)           | repeat last capture |
+/// | 12   | 12 (`MODE_PASTE_CLIPBOARD`)  | import from clipboard |
+/// | 13   | 13 (`MODE_CROSSHAIR`)        | screen crosshair |
+/// | 14   | 14 (`MODE_SETTINGS`)         | settings dialog |
+/// | 15   | 15 (`MODE_FOCUS`)            | screen focus |
 fn mode_for_slot(slot: usize) -> i32 {
     match slot {
-        1 => MODE_MAGNIFIER,
+        1 => MODE_ACTIVE_WINDOW,
         2 => MODE_WINDOW_OBJECT,
         3 => MODE_RECTANGLE,
+        4 => MODE_FREEHAND,
+        5 => MODE_FULL_SCREEN,
         6 => MODE_SCROLLING,
+        7 => MODE_MAGNIFIER,
+        8 => MODE_PICKER,
+        9 => MODE_RULER,
+        10 => MODE_FIXED_REGION,
+        11 => MODE_REPEAT,
+        12 => MODE_PASTE_CLIPBOARD,
+        13 => MODE_CROSSHAIR,
+        14 => MODE_SETTINGS,
+        15 => MODE_FOCUS,
         _ => 0,
     }
 }
@@ -221,10 +327,14 @@ fn vk_label(vk: u32) -> String {
         0x12 => "Alt".to_string(),
         0x1B => "Esc".to_string(),
         0x20 => "Space".to_string(),
-        0x2C => crate::i18n::t("combo.vk_comma").to_string(),
+        0x2C => "PrintScreen".to_string(),
+        0x2D => "Insert".to_string(),
+        0x2E => "Delete".to_string(),
+        0xBC => crate::i18n::t("combo.vk_comma").to_string(),
         v if (0x30..=0x39).contains(&v) || (0x41..=0x5A).contains(&v) => {
             ((v as u8) as char).to_string()
         }
+        v if (0x70..=0x7B).contains(&v) => format!("F{}", v - 0x6F),
         v => format!("VK_{v:#04X}"),
     }
 }
@@ -237,12 +347,21 @@ pub(crate) fn combo_label(mods: u32, vk: u32) -> String {
 /// i18n key for a capture mode's display name.
 fn mode_key(mode: i32) -> &'static str {
     match mode {
-        MODE_MAGNIFIER => "mode.magnifier",
+        MODE_ACTIVE_WINDOW => "mode.active_window",
         MODE_WINDOW_OBJECT => "mode.window_object",
         MODE_RECTANGLE => "mode.rectangle",
-        MODE_SCROLLING => "mode.scrolling",
-        MODE_ACTIVE_WINDOW => "mode.active_window",
+        MODE_FREEHAND => "mode.freehand",
         MODE_FULL_SCREEN => "mode.full_screen",
+        MODE_SCROLLING => "mode.scrolling",
+        MODE_MAGNIFIER => "mode.magnifier",
+        MODE_PICKER => "mode.picker",
+        MODE_RULER => "mode.ruler",
+        MODE_FIXED_REGION => "mode.fixed_region",
+        MODE_REPEAT => "mode.repeat",
+        MODE_PASTE_CLIPBOARD => "mode.paste_clipboard",
+        MODE_CROSSHAIR => "mode.crosshair",
+        MODE_SETTINGS => "mode.settings",
+        MODE_FOCUS => "mode.focus",
         _ => "mode.unknown",
     }
 }
@@ -602,6 +721,16 @@ pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(),
     }
     eprintln!("press Ctrl+C to exit");
 
+    // Sync runtime atomics from persisted settings (spec 04 §4.1 / §3.1).
+    sync_atomics_from_settings(&settings);
+    if let Some(ref p) = settings.lastest_file_name_w {
+        if !p.is_empty() {
+            if let Ok(mut g) = LAST_SAVED_PATH.lock() {
+                *g = Some(PathBuf::from(p));
+            }
+        }
+    }
+
     // Message loop: hotkeys and tray callbacks both arrive here.
     let mut msg = unsafe { mem::zeroed() };
     let mut settings_ref = settings;
@@ -615,6 +744,9 @@ pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(),
             break; // WM_QUIT (0) or error (-1)
         }
         match msg.message {
+            WM_TIMER if msg.wParam == DRAW_POLL_TIMER => {
+                poll_direct_draw(hwnd, &settings_ref, &editor, panel, &mut vis);
+            }
             WM_HOTKEY => {
                 // wParam is the RegisterHotKey id, which we set to the
                 // slot index (1..=15). Find the slot by id, not by
@@ -633,7 +765,15 @@ pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(),
                 }
                 if let Some(s) = matched {
                     if s.registered {
-                        dispatch_mode(s.mode, &settings_ref, &editor, panel, &mut vis);
+                        dispatch_mode(
+                            s.mode,
+                            &mut settings_ref,
+                            Some(&db_path),
+                            &editor,
+                            hwnd,
+                            panel,
+                            &mut vis,
+                        );
                     }
                 }
             }
@@ -648,7 +788,7 @@ pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(),
                     }
                 } else if event == 0x0205 {
                     // Right click: the TMainPanel.TrayMenu subset.
-                    if let Some(cmd) = tray_menu(hwnd, panel, &settings_ref) {
+                    if let Some(cmd) = tray_menu(hwnd, panel, &mut settings_ref, &db_path) {
                         if cmd == crate::main_panel::CMD_EXIT {
                             break;
                         }
@@ -660,9 +800,7 @@ pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(),
                             // panel, Draw page and tray in place (issue #22): no
                             // restart required.
                             settings_ref.icon_size = Some(tier.as_i8());
-                            if let Err(e) = crate::config::save(&db_path, &settings_ref) {
-                                eprintln!("[settings] icon size not persisted: {e}");
-                            }
+                            persist_settings(Some(&db_path), &settings_ref, "icon size");
                             apply_icon_size_change(panel, &editor, &sink, *tier);
                             continue;
                         }
@@ -673,13 +811,19 @@ pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(),
                                 // (menus, egui frames) read the atomic again.
                                 crate::i18n::set_current(lang);
                                 settings_ref.language_no = Some(lang.as_i8());
-                                if let Err(e) = crate::config::save(&db_path, &settings_ref) {
-                                    eprintln!("[settings] language not persisted: {e}");
-                                }
+                                persist_settings(Some(&db_path), &settings_ref, "language");
                             }
                             continue;
                         }
-                        run_panel_command(cmd, &settings_ref, &editor, panel, &mut vis);
+                        run_panel_command(
+                            cmd,
+                            &mut settings_ref,
+                            Some(&db_path),
+                            &editor,
+                            hwnd,
+                            panel,
+                            &mut vis,
+                        );
                     }
                 }
             }
@@ -688,11 +832,25 @@ pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(),
                 if cmd == crate::main_panel::CMD_EXIT {
                     break;
                 }
-                if !panel.is_null() {
+                let keep_panel_visible = matches!(
+                    cmd,
+                    crate::main_panel::CMD_OUTPUT
+                        | crate::main_panel::CMD_DELAY
+                        | crate::main_panel::CMD_SETTINGS
+                );
+                if !keep_panel_visible && !panel.is_null() {
                     unsafe { ShowWindow(panel, SW_HIDE) };
                 }
-                run_panel_command(cmd, &settings_ref, &editor, panel, &mut vis);
-                if !panel.is_null() {
+                run_panel_command(
+                    cmd,
+                    &mut settings_ref,
+                    Some(&db_path),
+                    &editor,
+                    hwnd,
+                    panel,
+                    &mut vis,
+                );
+                if !keep_panel_visible && !panel.is_null() {
                     unsafe { ShowWindow(panel, SW_SHOW) };
                 }
             }
@@ -714,7 +872,12 @@ pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(),
 /// PDF/Join, Settings and panel-position commands; this builds the same
 /// tree instead of a hand-written subset. Commands this build has no
 /// backend for stay visible but greyed, so the surface is never shortened.
-fn tray_menu(owner: HWND, panel: HWND, settings: &ProgramSettings) -> Option<i32> {
+fn tray_menu(
+    owner: HWND,
+    panel: HWND,
+    settings: &mut ProgramSettings,
+    db_path: &Path,
+) -> Option<i32> {
     unsafe {
         let menu = CreatePopupMenu();
         if menu.is_null() {
@@ -760,8 +923,8 @@ fn tray_menu(owner: HWND, panel: HWND, settings: &ProgramSettings) -> Option<i32
         );
         item(
             menu,
-            MF_GRAYED | MF_STRING,
-            1401,
+            MF_STRING,
+            crate::main_panel::CMD_FREEHAND as usize,
             crate::i18n::t("cmd.freehand_region"),
         );
         item(
@@ -778,8 +941,8 @@ fn tray_menu(owner: HWND, panel: HWND, settings: &ProgramSettings) -> Option<i32
         );
         item(
             menu,
-            MF_GRAYED | MF_STRING,
-            1402,
+            MF_STRING,
+            crate::main_panel::CMD_FIXED_REGION as usize,
             crate::i18n::t("cmd.fixed_region"),
         );
         item(
@@ -791,48 +954,17 @@ fn tray_menu(owner: HWND, panel: HWND, settings: &ProgramSettings) -> Option<i32
         sep(menu);
 
         sub(menu, crate::i18n::t("cmd.output"), &|m| {
-            item(
-                m,
-                MF_STRING | MF_DISABLED,
-                0,
-                crate::i18n::t("tray.dest_caption"),
-            );
-            sep(m);
-            for (i, key) in DESTINATIONS.iter().enumerate() {
-                let id = TRAY_DEST_BASE + i;
-                let mut flags = MF_STRING;
-                if CAPTURE_DEST.load(std::sync::atomic::Ordering::Relaxed) == i as i32 {
-                    flags |= MF_CHECKED;
-                }
-                if matches!(i, 4..=11) {
-                    flags |= MF_GRAYED;
-                }
-                item(m, flags, id, crate::i18n::t(key));
-            }
+            populate_output_menu(m, settings, false);
         });
         sub(menu, crate::i18n::t("tray.options"), &|m| {
             sub(m, crate::i18n::t("cmd.delay_before"), &|m| {
-                let cur = DELAY_SECS.load(std::sync::atomic::Ordering::Relaxed);
-                for (i, key) in DELAY_LABELS.iter().enumerate() {
-                    let mut flags = MF_STRING;
-                    if cur == i as i32 {
-                        flags |= MF_CHECKED;
-                    }
-                    item(m, flags, TRAY_DELAY_BASE + i, crate::i18n::t(key));
-                }
-                sep(m);
-                item(
-                    m,
-                    MF_GRAYED | MF_STRING,
-                    0,
-                    crate::i18n::t("tray.delay_auto_reset"),
-                );
+                populate_delay_menu(m, settings);
             });
             sep(m);
             item(
                 m,
                 MF_STRING
-                    | if INCLUDE_CURSOR.load(std::sync::atomic::Ordering::Relaxed) {
+                    | if settings.display_mouse_cursor.unwrap_or(false) {
                         MF_CHECKED
                     } else {
                         0
@@ -842,8 +974,13 @@ fn tray_menu(owner: HWND, panel: HWND, settings: &ProgramSettings) -> Option<i32
             );
             item(
                 m,
-                MF_GRAYED | MF_STRING,
-                TRAY_TOGGLE_BASE + 1,
+                MF_STRING
+                    | if settings.auto_copy_to_clipboard.unwrap_or(false) {
+                        MF_CHECKED
+                    } else {
+                        0
+                    },
+                TRAY_TOGGLE_AUTO_COPY,
                 crate::i18n::t("tray.copy_clipboard"),
             );
             item(
@@ -860,8 +997,13 @@ fn tray_menu(owner: HWND, panel: HWND, settings: &ProgramSettings) -> Option<i32
             );
             item(
                 m,
-                MF_GRAYED | MF_STRING,
-                TRAY_TOGGLE_BASE + 4,
+                MF_STRING
+                    | if settings.preview_in_editor.unwrap_or(false) {
+                        MF_CHECKED
+                    } else {
+                        0
+                    },
+                TRAY_TOGGLE_PREVIEW_EDITOR,
                 crate::i18n::t("tray.preview_editor"),
             );
             sep(m);
@@ -891,21 +1033,21 @@ fn tray_menu(owner: HWND, panel: HWND, settings: &ProgramSettings) -> Option<i32
             );
             item(
                 m,
-                MF_GRAYED | MF_STRING,
-                1501,
+                MF_STRING,
+                TRAY_OPEN_FILE_OPEN,
                 crate::i18n::t("tray.open_file_open"),
             );
             item(
                 m,
-                MF_GRAYED | MF_STRING,
-                1502,
+                MF_STRING,
+                TRAY_OPEN_FILE_CLIPBOARD,
                 crate::i18n::t("tray.open_file_clipboard"),
             );
         });
         item(
             menu,
-            MF_GRAYED | MF_STRING,
-            1503,
+            MF_STRING,
+            TRAY_OPEN_LAST_LOCATION,
             crate::i18n::t("tray.open_last_location"),
         );
         sep(menu);
@@ -924,8 +1066,8 @@ fn tray_menu(owner: HWND, panel: HWND, settings: &ProgramSettings) -> Option<i32
         );
         item(
             menu,
-            MF_GRAYED | MF_STRING,
-            1512,
+            MF_STRING,
+            crate::main_panel::CMD_FOCUS as usize,
             crate::i18n::t("cmd.screen_focus"),
         );
         item(
@@ -936,20 +1078,20 @@ fn tray_menu(owner: HWND, panel: HWND, settings: &ProgramSettings) -> Option<i32
         );
         item(
             menu,
-            MF_GRAYED | MF_STRING,
-            1513,
+            MF_STRING,
+            crate::main_panel::CMD_PICKER as usize,
             crate::i18n::t("cmd.color_picker"),
         );
         item(
             menu,
-            MF_GRAYED | MF_STRING,
-            1514,
+            MF_STRING,
+            crate::main_panel::CMD_CROSSHAIR as usize,
             crate::i18n::t("cmd.crosshair"),
         );
         item(
             menu,
-            MF_GRAYED | MF_STRING,
-            1515,
+            MF_STRING,
+            crate::main_panel::CMD_RULER as usize,
             crate::i18n::t("cmd.ruler"),
         );
         sep(menu);
@@ -976,8 +1118,8 @@ fn tray_menu(owner: HWND, panel: HWND, settings: &ProgramSettings) -> Option<i32
 
         item(
             menu,
-            MF_GRAYED | MF_STRING,
-            1530,
+            MF_STRING,
+            crate::main_panel::CMD_SETTINGS as usize,
             crate::i18n::t("cmd.settings"),
         );
         item(
@@ -1037,25 +1179,168 @@ fn tray_menu(owner: HWND, panel: HWND, settings: &ProgramSettings) -> Option<i32
             return None;
         }
         let cmd = cmd as i32;
-        if tray_local_command(cmd, panel, settings) {
+        if tray_local_command(cmd, panel, settings, Some(db_path)) {
             return None;
         }
         Some(cmd)
     }
 }
 
+/// Populate the Output destination menu (shared by the tray submenu and the
+/// main panel's Output button popup).
+unsafe fn populate_output_menu(m: HMENU, settings: &ProgramSettings, include_options: bool) {
+    let item = |flags: u32, id: usize, text: &str| {
+        let label = crate::i18n::wide_nul(text);
+        AppendMenuW(m, flags, id, label.as_ptr());
+    };
+    item(
+        MF_STRING | MF_DISABLED,
+        0,
+        crate::i18n::t("tray.dest_caption"),
+    );
+    AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null());
+    let active_idx = CaptureDest::from_setting(settings.capture_destination).menu_index();
+    for (i, key) in DESTINATIONS.iter().enumerate() {
+        let id = TRAY_DEST_BASE + i;
+        let mut flags = MF_STRING;
+        if active_idx == i {
+            flags |= MF_CHECKED;
+        }
+        if CaptureDest::from_menu_index(i).is_none() {
+            flags |= MF_GRAYED;
+        }
+        item(flags, id, crate::i18n::t(key));
+    }
+    if include_options {
+        AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null());
+        item(
+            MF_STRING
+                | if settings.auto_copy_to_clipboard.unwrap_or(false) {
+                    MF_CHECKED
+                } else {
+                    0
+                },
+            TRAY_TOGGLE_AUTO_COPY,
+            crate::i18n::t("tray.copy_clipboard"),
+        );
+        item(
+            MF_STRING
+                | if settings.preview_in_editor.unwrap_or(false) {
+                    MF_CHECKED
+                } else {
+                    0
+                },
+            TRAY_TOGGLE_PREVIEW_EDITOR,
+            crate::i18n::t("tray.preview_editor"),
+        );
+    }
+}
+
+/// Populate the Delay-before-Capture menu (shared by the tray submenu and the
+/// main panel's Delay command).
+unsafe fn populate_delay_menu(m: HMENU, settings: &ProgramSettings) {
+    let item = |flags: u32, id: usize, text: &str| {
+        let label = crate::i18n::wide_nul(text);
+        AppendMenuW(m, flags, id, label.as_ptr());
+    };
+    let cur = settings.delay_before_capture.unwrap_or(0).clamp(0, 9) as i32;
+    let checked_idx = delay_menu_index(cur);
+    for (i, key) in DELAY_LABELS.iter().enumerate() {
+        if i == 1 {
+            AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null());
+            continue;
+        }
+        let mut flags = MF_STRING;
+        if checked_idx == i {
+            flags |= MF_CHECKED;
+        }
+        item(flags, TRAY_DELAY_BASE + i, crate::i18n::t(key));
+    }
+    AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null());
+    item(
+        MF_STRING
+            | if settings.delay_auto_clear.unwrap_or(false) {
+                MF_CHECKED
+            } else {
+                0
+            },
+        TRAY_DELAY_AUTO_RESET,
+        crate::i18n::t("tray.delay_auto_reset"),
+    );
+}
+
+fn show_output_popup(owner: HWND, settings: &mut ProgramSettings, db_path: Option<&Path>) {
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+        populate_output_menu(menu, settings, true);
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        SetForegroundWindow(owner);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            pt.x,
+            pt.y,
+            0,
+            owner,
+            std::ptr::null(),
+        );
+        DestroyMenu(menu);
+        if cmd != 0 {
+            tray_local_command(cmd as i32, std::ptr::null_mut(), settings, db_path);
+        }
+    }
+}
+
+fn show_delay_popup(owner: HWND, settings: &mut ProgramSettings, db_path: Option<&Path>) {
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+        populate_delay_menu(menu, settings);
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        SetForegroundWindow(owner);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            pt.x,
+            pt.y,
+            0,
+            owner,
+            std::ptr::null(),
+        );
+        DestroyMenu(menu);
+        if cmd != 0 {
+            tray_local_command(cmd as i32, std::ptr::null_mut(), settings, db_path);
+        }
+    }
+}
+
 /// DFM tray-menu command ids that do not go through `run_panel_command`.
 const TRAY_MINIMIZE: usize = 1002;
+const TRAY_OPEN_FILE_OPEN: usize = 1501;
+const TRAY_OPEN_FILE_CLIPBOARD: usize = 1502;
+const TRAY_OPEN_LAST_LOCATION: usize = 1503;
 const TRAY_RESET_POS: usize = 1531;
 const TRAY_POS_UR: usize = 1532;
 const TRAY_POS_LR: usize = 1533;
 const TRAY_DEST_BASE: usize = 1600;
 const TRAY_DELAY_BASE: usize = 1612;
+const TRAY_DELAY_AUTO_RESET: usize = 1625;
 const TRAY_TOGGLE_BASE: usize = 1630;
+const TRAY_TOGGLE_AUTO_COPY: usize = 1631;
+const TRAY_TOGGLE_PREVIEW_EDITOR: usize = 1634;
 /// Icon-size radio commands (issue #14): `TRAY_ICON_BASE + tier.as_i8()`.
 const TRAY_ICON_BASE: usize = 1640;
 /// Language radio commands: `TRAY_LANG_BASE + Lang::as_i8()`.
 const TRAY_LANG_BASE: usize = 1650;
+/// Timer id for polling direct-to-Draw completion in the shell message loop.
+const DRAW_POLL_TIMER: usize = 0x5101;
 
 /// Resource keys for the Output destination submenu.
 const DESTINATIONS: [&str; 12] = [
@@ -1086,12 +1371,49 @@ const DELAY_LABELS: [&str; 11] = [
     "tray.delay.10",
 ];
 
-static CAPTURE_DEST: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(2);
+static CAPTURE_DEST: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static DELAY_SECS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static INCLUDE_CURSOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LAST_SAVED_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 
-fn tray_local_command(cmd: i32, panel: HWND, _settings: &ProgramSettings) -> bool {
-    use std::sync::atomic::Ordering;
+fn sync_atomics_from_settings(settings: &ProgramSettings) {
+    let dest = CaptureDest::from_setting(settings.capture_destination);
+    CAPTURE_DEST.store(dest.as_setting() as i32, Ordering::Relaxed);
+    let delay = settings.delay_before_capture.unwrap_or(0).clamp(0, 9) as i32;
+    DELAY_SECS.store(delay, Ordering::Relaxed);
+    INCLUDE_CURSOR.store(
+        settings.display_mouse_cursor.unwrap_or(false),
+        Ordering::Relaxed,
+    );
+}
+
+fn persist_settings(db_path: Option<&Path>, settings: &ProgramSettings, label: &str) {
+    if let Some(path) = db_path {
+        if let Err(e) = crate::config::save(path, settings) {
+            eprintln!("[settings] {label} not persisted: {e}");
+        }
+    }
+}
+
+fn record_last_saved_path(path: &Path, settings: &mut ProgramSettings, db_path: Option<&Path>) {
+    if let Ok(mut g) = LAST_SAVED_PATH.lock() {
+        *g = Some(path.to_path_buf());
+    }
+    settings.lastest_file_name_w = Some(path.to_string_lossy().into_owned());
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            settings.last_save_as_path_w = Some(parent.to_string_lossy().into_owned());
+        }
+    }
+    persist_settings(db_path, settings, "last save path");
+}
+
+fn tray_local_command(
+    cmd: i32,
+    panel: HWND,
+    settings: &mut ProgramSettings,
+    db_path: Option<&Path>,
+) -> bool {
     match cmd as usize {
         TRAY_MINIMIZE => {
             if !panel.is_null() {
@@ -1115,16 +1437,48 @@ fn tray_local_command(cmd: i32, panel: HWND, _settings: &ProgramSettings) -> boo
             true
         }
         n if (TRAY_DEST_BASE..TRAY_DEST_BASE + DESTINATIONS.len()).contains(&n) => {
-            CAPTURE_DEST.store((n - TRAY_DEST_BASE) as i32, Ordering::Relaxed);
+            if let Some(dest) = CaptureDest::from_menu_index(n - TRAY_DEST_BASE) {
+                CAPTURE_DEST.store(dest.as_setting() as i32, Ordering::Relaxed);
+                settings.capture_destination = Some(dest.as_setting());
+                persist_settings(db_path, settings, "capture destination");
+            }
             true
         }
         n if (TRAY_DELAY_BASE..TRAY_DELAY_BASE + DELAY_LABELS.len()).contains(&n) => {
-            let i = n - TRAY_DELAY_BASE;
-            DELAY_SECS.store(if i < 2 { 0 } else { (i - 1) as i32 }, Ordering::Relaxed);
+            if let Some(secs) = delay_secs_from_menu_index(n - TRAY_DELAY_BASE) {
+                DELAY_SECS.store(secs, Ordering::Relaxed);
+                settings.delay_before_capture = Some(secs as i8);
+                persist_settings(db_path, settings, "delay before capture");
+            }
+            true
+        }
+        TRAY_DELAY_AUTO_RESET => {
+            let next = !settings.delay_auto_clear.unwrap_or(false);
+            settings.delay_auto_clear = Some(next);
+            persist_settings(db_path, settings, "delay auto reset");
             true
         }
         TRAY_TOGGLE_BASE => {
-            INCLUDE_CURSOR.fetch_xor(true, Ordering::Relaxed);
+            let next = !settings.display_mouse_cursor.unwrap_or(false);
+            INCLUDE_CURSOR.store(next, Ordering::Relaxed);
+            settings.display_mouse_cursor = Some(next);
+            persist_settings(db_path, settings, "include mouse pointer");
+            true
+        }
+        TRAY_TOGGLE_AUTO_COPY => {
+            let next = !settings.auto_copy_to_clipboard.unwrap_or(false);
+            settings.auto_copy_to_clipboard = Some(next);
+            persist_settings(db_path, settings, "auto copy to clipboard");
+            true
+        }
+        TRAY_TOGGLE_PREVIEW_EDITOR => {
+            let next = !settings.preview_in_editor.unwrap_or(false);
+            settings.preview_in_editor = Some(next);
+            persist_settings(db_path, settings, "preview in editor");
+            true
+        }
+        TRAY_OPEN_LAST_LOCATION => {
+            open_last_saved_location(settings);
             true
         }
         _ => false,
@@ -1163,29 +1517,141 @@ fn move_panel(panel: HWND, x: i32, y: i32) {
 
 fn run_panel_command(
     cmd: i32,
-    settings: &ProgramSettings,
+    settings: &mut ProgramSettings,
+    db_path: Option<&Path>,
     editor: &Option<EditorHandle>,
+    shell_hwnd: HWND,
     panel: HWND,
     vis: &mut VisState,
 ) {
     use crate::main_panel::{
-        CMD_ACTIVE_WINDOW, CMD_FULL_SCREEN, CMD_MAGNIFIER, CMD_OPEN_FILE, CMD_RECTANGLE,
-        CMD_REPEAT, CMD_SCROLLING, CMD_WINDOW_OBJECT,
+        CMD_ACTIVE_WINDOW, CMD_CROSSHAIR, CMD_DELAY, CMD_FIXED_REGION, CMD_FOCUS, CMD_FREEHAND,
+        CMD_FULL_SCREEN, CMD_MAGNIFIER, CMD_OPEN_FILE, CMD_OUTPUT, CMD_PICKER, CMD_RECTANGLE,
+        CMD_REPEAT, CMD_RULER, CMD_SCROLLING, CMD_SETTINGS, CMD_WINDOW_OBJECT,
     };
+    let popup_owner = if !panel.is_null() { panel } else { shell_hwnd };
     match cmd {
         CMD_OPEN_FILE => open_file_in_editor(settings, editor, panel, vis),
-        CMD_WINDOW_OBJECT => dispatch_mode(MODE_WINDOW_OBJECT, settings, editor, panel, vis),
-        CMD_RECTANGLE => dispatch_mode(MODE_RECTANGLE, settings, editor, panel, vis),
-        CMD_SCROLLING => dispatch_mode(MODE_SCROLLING, settings, editor, panel, vis),
-        CMD_MAGNIFIER => dispatch_mode(MODE_MAGNIFIER, settings, editor, panel, vis),
-        CMD_ACTIVE_WINDOW => capture_active_window(settings, editor, panel, vis),
-        CMD_FULL_SCREEN => dispatch_mode(MODE_FULL_SCREEN, settings, editor, panel, vis),
-        CMD_REPEAT => {
-            let mode = LAST_MODE.load(std::sync::atomic::Ordering::Relaxed);
-            if mode != 0 {
-                dispatch_mode(mode, settings, editor, panel, vis);
-            }
+        c if c == TRAY_OPEN_FILE_OPEN as i32 => open_file_in_editor(settings, editor, panel, vis),
+        c if c == TRAY_OPEN_FILE_CLIPBOARD as i32 => {
+            import_from_clipboard(settings, editor, panel, vis)
         }
+        CMD_ACTIVE_WINDOW => dispatch_mode(
+            MODE_ACTIVE_WINDOW,
+            settings,
+            db_path,
+            editor,
+            shell_hwnd,
+            panel,
+            vis,
+        ),
+        CMD_WINDOW_OBJECT => dispatch_mode(
+            MODE_WINDOW_OBJECT,
+            settings,
+            db_path,
+            editor,
+            shell_hwnd,
+            panel,
+            vis,
+        ),
+        CMD_RECTANGLE => dispatch_mode(
+            MODE_RECTANGLE,
+            settings,
+            db_path,
+            editor,
+            shell_hwnd,
+            panel,
+            vis,
+        ),
+        CMD_FREEHAND => dispatch_mode(
+            MODE_FREEHAND,
+            settings,
+            db_path,
+            editor,
+            shell_hwnd,
+            panel,
+            vis,
+        ),
+        CMD_FULL_SCREEN => dispatch_mode(
+            MODE_FULL_SCREEN,
+            settings,
+            db_path,
+            editor,
+            shell_hwnd,
+            panel,
+            vis,
+        ),
+        CMD_SCROLLING => dispatch_mode(
+            MODE_SCROLLING,
+            settings,
+            db_path,
+            editor,
+            shell_hwnd,
+            panel,
+            vis,
+        ),
+        CMD_FIXED_REGION => dispatch_mode(
+            MODE_FIXED_REGION,
+            settings,
+            db_path,
+            editor,
+            shell_hwnd,
+            panel,
+            vis,
+        ),
+        CMD_MAGNIFIER => dispatch_mode(
+            MODE_MAGNIFIER,
+            settings,
+            db_path,
+            editor,
+            shell_hwnd,
+            panel,
+            vis,
+        ),
+        CMD_PICKER => dispatch_mode(
+            MODE_PICKER,
+            settings,
+            db_path,
+            editor,
+            shell_hwnd,
+            panel,
+            vis,
+        ),
+        CMD_CROSSHAIR => dispatch_mode(
+            MODE_CROSSHAIR,
+            settings,
+            db_path,
+            editor,
+            shell_hwnd,
+            panel,
+            vis,
+        ),
+        CMD_RULER => dispatch_mode(
+            MODE_RULER, settings, db_path, editor, shell_hwnd, panel, vis,
+        ),
+        CMD_FOCUS => dispatch_mode(
+            MODE_FOCUS, settings, db_path, editor, shell_hwnd, panel, vis,
+        ),
+        CMD_REPEAT => dispatch_mode(
+            MODE_REPEAT,
+            settings,
+            db_path,
+            editor,
+            shell_hwnd,
+            panel,
+            vis,
+        ),
+        CMD_OUTPUT => show_output_popup(popup_owner, settings, db_path),
+        CMD_DELAY => show_delay_popup(popup_owner, settings, db_path),
+        CMD_SETTINGS => dispatch_mode(
+            MODE_SETTINGS,
+            settings,
+            db_path,
+            editor,
+            shell_hwnd,
+            panel,
+            vis,
+        ),
         _ => {}
     }
 }
@@ -1193,7 +1659,7 @@ fn run_panel_command(
 /// Last capture mode for `BntRepeat`; 0 means nothing captured yet.
 static LAST_MODE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
-/// `BntOpenFile` / `TRAY` Open: choose a PNG and show it in the same
+/// `BntOpenFile` / `TRAY` Open: choose an image and show it in the same
 /// preview window a capture uses (spec 04 §7: open/save/copy all operate on
 /// the editor's image). A decode error is visible, not silent.
 fn open_file_in_editor(
@@ -1202,20 +1668,20 @@ fn open_file_in_editor(
     panel: HWND,
     vis: &mut VisState,
 ) {
-    let Some(path) = crate::editor::filedialog::open_image(None, std::ptr::null_mut()) else {
+    let initial_dir = settings
+        .last_save_as_path_w
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let Some(path) =
+        crate::editor::filedialog::open_image(initial_dir.as_deref(), std::ptr::null_mut())
+    else {
         return;
     };
     match crate::image::RgbaImage::load_image(&path) {
         Ok(img) => {
             println!("[open] {} ({}x{})", path.display(), img.width, img.height);
-            drop(crate::preview::run_preview(
-                settings.clone(),
-                img,
-                editor.clone(),
-            ));
-            // The preview loop has ended: restore the panel and make sure no
-            // orphan Draw page stays on screen.
-            apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
+            open_preview_image(settings, img, editor, panel, vis);
         }
         Err(e) => {
             let text = crate::i18n::wide_nul(&format!(
@@ -1223,18 +1689,84 @@ fn open_file_in_editor(
                 crate::i18n::t("err.open_file"),
                 path.display()
             ));
-            let caption = crate::i18n::wide_nul("FastStone Capture");
+            let caption = crate::i18n::wide_nul(crate::i18n::t("app.title"));
             unsafe {
-                windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
+                MessageBoxW(
                     std::ptr::null_mut(),
                     text.as_ptr(),
                     caption.as_ptr(),
-                    windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONERROR
-                        | windows_sys::Win32::UI::WindowsAndMessaging::MB_OK,
+                    MB_ICONERROR | MB_OK,
                 );
             }
         }
     }
+}
+
+/// `TRAY` Open File -> Import from Clipboard / hotkey slot 12.
+fn import_from_clipboard(
+    settings: &ProgramSettings,
+    editor: &Option<EditorHandle>,
+    panel: HWND,
+    vis: &mut VisState,
+) {
+    match crate::editor::clipboard::get_image() {
+        Some(clip) => match crate::image::RgbaImage::from_raw(clip.width, clip.height, clip.rgba) {
+            Some(img) => {
+                println!("[clipboard] imported {}x{}", img.width, img.height);
+                open_preview_image(settings, img, editor, panel, vis);
+            }
+            None => {
+                show_messagebox(crate::i18n::t("err.clipboard_format"), MB_ICONERROR);
+            }
+        },
+        None => {
+            show_messagebox(crate::i18n::t("err.clipboard_empty"), MB_ICONWARNING);
+        }
+    }
+}
+
+/// `TRAY` Open Last File Location: reveal the most recently saved file in
+/// Explorer, or open the configured auto-save folder.
+fn open_last_saved_location(settings: &ProgramSettings) {
+    let saved_file = LAST_SAVED_PATH
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .or_else(|| {
+            settings
+                .lastest_file_name_w
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        });
+    if let Some(path) = saved_file {
+        if path.is_file() {
+            let arg = format!("/select,{}", path.display());
+            let _ = std::process::Command::new("explorer.exe").arg(arg).spawn();
+            return;
+        }
+        if path.is_dir() {
+            let _ = std::process::Command::new("explorer.exe")
+                .arg(&path)
+                .spawn();
+            return;
+        }
+    }
+    if let Some(dir) = settings
+        .last_save_as_path_w
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+    {
+        if dir.is_dir() {
+            let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+            return;
+        }
+    }
+    show_messagebox(
+        crate::i18n::t("err.open_last_location_empty"),
+        MB_ICONWARNING,
+    );
 }
 
 /// Advance the visibility state after a headless active-window capture.
@@ -1254,17 +1786,23 @@ fn plan_capture_outcome(vis: &mut VisState, accepted: bool) -> Vec<Action> {
 }
 
 fn capture_active_window(
-    settings: &ProgramSettings,
+    settings: &mut ProgramSettings,
+    db_path: Option<&Path>,
     editor: &Option<EditorHandle>,
+    shell_hwnd: HWND,
     panel: HWND,
     vis: &mut VisState,
 ) {
     // Rule 1: step the panel, preview and Draw aside before the overlay asks
     // the OS who is foreground.
     apply_actions(&vis.plan(WinEvent::CaptureStart), panel, editor);
+    if !wait_capture_delay(settings, db_path) {
+        apply_actions(&plan_capture_outcome(vis, false), panel, editor);
+        return;
+    }
     // Let focus return to the window the user was working in before asking
     // the OS who is foreground.
-    std::thread::sleep(std::time::Duration::from_millis(120));
+    std::thread::sleep(Duration::from_millis(120));
     unsafe {
         let hwnd = windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
         if hwnd.is_null() {
@@ -1276,9 +1814,9 @@ fn capture_active_window(
             apply_actions(&plan_capture_outcome(vis, false), panel, editor);
             return;
         }
-        let mut rc = windows_sys::Win32::Foundation::RECT::default();
-        windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut rc);
-        let pt = windows_sys::Win32::Foundation::POINT {
+        let mut rc = RECT::default();
+        GetWindowRect(hwnd, &mut rc);
+        let pt = POINT {
             x: (rc.left + rc.right) / 2,
             y: (rc.top + rc.bottom) / 2,
         };
@@ -1288,13 +1826,8 @@ fn capture_active_window(
                     "[capture] active window {}x{} at ({},{})",
                     r.width, r.height, r.left, r.top
                 );
-                // Rule 2: a successful capture hands the result to the
-                // preview; the accepted event advances the state out of
-                // Capturing. The preview window itself is shown by
-                // `run_preview`; the returned actions are not re-applied here,
-                // matching `handle_capture_result`.
                 let _ = plan_capture_outcome(vis, true);
-                open_preview(settings, &r, editor, panel, vis);
+                route_capture_output(settings, db_path, &r, editor, shell_hwnd, panel, vis);
             }
             None => {
                 eprintln!("[active] capture failed");
@@ -1332,8 +1865,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 fn handle_capture_result(
     mode: i32,
     result: Option<crate::capture::overlay::CaptureResult>,
-    settings: &ProgramSettings,
+    settings: &mut ProgramSettings,
+    db_path: Option<&Path>,
     editor: &Option<EditorHandle>,
+    shell_hwnd: HWND,
     panel: HWND,
     vis: &mut VisState,
 ) {
@@ -1344,7 +1879,7 @@ fn handle_capture_result(
                 r.width, r.height, r.left, r.top
             );
             vis.plan(WinEvent::CaptureAccepted);
-            open_preview(settings, &r, editor, panel, vis);
+            route_capture_output(settings, db_path, &r, editor, shell_hwnd, panel, vis);
         }
         None => match crate::capture::take_capture_failure() {
             Some(err) => {
@@ -1368,36 +1903,322 @@ fn handle_capture_result(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Delay-before-capture countdown HUD (spec 04 §3.1)
+// ---------------------------------------------------------------------------
+
+static COUNTDOWN_SECS_DISPLAY: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+unsafe extern "system" fn countdown_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    if msg == WM_PAINT {
+        let mut ps = mem::zeroed();
+        let hdc = BeginPaint(hwnd, &mut ps);
+        if !hdc.is_null() {
+            let mut rc = RECT::default();
+            GetClientRect(hwnd, &mut rc);
+            let bg = CreateSolidBrush(0x0024_2424);
+            FillRect(hdc, &rc, bg);
+            DeleteObject(bg as _);
+            let border = CreateSolidBrush(0x00D7_7800);
+            let top_bar = RECT {
+                left: 0,
+                top: 0,
+                right: rc.right,
+                bottom: 4,
+            };
+            FillRect(hdc, &top_bar, border);
+            DeleteObject(border as _);
+
+            SetBkMode(hdc, TRANSPARENT as i32);
+            SetTextColor(hdc, 0x00FF_FFFF);
+            let secs = COUNTDOWN_SECS_DISPLAY.load(Ordering::Relaxed);
+            let num = crate::i18n::wide_nul(&secs.to_string());
+            let font_face = crate::i18n::wide_nul("Segoe UI");
+            let big_h = ((rc.bottom - rc.top) * 55 / 100).max(24);
+            let big_font = CreateFontW(
+                -big_h,
+                0,
+                0,
+                0,
+                700,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                font_face.as_ptr(),
+            );
+            let old_f = if !big_font.is_null() {
+                SelectObject(hdc, big_font as _)
+            } else {
+                std::ptr::null_mut()
+            };
+            let num_x = (rc.right - rc.left) / 2 - big_h / 4;
+            let num_y = 8;
+            TextOutW(
+                hdc,
+                num_x.max(4),
+                num_y,
+                num.as_ptr(),
+                (num.len() - 1) as i32,
+            );
+            if !big_font.is_null() {
+                SelectObject(hdc, old_f);
+                DeleteObject(big_font as _);
+            }
+
+            SetTextColor(hdc, 0x00B8_B8B8);
+            let hint = crate::i18n::wide_nul(crate::i18n::t("countdown.cancel_hint"));
+            let small_h = ((rc.bottom - rc.top) * 18 / 100).max(11);
+            let small_font = CreateFontW(
+                -small_h,
+                0,
+                0,
+                0,
+                400,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                font_face.as_ptr(),
+            );
+            let old_sf = if !small_font.is_null() {
+                SelectObject(hdc, small_font as _)
+            } else {
+                std::ptr::null_mut()
+            };
+            TextOutW(
+                hdc,
+                8,
+                rc.bottom - small_h - 6,
+                hint.as_ptr(),
+                (hint.len() - 1) as i32,
+            );
+            if !small_font.is_null() {
+                SelectObject(hdc, old_sf);
+                DeleteObject(small_font as _);
+            }
+        }
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    DefWindowProcA(hwnd, msg, wp, lp)
+}
+
+/// Wait `delay_secs` before capturing, showing a small non-stealing countdown
+/// window at bottom-right when `show_countdown` is true. Returns `false` if
+/// cancelled with Esc.
+fn run_countdown(delay_secs: i32, show_countdown: bool) -> bool {
+    if delay_secs <= 0 {
+        return true;
+    }
+    let hwnd = if show_countdown {
+        unsafe {
+            let class = b"FSCaptureCountdown\0";
+            let hinst = GetModuleHandleA(std::ptr::null());
+            let wc = WNDCLASSEXA {
+                cbSize: mem::size_of::<WNDCLASSEXA>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(countdown_wnd_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinst,
+                hIcon: std::ptr::null_mut(),
+                hCursor: std::ptr::null_mut(),
+                hbrBackground: std::ptr::null_mut(),
+                lpszMenuName: std::ptr::null(),
+                lpszClassName: class.as_ptr(),
+                hIconSm: std::ptr::null_mut(),
+            };
+            RegisterClassExA(&wc);
+            let dpi = {
+                let dc = GetDC(std::ptr::null_mut());
+                let d = if !dc.is_null() {
+                    let v = GetDeviceCaps(dc, LOGPIXELSX as i32);
+                    ReleaseDC(std::ptr::null_mut(), dc);
+                    v
+                } else {
+                    96
+                };
+                d.max(96)
+            };
+            let w = (100 * dpi + 48) / 96;
+            let h = (80 * dpi + 48) / 96;
+            let mut wa = RECT::default();
+            let got_wa =
+                SystemParametersInfoA(SPI_GETWORKAREA, 0, &mut wa as *mut _ as *mut _, 0) != 0;
+            let (x, y) = if got_wa {
+                (wa.right - w - 16, wa.bottom - h - 16)
+            } else {
+                (
+                    GetSystemMetrics(SM_CXSCREEN) - w - 16,
+                    GetSystemMetrics(SM_CYSCREEN) - h - 48,
+                )
+            };
+            COUNTDOWN_SECS_DISPLAY.store(delay_secs, Ordering::Relaxed);
+            let hwnd = CreateWindowExA(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                class.as_ptr(),
+                b"Countdown\0".as_ptr(),
+                WS_POPUP,
+                x.max(0),
+                y.max(0),
+                w,
+                h,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hinst,
+                std::ptr::null(),
+            );
+            if !hwnd.is_null() {
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                InvalidateRect(hwnd, std::ptr::null(), 1);
+            }
+            hwnd
+        }
+    } else {
+        std::ptr::null_mut()
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(delay_secs as u64);
+    let mut last_shown = delay_secs;
+    let mut completed = true;
+    let mut msg = unsafe { mem::zeroed() };
+    while Instant::now() < deadline {
+        unsafe {
+            while PeekMessageA(&mut msg, hwnd, 0, 0, PM_REMOVE) != 0 {
+                TranslateMessage(&msg);
+                DispatchMessageA(&msg);
+            }
+            if (GetAsyncKeyState(VK_ESCAPE as i32) as u16) & 0x8000 != 0 {
+                completed = false;
+                break;
+            }
+        }
+        let rem = deadline
+            .saturating_duration_since(Instant::now())
+            .as_secs_f32()
+            .ceil() as i32;
+        let rem = rem.clamp(1, delay_secs);
+        if rem != last_shown {
+            last_shown = rem;
+            COUNTDOWN_SECS_DISPLAY.store(rem, Ordering::Relaxed);
+            if !hwnd.is_null() {
+                unsafe {
+                    InvalidateRect(hwnd, std::ptr::null(), 1);
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    if !hwnd.is_null() {
+        unsafe {
+            DestroyWindow(hwnd);
+        }
+    }
+    completed
+}
+
+/// Apply configured delay-before-capture (and auto-reset to 0 when enabled).
+/// Returns `false` if the user cancelled during countdown.
+fn wait_capture_delay(settings: &mut ProgramSettings, db_path: Option<&Path>) -> bool {
+    let delay = settings.delay_before_capture.unwrap_or(0).clamp(0, 9) as i32;
+    if delay <= 0 {
+        return true;
+    }
+    let show = settings.show_count_down.unwrap_or(true);
+    let ok = run_countdown(delay, show);
+    if ok && settings.delay_auto_clear.unwrap_or(false) {
+        DELAY_SECS.store(0, Ordering::Relaxed);
+        settings.delay_before_capture = Some(0);
+        persist_settings(db_path, settings, "delay auto clear");
+    }
+    ok
+}
+
+// ---------------------------------------------------------------------------
+// Stubs for tools / capture modes owned by parallel workers
+// ---------------------------------------------------------------------------
+
+fn run_freehand_stub(
+    _settings: &ProgramSettings,
+) -> Option<crate::capture::overlay::CaptureResult> {
+    // WIRE_AFTER_MERGE: capture::freehand::run
+    println!("[capture] freehand region stub (pending WP-CAP-3 merge)");
+    None
+}
+
+fn run_fixed_region_stub(
+    _settings: &ProgramSettings,
+) -> Option<crate::capture::overlay::CaptureResult> {
+    // WIRE_AFTER_MERGE: capture::fixed_region::run
+    println!("[capture] fixed-size region stub (pending WP-CAP-3 merge)");
+    None
+}
+
+fn run_color_picker_stub(_settings: &ProgramSettings) {
+    // WIRE_AFTER_MERGE: capture::color_picker::run
+    println!("[tools] color picker stub (pending WP-CAP-4 merge)");
+}
+
+fn run_crosshair_stub(_settings: &ProgramSettings) {
+    // WIRE_AFTER_MERGE: capture::crosshair::run
+    println!("[tools] crosshair stub (pending WP-CAP-4 merge)");
+}
+
+fn run_ruler_stub(_settings: &ProgramSettings) {
+    // WIRE_AFTER_MERGE: capture::ruler::run
+    println!("[tools] ruler stub (pending WP-CAP-4 merge)");
+}
+
+fn run_focus_stub(_settings: &ProgramSettings) {
+    // WIRE_AFTER_MERGE: capture::focus::run
+    println!("[tools] screen focus stub (pending WP-CAP-4 merge)");
+}
+
+fn run_settings_dialog_stub(_settings: &mut ProgramSettings, _db_path: Option<&Path>) {
+    // WIRE_AFTER_MERGE: settings_dialog::run
+    println!("[settings] settings dialog stub (pending WP-CAP-5 merge)");
+}
+
 pub(crate) fn dispatch_mode(
     mode: i32,
-    settings: &ProgramSettings,
+    settings: &mut ProgramSettings,
+    db_path: Option<&Path>,
     editor: &Option<EditorHandle>,
+    shell_hwnd: HWND,
     panel: HWND,
     vis: &mut VisState,
 ) {
     if matches!(
         mode,
-        MODE_MAGNIFIER
+        MODE_ACTIVE_WINDOW
             | MODE_WINDOW_OBJECT
             | MODE_RECTANGLE
-            | MODE_SCROLLING
-            | MODE_ACTIVE_WINDOW
+            | MODE_FREEHAND
             | MODE_FULL_SCREEN
+            | MODE_SCROLLING
+            | MODE_FIXED_REGION
     ) {
-        LAST_MODE.store(mode, std::sync::atomic::Ordering::Relaxed);
+        LAST_MODE.store(mode, Ordering::Relaxed);
     }
     match mode {
-        MODE_RECTANGLE => {
-            println!("[hotkey] rectangle capture (mode 3)");
-            apply_actions(&vis.plan(WinEvent::CaptureStart), panel, editor);
-            handle_capture_result(
-                MODE_RECTANGLE,
-                crate::capture::run(settings),
-                settings,
-                editor,
-                panel,
-                vis,
-            );
+        MODE_ACTIVE_WINDOW => {
+            println!("[hotkey] active window (mode 1)");
+            capture_active_window(settings, db_path, editor, shell_hwnd, panel, vis);
         }
         MODE_WINDOW_OBJECT => {
             println!("[hotkey] window/object capture (mode 2)");
@@ -1405,11 +2226,79 @@ pub(crate) fn dispatch_mode(
                 crate::capture::probe_environment();
             }
             apply_actions(&vis.plan(WinEvent::CaptureStart), panel, editor);
+            if !wait_capture_delay(settings, db_path) {
+                let raw = vis.plan(WinEvent::CaptureCancelled);
+                apply_actions(&vis.resolve(&raw), panel, editor);
+                return;
+            }
+            let res = crate::capture::run_window(settings);
             handle_capture_result(
                 MODE_WINDOW_OBJECT,
-                crate::capture::run_window(settings),
+                res,
                 settings,
+                db_path,
                 editor,
+                shell_hwnd,
+                panel,
+                vis,
+            );
+        }
+        MODE_RECTANGLE => {
+            println!("[hotkey] rectangle capture (mode 3)");
+            apply_actions(&vis.plan(WinEvent::CaptureStart), panel, editor);
+            if !wait_capture_delay(settings, db_path) {
+                let raw = vis.plan(WinEvent::CaptureCancelled);
+                apply_actions(&vis.resolve(&raw), panel, editor);
+                return;
+            }
+            let res = crate::capture::run(settings);
+            handle_capture_result(
+                MODE_RECTANGLE,
+                res,
+                settings,
+                db_path,
+                editor,
+                shell_hwnd,
+                panel,
+                vis,
+            );
+        }
+        MODE_FREEHAND => {
+            println!("[hotkey] freehand capture (mode 4)");
+            apply_actions(&vis.plan(WinEvent::CaptureStart), panel, editor);
+            if !wait_capture_delay(settings, db_path) {
+                let raw = vis.plan(WinEvent::CaptureCancelled);
+                apply_actions(&vis.resolve(&raw), panel, editor);
+                return;
+            }
+            let res = run_freehand_stub(settings);
+            handle_capture_result(
+                MODE_FREEHAND,
+                res,
+                settings,
+                db_path,
+                editor,
+                shell_hwnd,
+                panel,
+                vis,
+            );
+        }
+        MODE_FULL_SCREEN => {
+            println!("[hotkey] full screen (mode 5)");
+            apply_actions(&vis.plan(WinEvent::CaptureStart), panel, editor);
+            if !wait_capture_delay(settings, db_path) {
+                let raw = vis.plan(WinEvent::CaptureCancelled);
+                apply_actions(&vis.resolve(&raw), panel, editor);
+                return;
+            }
+            let res = crate::capture::run_full_screen(settings);
+            handle_capture_result(
+                MODE_FULL_SCREEN,
+                res,
+                settings,
+                db_path,
+                editor,
+                shell_hwnd,
                 panel,
                 vis,
             );
@@ -1417,34 +2306,76 @@ pub(crate) fn dispatch_mode(
         MODE_SCROLLING => {
             println!("[hotkey] scrolling capture (mode 6)");
             apply_actions(&vis.plan(WinEvent::CaptureStart), panel, editor);
+            if !wait_capture_delay(settings, db_path) {
+                let raw = vis.plan(WinEvent::CaptureCancelled);
+                apply_actions(&vis.resolve(&raw), panel, editor);
+                return;
+            }
+            let res = crate::capture::run_scrolling(settings);
             handle_capture_result(
                 MODE_SCROLLING,
-                crate::capture::run_scrolling(settings),
+                res,
                 settings,
+                db_path,
                 editor,
+                shell_hwnd,
                 panel,
                 vis,
             );
         }
         MODE_MAGNIFIER => {
-            println!("[hotkey] screen magnifier (mode 1)");
+            println!("[hotkey] screen magnifier (mode 7)");
             crate::capture::magnifier::run(settings);
         }
-        MODE_FULL_SCREEN => {
-            println!("[hotkey] full screen (mode 5)");
+        MODE_PICKER => {
+            println!("[hotkey] color picker (mode 8)");
+            run_color_picker_stub(settings);
+        }
+        MODE_RULER => {
+            println!("[hotkey] screen ruler (mode 9)");
+            run_ruler_stub(settings);
+        }
+        MODE_FIXED_REGION => {
+            println!("[hotkey] fixed-size region (mode 10)");
             apply_actions(&vis.plan(WinEvent::CaptureStart), panel, editor);
+            if !wait_capture_delay(settings, db_path) {
+                let raw = vis.plan(WinEvent::CaptureCancelled);
+                apply_actions(&vis.resolve(&raw), panel, editor);
+                return;
+            }
+            let res = run_fixed_region_stub(settings);
             handle_capture_result(
-                MODE_FULL_SCREEN,
-                crate::capture::run_full_screen(settings),
+                MODE_FIXED_REGION,
+                res,
                 settings,
+                db_path,
                 editor,
+                shell_hwnd,
                 panel,
                 vis,
             );
         }
-        MODE_ACTIVE_WINDOW => {
-            println!("[hotkey] active window (mode 20)");
-            capture_active_window(settings, editor, panel, vis);
+        MODE_REPEAT => {
+            let last = LAST_MODE.load(Ordering::Relaxed);
+            if last != 0 && last != MODE_REPEAT {
+                dispatch_mode(last, settings, db_path, editor, shell_hwnd, panel, vis);
+            }
+        }
+        MODE_PASTE_CLIPBOARD => {
+            println!("[hotkey] paste from clipboard (mode 12)");
+            import_from_clipboard(settings, editor, panel, vis);
+        }
+        MODE_CROSSHAIR => {
+            println!("[hotkey] screen crosshair (mode 13)");
+            run_crosshair_stub(settings);
+        }
+        MODE_SETTINGS => {
+            println!("[hotkey] settings dialog (mode 14)");
+            run_settings_dialog_stub(settings, db_path);
+        }
+        MODE_FOCUS => {
+            println!("[hotkey] screen focus (mode 15)");
+            run_focus_stub(settings);
         }
         0 => println!("[hotkey] slot registered but no handler wired yet"),
         m => println!("[hotkey] mode {m} -- not implemented"),
@@ -1514,31 +2445,214 @@ fn apply_actions(actions: &[Action], panel: HWND, editor: &Option<EditorHandle>)
     }
 }
 
-/// Hand a capture to the preview window (spec 04 §4.2/§5).
-///
-/// The original encodes the crop into a memory stream and lets the frame
-/// decode it; here the pixels are already in memory, so this is a format
-/// conversion and nothing more. That difference is most of the original's
-/// 143 ms post-capture stall.
-fn open_preview(
-    settings: &ProgramSettings,
+/// Route an accepted capture according to `settings.capture_destination`,
+/// `settings.auto_copy_to_clipboard`, and `settings.preview_in_editor`
+/// (spec 04 §4.1).
+fn route_capture_output(
+    settings: &mut ProgramSettings,
+    db_path: Option<&Path>,
     r: &crate::capture::overlay::CaptureResult,
     editor: &Option<EditorHandle>,
+    shell_hwnd: HWND,
     panel: HWND,
     vis: &mut VisState,
 ) {
     let image = bgr_to_rgba(r);
-    // Always leave a PNG behind for the harness, exactly as before: the
-    // preview is interactive, and a test run must not depend on anyone
-    // clicking Save.
+    // Always leave a debug PNG behind for the harness when requested.
     save_debug_png(r);
+
+    let dest = CaptureDest::from_setting(settings.capture_destination);
+    let auto_copy = settings.auto_copy_to_clipboard.unwrap_or(false);
+    let preview_after = settings.preview_in_editor.unwrap_or(false);
+
+    if auto_copy && dest != CaptureDest::Clipboard {
+        if crate::editor::clipboard::set_image(&image.data, image.width, image.height) {
+            println!(
+                "[output] auto-copied {}x{} to clipboard",
+                image.width, image.height
+            );
+        } else {
+            eprintln!("[output] auto-copy to clipboard failed");
+        }
+    }
+
+    match dest {
+        CaptureDest::Editor => {
+            open_preview_image(settings, image, editor, panel, vis);
+        }
+        CaptureDest::Draw => {
+            if let Some(ed) = editor {
+                println!(
+                    "[output] opening {}x{} directly in Draw host",
+                    image.width, image.height
+                );
+                let _ = vis.plan(WinEvent::DrawRequested);
+                ed.open(image);
+                ed.raise();
+                if !shell_hwnd.is_null() {
+                    unsafe {
+                        SetTimer(shell_hwnd, DRAW_POLL_TIMER, 50, None);
+                    }
+                }
+            } else {
+                eprintln!("[output] Draw host unavailable; falling back to Preview");
+                open_preview_image(settings, image, editor, panel, vis);
+            }
+        }
+        CaptureDest::Clipboard => {
+            if crate::editor::clipboard::set_image(&image.data, image.width, image.height) {
+                println!(
+                    "[output] copied {}x{} to clipboard",
+                    image.width, image.height
+                );
+            } else {
+                eprintln!("[output] clipboard copy failed");
+                show_messagebox(crate::i18n::t("err.copy_failed"), MB_ICONERROR);
+            }
+            if preview_after {
+                open_preview_image(settings, image, editor, panel, vis);
+            } else {
+                apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
+            }
+        }
+        CaptureDest::File => {
+            let initial_dir = auto_save_dir(settings);
+            let serial = (settings.auto_serial.unwrap_or(0).max(0) as u32) + 1;
+            let tpl = settings
+                .filename_template_w
+                .as_deref()
+                .unwrap_or("$Y-$M-$D_#####");
+            let stem = expand_filename_template(tpl, LocalDateTime::now(), serial);
+            let ext = auto_save_extension(settings);
+            let default_name = format!("{stem}.{ext}");
+            if let Some(path) =
+                crate::editor::filedialog::save_image(&default_name, Some(&initial_dir), panel)
+            {
+                let quality = settings.jpeg_quality.unwrap_or(90).clamp(1, 100) as u8;
+                match save_rgba_to_path(&image, &path, quality) {
+                    Ok(()) => {
+                        println!("[output] saved to {}", path.display());
+                        record_last_saved_path(&path, settings, db_path);
+                    }
+                    Err(e) => {
+                        eprintln!("[output] save failed: {e}");
+                        show_messagebox(
+                            &format!("{}\n{e}", crate::i18n::t("err.save")),
+                            MB_ICONERROR,
+                        );
+                    }
+                }
+            }
+            if preview_after {
+                open_preview_image(settings, image, editor, panel, vis);
+            } else {
+                apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
+            }
+        }
+        CaptureDest::AutoSave => {
+            match auto_save_image(&image, settings, db_path) {
+                Ok(path) => {
+                    println!("[output] auto-saved to {}", path.display());
+                }
+                Err(e) => {
+                    eprintln!("[output] auto-save failed: {e}");
+                    show_messagebox(
+                        &format!("{}\n{e}", crate::i18n::t("err.save")),
+                        MB_ICONERROR,
+                    );
+                }
+            }
+            if preview_after {
+                open_preview_image(settings, image, editor, panel, vis);
+            } else {
+                apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
+            }
+        }
+        CaptureDest::Printer => {
+            if let Err(e) = print_image(&image, panel) {
+                eprintln!("[output] print failed: {e}");
+                show_messagebox(
+                    &format!("{}\n{e}", crate::i18n::t("err.print_failed")),
+                    MB_ICONERROR,
+                );
+            }
+            if preview_after {
+                open_preview_image(settings, image, editor, panel, vis);
+            } else {
+                apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
+            }
+        }
+    }
+}
+
+/// Poll direct-to-Draw replies while `CaptureDest::Draw` is active.
+fn poll_direct_draw(
+    shell_hwnd: HWND,
+    settings: &ProgramSettings,
+    editor: &Option<EditorHandle>,
+    panel: HWND,
+    vis: &mut VisState,
+) {
+    let Some(ed) = editor else {
+        unsafe {
+            KillTimer(shell_hwnd, DRAW_POLL_TIMER);
+        }
+        return;
+    };
+    for reply in ed.poll() {
+        match reply {
+            DrawResult::Accepted {
+                pixels,
+                width,
+                height,
+            } => {
+                unsafe {
+                    KillTimer(shell_hwnd, DRAW_POLL_TIMER);
+                }
+                if settings.preview_in_editor.unwrap_or(false) {
+                    if let Some(img) =
+                        crate::image::RgbaImage::from_raw(width as usize, height as usize, pixels)
+                    {
+                        open_preview_image(settings, img, editor, panel, vis);
+                        return;
+                    }
+                }
+                apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
+            }
+            DrawResult::Cancelled => {
+                unsafe {
+                    KillTimer(shell_hwnd, DRAW_POLL_TIMER);
+                }
+                apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
+            }
+            DrawResult::Saved(path) => {
+                if let Ok(mut g) = LAST_SAVED_PATH.lock() {
+                    *g = Some(path);
+                }
+                unsafe {
+                    KillTimer(shell_hwnd, DRAW_POLL_TIMER);
+                }
+                apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
+            }
+        }
+    }
+}
+
+/// Hand an `RgbaImage` to the preview window (spec 04 §4.2/§5).
+fn open_preview_image(
+    settings: &ProgramSettings,
+    image: crate::image::RgbaImage,
+    editor: &Option<EditorHandle>,
+    panel: HWND,
+    vis: &mut VisState,
+) {
     if crate::preview::is_open() {
         // A capture while the editor is open becomes a new tab (spec 04 §11).
         crate::preview::add_capture(image);
         println!("[preview] added capture as a new editor tab");
         return;
     }
-    let t = std::time::Instant::now();
+    let t = Instant::now();
     match crate::preview::run_preview(settings.clone(), image, editor.clone()) {
         Some(preview) => {
             println!(
@@ -1556,6 +2670,351 @@ fn open_preview(
     // Rule 6: the preview loop has ended. Restore the panel and make sure no
     // orphan Draw page stays on screen.
     apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
+}
+
+// ---------------------------------------------------------------------------
+// Auto-Save filename template expansion & format encoding
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LocalDateTime {
+    pub(crate) year: u16,
+    pub(crate) month: u16,
+    pub(crate) day: u16,
+    pub(crate) hour: u16,
+    pub(crate) minute: u16,
+    pub(crate) second: u16,
+}
+
+impl LocalDateTime {
+    fn now() -> Self {
+        unsafe {
+            let mut st: windows_sys::Win32::Foundation::SYSTEMTIME = mem::zeroed();
+            windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut st);
+            Self {
+                year: st.wYear,
+                month: st.wMonth,
+                day: st.wDay,
+                hour: st.wHour,
+                minute: st.wMinute,
+                second: st.wSecond,
+            }
+        }
+    }
+}
+
+/// Expand FastStone Capture filename template tokens (`$Y`, `$y`, `$M`, `$D`,
+/// `$H`, `$N`/`$m`, `$S`/`$s`, and `#` serial runs like `#####`).
+/// Illegal Windows filename characters are replaced with `_`.
+pub(crate) fn expand_filename_template(template: &str, dt: LocalDateTime, serial: u32) -> String {
+    let src = if template.trim().is_empty() {
+        "$Y-$M-$D_#####"
+    } else {
+        template.trim()
+    };
+    let chars: Vec<char> = src.chars().collect();
+    let mut out = String::with_capacity(src.len() + 16);
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '$' && i + 1 < chars.len() {
+            let next = chars[i + 1];
+            match next {
+                'Y' => out.push_str(&format!("{:04}", dt.year)),
+                'y' => out.push_str(&format!("{:02}", dt.year % 100)),
+                'M' => out.push_str(&format!("{:02}", dt.month)),
+                'D' => out.push_str(&format!("{:02}", dt.day)),
+                'H' => out.push_str(&format!("{:02}", dt.hour)),
+                'N' | 'm' => out.push_str(&format!("{:02}", dt.minute)),
+                'S' | 's' => out.push_str(&format!("{:02}", dt.second)),
+                '$' => out.push('$'),
+                other => {
+                    out.push('$');
+                    out.push(sanitize_filename_char(other));
+                }
+            }
+            i += 2;
+        } else if chars[i] == '#' {
+            let start = i;
+            while i < chars.len() && chars[i] == '#' {
+                i += 1;
+            }
+            let width = i - start;
+            out.push_str(&format!("{serial:0width$}"));
+        } else {
+            out.push(sanitize_filename_char(chars[i]));
+            i += 1;
+        }
+    }
+    if out.is_empty() {
+        format!("{:04}-{:02}-{:02}_{serial:05}", dt.year, dt.month, dt.day)
+    } else {
+        out
+    }
+}
+
+fn sanitize_filename_char(c: char) -> char {
+    match c {
+        '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+        _ => c,
+    }
+}
+
+/// Resolve the target directory for Auto Save / Save As.
+fn auto_save_dir(settings: &ProgramSettings) -> PathBuf {
+    if let Some(ref p) = settings.last_save_as_path_w {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+        let pics = home.join("Pictures");
+        if pics.is_dir() {
+            return pics;
+        }
+        let desk = home.join("Desktop");
+        if desk.is_dir() {
+            return desk;
+        }
+    }
+    std::env::temp_dir()
+}
+
+/// Resolve the auto-save image extension from `AutoOutputFormat` / `NewImageSaveFormat`.
+pub(crate) fn auto_save_extension(settings: &ProgramSettings) -> &'static str {
+    match settings.auto_output_format {
+        Some(0) => "bmp",
+        Some(1) => "gif",
+        Some(2) => "jpg",
+        Some(4) => "png",
+        Some(5) => "tif",
+        _ => {
+            if let Some(ref fmt) = settings.new_image_save_format {
+                let norm = fmt.trim().trim_start_matches('.').to_ascii_lowercase();
+                match norm.as_str() {
+                    "bmp" => return "bmp",
+                    "gif" => return "gif",
+                    "jpg" | "jpeg" => return "jpg",
+                    "tif" | "tiff" => return "tif",
+                    "png" => return "png",
+                    _ => {}
+                }
+            }
+            "png"
+        }
+    }
+}
+
+/// Save an `RgbaImage` using the format indicated by `path`'s extension.
+fn save_rgba_to_path(
+    img: &crate::image::RgbaImage,
+    path: &Path,
+    jpeg_quality: u8,
+) -> std::io::Result<()> {
+    let buf: image::ImageBuffer<image::Rgba<u8>, Vec<u8>> =
+        image::ImageBuffer::from_raw(img.width as u32, img.height as u32, img.data.clone())
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "zero-sized image")
+            })?;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "png".to_string());
+    match ext.as_str() {
+        "jpg" | "jpeg" => {
+            let rgb = image::DynamicImage::ImageRgba8(buf).to_rgb8();
+            let mut file = std::fs::File::create(path)?;
+            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(
+                &mut file,
+                jpeg_quality.clamp(1, 100),
+            );
+            enc.encode_image(&rgb)
+                .map_err(|e| std::io::Error::other(e.to_string()))
+        }
+        "bmp" => buf
+            .save_with_format(path, image::ImageFormat::Bmp)
+            .map_err(|e| std::io::Error::other(e.to_string())),
+        "gif" => buf
+            .save_with_format(path, image::ImageFormat::Gif)
+            .map_err(|e| std::io::Error::other(e.to_string())),
+        "tif" | "tiff" => buf
+            .save_with_format(path, image::ImageFormat::Tiff)
+            .map_err(|e| std::io::Error::other(e.to_string())),
+        _ => buf
+            .save_with_format(path, image::ImageFormat::Png)
+            .map_err(|e| std::io::Error::other(e.to_string())),
+    }
+}
+
+fn auto_save_image(
+    img: &crate::image::RgbaImage,
+    settings: &mut ProgramSettings,
+    db_path: Option<&Path>,
+) -> std::io::Result<PathBuf> {
+    let dir = auto_save_dir(settings);
+    std::fs::create_dir_all(&dir)?;
+    let tpl = settings
+        .filename_template_w
+        .as_deref()
+        .unwrap_or("$Y-$M-$D_#####")
+        .to_string();
+    let ext = auto_save_extension(settings);
+    let dt = LocalDateTime::now();
+    let start_serial = (settings.auto_serial.unwrap_or(0).max(0) as u32) + 1;
+    let mut chosen_serial = start_serial;
+    let mut target = dir.join(format!(
+        "{}.{ext}",
+        expand_filename_template(&tpl, dt, chosen_serial)
+    ));
+    for bump in 0..10_000u32 {
+        let candidate_serial = start_serial + bump;
+        let stem = expand_filename_template(&tpl, dt, candidate_serial);
+        let candidate = dir.join(format!("{stem}.{ext}"));
+        if !candidate.exists() {
+            chosen_serial = candidate_serial;
+            target = candidate;
+            break;
+        }
+    }
+    let quality = settings
+        .auto_jpeg_quality
+        .or(settings.jpeg_quality)
+        .unwrap_or(90)
+        .clamp(1, 100) as u8;
+    save_rgba_to_path(img, &target, quality)?;
+    settings.auto_serial = Some((chosen_serial % 127) as i8);
+    record_last_saved_path(&target, settings, db_path);
+    Ok(target)
+}
+
+// ---------------------------------------------------------------------------
+// Win32 Print path (`PrintDlgW` + `StartDocW` + `StretchDIBits`)
+// ---------------------------------------------------------------------------
+
+fn print_image(img: &crate::image::RgbaImage, owner: HWND) -> Result<(), String> {
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct DocInfoW {
+        cbSize: i32,
+        lpszDocName: *const u16,
+        lpszOutput: *const u16,
+        lpszDatatype: *const u16,
+        fwType: u32,
+    }
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn StartDocW(hdc: HDC, lpdi: *const DocInfoW) -> i32;
+        fn EndDoc(hdc: HDC) -> i32;
+        fn StartPage(hdc: HDC) -> i32;
+        fn EndPage(hdc: HDC) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalFree(hmem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    }
+
+    if img.width == 0 || img.height == 0 {
+        return Err("cannot print an empty image".into());
+    }
+    unsafe {
+        let mut pd: PRINTDLGW = mem::zeroed();
+        pd.lStructSize = mem::size_of::<PRINTDLGW>() as u32;
+        pd.hwndOwner = owner;
+        pd.Flags = PD_RETURNDC | PD_NOPAGENUMS | PD_NOSELECTION;
+        pd.nCopies = 1;
+        if PrintDlgW(&mut pd) == 0 {
+            // User cancelled the print dialog.
+            return Ok(());
+        }
+        let hdc = pd.hDC;
+        if !pd.hDevMode.is_null() {
+            GlobalFree(pd.hDevMode);
+        }
+        if !pd.hDevNames.is_null() {
+            GlobalFree(pd.hDevNames);
+        }
+        if hdc.is_null() {
+            return Err("printer device context was null".into());
+        }
+
+        let doc_name = crate::i18n::wide_nul(crate::i18n::t("app.title"));
+        let di = DocInfoW {
+            cbSize: mem::size_of::<DocInfoW>() as i32,
+            lpszDocName: doc_name.as_ptr(),
+            lpszOutput: std::ptr::null(),
+            lpszDatatype: std::ptr::null(),
+            fwType: 0,
+        };
+
+        let job = StartDocW(hdc, &di);
+        if job <= 0 {
+            DeleteDC(hdc);
+            return Err(format!("StartDocW failed ({job})"));
+        }
+        if StartPage(hdc) <= 0 {
+            EndDoc(hdc);
+            DeleteDC(hdc);
+            return Err("StartPage failed".into());
+        }
+
+        let page_w = GetDeviceCaps(hdc, HORZRES as i32).max(1);
+        let page_h = GetDeviceCaps(hdc, VERTRES as i32).max(1);
+        let scale = (page_w as f64 / img.width as f64).min(page_h as f64 / img.height as f64);
+        let dst_w = ((img.width as f64 * scale).round() as i32).clamp(1, page_w);
+        let dst_h = ((img.height as f64 * scale).round() as i32).clamp(1, page_h);
+        let dst_x = (page_w - dst_w) / 2;
+        let dst_y = (page_h - dst_h) / 2;
+
+        // Top-down 32-bit BGRA for StretchDIBits.
+        let mut bgra = vec![0u8; img.width * img.height * 4];
+        for (src, dst) in img.data.chunks_exact(4).zip(bgra.chunks_exact_mut(4)) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = src[3];
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: img.width as i32,
+                biHeight: -(img.height as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                biSizeImage: bgra.len() as u32,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            },
+            bmiColors: [mem::zeroed()],
+        };
+
+        SetStretchBltMode(hdc, HALFTONE as i32);
+        let lines = StretchDIBits(
+            hdc,
+            dst_x,
+            dst_y,
+            dst_w,
+            dst_h,
+            0,
+            0,
+            img.width as i32,
+            img.height as i32,
+            bgra.as_ptr() as *const _,
+            &bmi,
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        );
+        EndPage(hdc);
+        EndDoc(hdc);
+        DeleteDC(hdc);
+        if lines == 0 {
+            return Err("StretchDIBits returned 0".into());
+        }
+        Ok(())
+    }
 }
 
 /// DIB BGR -> RGBA.
@@ -1661,14 +3120,113 @@ mod tests {
 
     #[test]
     fn slot_mode_mapping_matches_spec_04() {
-        assert_eq!(mode_for_slot(1), MODE_MAGNIFIER);
+        assert_eq!(mode_for_slot(1), MODE_ACTIVE_WINDOW);
         assert_eq!(mode_for_slot(2), MODE_WINDOW_OBJECT);
         assert_eq!(mode_for_slot(3), MODE_RECTANGLE);
+        assert_eq!(mode_for_slot(4), MODE_FREEHAND);
+        assert_eq!(mode_for_slot(5), MODE_FULL_SCREEN);
         assert_eq!(mode_for_slot(6), MODE_SCROLLING);
-        // Slots 4, 5 and 7..=15 have no capture-mode handler wired yet.
-        for s in [4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15] {
-            assert_eq!(mode_for_slot(s), 0, "slot {s} must map to no handler");
+        assert_eq!(mode_for_slot(7), MODE_MAGNIFIER);
+        assert_eq!(mode_for_slot(8), MODE_PICKER);
+        assert_eq!(mode_for_slot(9), MODE_RULER);
+        assert_eq!(mode_for_slot(10), MODE_FIXED_REGION);
+        assert_eq!(mode_for_slot(11), MODE_REPEAT);
+        assert_eq!(mode_for_slot(12), MODE_PASTE_CLIPBOARD);
+        assert_eq!(mode_for_slot(13), MODE_CROSSHAIR);
+        assert_eq!(mode_for_slot(14), MODE_SETTINGS);
+        assert_eq!(mode_for_slot(15), MODE_FOCUS);
+        assert_eq!(mode_for_slot(0), 0);
+        assert_eq!(mode_for_slot(16), 0);
+    }
+
+    #[test]
+    fn vk_label_maps_printscreen_and_comma_correctly() {
+        // VK_SNAPSHOT is 0x2C (PrintScreen); VK_OEM_COMMA is 0xBC.
+        assert_eq!(vk_label(0x2C), "PrintScreen");
+        assert_eq!(vk_label(0xBC), crate::i18n::t("combo.vk_comma"));
+        assert_eq!(
+            combo_label(0, 0x2C),
+            format!("{}+PrintScreen", crate::i18n::t("combo.no_modifiers"))
+        );
+    }
+
+    #[test]
+    fn capture_dest_setting_and_menu_round_trip() {
+        let cases = [
+            (0i8, CaptureDest::Editor, 0usize),
+            (9i8, CaptureDest::Draw, 1usize),
+            (1i8, CaptureDest::Clipboard, 2usize),
+            (2i8, CaptureDest::File, 3usize),
+            (3i8, CaptureDest::AutoSave, 4usize),
+            (4i8, CaptureDest::Printer, 5usize),
+        ];
+        for (setting, expected, menu_idx) in cases {
+            let decoded = CaptureDest::from_setting(Some(setting));
+            assert_eq!(decoded, expected);
+            assert_eq!(decoded.as_setting(), setting);
+            assert_eq!(decoded.menu_index(), menu_idx);
+            assert_eq!(CaptureDest::from_menu_index(menu_idx), Some(expected));
         }
+        assert_eq!(CaptureDest::from_setting(None), CaptureDest::Editor);
+        assert_eq!(CaptureDest::from_setting(Some(99)), CaptureDest::Editor);
+        for greyed in 6..12 {
+            assert_eq!(CaptureDest::from_menu_index(greyed), None);
+        }
+    }
+
+    #[test]
+    fn delay_menu_mapping_avoids_off_by_one() {
+        assert_eq!(delay_menu_index(0), 0);
+        assert_eq!(delay_secs_from_menu_index(0), Some(0));
+        // Index 1 is the separator row and must not resolve to a delay.
+        assert_eq!(delay_secs_from_menu_index(1), None);
+        for secs in 1..=9 {
+            let idx = delay_menu_index(secs);
+            assert_eq!(idx, (secs + 1) as usize);
+            assert_eq!(delay_secs_from_menu_index(idx), Some(secs));
+        }
+    }
+
+    #[test]
+    fn expand_filename_template_expands_tokens_and_serial() {
+        let dt = LocalDateTime {
+            year: 2026,
+            month: 4,
+            day: 9,
+            hour: 7,
+            minute: 5,
+            second: 3,
+        };
+        assert_eq!(
+            expand_filename_template("$Y-$M-$D_#####", dt, 42),
+            "2026-04-09_00042"
+        );
+        assert_eq!(
+            expand_filename_template("cap_$y$M$D_$H$N$S_###", dt, 7),
+            "cap_260409_070503_007"
+        );
+        // Empty template uses default.
+        assert_eq!(expand_filename_template("   ", dt, 1), "2026-04-09_00001");
+        // Illegal Windows filename characters are sanitized.
+        assert_eq!(
+            expand_filename_template("shot:$H:$N?$S*#", dt, 3),
+            "shot_07_05_03_3"
+        );
+    }
+
+    #[test]
+    fn auto_save_extension_maps_format_settings() {
+        let mut s = ProgramSettings::default();
+        assert_eq!(auto_save_extension(&s), "png");
+        s.auto_output_format = Some(0);
+        assert_eq!(auto_save_extension(&s), "bmp");
+        s.auto_output_format = Some(2);
+        assert_eq!(auto_save_extension(&s), "jpg");
+        s.auto_output_format = Some(4);
+        assert_eq!(auto_save_extension(&s), "png");
+        s.auto_output_format = None;
+        s.new_image_save_format = Some(".JPEG".into());
+        assert_eq!(auto_save_extension(&s), "jpg");
     }
 
     #[test]

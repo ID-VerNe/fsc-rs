@@ -166,7 +166,7 @@ pub const ITEMS: &[Item] = &[
     Item {
         key: "cmd.freehand_region",
         cmd: CMD_FREEHAND,
-        enabled: false,
+        enabled: true,
     },
     Item {
         key: "cmd.full_screen",
@@ -181,7 +181,7 @@ pub const ITEMS: &[Item] = &[
     Item {
         key: "cmd.fixed_region",
         cmd: CMD_FIXED_REGION,
-        enabled: false,
+        enabled: true,
     },
     Item {
         key: "cmd.interval_capture",
@@ -196,7 +196,7 @@ pub const ITEMS: &[Item] = &[
     Item {
         key: "cmd.screen_focus",
         cmd: CMD_FOCUS,
-        enabled: false,
+        enabled: true,
     },
     Item {
         key: "cmd.magnifier",
@@ -206,17 +206,17 @@ pub const ITEMS: &[Item] = &[
     Item {
         key: "cmd.color_picker",
         cmd: CMD_PICKER,
-        enabled: false,
+        enabled: true,
     },
     Item {
         key: "cmd.crosshair",
         cmd: CMD_CROSSHAIR,
-        enabled: false,
+        enabled: true,
     },
     Item {
         key: "cmd.ruler",
         cmd: CMD_RULER,
-        enabled: false,
+        enabled: true,
     },
     Item {
         key: "cmd.repeat_last",
@@ -241,17 +241,17 @@ pub const ITEMS: &[Item] = &[
     Item {
         key: "cmd.delay_before",
         cmd: CMD_DELAY,
-        enabled: false,
+        enabled: true,
     },
     Item {
         key: "cmd.output",
         cmd: CMD_OUTPUT,
-        enabled: false,
+        enabled: true,
     },
     Item {
         key: "cmd.settings",
         cmd: CMD_SETTINGS,
-        enabled: false,
+        enabled: true,
     },
     Item {
         key: "cmd.exit",
