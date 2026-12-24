@@ -169,40 +169,7 @@ pub fn pick(pt: POINT) -> Option<WindowItem> {
         if hwnd.is_null() {
             return None;
         }
-        let (rect, dwm) = visible_bounds(hwnd);
-        if rect.right <= rect.left || rect.bottom <= rect.top {
-            return None;
-        }
-        // GetWindowRgn copies the window's region into `rgn` and returns
-        // ERROR when the window has no region (the handle is reset in
-        // that case). Fall back to a synthetic rect region (spec 03
-        // §3.3). The Win7 Aero round-corner synthesis is Win7-only and
-        // dead on our target.
-        let mut region: HRGN = std::ptr::null_mut();
-        let got = windows_sys::Win32::Graphics::Gdi::GetWindowRgn(hwnd, region);
-        if got == 0 {
-            region = std::ptr::null_mut();
-        }
-        let kind = if !region.is_null() {
-            ShapeKind::Region
-        } else {
-            ShapeKind::Rect
-        };
-        let region = if region.is_null() {
-            CreateRectRgn(rect.left, rect.top, rect.right, rect.bottom)
-        } else {
-            region
-        };
-        if region.is_null() {
-            return None;
-        }
-        Some(WindowItem {
-            hwnd,
-            rect,
-            region,
-            kind,
-            dwm,
-        })
+        item_for(hwnd)
     }
 }
 
@@ -214,20 +181,28 @@ pub fn item_for(hwnd: HWND) -> Option<WindowItem> {
         if rect.right <= rect.left || rect.bottom <= rect.top {
             return None;
         }
-        let mut region: HRGN = std::ptr::null_mut();
-        let got = windows_sys::Win32::Graphics::Gdi::GetWindowRgn(hwnd, region);
-        if got == 0 {
-            region = std::ptr::null_mut();
-        }
-        let kind = if !region.is_null() {
-            ShapeKind::Region
+        // GetWindowRgn copies the window's region (in window-relative coords)
+        // into an existing HRGN and returns ERROR (0) when the window has no
+        // region. Fall back to a synthetic rect region (spec 03 §3.3).
+        let rgn = CreateRectRgn(0, 0, 0, 0);
+        let got = if !rgn.is_null() {
+            windows_sys::Win32::Graphics::Gdi::GetWindowRgn(hwnd, rgn)
         } else {
-            ShapeKind::Rect
+            0
         };
-        let region = if region.is_null() {
-            CreateRectRgn(rect.left, rect.top, rect.right, rect.bottom)
+        let (region, kind) = if got != 0 {
+            let mut wr: RECT = std::mem::zeroed();
+            GetWindowRect(hwnd, &mut wr);
+            windows_sys::Win32::Graphics::Gdi::OffsetRgn(rgn, wr.left, wr.top);
+            (rgn, ShapeKind::Region)
         } else {
-            region
+            if !rgn.is_null() {
+                DeleteObject(rgn as _);
+            }
+            (
+                CreateRectRgn(rect.left, rect.top, rect.right, rect.bottom),
+                ShapeKind::Rect,
+            )
         };
         if region.is_null() {
             return None;

@@ -431,13 +431,13 @@ unsafe fn force_foreground(hwnd: HWND, d: DesktopRect) {
         if windows_sys::Win32::System::SystemInformation::GetTickCount() - start > 1000 {
             break;
         }
-        // Pump without dispatching to keep the UI responsive.
+        // Pump messages to keep the UI responsive.
         if windows_sys::Win32::UI::WindowsAndMessaging::PeekMessageA(
             &mut msg,
             std::ptr::null_mut(),
             0,
             0,
-            0, /* PM_NOREMOVE */
+            1, /* PM_REMOVE */
         ) != 0
         {
             TranslateMessage(&msg);
@@ -477,7 +477,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             0
         }
         WM_KEYDOWN => {
-            with_overlay(|ov| handle_key_down(ov, wp as u16));
+            let should_destroy = with_overlay(|ov| handle_key_down(ov, wp as u16)).unwrap_or(false);
+            if should_destroy {
+                DestroyWindow(hwnd);
+            }
             0
         }
         WM_DESTROY => {
@@ -524,24 +527,17 @@ unsafe fn handle_mouse_down(ov: &mut Overlay, x: i32, y: i32) {
     if ov.state == State::Dormant || ov.state == State::Done {
         return;
     }
-    if ov.corner2.0 != NOT_SET {
-        // A click-click corner already existed: erase crosshair, reset.
-        let mut d = Rect::INVALID;
-        let c = ov.crosshair;
-        draw_crosshair(ov, c.0, c.1, &mut d);
-        d.inflate(2);
-        d.clamp_to(ov.desktop.width, ov.desktop.height);
-        flush_rect(ov, d);
-        ov.corner2 = (NOT_SET, NOT_SET);
+    if ov.state == State::ClickWait {
+        // Second click of click-click: record corner2 here, finish on
+        // WM_LBUTTONUP (spec 01 §3.3) so the release does not leak to
+        // the underlying window.
+        ov.corner2 = (x, y);
+        return;
     }
     if ov.anchor.0 == NOT_SET {
         ov.anchor = (x, y);
         ov.corner2 = (NOT_SET, NOT_SET);
         ov.state = State::Drag;
-    } else {
-        // Second click of click-click: finish.
-        ov.corner2 = (x, y);
-        finish_selection(ov);
     }
 }
 
@@ -552,9 +548,9 @@ unsafe fn handle_mouse_up(ov: &mut Overlay, x: i32, y: i32) {
     if ov.anchor.0 == NOT_SET {
         return;
     }
-    // Spec 01 §3.3: press+release on the same pixel does NOT accept;
-    // the gesture becomes click-click (S3).
-    if ov.anchor.0 == x && ov.anchor.1 == y {
+    // Spec 01 §3.3: press+release on the same pixel in Drag does NOT
+    // accept; the gesture becomes click-click (S3).
+    if ov.state == State::Drag && ov.anchor.0 == x && ov.anchor.1 == y {
         ov.corner2 = (NOT_SET, NOT_SET);
         ov.state = State::ClickWait;
         return;
@@ -1007,19 +1003,20 @@ unsafe fn update_tips(ov: &mut Overlay) -> Rect {
 
 // --- keyboard (spec 01 §4) ------------------------------------------------
 
-unsafe fn handle_key_down(ov: &mut Overlay, vk: u16) {
+unsafe fn handle_key_down(ov: &mut Overlay, vk: u16) -> bool {
     if ov.state == State::Dormant || ov.state == State::Done {
-        return;
+        return false;
     }
     match vk {
         VK_ESCAPE => {
             ov.state = State::Done;
-            DestroyWindow(ov.hwnd);
+            return true;
         }
         VK_RETURN | VK_SPACE => {
             // Synthesise a click at the current cursor (spec 01 §4).
             if ov.anchor.0 == NOT_SET {
                 handle_mouse_down(ov, ov.cursor.0, ov.cursor.1);
+                handle_mouse_up(ov, ov.cursor.0, ov.cursor.1);
             } else {
                 handle_mouse_up(ov, ov.cursor.0, ov.cursor.1);
             }
@@ -1037,9 +1034,10 @@ unsafe fn handle_key_down(ov: &mut Overlay, vk: u16) {
             }
         }
         VK_F1 => {
-            // Toggle tips for the session.
+            // Toggle tips for the session and repaint immediately.
             ov.tips_visible = !ov.tips_visible;
             ov.tips_session_override = true;
+            update_tick(ov);
         }
         VK_UP => move_cursor(ov, 0, -1),
         VK_DOWN => move_cursor(ov, 0, 1),
@@ -1047,6 +1045,7 @@ unsafe fn handle_key_down(ov: &mut Overlay, vk: u16) {
         VK_RIGHT => move_cursor(ov, 1, 0),
         _ => {}
     }
+    false
 }
 
 unsafe fn move_cursor(ov: &Overlay, dx: i32, dy: i32) {

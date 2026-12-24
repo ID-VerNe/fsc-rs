@@ -24,14 +24,14 @@ use std::mem;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BitBlt, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, FrameRgn, GetDC, ReleaseDC,
-    SelectObject, PS_SOLID, SRCCOPY,
+    BeginPaint, BitBlt, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, EndPaint, FrameRgn,
+    GetDC, OffsetRgn, ReleaseDC, SelectObject, HDC, HRGN, PS_SOLID, SRCCOPY,
 };
 use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     mouse_event, RegisterHotKey, UnregisterHotKey, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    VK_CONTROL, VK_ESCAPE, VK_SPACE,
+    MOUSEEVENTF_WHEEL, VK_CONTROL, VK_ESCAPE, VK_SPACE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExA, DefWindowProcA, DestroyWindow, DispatchMessageA, GetCursorPos,
@@ -309,7 +309,7 @@ fn create_and_run() -> bool {
         {
             let mut pt = POINT { x: 0, y: 0 };
             GetCursorPos(&mut pt);
-            update_hover(pt.x, pt.y);
+            with(|ov| update_hover(ov, pt.x, pt.y));
         }
 
         let mut msg = mem::zeroed();
@@ -353,7 +353,7 @@ unsafe fn force_foreground(hwnd: HWND, d: DesktopRect) {
         if GetTickCount() - start > 1000 {
             break;
         }
-        if PeekMessageA(&mut msg, std::ptr::null_mut(), 0, 0, 0) != 0 {
+        if PeekMessageA(&mut msg, std::ptr::null_mut(), 0, 0, 1 /* PM_REMOVE */) != 0 {
             TranslateMessage(&msg);
             DispatchMessageA(&msg);
         }
@@ -366,6 +366,30 @@ unsafe fn force_foreground(hwnd: HWND, d: DesktopRect) {
 }
 
 // --- hover / rubber band ----------------------------------------------------
+
+/// Returns true if `hwnd` belongs to our own process (our overlay, main
+/// panel, hidden shell, etc.).
+unsafe fn is_own_process_window(hwnd: HWND) -> bool {
+    let mut pid: u32 = 0;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+    pid != 0 && pid == std::process::id()
+}
+
+/// Clone `region` (screen coords) and offset it into overlay client coords
+/// (`(-desktop.left, -desktop.top)`) for negative-origin multi-monitor setups.
+unsafe fn clone_region_to_client(region: HRGN, desktop: DesktopRect) -> HRGN {
+    let tmp = windows_sys::Win32::Graphics::Gdi::CreateRectRgn(0, 0, 0, 0);
+    windows_sys::Win32::Graphics::Gdi::CombineRgn(
+        tmp,
+        region,
+        std::ptr::null_mut(),
+        windows_sys::Win32::Graphics::Gdi::RGN_COPY,
+    );
+    if desktop.left != 0 || desktop.top != 0 {
+        OffsetRgn(tmp, -desktop.left, -desktop.top);
+    }
+    tmp
+}
 
 /// Build the window grid over the whole virtual desktop. Must run while
 /// the overlay is still hidden: once shown, `WindowFromPoint` returns
@@ -383,7 +407,7 @@ unsafe fn build_grid(ov: &mut Overlay) {
             let cy = d.top + ry * GRID_TILE + GRID_TILE / 2;
             let pt = POINT { x: cx, y: cy };
             let hwnd = WindowFromPoint(pt);
-            if hwnd.is_null() || hwnd == ov.hwnd {
+            if hwnd.is_null() || hwnd == ov.hwnd || is_own_process_window(hwnd) {
                 continue;
             }
             // Only keep windows with usable bounds (the pick gate).
@@ -400,51 +424,47 @@ unsafe fn build_grid(ov: &mut Overlay) {
 /// neighbour propagation; we take the cell's hwnd directly (the tile is
 /// small enough that a point near a cell edge still resolves to the
 /// window it is visually over in almost all cases).
-unsafe fn pick_object(sx: i32, sy: i32) -> Option<WindowItem> {
-    let hwnd = with(|ov| {
-        let rx = (sx - ov.desktop.left) / GRID_TILE;
-        let ry = (sy - ov.desktop.top) / GRID_TILE;
-        if rx < 0 || ry < 0 || rx >= ov.grid_cols {
-            return None;
-        }
-        let idx = (ry * ov.grid_cols + rx) as usize;
-        ov.grid.get(idx).copied().flatten()
-    })??;
+unsafe fn pick_object(ov: &Overlay, sx: i32, sy: i32) -> Option<WindowItem> {
+    let rx = (sx - ov.desktop.left) / GRID_TILE;
+    let ry = (sy - ov.desktop.top) / GRID_TILE;
+    if rx < 0 || ry < 0 || rx >= ov.grid_cols {
+        return None;
+    }
+    let idx = (ry * ov.grid_cols + rx) as usize;
+    let hwnd = ov.grid.get(idx).copied().flatten()?;
     hit::item_for(hwnd)
 }
 
-unsafe fn update_hover(sx: i32, sy: i32) {
-    let _ = with(|ov| {
-        if !ov.activated || ov.done {
-            return;
-        }
-        ov.cursor = (sx, sy);
-        match ov.mode {
-            Mode::Auto => {
-                let prev = ov.hovered.as_ref().map(|i| i.hwnd);
-                let next = pick_object(sx, sy);
-                let next_hwnd = next.as_ref().map(|i| i.hwnd);
-                if prev != next_hwnd {
-                    drop(ov.hovered.take());
-                    ov.hovered = next;
-                    repaint(ov);
-                }
-            }
-            Mode::Custom => {
-                // Rubber band follows the cursor while marking. Only the
-                // old/new band rects are re-blitted from the frozen image
-                // + redrawn (a full repaint per mouse move would blit the
-                // whole virtual desktop).
-                if ov.anchor.0 >= 0 {
-                    ov.corner = (sx - ov.desktop.left, sy - ov.desktop.top);
-                    repaint_band(ov);
-                }
-            }
-            Mode::Region => {
-                // Nothing to highlight; the region outline is drawn.
+unsafe fn update_hover(ov: &mut Overlay, sx: i32, sy: i32) {
+    if !ov.activated || ov.done {
+        return;
+    }
+    ov.cursor = (sx, sy);
+    match ov.mode {
+        Mode::Auto => {
+            let prev = ov.hovered.as_ref().map(|i| i.hwnd);
+            let next = pick_object(ov, sx, sy);
+            let next_hwnd = next.as_ref().map(|i| i.hwnd);
+            if prev != next_hwnd {
+                drop(ov.hovered.take());
+                ov.hovered = next;
+                repaint(ov);
             }
         }
-    });
+        Mode::Custom => {
+            // Rubber band follows the cursor while marking. Only the
+            // old/new band rects are re-blitted from the frozen image
+            // + redrawn (a full repaint per mouse move would blit the
+            // whole virtual desktop).
+            if ov.anchor.0 >= 0 {
+                ov.corner = (sx - ov.desktop.left, sy - ov.desktop.top);
+                repaint_band(ov);
+            }
+        }
+        Mode::Region => {
+            // Nothing to highlight; the region outline is drawn.
+        }
+    }
 }
 
 // --- repaint ----------------------------------------------------------------
@@ -453,8 +473,19 @@ unsafe fn repaint(ov: &mut Overlay) {
     if ov.done || ov.hwnd.is_null() {
         return;
     }
-    // Base layer: the frozen desktop 1:1.
     let dc = GetDC(ov.hwnd);
+    if dc.is_null() {
+        return;
+    }
+    repaint_on_dc(ov, dc);
+    ReleaseDC(ov.hwnd, dc);
+}
+
+unsafe fn repaint_on_dc(ov: &mut Overlay, dc: HDC) {
+    if ov.done || ov.hwnd.is_null() || dc.is_null() {
+        return;
+    }
+    // Base layer: the frozen desktop 1:1.
     const STRIP_ROWS: i32 = 256;
     let mut y = 0;
     while y < ov.desktop.height {
@@ -463,12 +494,14 @@ unsafe fn repaint(ov: &mut Overlay) {
         y += hh;
     }
 
-    // Red frame on the hovered window (auto mode).
+    // Red frame on the hovered window (auto mode), offset to client coords.
     if ov.mode == Mode::Auto {
         if let Some(item) = ov.hovered.as_ref() {
             let width = 4;
             let brush = CreateSolidBrush(0x000000FF);
-            FrameRgn(dc, item.region, brush, width, width);
+            let client_rgn = clone_region_to_client(item.region, ov.desktop);
+            FrameRgn(dc, client_rgn, brush, width, width);
+            DeleteObject(client_rgn as _);
             DeleteObject(brush as _);
         }
     }
@@ -498,8 +531,6 @@ unsafe fn repaint(ov: &mut Overlay) {
     if let Some(lines) = hint_lines(ov) {
         draw_hint_panel(ov, dc, lines);
     }
-
-    ReleaseDC(ov.hwnd, dc);
 }
 
 /// Draw the rubber band rectangle (client coords) with a red pen.
@@ -653,32 +684,49 @@ unsafe fn unregister_stop_hotkeys(ov: &mut Overlay) {
     }
 }
 
+/// Request to start the scroll loop after releasing the `SOV` borrow so
+/// `DispatchMessageA` inside the loop never re-enters `with()`.
+#[derive(Clone, Copy)]
+struct StartLoopRequest {
+    region: (i32, i32, i32, i32),
+    target: (i32, i32),
+    use_wheel: bool,
+}
+
 // --- mouse / keyboard -------------------------------------------------------
 
-unsafe fn handle_left_up(ov: &mut Overlay, sx: i32, sy: i32) {
+unsafe fn handle_left_up(ov: &mut Overlay, sx: i32, sy: i32) -> Option<StartLoopRequest> {
     if ov.done || !ov.activated {
-        return;
+        return None;
     }
     match ov.mode {
         Mode::Auto => {
             // D1 decision: a left click on the hovered window starts the
-            // scroll loop with that window's rect as the region. The
-            // replayed arrow point is the window's bottom-right corner
-            // area (where a vertical scrollbar's down arrow lives); the
-            // original has no auto start path, so there is no spec'd
-            // point. If the window has no scrollbar the loop simply
-            // stalls out and returns the single region.
-            update_hover(sx, sy);
-            let Some(item) = ov.hovered.as_ref() else {
-                return;
-            };
+            // scroll loop with that window's rect as the region. Modern
+            // apps (browsers, Electron, Win11) often have no classic
+            // scrollbar arrow, so Auto mode drives vertical scroll via
+            // MOUSEEVENTF_WHEEL at the window's centre.
+            update_hover(ov, sx, sy);
+            let item = ov.hovered.as_ref()?;
             let (l, t, r, b) = item.inclusive();
             if r - l < 1 || b - t < 1 {
-                return;
+                return None;
             }
-            let ax = (r - 10).max(l + 1);
-            let ay = (b - 10).max(t + 1);
-            start_loop(ov, (l, t, r, b), (ax, ay));
+            let target = eng::clamp_arrow(
+                (l + r) / 2,
+                (t + b) / 2,
+                (
+                    ov.desktop.left,
+                    ov.desktop.top,
+                    ov.desktop.left + ov.desktop.width - 1,
+                    ov.desktop.top + ov.desktop.height - 1,
+                ),
+            );
+            Some(StartLoopRequest {
+                region: (l, t, r, b),
+                target,
+                use_wheel: true,
+            })
         }
         Mode::Custom => {
             // Release while marking: decide click-click vs drag by the
@@ -693,13 +741,14 @@ unsafe fn handle_left_up(ov: &mut Overlay, sx: i32, sy: i32) {
                 // point, the anchor stays, still marking.
                 ov.corner = (bl, bt);
                 repaint(ov);
-                return;
+                return None;
             }
             let l = ov.desktop.left + al.min(bl);
             let t = ov.desktop.top + at.min(bt);
             let r = ov.desktop.left + al.max(bl);
             let b = ov.desktop.top + at.max(bt);
             define_region(ov, (l, t, r, b));
+            None
         }
         Mode::Region => {
             // Second click on the arrow: >= 300 ms after region definition
@@ -707,7 +756,7 @@ unsafe fn handle_left_up(ov: &mut Overlay, sx: i32, sy: i32) {
             // replayed arrow point.
             let now = windows_sys::Win32::System::SystemInformation::GetTickCount();
             if now.wrapping_sub(ov.region_tick) <= 299 {
-                return;
+                return None;
             }
             let (ax, ay) = eng::clamp_arrow(
                 sx,
@@ -719,7 +768,11 @@ unsafe fn handle_left_up(ov: &mut Overlay, sx: i32, sy: i32) {
                     ov.desktop.top + ov.desktop.height - 1,
                 ),
             );
-            start_loop(ov, ov.region, (ax, ay));
+            Some(StartLoopRequest {
+                region: ov.region,
+                target: (ax, ay),
+                use_wheel: false,
+            })
         }
     }
 }
@@ -733,9 +786,9 @@ unsafe fn define_region(ov: &mut Overlay, region: (i32, i32, i32, i32)) {
     repaint(ov);
 }
 
-unsafe fn handle_key_down(ov: &mut Overlay, vk: u16) {
+unsafe fn handle_key_down(ov: &mut Overlay, vk: u16) -> bool {
     if ov.done {
-        return;
+        return false;
     }
     match vk {
         VK_CONTROL => {
@@ -751,10 +804,11 @@ unsafe fn handle_key_down(ov: &mut Overlay, vk: u16) {
             if !ov.stop_requested => {
                 ov.cancelled = true;
                 ov.done = true;
-                DestroyWindow(ov.hwnd);
+                return true;
             }
         _ => {}
     }
+    false
 }
 
 unsafe fn handle_key_up(ov: &mut Overlay, vk: u16) {
@@ -774,35 +828,41 @@ unsafe fn handle_key_up(ov: &mut Overlay, vk: u16) {
 // --- the scroll loop (spec 02 §6-§10) ----------------------------------------
 
 /// Hide the overlay, register the stop hotkeys, hide the cursor, clip
-/// the pointer, and run the loop. On finish the overlay is destroyed and
-/// the result handed back (D2 decision: auto-close into preview).
-unsafe fn start_loop(ov: &mut Overlay, region: (i32, i32, i32, i32), arrow: (i32, i32)) {
-    ov.region = region;
-    ov.arrow = arrow;
-    ov.stop_requested = false;
+/// the pointer, and run the loop without holding `SOV` borrowed so
+/// `DispatchMessageA` inside the loop never re-enters `with()`. On
+/// finish the overlay is destroyed and the result handed back (D2
+/// decision: auto-close into preview).
+unsafe fn start_loop_detached(req: StartLoopRequest) {
+    let Some((hwnd, delay_ms, tip_hwnd)) = with(|ov| {
+        ov.region = req.region;
+        ov.arrow = req.target;
+        ov.stop_requested = false;
 
-    // Spec 02 §5.3: hide, clip, register hotkeys, hide the cursor.
-    ShowWindow(ov.hwnd, SW_HIDE);
-    let (cx, cy, cx2, cy2) = eng::clip_rect(arrow.0, arrow.1);
-    let clip = RECT {
-        left: cx,
-        top: cy,
-        right: cx2,
-        bottom: cy2,
+        // Spec 02 §5.3: hide, clip, register hotkeys, hide the cursor.
+        ShowWindow(ov.hwnd, SW_HIDE);
+        let (cx, cy, cx2, cy2) = eng::clip_rect(req.target.0, req.target.1);
+        let clip = RECT {
+            left: cx,
+            top: cy,
+            right: cx2,
+            bottom: cy2,
+        };
+        windows_sys::Win32::UI::WindowsAndMessaging::ClipCursor(&clip);
+        register_stop_hotkeys(ov);
+        // Hide the system cursor for the whole run: drive the ShowCursor
+        // counter negative (App+0x81c := 0 in the original).
+        while windows_sys::Win32::UI::WindowsAndMessaging::ShowCursor(0) >= 0 {
+            // Keep hiding until the counter goes negative.
+        }
+        // The tip window (spec 02 §13): a small topmost window with the
+        // "Scrolling..." caption, re-asserted after every batch.
+        ov.tip_hwnd = create_tip_window(ov);
+        (ov.hwnd, ov.delay_ms, ov.tip_hwnd)
+    }) else {
+        return;
     };
-    windows_sys::Win32::UI::WindowsAndMessaging::ClipCursor(&clip);
-    register_stop_hotkeys(ov);
-    // Hide the system cursor for the whole run: drive the ShowCursor
-    // counter negative (App+0x81c := 0 in the original).
-    while windows_sys::Win32::UI::WindowsAndMessaging::ShowCursor(0) >= 0 {
-        // Keep hiding until the counter goes negative.
-    }
 
-    // The tip window (spec 02 §13): a small topmost window with the
-    // "Scrolling..." caption, re-asserted after every batch.
-    ov.tip_hwnd = create_tip_window(ov);
-
-    run_loop(ov);
+    let result = run_loop_detached(req, delay_ms, tip_hwnd);
 
     // Epilogue (spec 02 §10.3): release the clip, restore the cursor,
     // unregister the hotkeys, destroy the tip window. ShowCursor(FALSE)
@@ -811,14 +871,16 @@ unsafe fn start_loop(ov: &mut Overlay, region: (i32, i32, i32, i32), arrow: (i32
     while windows_sys::Win32::UI::WindowsAndMessaging::ShowCursor(1) < 0 {
         // Keep showing until the counter is no longer negative.
     }
-    unregister_stop_hotkeys(ov);
-    if !ov.tip_hwnd.is_null() {
-        DestroyWindow(ov.tip_hwnd);
+    with(|ov| {
+        unregister_stop_hotkeys(ov);
         ov.tip_hwnd = std::ptr::null_mut();
+        ov.result = result;
+        ov.done = true;
+    });
+    if !tip_hwnd.is_null() {
+        DestroyWindow(tip_hwnd);
     }
-
-    ov.done = true;
-    DestroyWindow(ov.hwnd);
+    DestroyWindow(hwnd);
 }
 
 unsafe fn create_tip_window(ov: &Overlay) -> HWND {
@@ -890,7 +952,8 @@ unsafe extern "system" fn tip_proc(
 ) -> windows_sys::Win32::Foundation::LRESULT {
     match msg {
         WM_PAINT => {
-            let dc = GetDC(hwnd);
+            let mut ps = mem::zeroed();
+            let dc = BeginPaint(hwnd, &mut ps);
             let mut rc = RECT {
                 left: 0,
                 top: 0,
@@ -919,13 +982,60 @@ unsafe extern "system" fn tip_proc(
                 windows_sys::Win32::Graphics::Gdi::SetTextColor(dc, old_text);
                 SelectObject(dc, old_font);
             });
-            ReleaseDC(hwnd, dc);
+            EndPaint(hwnd, &ps);
             0
         }
         WM_NCHITTEST => HTTRANSPARENT as _,
         WM_DESTROY => 0,
         _ => DefWindowProcA(hwnd, msg, wp, lp),
     }
+}
+
+/// Scroll one batch: either `MOUSEEVENTF_WHEEL` notches (Auto mode) or
+/// physical left-clicks at the scrollbar arrow (Custom mode).
+unsafe fn scroll_batch(target: (i32, i32), count: u32, mode: u32, use_wheel: bool) {
+    if !use_wheel {
+        click_batch(target, count, mode);
+        return;
+    }
+    SetCursorPos(target.0, target.1);
+    let (cx, cy, cx2, cy2) = eng::clip_rect(target.0, target.1);
+    let clip = RECT {
+        left: cx,
+        top: cy,
+        right: cx2,
+        bottom: cy2,
+    };
+    windows_sys::Win32::UI::WindowsAndMessaging::ClipCursor(&clip);
+    let gap: u32 = if mode >= 2 {
+        10
+    } else if count < 6 {
+        40
+    } else {
+        25
+    };
+    // One downward wheel notch = -WHEEL_DELTA (-120).
+    let wheel_down: i32 = -120;
+    let steps = count.max(1);
+    for i in 0..steps {
+        mouse_event(MOUSEEVENTF_WHEEL, 0, 0, wheel_down, 0);
+        if i + 1 < steps {
+            std::thread::sleep(std::time::Duration::from_millis(gap as u64));
+        }
+    }
+    windows_sys::Win32::UI::WindowsAndMessaging::ClipCursor(&clip);
+    let settle = match mode {
+        0 => {
+            if count == 1 {
+                100
+            } else {
+                200
+            }
+        }
+        1 => 50,
+        _ => 25,
+    };
+    std::thread::sleep(std::time::Duration::from_millis(settle as u64));
 }
 
 /// One physical left-click batch at the arrow point (spec 02 §6).
@@ -979,14 +1089,19 @@ unsafe fn click_batch(arrow: (i32, i32), count: u32, mode: u32) {
     std::thread::sleep(std::time::Duration::from_millis(settle as u64));
 }
 
-/// The main scroll loop (spec 02 §7). Runs on the overlay thread; the
-/// message pump keeps the global hotkeys responsive.
-unsafe fn run_loop(ov: &mut Overlay) {
-    let (l, t, r, b) = ov.region;
+/// The main scroll loop (spec 02 §7). Runs on the overlay thread without
+/// holding `SOV` borrowed; the message pump keeps the global hotkeys
+/// responsive.
+unsafe fn run_loop_detached(
+    req: StartLoopRequest,
+    delay: u32,
+    tip_hwnd: HWND,
+) -> Option<CaptureResult> {
+    let (l, t, r, b) = req.region;
     let w = r - l + 1;
     let h = b - t + 1;
     if w <= 0 || h <= 0 {
-        return;
+        return None;
     }
 
     // Settle after Hide (spec 02 §12).
@@ -1003,16 +1118,15 @@ unsafe fn run_loop(ov: &mut Overlay) {
     let mut acc = vec![0u8; acc_stride * acc_h as usize];
 
     // First frame.
-    if !grab_region_into(ov.desktop, ov.region, &mut cur, frame_stride, w, h) {
-        return;
+    if !grab_region_into(req.region, &mut cur, frame_stride, w, h) {
+        return None;
     }
     acc.copy_from_slice(&cur[..acc_stride * h as usize]);
 
-    let delay = ov.delay_ms;
     let mut max_d: i32 = -1;
+    let mut prev_delta: i32 = 0;
     let mut step_cnt: u32 = 0;
     let mut stall: u32 = 0;
-    let stall_limit: u32 = 5;
     let mut d8: i32 = 0; // document offset of the current frame
     let mut k_latched: u32 = 0;
     let mut tick_prev = windows_sys::Win32::System::SystemInformation::GetTickCount();
@@ -1022,11 +1136,13 @@ unsafe fn run_loop(ov: &mut Overlay) {
         // Swap frames (spec 02 §7.2).
         std::mem::swap(&mut prev, &mut cur);
 
-        // First iteration: click, then extra settle (spec 02 §7.2).
+        // First iteration: scroll, then extra settle (spec 02 §7.2).
         if first {
             let (count, mode, latched) = eng::click_batch(step_cnt, k_latched, h, max_d.max(0));
-            k_latched = latched as u32;
-            click_batch(ov.arrow, count, mode);
+            if latched && k_latched == 0 {
+                k_latched = count;
+            }
+            scroll_batch(req.target, count, mode, req.use_wheel);
             std::thread::sleep(std::time::Duration::from_millis(delay as u64 + 150));
             first = false;
         }
@@ -1035,17 +1151,19 @@ unsafe fn run_loop(ov: &mut Overlay) {
         std::thread::sleep(std::time::Duration::from_millis(50));
 
         // Grab the new frame (spec 02 §7.3).
-        if !grab_region_into(ov.desktop, ov.region, &mut cur, frame_stride, w, h) {
+        if !grab_region_into(req.region, &mut cur, frame_stride, w, h) {
             break;
         }
 
-        // Click batch for the next iteration (spec 02 §6.1).
+        // Scroll batch for the next iteration (spec 02 §6.1).
         let (count, mode, latched) = eng::click_batch(step_cnt, k_latched, h, max_d.max(0));
-        k_latched = latched as u32;
-        click_batch(ov.arrow, count, mode);
+        if latched && k_latched == 0 {
+            k_latched = count;
+        }
+        scroll_batch(req.target, count, mode, req.use_wheel);
         std::thread::sleep(std::time::Duration::from_millis(delay as u64));
 
-        // Delta detection (spec 02 §8, simplified).
+        // Delta detection (spec 02 §8, simplified) with prev_delta hint.
         let search = (max_d.max(0) * 2 + 64).max(64);
         let prev_frame = Frame {
             bits: &prev,
@@ -1059,15 +1177,17 @@ unsafe fn run_loop(ov: &mut Overlay) {
             h,
             stride: frame_stride,
         };
-        let delta = eng::detect_delta(&prev_frame, &cur_frame, search);
+        let delta = eng::detect_delta_with_hint(&prev_frame, &cur_frame, search, prev_delta);
 
-        // Stall accounting (spec 02 §9.2).
+        // Stall accounting (spec 02 §9.2): blank frames relax stall limit to 20.
+        let stall_limit = eng::stall_limit_for_frame(&cur_frame);
         if delta < 1 {
             stall += 1;
         } else if eng::micro_stall(step_cnt, delta, max_d, 1, 2) {
             stall += 1;
         } else {
             stall = 0;
+            prev_delta = delta;
             max_d = max_d.max(delta);
             step_cnt += 1;
             // Stitch (spec 02 §9.1).
@@ -1096,9 +1216,9 @@ unsafe fn run_loop(ov: &mut Overlay) {
         tick_prev = now;
 
         // Re-assert the tip window topmost (spec 02 §17.14).
-        if !ov.tip_hwnd.is_null() {
+        if !tip_hwnd.is_null() {
             windows_sys::Win32::UI::WindowsAndMessaging::SetWindowPos(
-                ov.tip_hwnd,
+                tip_hwnd,
                 windows_sys::Win32::UI::WindowsAndMessaging::HWND_TOPMOST,
                 0,
                 0,
@@ -1108,29 +1228,24 @@ unsafe fn run_loop(ov: &mut Overlay) {
             );
         }
 
-        // Stop conditions (spec 02 §7.2 tail).
-        if stall >= stall_limit || ov.stop_requested {
-            break;
-        }
-
-        // Keep the message queue drained so the global hotkeys land.
+        // Keep the message queue drained (PM_REMOVE = 1) so the global
+        // hotkeys land without hanging in an infinite loop.
         let mut msg = mem::zeroed();
-        while windows_sys::Win32::UI::WindowsAndMessaging::PeekMessageA(
-            &mut msg,
-            std::ptr::null_mut(),
-            0,
-            0,
-            0,
-        ) != 0
-        {
+        while PeekMessageA(&mut msg, std::ptr::null_mut(), 0, 0, 1 /* PM_REMOVE */) != 0 {
             TranslateMessage(&msg);
             DispatchMessageA(&msg);
         }
+
+        // Stop conditions (spec 02 §7.2 tail).
+        let stop_requested = with(|ov| ov.stop_requested).unwrap_or(false);
+        if stall >= stall_limit || stop_requested {
+            break;
+        }
     }
 
-    // ESC/SPACE stop: patch the tail so the image ends flush (spec 02
-    // §10.2). The last grabbed frame is `cur`.
-    if ov.stop_requested {
+    // Patch the tail on stop (both ESC/SPACE and natural stall) so the
+    // bottom of the stitched image ends flush (spec 02 §10.2).
+    if step_cnt > 0 {
         if let Some(blk) = eng::tail_block(h, d8, h) {
             eng::copy_block(
                 cur.as_ptr(),
@@ -1153,18 +1268,18 @@ unsafe fn run_loop(ov: &mut Overlay) {
             w as usize * 3,
         );
     }
-    ov.result = Some(CaptureResult {
+    Some(CaptureResult {
         left: l,
         top: t,
         width: w,
         height: acc_h,
         pixels,
-    });
+    })
 }
 
-/// Grab the capture region from the live desktop into `bits`.
+/// Grab the capture region (in screen coordinates) from the live desktop
+/// into `bits`.
 unsafe fn grab_region_into(
-    desktop: DesktopRect,
     region: (i32, i32, i32, i32),
     bits: &mut [u8],
     stride: usize,
@@ -1177,22 +1292,13 @@ unsafe fn grab_region_into(
         return false;
     }
     // Blit into a temporary DIB, then copy the rows out (the caller's
-    // buffer may have a different stride than the DIB's).
+    // buffer may have a different stride than the DIB's). `region` is
+    // already in virtual-screen coordinates; do not add `desktop.left/top`.
     let Some(tmp_dib) = crate::win32_gdi::DibSection::new_24_top_down(w, h) else {
         windows_sys::Win32::Graphics::Gdi::ReleaseDC(desktop_hwnd, hdc);
         return false;
     };
-    let ok = BitBlt(
-        tmp_dib.dc(),
-        0,
-        0,
-        w,
-        h,
-        hdc,
-        desktop.left + region.0,
-        desktop.top + region.1,
-        SRCCOPY,
-    ) != 0;
+    let ok = BitBlt(tmp_dib.dc(), 0, 0, w, h, hdc, region.0, region.1, SRCCOPY) != 0;
     // Copy rows out.
     let tmp_stride = tmp_dib.stride();
     if ok {
@@ -1221,13 +1327,16 @@ unsafe extern "system" fn wnd_proc(
     };
     match msg {
         WM_PAINT => {
-            with(|ov| repaint(ov));
+            let mut ps = mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            with(|ov| repaint_on_dc(ov, hdc));
+            EndPaint(hwnd, &ps);
             0
         }
         WM_MOUSEMOVE => {
             let mut sp = POINT { x: 0, y: 0 };
             GetCursorPos(&mut sp);
-            update_hover(sp.x, sp.y);
+            with(|ov| update_hover(ov, sp.x, sp.y));
             0
         }
         WM_LBUTTONDOWN => {
@@ -1255,12 +1364,18 @@ unsafe extern "system" fn wnd_proc(
         WM_LBUTTONUP => {
             let mut sp = POINT { x: 0, y: 0 };
             GetCursorPos(&mut sp);
-            with(|ov| handle_left_up(ov, sp.x, sp.y));
+            let start_req = with(|ov| handle_left_up(ov, sp.x, sp.y)).flatten();
+            if let Some(req) = start_req {
+                start_loop_detached(req);
+            }
             0
         }
         WM_KEYDOWN => {
             let vk = wp as u16;
-            with(|ov| handle_key_down(ov, vk));
+            let destroy = with(|ov| handle_key_down(ov, vk)).unwrap_or(false);
+            if destroy {
+                DestroyWindow(hwnd);
+            }
             0
         }
         WM_KEYUP => {

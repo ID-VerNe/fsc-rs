@@ -21,9 +21,10 @@ use std::mem;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleDC, CreateDIBSection, CreatePen, CreateSolidBrush, DeleteDC,
-    DeleteObject, FrameRgn, GetDC, OffsetRgn, ReleaseDC, SelectClipRgn, SelectObject, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, NOTSRCCOPY, PS_SOLID, SRCCOPY,
+    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreatePen, CreateSolidBrush,
+    DeleteDC, DeleteObject, EndPaint, FrameRgn, GetDC, OffsetRgn, ReleaseDC, SelectClipRgn,
+    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, HRGN, NOTSRCCOPY,
+    PS_SOLID, SRCCOPY,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_CONTROL, VK_ESCAPE, VK_F1, VK_RETURN, VK_SHIFT, VK_SPACE,
@@ -122,7 +123,6 @@ struct Overlay {
     refresh_pending: bool,
     /// Last painted cursor position for hover updates.
     cursor: (i32, i32),
-    prev_foreground: HWND,
     /// Backdrop colour resolved once from settings (spec 03 §8.1).
     backdrop: u32,
 }
@@ -167,7 +167,6 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
         let dpi = screen_dpi();
         let frame_extra = if dpi >= 144 { 1 } else { 0 };
         let tips_font = crate::win32_gdi::create_dpi_font(dpi, 11, 400, b"Tahoma\0");
-        let prev_foreground = windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
 
         let mut ov = Box::new(Overlay {
             desktop,
@@ -193,7 +192,6 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
             done: false,
             refresh_pending: false,
             cursor: (-1, -1),
-            prev_foreground,
             backdrop: backdrop_color(settings),
         });
 
@@ -329,7 +327,7 @@ fn create_and_run() -> bool {
         {
             let mut pt = POINT { x: 0, y: 0 };
             GetCursorPos(&mut pt);
-            update_hover(pt.x, pt.y);
+            with(|ov| update_hover(ov, pt.x, pt.y));
         }
 
         let mut msg = mem::zeroed();
@@ -389,7 +387,7 @@ unsafe fn force_foreground(hwnd: HWND, d: DesktopRect) {
             std::ptr::null_mut(),
             0,
             0,
-            0,
+            1, /* PM_REMOVE */
         ) != 0
         {
             TranslateMessage(&msg);
@@ -404,6 +402,31 @@ unsafe fn force_foreground(hwnd: HWND, d: DesktopRect) {
 }
 
 // --- hover / pick ---------------------------------------------------------
+
+/// Returns true if `hwnd` belongs to our own process (our overlay, main
+/// panel, hidden shell, etc.) so we skip only our own windows and never
+/// the user's active foreground window.
+unsafe fn is_own_process_window(hwnd: HWND) -> bool {
+    let mut pid: u32 = 0;
+    windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(hwnd, &mut pid);
+    pid != 0 && pid == std::process::id()
+}
+
+/// Clone `region` (screen coords) and offset it into overlay client coords
+/// (`(-desktop.left, -desktop.top)`) for negative-origin multi-monitor setups.
+unsafe fn clone_region_to_client(region: HRGN, desktop: DesktopRect) -> HRGN {
+    let tmp = windows_sys::Win32::Graphics::Gdi::CreateRectRgn(0, 0, 0, 0);
+    windows_sys::Win32::Graphics::Gdi::CombineRgn(
+        tmp,
+        region,
+        std::ptr::null_mut(),
+        windows_sys::Win32::Graphics::Gdi::RGN_COPY,
+    );
+    if desktop.left != 0 || desktop.top != 0 {
+        OffsetRgn(tmp, -desktop.left, -desktop.top);
+    }
+    tmp
+}
 
 /// Build the window grid over the whole virtual desktop. Must run while
 /// the overlay is still hidden: once shown, `WindowFromPoint` returns
@@ -421,7 +444,7 @@ unsafe fn build_grid(ov: &mut Overlay) {
             let cy = d.top + ry * GRID_TILE + GRID_TILE / 2;
             let pt = POINT { x: cx, y: cy };
             let hwnd = WindowFromPoint(pt);
-            if hwnd.is_null() || hwnd == ov.hwnd || hwnd == ov.prev_foreground {
+            if hwnd.is_null() || hwnd == ov.hwnd || is_own_process_window(hwnd) {
                 continue;
             }
             // Only keep windows with usable bounds (the pick gate).
@@ -441,46 +464,42 @@ unsafe fn build_grid(ov: &mut Overlay) {
 /// the cell holds no window (the desktop wallpaper counts: the grid
 /// keeps the desktop window, whose rect is the whole virtual screen —
 /// the original captures it too, so we keep it).
-unsafe fn pick_object(sx: i32, sy: i32) -> Option<WindowItem> {
-    let hwnd = with(|ov| {
-        let rx = (sx - ov.desktop.left) / GRID_TILE;
-        let ry = (sy - ov.desktop.top) / GRID_TILE;
-        if rx < 0 || ry < 0 || rx >= ov.grid_cols {
-            return None;
-        }
-        let idx = (ry * ov.grid_cols + rx) as usize;
-        ov.grid.get(idx).copied().flatten()
-    })??;
+unsafe fn pick_object(ov: &Overlay, sx: i32, sy: i32) -> Option<WindowItem> {
+    let rx = (sx - ov.desktop.left) / GRID_TILE;
+    let ry = (sy - ov.desktop.top) / GRID_TILE;
+    if rx < 0 || ry < 0 || rx >= ov.grid_cols {
+        return None;
+    }
+    let idx = (ry * ov.grid_cols + rx) as usize;
+    let hwnd = ov.grid.get(idx).copied().flatten()?;
     hit::item_for(hwnd)
 }
 
 /// Update the hovered item at a screen position (spec 03 §4
 /// PaintBox1MouseMove). Repaints the highlight when the item changes.
-unsafe fn update_hover(sx: i32, sy: i32) {
-    let _ = with(|ov| {
-        if !ov.activated || ov.done {
-            return;
-        }
-        // Shift preview suppresses input (spec 03 §11.12).
-        if ov.shift_preview {
-            return;
-        }
-        let prev = ov.hovered.as_ref().map(|i| i.hwnd);
-        let next = pick_object(sx, sy);
-        let next_hwnd = next.as_ref().map(|i| i.hwnd);
-        if prev == next_hwnd {
-            // Same item: nothing to do (the frame is already drawn).
-            ov.cursor = (sx, sy);
-            return;
-        }
-        drop(ov.hovered.take());
-        ov.hovered = next;
+unsafe fn update_hover(ov: &mut Overlay, sx: i32, sy: i32) {
+    if !ov.activated || ov.done {
+        return;
+    }
+    // Shift preview suppresses input (spec 03 §11.12).
+    if ov.shift_preview {
+        return;
+    }
+    let prev = ov.hovered.as_ref().map(|i| i.hwnd);
+    let next = pick_object(ov, sx, sy);
+    let next_hwnd = next.as_ref().map(|i| i.hwnd);
+    if prev == next_hwnd {
+        // Same item: nothing to do (the frame is already drawn).
         ov.cursor = (sx, sy);
-        // Panel follows the cursor's monitor, on the side opposite the
-        // cursor (spec 03 §4 FUN_006b21c8).
-        place_panel(ov, sx, sy);
-        repaint(ov);
-    });
+        return;
+    }
+    drop(ov.hovered.take());
+    ov.hovered = next;
+    ov.cursor = (sx, sy);
+    // Panel follows the cursor's monitor, on the side opposite the
+    // cursor (spec 03 §4 FUN_006b21c8).
+    place_panel(ov, sx, sy);
+    repaint(ov);
 }
 
 /// Place the panel near the cursor, on the opposite side of the screen
@@ -516,30 +535,42 @@ unsafe fn repaint(ov: &mut Overlay) {
     if ov.done || ov.hwnd.is_null() {
         return;
     }
+    let dc = GetDC(ov.hwnd);
+    if dc.is_null() {
+        return;
+    }
+    repaint_on_dc(ov, dc);
+    ReleaseDC(ov.hwnd, dc);
+}
+
+unsafe fn repaint_on_dc(ov: &mut Overlay, dc: HDC) {
+    if ov.done || ov.hwnd.is_null() || dc.is_null() {
+        return;
+    }
 
     // 1. Base layer.
     if ov.shift_preview {
         // White page (spec 03 §4 case 3): only what will be captured is
         // restored in true pixels below.
-        fill_rect_client(ov, 0xffffff);
+        fill_rect_client(ov, dc, 0xffffff);
     } else {
-        blit_full_from_work(ov);
+        blit_full_from_work(ov, dc);
     }
 
     // 2. Marked set / hovered window content.
     if ov.shift_preview {
-        // Restore the hovered window (single mode) or the marked set.
+        // Restore the hovered window (single mode) or the marked set in true pixels.
         if ov.multi {
             for item in ov.marked.iter() {
-                blit_region_clipped(ov, &item.region, item.rect, NOTSRCCOPY);
+                blit_region_clipped(ov, dc, item.region, item.rect, SRCCOPY);
             }
         } else if let Some(item) = ov.hovered.as_ref() {
-            blit_region_clipped(ov, &item.region, item.rect, SRCCOPY);
+            blit_region_clipped(ov, dc, item.region, item.rect, SRCCOPY);
         }
     } else if ov.multi {
         // Photo-negative for the marked set (spec 03 §4 case 4).
         for item in ov.marked.iter() {
-            blit_region_clipped(ov, &item.region, item.rect, NOTSRCCOPY);
+            blit_region_clipped(ov, dc, item.region, item.rect, NOTSRCCOPY);
         }
     }
 
@@ -549,16 +580,16 @@ unsafe fn repaint(ov: &mut Overlay) {
         if let Some(item) = ov.hovered.as_ref() {
             let width = ov.frame_extra + 4;
             let brush = CreateSolidBrush(0x000000FF); // clRed COLORREF
-            let dc = window_dc(ov);
-            FrameRgn(dc, item.region, brush, width, width);
-            ReleaseDC(ov.hwnd, dc);
+            let client_rgn = clone_region_to_client(item.region, ov.desktop);
+            FrameRgn(dc, client_rgn, brush, width, width);
+            DeleteObject(client_rgn as _);
             DeleteObject(brush as _);
         }
     }
 
     // 4. Tips panel.
     if let Some((px, py)) = ov.panel_rect {
-        draw_panel(ov, px, py);
+        draw_panel(ov, dc, px, py);
     }
 
     // Multi-select drives a self-rearming 10 fps refresh (spec 03 §7):
@@ -569,13 +600,7 @@ unsafe fn repaint(ov: &mut Overlay) {
     }
 }
 
-/// Window DC used for drawing (the overlay's own DC).
-unsafe fn window_dc(ov: &Overlay) -> windows_sys::Win32::Graphics::Gdi::HDC {
-    GetDC(ov.hwnd)
-}
-
-unsafe fn fill_rect_client(ov: &Overlay, color: u32) {
-    let dc = window_dc(ov);
+unsafe fn fill_rect_client(ov: &Overlay, dc: HDC, color: u32) {
     let brush = CreateSolidBrush(color);
     let rc = RECT {
         left: 0,
@@ -585,12 +610,10 @@ unsafe fn fill_rect_client(ov: &Overlay, color: u32) {
     };
     windows_sys::Win32::Graphics::Gdi::FillRect(dc, &rc, brush);
     DeleteObject(brush as _);
-    ReleaseDC(ov.hwnd, dc);
 }
 
 /// Copy the whole work DIB to the window.
-unsafe fn blit_full_from_work(ov: &Overlay) {
-    let dc = window_dc(ov);
+unsafe fn blit_full_from_work(ov: &Overlay, dc: HDC) {
     const STRIP_ROWS: i32 = 256;
     let mut y = 0;
     while y < ov.desktop.height {
@@ -598,19 +621,13 @@ unsafe fn blit_full_from_work(ov: &Overlay) {
         BitBlt(dc, 0, y, ov.desktop.width, h, ov.work_dc, 0, y, SRCCOPY);
         y += h;
     }
-    ReleaseDC(ov.hwnd, dc);
 }
 
 /// Blit the frozen snapshot clipped to a window region (spec 03 §4/§8).
 /// `rop` selects SRCCOPY (true pixels) or NOTSRCCOPY (photo-negative).
-unsafe fn blit_region_clipped(
-    ov: &Overlay,
-    region: &windows_sys::Win32::Graphics::Gdi::HRGN,
-    rect: RECT,
-    rop: u32,
-) {
-    let dc = window_dc(ov);
-    SelectClipRgn(dc, *region);
+unsafe fn blit_region_clipped(ov: &Overlay, dc: HDC, region: HRGN, rect: RECT, rop: u32) {
+    let client_rgn = clone_region_to_client(region, ov.desktop);
+    SelectClipRgn(dc, client_rgn);
     // Snapshot coords -> window client coords: the window covers the
     // virtual desktop at its origin, so client = screen - desktop origin.
     let cx = rect.left - ov.desktop.left;
@@ -621,12 +638,11 @@ unsafe fn blit_region_clipped(
         BitBlt(dc, cx, cy, cw, ch, ov.work_dc, cx, cy, rop);
     }
     SelectClipRgn(dc, std::ptr::null_mut());
-    ReleaseDC(ov.hwnd, dc);
+    DeleteObject(client_rgn as _);
 }
 
 /// Draw the steel-blue tips/info panel (spec 03 §2.1).
-unsafe fn draw_panel(ov: &Overlay, px: i32, py: i32) {
-    let dc = window_dc(ov);
+unsafe fn draw_panel(ov: &Overlay, dc: HDC, px: i32, py: i32) {
     let brush = CreateSolidBrush(PANEL_COLOR);
     let rc = RECT {
         left: px,
@@ -673,7 +689,6 @@ unsafe fn draw_panel(ov: &Overlay, px: i32, py: i32) {
     windows_sys::Win32::Graphics::Gdi::SetBkMode(dc, old_bk);
     windows_sys::Win32::Graphics::Gdi::SetTextColor(dc, old_text);
     SelectObject(dc, old_font);
-    ReleaseDC(ov.hwnd, dc);
 }
 
 /// Self-rearming 10 fps refresh for multi-select (spec 03 §7): the
@@ -897,7 +912,6 @@ pub fn capture_at(pt: POINT, hwnd: HWND, settings: &ProgramSettings) -> Option<C
                 done: false,
                 refresh_pending: false,
                 cursor: (-1, -1),
-                prev_foreground: std::ptr::null_mut(),
                 backdrop,
             };
             accept_single(&mut stub, backdrop);
@@ -936,17 +950,9 @@ unsafe fn accept_multi(ov: &mut Overlay) {
     let h = ub - ut;
     let mut pixels = vec![0u8; (w as usize) * (h as usize) * 3];
     let backdrop = ov.backdrop;
-    // Fill with the backdrop (COLORREF -> BGR bytes).
-    let br = (backdrop & 0xFF) as u8;
-    let bg = ((backdrop >> 8) & 0xFF) as u8;
-    let bb = ((backdrop >> 16) & 0xFF) as u8;
-    for px in pixels.chunks_exact_mut(3) {
-        px[0] = bb;
-        px[1] = bg;
-        px[2] = br;
-    }
 
-    // Temp DIB at the union size; clip each region and blit.
+    // Temp DIB at the union size; pre-fill with backdrop, then clip each
+    // region and blit.
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -984,6 +990,15 @@ unsafe fn accept_multi(ov: &mut Overlay) {
         return;
     }
     SelectObject(tdc, hbmp as _);
+    let bbrush = CreateSolidBrush(backdrop);
+    let rc = RECT {
+        left: 0,
+        top: 0,
+        right: w,
+        bottom: h,
+    };
+    windows_sys::Win32::Graphics::Gdi::FillRect(tdc, &rc, bbrush);
+    DeleteObject(bbrush as _);
     let dl = ul - ov.desktop.left;
     let dt = ut - ov.desktop.top;
     for item in ov.marked.iter().take(50) {
@@ -1039,19 +1054,25 @@ unsafe extern "system" fn wnd_proc(
     }
     match msg {
         WM_PAINT => {
-            with(|ov| repaint(ov));
+            let mut ps = mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            with(|ov| repaint_on_dc(ov, hdc));
+            EndPaint(hwnd, &ps);
             0
         }
         WM_MOUSEMOVE => {
             let mut sp = POINT { x: 0, y: 0 };
             GetCursorPos(&mut sp);
-            update_hover(sp.x, sp.y);
+            with(|ov| update_hover(ov, sp.x, sp.y));
             0
         }
         WM_LBUTTONUP => {
             let mut sp = POINT { x: 0, y: 0 };
             GetCursorPos(&mut sp);
-            with(|ov| handle_left_up(ov, sp.x, sp.y));
+            let destroy = with(|ov| handle_left_up(ov, sp.x, sp.y)).unwrap_or(false);
+            if destroy {
+                DestroyWindow(hwnd);
+            }
             0
         }
         WM_RBUTTONUP => {
@@ -1065,7 +1086,10 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_KEYDOWN => {
             let vk = wp as u16;
-            with(|ov| handle_key_down(ov, vk));
+            let destroy = with(|ov| handle_key_down(ov, vk)).unwrap_or(false);
+            if destroy {
+                DestroyWindow(hwnd);
+            }
             0
         }
         WM_KEYUP => {
@@ -1109,18 +1133,18 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
-unsafe fn handle_left_up(ov: &mut Overlay, sx: i32, sy: i32) {
+unsafe fn handle_left_up(ov: &mut Overlay, sx: i32, sy: i32) -> bool {
     if ov.done || ov.shift_preview || !ov.activated {
-        return;
+        return false;
     }
     // Refresh the hover at the click point first (the last WM_MOUSEMOVE
     // may lag), then mark/accept. WindowItem owns its HRGN so it is not
     // Clone; re-pick instead of cloning.
-    update_hover(sx, sy);
+    update_hover(ov, sx, sy);
     // Ctrl held: mark the hovered window (add without accepting).
     let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
     if ctrl {
-        if let Some(item) = pick_object(sx, sy) {
+        if let Some(item) = pick_object(ov, sx, sy) {
             // Skip if already marked (toggle would need the original's
             // exact semantics; the spec says mark-only, no unmark).
             if !ov.marked.iter().any(|m| m.hwnd == item.hwnd) {
@@ -1129,35 +1153,34 @@ unsafe fn handle_left_up(ov: &mut Overlay, sx: i32, sy: i32) {
             }
         }
         repaint(ov);
-        return;
+        return false;
     }
     if !ov.multi {
         // Single accept immediately (spec 03 §5).
         accept_single(ov, ov.backdrop);
         ov.done = true;
-        DestroyWindow(ov.hwnd);
-        return;
+        return true;
     }
     // Multi-select active: a plain click adds the clicked window and
     // accepts immediately (spec 03 §12).
-    if let Some(item) = pick_object(sx, sy) {
+    if let Some(item) = pick_object(ov, sx, sy) {
         if !ov.marked.iter().any(|m| m.hwnd == item.hwnd) {
             ov.marked.push(item);
         }
     }
     accept_multi(ov);
     ov.done = true;
-    DestroyWindow(ov.hwnd);
+    true
 }
 
-unsafe fn handle_key_down(ov: &mut Overlay, vk: u16) {
+unsafe fn handle_key_down(ov: &mut Overlay, vk: u16) -> bool {
     if ov.done {
-        return;
+        return false;
     }
     match vk {
         VK_RETURN | VK_SPACE => {
             if ov.shift_preview {
-                return;
+                return false;
             }
             if !ov.multi {
                 let backdrop = ov.backdrop;
@@ -1166,12 +1189,12 @@ unsafe fn handle_key_down(ov: &mut Overlay, vk: u16) {
                 accept_multi(ov);
             }
             ov.done = true;
-            DestroyWindow(ov.hwnd);
+            return true;
         }
         VK_ESCAPE => {
             ov.result = None;
             ov.done = true;
-            DestroyWindow(ov.hwnd);
+            return true;
         }
         VK_F1 => {
             // Toggle the tips panel (spec 03 §6). The original mutates
@@ -1195,6 +1218,7 @@ unsafe fn handle_key_down(ov: &mut Overlay, vk: u16) {
             }
         _ => {}
     }
+    false
 }
 
 unsafe fn handle_key_up(ov: &mut Overlay, vk: u16) {
@@ -1205,6 +1229,6 @@ unsafe fn handle_key_up(ov: &mut Overlay, vk: u16) {
         place_panel(ov, sx, sy);
         repaint(ov);
         // Re-highlight at the current cursor (spec 03 §6).
-        update_hover(sx, sy);
+        update_hover(ov, sx, sy);
     }
 }
