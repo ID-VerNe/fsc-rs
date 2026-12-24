@@ -11,6 +11,7 @@ mod image;
 mod main_panel;
 mod preview;
 mod probe;
+pub mod settings_dialog;
 mod shell;
 mod win32_gdi;
 mod winvis;
