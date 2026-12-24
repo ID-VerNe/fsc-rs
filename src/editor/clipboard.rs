@@ -59,9 +59,15 @@ pub fn set_image(rgba: &[u8], width: usize, height: usize) -> bool {
     }
 }
 
-unsafe fn set_image_inner(rgba: &[u8], width: usize, height: usize) -> bool {
-    EmptyClipboard();
-    // CF_DIB payload: BITMAPINFOHEADER + bottom-up 32-bit BGRA rows.
+/// Cheap check whether the clipboard currently holds a DIB image without
+/// opening the clipboard or copying the bitmap payload.
+pub fn has_image() -> bool {
+    unsafe { IsClipboardFormatAvailable(CF_DIB) != 0 || IsClipboardFormatAvailable(CF_DIBV5) != 0 }
+}
+
+/// Encode top-down RGBA pixels into a bottom-up 32-bit `CF_DIB` payload
+/// (`BITMAPINFOHEADER` + BGRA rows).
+fn encode_dib(rgba: &[u8], width: usize, height: usize) -> Vec<u8> {
     let header_size = std::mem::size_of::<BitmapInfoHeader>();
     let stride = (width * 4 + 3) & !3;
     let mut dib = vec![0u8; header_size + stride * height];
@@ -93,6 +99,12 @@ unsafe fn set_image_inner(rgba: &[u8], width: usize, height: usize) -> bool {
             dib[d + 3] = rgba[s + 3]; // A
         }
     }
+    dib
+}
+
+unsafe fn set_image_inner(rgba: &[u8], width: usize, height: usize) -> bool {
+    EmptyClipboard();
+    let dib = encode_dib(rgba, width, height);
     let h = GlobalAlloc(GMEM_MOVEABLE, dib.len());
     if h.is_null() {
         return false;
@@ -107,17 +119,87 @@ unsafe fn set_image_inner(rgba: &[u8], width: usize, height: usize) -> bool {
 }
 
 /// Read a CF_DIB / CF_DIBV5 image from the clipboard, converted to
-/// top-down RGBA. Returns false when no bitmap is present.
+/// top-down RGBA. Returns None when no bitmap is present.
 pub fn get_image() -> Option<ClipImage> {
     unsafe {
         let owner: HWND = std::ptr::null_mut();
         if OpenClipboard(owner) == 0 {
-            return false_to_none();
+            return None;
         }
         let img = get_image_inner();
         CloseClipboard();
         img
     }
+}
+
+/// Decode a `CF_DIB` or `CF_DIBV5` memory block into top-down RGBA.
+/// Respects `bi.bi_size` (40 for `BITMAPINFOHEADER`, 124 for `BITMAPV5HEADER`)
+/// and negative `bi_height` (top-down DIBs).
+unsafe fn decode_dib_ptr(ptr: *const u8, max_len: Option<usize>) -> Option<ClipImage> {
+    let min_header = std::mem::size_of::<BitmapInfoHeader>();
+    if let Some(len) = max_len {
+        if len < min_header {
+            return None;
+        }
+    }
+    let bi = (ptr as *const BitmapInfoHeader).read_unaligned();
+    let header_size = bi.bi_size as usize;
+    if header_size < min_header {
+        return None;
+    }
+    // For BITMAPINFOHEADER (40 bytes) with BI_BITFIELDS (3), three 4-byte
+    // channel masks follow the header before the pixel data.
+    const BI_BITFIELDS: u32 = 3;
+    let mask_bytes = if header_size == min_header && bi.bi_compression == BI_BITFIELDS {
+        12
+    } else {
+        0
+    };
+    let pixel_offset = header_size.checked_add(mask_bytes)?;
+    let width = bi.bi_width.unsigned_abs() as usize;
+    let height = bi.bi_height.unsigned_abs() as usize;
+    let top_down = bi.bi_height < 0;
+    let bpp = (bi.bi_bit_count / 8) as usize;
+    if width == 0 || height == 0 || (bpp != 4 && bpp != 3) {
+        return None;
+    }
+    let stride = (width.checked_mul(bpp)? + 3) & !3;
+    let payload_bytes = stride.checked_mul(height)?;
+    if let Some(len) = max_len {
+        if pixel_offset.checked_add(payload_bytes)? > len {
+            return None;
+        }
+    }
+    let mut rgba = vec![0u8; width * height * 4];
+    let base = ptr.add(pixel_offset);
+    for y in 0..height {
+        let src_row = if top_down { y } else { height - 1 - y };
+        let src = base.add(src_row * stride);
+        let dst = y * width * 4;
+        for x in 0..width {
+            let s = src.add(x * bpp);
+            let d = dst + x * 4;
+            let (b, g, r, a) = if bpp == 4 {
+                (*s, *s.add(1), *s.add(2), *s.add(3))
+            } else {
+                (*s, *s.add(1), *s.add(2), 255)
+            };
+            rgba[d] = r;
+            rgba[d + 1] = g;
+            rgba[d + 2] = b;
+            rgba[d + 3] = a;
+        }
+    }
+    Some(ClipImage {
+        width,
+        height,
+        rgba,
+    })
+}
+
+#[cfg(test)]
+fn decode_dib(dib: &[u8]) -> Option<ClipImage> {
+    unsafe { decode_dib_ptr(dib.as_ptr(), Some(dib.len())) }
 }
 
 unsafe fn get_image_inner() -> Option<ClipImage> {
@@ -136,49 +218,9 @@ unsafe fn get_image_inner() -> Option<ClipImage> {
     if ptr.is_null() {
         return None;
     }
-    // BITMAPINFOHEADER is the common prefix of both formats; V5 just adds
-    // trailing fields we do not need.
-    let header_size = std::mem::size_of::<BitmapInfoHeader>();
-    let header = std::slice::from_raw_parts(ptr, header_size);
-    let bi = &*(header.as_ptr() as *const BitmapInfoHeader);
-    let width = bi.bi_width.unsigned_abs() as usize;
-    let height = bi.bi_height.unsigned_abs() as usize;
-    let bpp = (bi.bi_bit_count / 8) as usize;
-    if width == 0 || height == 0 || (bpp != 4 && bpp != 3) {
-        GlobalUnlock(h as HANDLE);
-        return None;
-    }
-    let stride = (width * bpp + 3) & !3;
-    let mut rgba = vec![0u8; width * height * 4];
-    let base = ptr.add(header_size);
-    // Bottom-up rows -> top-down RGBA.
-    for y in 0..height {
-        let src = base.add((height - 1 - y) * stride);
-        let dst = y * width * 4;
-        for x in 0..width {
-            let s = src.add(x * bpp);
-            let d = dst + x * 4;
-            let (b, g, r, a) = if bpp == 4 {
-                (*s, *s.add(1), *s.add(2), *s.add(3))
-            } else {
-                (*s, *s.add(1), *s.add(2), 255)
-            };
-            rgba[d] = b;
-            rgba[d + 1] = g;
-            rgba[d + 2] = r;
-            rgba[d + 3] = a;
-        }
-    }
+    let img = decode_dib_ptr(ptr, None);
     GlobalUnlock(h as HANDLE);
-    Some(ClipImage {
-        width,
-        height,
-        rgba,
-    })
-}
-
-fn false_to_none() -> Option<ClipImage> {
-    None
+    img
 }
 
 /// Reinterpret a `BitmapInfoHeader` as bytes without pulling in a serde
@@ -189,5 +231,84 @@ fn bytemuck_cast(h: &BitmapInfoHeader) -> &[u8] {
             (h as *const BitmapInfoHeader) as *const u8,
             std::mem::size_of::<BitmapInfoHeader>(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dib_roundtrip_preserves_rb_channels_and_row_order() {
+        // 2x2 RGBA: top-left red, top-right green, bottom-left blue, bottom-right custom.
+        let rgba: Vec<u8> = vec![
+            255, 0, 0, 255, // (0, 0) red
+            0, 255, 0, 200, // (1, 0) green
+            0, 0, 255, 128, // (0, 1) blue
+            10, 20, 30, 255, // (1, 1) rgb(10,20,30)
+        ];
+        let dib = encode_dib(&rgba, 2, 2);
+        let decoded = decode_dib(&dib).expect("decode 32-bit bottom-up DIB");
+        assert_eq!(decoded.width, 2);
+        assert_eq!(decoded.height, 2);
+        assert_eq!(decoded.rgba, rgba);
+    }
+
+    #[test]
+    fn decode_dib_handles_top_down_negative_height() {
+        let header_size = std::mem::size_of::<BitmapInfoHeader>();
+        let header = BitmapInfoHeader {
+            bi_size: header_size as u32,
+            bi_width: 1,
+            bi_height: -2, // negative = top-down
+            bi_planes: 1,
+            bi_bit_count: 32,
+            bi_compression: 0,
+            bi_size_image: 8,
+            bi_x_pels_per_meter: 0,
+            bi_y_pels_per_meter: 0,
+            bi_clr_used: 0,
+            bi_clr_important: 0,
+        };
+        let mut dib = Vec::new();
+        dib.extend_from_slice(bytemuck_cast(&header));
+        // Row 0 (top): red in BGRA = (0, 0, 255, 255)
+        dib.extend_from_slice(&[0, 0, 255, 255]);
+        // Row 1 (bottom): blue in BGRA = (255, 0, 0, 255)
+        dib.extend_from_slice(&[255, 0, 0, 255]);
+
+        let decoded = decode_dib(&dib).expect("decode top-down DIB");
+        assert_eq!(decoded.width, 1);
+        assert_eq!(decoded.height, 2);
+        assert_eq!(&decoded.rgba[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&decoded.rgba[4..8], &[0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn decode_dib_uses_bi_size_offset_for_cf_dibv5() {
+        // BITMAPV5HEADER is 124 bytes (84 extra bytes after BITMAPINFOHEADER).
+        let v5_size: usize = 124;
+        let header = BitmapInfoHeader {
+            bi_size: v5_size as u32,
+            bi_width: 1,
+            bi_height: 1,
+            bi_planes: 1,
+            bi_bit_count: 32,
+            bi_compression: 0,
+            bi_size_image: 4,
+            bi_x_pels_per_meter: 0,
+            bi_y_pels_per_meter: 0,
+            bi_clr_used: 0,
+            bi_clr_important: 0,
+        };
+        let mut dib = vec![0xAAu8; v5_size + 4];
+        dib[..std::mem::size_of::<BitmapInfoHeader>()].copy_from_slice(bytemuck_cast(&header));
+        // Pixel at offset 124: BGRA for RGBA(40, 80, 120, 255).
+        dib[v5_size..v5_size + 4].copy_from_slice(&[120, 80, 40, 255]);
+
+        let decoded = decode_dib(&dib).expect("decode CF_DIBV5");
+        assert_eq!(decoded.width, 1);
+        assert_eq!(decoded.height, 1);
+        assert_eq!(decoded.rgba, vec![40, 80, 120, 255]);
     }
 }

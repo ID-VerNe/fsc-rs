@@ -168,10 +168,12 @@ impl Page {
                 }
                 Undo => {
                     self.board.undo_step();
+                    self.sync_base_dimensions();
                     self.dirty = true;
                 }
                 Redo => {
                     self.board.redo_step();
+                    self.sync_base_dimensions();
                     self.dirty = true;
                 }
                 ZoomIn => {
@@ -179,9 +181,8 @@ impl Page {
                 }
                 ActualSize => self.board.zoom_to(100.0),
                 Fit => {
-                    if let Some(b) = self.base.as_ref() {
-                        self.board
-                            .fit(b.width as u32, b.height as u32, self.canvas_size);
+                    if let Some((aw, ah)) = self.active_size() {
+                        self.board.fit(aw as u32, ah as u32, self.canvas_size);
                     }
                 }
             }
@@ -241,7 +242,36 @@ impl Page {
             request = Some(false);
         }
 
-        col.add_space(14.0);
+        col.add_space(10.0);
+        let save_as_resp = col.add_sized(
+            [120.0, 22.0],
+            egui::Button::new(crate::i18n::t("menu.save_as")),
+        );
+        widget_tooltip(
+            &col,
+            &save_as_resp,
+            crate::i18n::t("menu.save_as"),
+            save_as_resp.rect,
+        );
+        if save_as_resp.clicked() {
+            self.request_save();
+        }
+        col.add_space(4.0);
+        let copy_clip_resp = col.add_sized(
+            [120.0, 22.0],
+            egui::Button::new(crate::i18n::t("tray.copy_clipboard")),
+        );
+        widget_tooltip(
+            &col,
+            &copy_clip_resp,
+            crate::i18n::t("tray.copy_clipboard"),
+            copy_clip_resp.rect,
+        );
+        if copy_clip_resp.clicked() {
+            self.copy_to_clipboard();
+        }
+
+        col.add_space(10.0);
         col.separator();
         col.add_space(6.0);
         col.label(
@@ -249,11 +279,7 @@ impl Page {
                 .size(10.0)
                 .color(MUTED),
         );
-        let (iw, ih) = self
-            .base
-            .as_ref()
-            .map(|b| (b.width, b.height))
-            .unwrap_or((0, 0));
+        let (iw, ih) = self.active_size().unwrap_or((0, 0));
         col.label(
             RichText::new(
                 crate::i18n::t("draw.dimensions")

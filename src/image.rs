@@ -86,11 +86,12 @@ impl RgbaImage {
         out
     }
 
-    /// Decode any image format the Open dialog offers. The editor still
-    /// saves PNG only, but `GetOpenFileNameW` lists bmp/gif/jpeg/tiff too,
-    /// so those must load rather than fail after selection.
+    /// Decode any image format the Open dialog offers. Uses content-sniffing
+    /// so files without an extension (or with a mismatched one) still load.
     pub fn load_image(path: &std::path::Path) -> std::io::Result<RgbaImage> {
-        let img = image::open(path)
+        let img = image::ImageReader::open(path)?
+            .with_guessed_format()?
+            .decode()
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?
             .to_rgba8();
         let (w, h) = img.dimensions();
@@ -98,15 +99,43 @@ impl RgbaImage {
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad RGBA size"))
     }
 
-    /// PNG bytes. Only PNG output is required (locked stack decision).
+    /// Save as PNG explicitly.
     pub fn save_png(&self, path: &std::path::Path) -> std::io::Result<()> {
         let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
             ImageBuffer::from_raw(self.width as u32, self.height as u32, self.data.clone())
                 .ok_or_else(|| {
                     std::io::Error::new(std::io::ErrorKind::InvalidInput, "zero-sized image")
                 })?;
-        img.save(path)
+        img.save_with_format(path, image::ImageFormat::Png)
             .map_err(|e| std::io::Error::other(e.to_string()))
+    }
+
+    /// Save dispatching format by file extension (PNG, JPEG, BMP, GIF, TIFF).
+    /// Unknown or missing extensions default to PNG.
+    pub fn save_auto(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
+            ImageBuffer::from_raw(self.width as u32, self.height as u32, self.data.clone())
+                .ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "zero-sized image")
+                })?;
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase());
+        let res = match ext.as_deref() {
+            Some("jpg" | "jpeg") => {
+                let rgb = image::DynamicImage::ImageRgba8(img).to_rgb8();
+                rgb.save_with_format(path, image::ImageFormat::Jpeg)
+            }
+            Some("bmp") => {
+                let rgb = image::DynamicImage::ImageRgba8(img).to_rgb8();
+                rgb.save_with_format(path, image::ImageFormat::Bmp)
+            }
+            Some("gif") => img.save_with_format(path, image::ImageFormat::Gif),
+            Some("tif" | "tiff") => img.save_with_format(path, image::ImageFormat::Tiff),
+            _ => img.save_with_format(path, image::ImageFormat::Png),
+        };
+        res.map_err(|e| std::io::Error::other(e.to_string()))
     }
 }
 
@@ -206,5 +235,37 @@ mod tests {
         assert_eq!(loaded.width() as usize, 2);
         assert_eq!(loaded.get_pixel(0, 0).0, [10, 20, 30, 255]);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn save_auto_dispatches_all_supported_formats() {
+        let dir = std::env::temp_dir();
+        let mut img = RgbaImage::new(4, 3);
+        for y in 0..3 {
+            for x in 0..4 {
+                img.put(x, y, [200, 100, 50, 255]);
+            }
+        }
+        let cases = [
+            ("fsc_rs_auto_test.png", image::ImageFormat::Png),
+            ("fsc_rs_auto_test.jpg", image::ImageFormat::Jpeg),
+            ("fsc_rs_auto_test.jpeg", image::ImageFormat::Jpeg),
+            ("fsc_rs_auto_test.bmp", image::ImageFormat::Bmp),
+            ("fsc_rs_auto_test.gif", image::ImageFormat::Gif),
+            ("fsc_rs_auto_test.tif", image::ImageFormat::Tiff),
+            ("fsc_rs_auto_test.tiff", image::ImageFormat::Tiff),
+            ("fsc_rs_auto_test_noext", image::ImageFormat::Png),
+        ];
+        for (name, expected_fmt) in cases {
+            let path = dir.join(name);
+            img.save_auto(&path)
+                .unwrap_or_else(|e| panic!("save_auto failed for {name}: {e}"));
+            let bytes = std::fs::read(&path).expect("read saved file");
+            let detected = image::guess_format(&bytes).expect("guess format");
+            assert_eq!(detected, expected_fmt, "format mismatch for {name}");
+            let loaded = RgbaImage::load_image(&path).expect("load back");
+            assert_eq!((loaded.width, loaded.height), (4, 3), "size for {name}");
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }

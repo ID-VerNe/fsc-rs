@@ -342,6 +342,8 @@ struct Page {
     save_then_close: SaveThenClose,
     /// Last UI language applied to the viewport title (issue #49).
     last_lang: crate::i18n::Lang,
+    /// In-page object clipboard for Ctrl+C / Ctrl+X / Ctrl+V.
+    object_clipboard: Vec<model::DrawObject>,
 }
 
 /// The Expand Canvas panel's live state (spec 07 §12).
@@ -432,6 +434,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Result>, handle: EditorHandle, theme: Theme
                 show_shadow: false,
                 save_then_close: SaveThenClose::default(),
                 last_lang: crate::i18n::current(),
+                object_clipboard: Vec::new(),
             };
             Ok(Box::new(page) as Box<dyn eframe::App>)
         }),
@@ -518,7 +521,7 @@ impl Page {
                 return None;
             }
         };
-        match img.save_png(&path) {
+        match img.save_auto(&path) {
             Ok(_) => {
                 self.last_save_dir = parent_dir(&path);
                 self.status = crate::i18n::t("status.saved_to")
@@ -576,6 +579,124 @@ impl Page {
         Some((pixels, w as u32, h as u32))
     }
 
+    /// Active canvas dimensions in image pixels: the pixel layer's size when
+    /// present (after Crop, Expand Canvas, or Undo/Redo of either), falling
+    /// back to the base grab's dimensions.
+    pub(super) fn active_size(&self) -> Option<(usize, usize)> {
+        if self.board.pixels.is_some() && self.board.pixel_w > 0 && self.board.pixel_h > 0 {
+            Some((self.board.pixel_w, self.board.pixel_h))
+        } else {
+            self.base.as_ref().map(|b| (b.width, b.height))
+        }
+    }
+
+    /// Sync `self.base` dimensions and pixels whenever `board.pixels` has
+    /// changed size (after Crop, Expand Canvas, or Undo/Redo of either), so
+    /// `annot_tex`, `draw_canvas`, and `base` never desync or stretch.
+    pub(super) fn sync_base_dimensions(&mut self) {
+        if let (Some(pixels), Some(b)) = (self.board.pixels.as_ref(), self.base.as_mut()) {
+            let expected = self
+                .board
+                .pixel_w
+                .saturating_mul(self.board.pixel_h)
+                .saturating_mul(4);
+            if (b.width != self.board.pixel_w || b.height != self.board.pixel_h)
+                && self.board.pixel_w > 0
+                && self.board.pixel_h > 0
+                && pixels.len() == expected
+            {
+                b.width = self.board.pixel_w;
+                b.height = self.board.pixel_h;
+                b.data = pixels.clone();
+            }
+        }
+    }
+
+    /// Flatten the current canvas and copy the result to the system clipboard.
+    pub(super) fn copy_to_clipboard(&mut self) {
+        let Some((pixels, w, h)) = self.flatten_current() else {
+            self.status = crate::i18n::t("err.copy_failed").into();
+            return;
+        };
+        if crate::editor::clipboard::set_image(&pixels, w as usize, h as usize) {
+            self.status = crate::i18n::t("status.copied").into();
+        } else {
+            self.status = crate::i18n::t("err.copy_failed").into();
+        }
+    }
+
+    pub(super) fn copy_selected_objects(&mut self) -> bool {
+        let copied: Vec<model::DrawObject> = self
+            .board
+            .selected
+            .iter()
+            .filter_map(|&i| self.board.objects.get(i).cloned())
+            .collect();
+        if copied.is_empty() {
+            return false;
+        }
+        self.object_clipboard = copied;
+        self.status = crate::i18n::t("status.copied").into();
+        true
+    }
+
+    pub(super) fn cut_selected_objects(&mut self) -> bool {
+        if !self.copy_selected_objects() {
+            return false;
+        }
+        self.board.delete_selected();
+        self.dirty = true;
+        self.status = crate::i18n::t("status.cut").into();
+        true
+    }
+
+    pub(super) fn paste_objects(&mut self) -> bool {
+        if paste_objects_into_board(
+            &mut self.board,
+            &self.object_clipboard,
+            Vec2::new(12.0, 12.0),
+        ) {
+            self.dirty = true;
+            self.status = crate::i18n::t("status.pasted").into();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn duplicate_selected_objects(&mut self) -> bool {
+        let copies: Vec<model::DrawObject> = self
+            .board
+            .selected
+            .iter()
+            .filter_map(|&i| self.board.objects.get(i).cloned())
+            .collect();
+        if paste_objects_into_board(&mut self.board, &copies, Vec2::new(12.0, 12.0)) {
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn bring_selected_to_front(&mut self) -> bool {
+        if bring_to_front_objects(&mut self.board) {
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn send_selected_to_back(&mut self) -> bool {
+        if send_to_back_objects(&mut self.board) {
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Insert Image (spec 07 §11.1): open the file dialog, load the
     /// chosen image, and place it as a picture object at the canvas
     /// centre. The chosen file's directory becomes the dialog's initial
@@ -595,18 +716,15 @@ impl Page {
         if let Some(dir) = path.parent() {
             self.last_image_dir = Some(dir.to_path_buf());
         }
-        // Only PNG decodes in this build (locked stack: image crate with
-        // the png feature only).
-        let loaded = image::open(&path).ok().map(|img| img.to_rgba8());
-        let Some(img) = loaded else {
+        let Ok(img) = RgbaImage::load_image(&path) else {
             self.status = format!("could not load {}", path.display());
             return;
         };
-        let (w, h) = (img.width() as usize, img.height() as usize);
-        let pic = crate::editor::model::Picture::new(w, h, img.into_raw());
+        let pic = crate::editor::model::Picture::new(img.width, img.height, img.data);
         // Canvas centre in image px.
-        let cx = (self.board.pixel_w as f32 / 2.0).max(1.0);
-        let cy = (self.board.pixel_h as f32 / 2.0).max(1.0);
+        let (aw, ah) = self.active_size().unwrap_or((1, 1));
+        let cx = (aw as f32 / 2.0).max(1.0);
+        let cy = (ah as f32 / 2.0).max(1.0);
         self.board.insert_picture(pic, cx, cy);
         self.dirty = true;
         self.status = format!("inserted {}", path.display());
@@ -645,7 +763,8 @@ impl Page {
     /// exists (a pixel tool has run), the base texture is re-uploaded from
     /// it so the edited pixels are what the canvas shows.
     fn retexture(&mut self, ctx: &egui::Context) {
-        let Some(base) = self.base.as_ref() else {
+        self.sync_base_dimensions();
+        let Some((w, h)) = self.active_size() else {
             return;
         };
         let Some(font) = self.font.clone() else {
@@ -668,10 +787,10 @@ impl Page {
             self.dirty = false;
             return;
         }
-        let mut canvas =
-            raster::Canvas::from_rgba(base.width, base.height, vec![0; base.data.len()]);
+        let mut canvas = raster::Canvas::from_rgba(w, h, vec![0; w * h * 4]);
+        // WIRE_AFTER_MERGE: board.paint_with_base(&mut canvas, Some(&self.base.data))
         self.board.paint(&mut canvas, &font);
-        let img = ColorImage::from_rgba_unmultiplied([base.width, base.height], &canvas.data);
+        let img = ColorImage::from_rgba_unmultiplied([w, h], &canvas.data);
         self.annot_tex = Some(ctx.load_texture("annotations", img, TextureOptions::LINEAR));
         self.dirty = false;
     }
@@ -714,7 +833,7 @@ impl Page {
             painter.rect_filled(rect, 0.0, self.theme.mat);
         }
 
-        let Some(base) = self.base.as_ref() else {
+        let Some((aw, ah)) = self.active_size() else {
             return;
         };
         let view = rect.size();
@@ -725,7 +844,7 @@ impl Page {
         // points (`egui-0.38.0/src/painter.rs:17`, `:212`), so add `rect.min`
         // exactly once here. The selection outline below and the Board's
         // recorded origin derive the same `rect.min + off` basis.
-        let image_size = egui::vec2(base.width as f32, base.height as f32);
+        let image_size = egui::vec2(aw as f32, ah as f32);
         let (off, img_rect_rel) =
             Board::image_layout(image_size, self.board.zoom, view, self.board.scroll);
         let img_rect = Rect::from_min_size(rect.min + off, img_rect_rel.size());
@@ -850,8 +969,190 @@ impl Page {
                 }
             }
         }
-        let _ = ctx;
+
+        // Visible live caret while editing a Text / TextBox object.
+        if let Some(edit) = self.board.text_edit.as_ref() {
+            if let Some(obj) = self.board.objects.iter().find(|o| o.id == edit.object_id) {
+                let sr = self
+                    .board
+                    .image_rect_to_screen(rect.min, obj.geom.bounding());
+                let z = self.board.zoom / 100.0;
+                let font_px = (obj.text.size * z).max(8.0);
+                let pad = 4.0 * z;
+                let line_h = if obj.text.line_spacing > 0.0 {
+                    obj.text.line_spacing * z
+                } else {
+                    font_px * 1.2
+                };
+                let lines: Vec<&str> = edit.draft.split('\n').collect();
+                let line_idx = lines.len().saturating_sub(1);
+                let last_line = lines.last().copied().unwrap_or("");
+                let last_w = ui.fonts_mut(|f| {
+                    f.layout_no_wrap(
+                        last_line.to_owned(),
+                        egui::FontId::proportional(font_px),
+                        Color32::WHITE,
+                    )
+                    .size()
+                    .x
+                });
+                let caret_x = match obj.text.align {
+                    model::Align::Left => sr.min.x + pad + last_w,
+                    model::Align::Center => sr.center().x + last_w * 0.5,
+                    model::Align::Right => sr.max.x - pad,
+                }
+                .clamp(sr.min.x + 2.0, (sr.max.x - 2.0).max(sr.min.x + 2.0));
+                let caret_y = sr.min.y + pad + (line_idx as f32) * line_h;
+                let blink_on = ((ctx.input(|i| i.time) * 2.0) as i64) % 2 == 0;
+                if blink_on {
+                    let caret_color = if obj.text.color.a() > 0 {
+                        obj.text.color
+                    } else {
+                        Color32::BLACK
+                    };
+                    painter.line_segment(
+                        [
+                            egui::pos2(caret_x, caret_y),
+                            egui::pos2(caret_x, caret_y + font_px),
+                        ],
+                        egui::Stroke::new(1.5, caret_color),
+                    );
+                }
+            }
+        }
+
+        // Live size_readout overlay pill near the cursor while creating,
+        // dragging, or resizing an object (spec 05 §3.2).
+        if let Some((rw, rh)) = self.board.size_readout {
+            let label = format!("{rw} × {rh}");
+            let font_id = egui::FontId::proportional(11.0);
+            let galley = ui.fonts_mut(|f| f.layout_no_wrap(label, font_id, Color32::WHITE));
+            let pill_size = galley.size() + egui::vec2(10.0, 6.0);
+            let anchor = ctx
+                .pointer_interact_pos()
+                .map(|p| p + egui::vec2(14.0, -pill_size.y - 8.0))
+                .unwrap_or_else(|| rect.min + egui::vec2(8.0, 8.0));
+            let x = anchor.x.clamp(
+                rect.min.x + 4.0,
+                (rect.max.x - pill_size.x - 4.0).max(rect.min.x + 4.0),
+            );
+            let y = anchor.y.clamp(
+                rect.min.y + 4.0,
+                (rect.max.y - pill_size.y - 4.0).max(rect.min.y + 4.0),
+            );
+            let pill = Rect::from_min_size(egui::pos2(x, y), pill_size);
+            painter.rect_filled(pill, 3.0, Color32::from_rgba_unmultiplied(24, 24, 24, 215));
+            painter.rect_stroke(
+                pill,
+                3.0,
+                egui::Stroke::new(1.0, Color32::from_gray(160)),
+                egui::StrokeKind::Inside,
+            );
+            painter.galley(pill.min + egui::vec2(5.0, 3.0), galley, Color32::WHITE);
+        }
     }
+}
+
+/// Paste cloned objects into `board` translated by `offset`, assigning fresh
+/// monotonic ids, recording one undo checkpoint, and selecting the new copies.
+pub(super) fn paste_objects_into_board(
+    board: &mut Board,
+    copies: &[model::DrawObject],
+    offset: Vec2,
+) -> bool {
+    if copies.is_empty() {
+        return false;
+    }
+    board
+        .undo
+        .push(board::UndoSnapshot::Objects(board.objects.clone()));
+    board.redo.clear();
+    let mut next_id = board.objects.iter().map(|o| o.id).max().unwrap_or(0) + 1;
+    let start = board.objects.len();
+    for src in copies {
+        let mut o = src.clone();
+        o.id = next_id;
+        next_id += 1;
+        o.geom.translate(offset);
+        board.objects.push(o);
+    }
+    board.selected = (start..board.objects.len()).collect();
+    board.modified = true;
+    true
+}
+
+/// Move all currently selected objects to the top (end) of `board.objects`,
+/// preserving their relative order and updating `board.selected`.
+pub(super) fn bring_to_front_objects(board: &mut Board) -> bool {
+    if board.selected.is_empty() || board.objects.len() < 2 {
+        return false;
+    }
+    let mut sel = board.selected.clone();
+    sel.sort_unstable();
+    sel.dedup();
+    let n = board.objects.len();
+    // Already at the very front in contiguous order?
+    let already_front = sel.len() <= n
+        && sel
+            .iter()
+            .enumerate()
+            .all(|(k, &idx)| idx == n - sel.len() + k);
+    if already_front {
+        return false;
+    }
+    board
+        .undo
+        .push(board::UndoSnapshot::Objects(board.objects.clone()));
+    board.redo.clear();
+    let mut moved = Vec::with_capacity(sel.len());
+    let mut kept = Vec::with_capacity(n - sel.len());
+    for (i, obj) in board.objects.drain(..).enumerate() {
+        if sel.binary_search(&i).is_ok() {
+            moved.push(obj);
+        } else {
+            kept.push(obj);
+        }
+    }
+    let start = kept.len();
+    kept.extend(moved);
+    board.objects = kept;
+    board.selected = (start..board.objects.len()).collect();
+    board.modified = true;
+    true
+}
+
+/// Move all currently selected objects to the bottom (front) of `board.objects`,
+/// preserving their relative order and updating `board.selected`.
+pub(super) fn send_to_back_objects(board: &mut Board) -> bool {
+    if board.selected.is_empty() || board.objects.len() < 2 {
+        return false;
+    }
+    let mut sel = board.selected.clone();
+    sel.sort_unstable();
+    sel.dedup();
+    let already_back = sel.iter().enumerate().all(|(k, &idx)| idx == k);
+    if already_back {
+        return false;
+    }
+    board
+        .undo
+        .push(board::UndoSnapshot::Objects(board.objects.clone()));
+    board.redo.clear();
+    let mut moved = Vec::with_capacity(sel.len());
+    let mut kept = Vec::with_capacity(board.objects.len() - sel.len());
+    for (i, obj) in board.objects.drain(..).enumerate() {
+        if sel.binary_search(&i).is_ok() {
+            moved.push(obj);
+        } else {
+            kept.push(obj);
+        }
+    }
+    let count = moved.len();
+    moved.extend(kept);
+    board.objects = moved;
+    board.selected = (0..count).collect();
+    board.modified = true;
+    true
 }
 
 /// button plus a 16-colour palette popup — the simplest thing that meets

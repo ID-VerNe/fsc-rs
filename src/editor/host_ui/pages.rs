@@ -625,9 +625,22 @@ impl Page {
         }
         if bs.is_letter {
             field(ui, crate::i18n::t("fld.letter"));
-            let mut v = bs.letter as u32;
-            if ui.add(egui::DragValue::new(&mut v).range(0..=25)).changed() {
-                bs.letter = (b'A' + v as u8) as char;
+            let mut v = step_letter_to_index(bs.letter);
+            let drag = egui::DragValue::new(&mut v)
+                .range(0..=25)
+                .custom_formatter(|n, _| {
+                    step_index_to_letter(n.round().clamp(0.0, 25.0) as u32).to_string()
+                })
+                .custom_parser(|s| {
+                    let ch = s.trim().chars().next()?;
+                    if ch.is_ascii_alphabetic() {
+                        Some(step_letter_to_index(ch) as f64)
+                    } else {
+                        s.trim().parse::<f64>().ok()
+                    }
+                });
+            if ui.add(drag).changed() {
+                bs.letter = step_index_to_letter(v);
             }
         } else {
             field(ui, crate::i18n::t("fld.value"));
@@ -877,6 +890,7 @@ impl Page {
                 (ox, oy)
             });
             if self.board.crop_selection() {
+                self.sync_base_dimensions();
                 self.dirty = true;
                 if self.trace_io {
                     let (ox, oy) = origin.unwrap_or((0, 0));
@@ -949,7 +963,7 @@ impl Page {
         {
             self.board.canvas_selection = None;
         }
-        let has_clip = crate::editor::clipboard::get_image().is_some();
+        let has_clip = crate::editor::clipboard::has_image();
         if ui
             .add_enabled(has_clip, egui::Button::new(crate::i18n::t("tb.paste")))
             .clicked()
@@ -1011,8 +1025,9 @@ impl Page {
                         self.apply_expand();
                     }
                 });
-                let nw = (self.board.pixel_w as i64 + self.expand.width).max(0);
-                let nh = (self.board.pixel_h as i64 + self.expand.height).max(0);
+                let (cur_w, cur_h) = self.active_size().unwrap_or((0, 0));
+                let nw = (cur_w as i64 + self.expand.width).max(0);
+                let nh = (cur_h as i64 + self.expand.height).max(0);
                 ui.label(
                     crate::i18n::t("dlg.new_size")
                         .replace("{w}", &nw.to_string())
@@ -1106,8 +1121,8 @@ impl Page {
     /// Where an inserted object lands: the centre of the loaded image in
     /// image px. Falls back to the current view when nothing is loaded.
     fn insert_center(&self) -> (f32, f32) {
-        if let Some(b) = self.base.as_ref() {
-            (b.width as f32 / 2.0, b.height as f32 / 2.0)
+        if let Some((w, h)) = self.active_size() {
+            (w as f32 / 2.0, h as f32 / 2.0)
         } else {
             (
                 self.board.scroll.x + self.canvas_size.x / 2.0,
@@ -1242,4 +1257,19 @@ pub(super) const CURSOR_KEYS: [&str; 19] = [
 
 fn field(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).size(10.0).color(MUTED));
+}
+
+/// Map a Step ABC badge letter (`'A'..='Z'`, case-insensitive) to `0..=25`.
+pub(super) fn step_letter_to_index(letter: char) -> u32 {
+    let up = letter.to_ascii_uppercase();
+    if up.is_ascii_uppercase() {
+        (up as u32).saturating_sub(b'A' as u32)
+    } else {
+        0
+    }
+}
+
+/// Map a `0..=25` index back to `'A'..='Z'` (clamped at 25).
+pub(super) fn step_index_to_letter(idx: u32) -> char {
+    (b'A' + idx.min(25) as u8) as char
 }

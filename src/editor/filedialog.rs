@@ -77,17 +77,29 @@ pub fn open_image(initial_dir: Option<&Path>, owner: HWND) -> Option<PathBuf> {
     Some(path)
 }
 
-/// Show a Save-As dialog for a PNG. Returns `None` on cancel. The preview's
-/// Save button used to print "set FSC_RS_OUT", which is a test hook leaking
-/// into the product UI; the shell now offers the same dialog the original
-/// preview does.
+/// Multi-format Save-As filter (PNG, JPEG, BMP, GIF, TIFF, All files).
+const SAVE_FILTER: &str = "PNG image (*.png)\0*.png\0JPEG image (*.jpg;*.jpeg)\0*.jpg;*.jpeg\0BMP image (*.bmp)\0*.bmp\0GIF image (*.gif)\0*.gif\0TIFF image (*.tif;*.tiff)\0*.tif;*.tiff\0All files (*.*)\0*.*\0\0";
+
+/// Append the default extension matching the selected `OPENFILENAMEW::nFilterIndex`
+/// (1-based) when the user typed a filename without an extension.
+fn apply_filter_extension(mut path: PathBuf, filter_index: u32) -> PathBuf {
+    if path.extension().is_none() {
+        let ext = match filter_index {
+            2 => "jpg",
+            3 => "bmp",
+            4 => "gif",
+            5 => "tif",
+            _ => "png",
+        };
+        path.set_extension(ext);
+    }
+    path
+}
+
+/// Show a multi-format Save-As dialog (PNG, JPEG, BMP, GIF, TIFF). Returns
+/// `None` on cancel.
 pub fn save_image(default_name: &str, initial_dir: Option<&Path>, owner: HWND) -> Option<PathBuf> {
-    const SAVE_FILTER: &str = "PNG image\0*.png\0All files\0*.*\0\0";
     let filter: Vec<u16> = OsStr::new(SAVE_FILTER).encode_wide().collect();
-    let ext: Vec<u16> = OsStr::new("png")
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
     let initial: Vec<u16> = initial_dir
         .and_then(|d| d.to_str())
         .map(|s| {
@@ -108,10 +120,11 @@ pub fn save_image(default_name: &str, initial_dir: Option<&Path>, owner: HWND) -
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: owner,
         lpstrFilter: filter.as_ptr(),
+        nFilterIndex: 1,
         lpstrFile: file_buf.as_mut_ptr(),
         nMaxFile: file_buf.len() as u32,
         lpstrInitialDir: null_if_empty(&initial),
-        lpstrDefExt: ext.as_ptr(),
+        lpstrDefExt: std::ptr::null(),
         Flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST,
         ..Default::default()
     };
@@ -127,7 +140,7 @@ pub fn save_image(default_name: &str, initial_dir: Option<&Path>, owner: HWND) -
     if path.as_os_str().is_empty() {
         None
     } else {
-        Some(path)
+        Some(apply_filter_extension(path, ofn.nFilterIndex))
     }
 }
 
@@ -147,5 +160,40 @@ mod tests {
         let ptr = null_if_empty(&filled);
         assert!(!ptr.is_null());
         assert_eq!(unsafe { *ptr }, u16::from(b'p'));
+    }
+
+    #[test]
+    fn save_filter_includes_all_supported_formats_and_extension_dispatch() {
+        for ext in ["*.png", "*.jpg;*.jpeg", "*.bmp", "*.gif", "*.tif;*.tiff"] {
+            assert!(
+                SAVE_FILTER.contains(ext),
+                "SAVE_FILTER missing pattern {ext}"
+            );
+        }
+        assert_eq!(
+            apply_filter_extension(PathBuf::from("shot"), 1),
+            PathBuf::from("shot.png")
+        );
+        assert_eq!(
+            apply_filter_extension(PathBuf::from("shot"), 2),
+            PathBuf::from("shot.jpg")
+        );
+        assert_eq!(
+            apply_filter_extension(PathBuf::from("shot"), 3),
+            PathBuf::from("shot.bmp")
+        );
+        assert_eq!(
+            apply_filter_extension(PathBuf::from("shot"), 4),
+            PathBuf::from("shot.gif")
+        );
+        assert_eq!(
+            apply_filter_extension(PathBuf::from("shot"), 5),
+            PathBuf::from("shot.tif")
+        );
+        // Existing explicit extension is preserved.
+        assert_eq!(
+            apply_filter_extension(PathBuf::from("shot.jpeg"), 1),
+            PathBuf::from("shot.jpeg")
+        );
     }
 }
