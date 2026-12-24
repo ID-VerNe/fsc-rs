@@ -131,7 +131,12 @@ impl RgbaImage {
                 let rgb = image::DynamicImage::ImageRgba8(img).to_rgb8();
                 rgb.save_with_format(path, image::ImageFormat::Bmp)
             }
-            Some("gif") => img.save_with_format(path, image::ImageFormat::Gif),
+            Some("gif") => {
+                let file = std::fs::File::create(path)?;
+                let mut writer = std::io::BufWriter::new(file);
+                let mut enc = image::codecs::gif::GifEncoder::new_with_speed(&mut writer, 30);
+                enc.encode_frame(image::Frame::new(img))
+            }
             Some("tif" | "tiff") => img.save_with_format(path, image::ImageFormat::Tiff),
             _ => img.save_with_format(path, image::ImageFormat::Png),
         };

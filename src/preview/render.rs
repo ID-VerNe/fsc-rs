@@ -496,7 +496,7 @@ impl Preview {
                 }
             }
             GlobalUnlock(handle);
-            if OpenClipboard(self.hwnd) == 0 {
+            if !crate::editor::clipboard::open_clipboard_with_retry(self.hwnd) {
                 return false;
             }
             EmptyClipboard();
@@ -540,7 +540,7 @@ impl Preview {
     /// no-op.
     pub(super) fn paste_clipboard(&mut self) {
         unsafe {
-            if OpenClipboard(self.hwnd) == 0 {
+            if !crate::editor::clipboard::open_clipboard_with_retry(self.hwnd) {
                 return;
             }
             let handle = {

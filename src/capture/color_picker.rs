@@ -15,9 +15,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     GetPixel, GetStockObject, InvalidateRect, Rectangle, ReleaseDC, SelectObject, SetBkMode,
     SetTextColor, StretchBlt, TextOutW, NULL_BRUSH, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
-use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
-};
+use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, SetClipboardData};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -121,7 +119,7 @@ pub fn copy_text_to_clipboard(text: &str) -> bool {
     let wide = crate::i18n::wide_nul(text);
     let byte_len = wide.len() * mem::size_of::<u16>();
     unsafe {
-        if OpenClipboard(ptr::null_mut()) == 0 {
+        if !crate::editor::clipboard::open_clipboard_with_retry(ptr::null_mut()) {
             return false;
         }
         EmptyClipboard();

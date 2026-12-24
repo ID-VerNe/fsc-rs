@@ -180,7 +180,9 @@ pub fn run(settings: &ProgramSettings) {
         lpszClassName: class_name_wide.as_ptr(),
         hIconSm: std::ptr::null_mut(),
     };
-    if unsafe { RegisterClassExW(&wc) } == 0 {
+    if unsafe { RegisterClassExW(&wc) } == 0
+        && unsafe { windows_sys::Win32::Foundation::GetLastError() } != 1410
+    {
         eprintln!("[magnifier] RegisterClassExW failed");
         return;
     }

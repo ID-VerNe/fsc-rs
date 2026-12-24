@@ -387,7 +387,9 @@ fn create_message_window(class_name: &[u8]) -> Result<HWND, String> {
         lpszClassName: class_name.as_ptr(),
         hIconSm: std::ptr::null_mut(),
     };
-    if unsafe { RegisterClassExA(&wc) } == 0 {
+    if unsafe { RegisterClassExA(&wc) } == 0
+        && unsafe { windows_sys::Win32::Foundation::GetLastError() } != 1410
+    {
         return Err("RegisterClassExA failed".into());
     }
     let hwnd = unsafe {

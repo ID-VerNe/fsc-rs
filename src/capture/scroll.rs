@@ -257,7 +257,7 @@ fn create_and_run() -> bool {
             lpszClassName: class_name.as_ptr() as *const u8,
             hIconSm: std::ptr::null_mut(),
         };
-        if RegisterClassExA(&wc) == 0 {
+        if RegisterClassExA(&wc) == 0 && windows_sys::Win32::Foundation::GetLastError() != 1410 {
             crate::capture::note_capture_failure("register scroll overlay window class failed");
             return false;
         }
@@ -900,7 +900,7 @@ unsafe fn create_tip_window(ov: &Overlay) -> HWND {
         lpszClassName: class_name.as_ptr() as *const u8,
         hIconSm: std::ptr::null_mut(),
     };
-    if RegisterClassExA(&wc) == 0 {
+    if RegisterClassExA(&wc) == 0 && windows_sys::Win32::Foundation::GetLastError() != 1410 {
         return std::ptr::null_mut();
     }
     // Size from the text metrics + padding (spec 02 §13).

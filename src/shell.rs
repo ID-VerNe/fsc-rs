@@ -671,7 +671,7 @@ pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(),
         lpszClassName: class_name.as_ptr() as *const u8,
         hIconSm: std::ptr::null_mut(),
     };
-    if unsafe { RegisterClassExA(&wc) } == 0 {
+    if unsafe { RegisterClassExA(&wc) } == 0 && unsafe { GetLastError() } != 1410 {
         return Err("RegisterClassExA failed".into());
     }
 
@@ -2823,7 +2823,9 @@ pub(crate) fn auto_save_extension(settings: &ProgramSettings) -> &'static str {
     }
 }
 
-/// Save an `RgbaImage` using the format indicated by `path`'s extension.
+/// Save an `RgbaImage` atomically using the format indicated by `path`'s
+/// extension. Encodes into a sibling temporary file and renames on success so
+/// a 0-byte or half-written target file is never left behind.
 fn save_rgba_to_path(
     img: &crate::image::RgbaImage,
     path: &Path,
@@ -2839,30 +2841,84 @@ fn save_rgba_to_path(
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_else(|| "png".to_string());
-    match ext.as_str() {
-        "jpg" | "jpeg" => {
-            let rgb = image::DynamicImage::ImageRgba8(buf).to_rgb8();
-            let mut file = std::fs::File::create(path)?;
-            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(
-                &mut file,
-                jpeg_quality.clamp(1, 100),
-            );
-            enc.encode_image(&rgb)
-                .map_err(|e| std::io::Error::other(e.to_string()))
+    let mut tmp_name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("capture"));
+    tmp_name.push(format!(".tmp.{}", std::process::id()));
+    let tmp_path = path.with_file_name(tmp_name);
+
+    let encode_res = (|| -> std::io::Result<()> {
+        let file = std::fs::File::create(&tmp_path)?;
+        let mut writer = std::io::BufWriter::new(file);
+        match ext.as_str() {
+            "jpg" | "jpeg" => {
+                let rgb = image::DynamicImage::ImageRgba8(buf).to_rgb8();
+                let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(
+                    &mut writer,
+                    jpeg_quality.clamp(1, 100),
+                );
+                enc.encode_image(&rgb)
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+            }
+            "bmp" => {
+                let mut enc = image::codecs::bmp::BmpEncoder::new(&mut writer);
+                enc.encode(
+                    buf.as_raw(),
+                    img.width as u32,
+                    img.height as u32,
+                    image::ExtendedColorType::Rgba8,
+                )
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            }
+            "gif" => {
+                // speed=30 keeps NeuQuant quantization fast even on ultra-wide
+                // multi-monitor screenshots (e.g. 7680x1600) instead of stalling
+                // the UI thread at default speed=1.
+                let mut enc = image::codecs::gif::GifEncoder::new_with_speed(&mut writer, 30);
+                enc.encode_frame(image::Frame::new(buf))
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+            }
+            "tif" | "tiff" => {
+                use image::ImageEncoder as _;
+                let enc = image::codecs::tiff::TiffEncoder::new(&mut writer);
+                enc.write_image(
+                    buf.as_raw(),
+                    img.width as u32,
+                    img.height as u32,
+                    image::ExtendedColorType::Rgba8,
+                )
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            }
+            _ => {
+                use image::ImageEncoder as _;
+                let enc = image::codecs::png::PngEncoder::new(&mut writer);
+                enc.write_image(
+                    buf.as_raw(),
+                    img.width as u32,
+                    img.height as u32,
+                    image::ExtendedColorType::Rgba8,
+                )
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            }
         }
-        "bmp" => buf
-            .save_with_format(path, image::ImageFormat::Bmp)
-            .map_err(|e| std::io::Error::other(e.to_string())),
-        "gif" => buf
-            .save_with_format(path, image::ImageFormat::Gif)
-            .map_err(|e| std::io::Error::other(e.to_string())),
-        "tif" | "tiff" => buf
-            .save_with_format(path, image::ImageFormat::Tiff)
-            .map_err(|e| std::io::Error::other(e.to_string())),
-        _ => buf
-            .save_with_format(path, image::ImageFormat::Png)
-            .map_err(|e| std::io::Error::other(e.to_string())),
+        use std::io::Write as _;
+        writer.flush()?;
+        Ok(())
+    })();
+
+    if let Err(e) = encode_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
     }
+    if path.exists() {
+        let _ = std::fs::remove_file(path);
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn auto_save_image(

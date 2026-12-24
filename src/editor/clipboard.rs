@@ -45,12 +45,39 @@ pub struct ClipImage {
     pub rgba: Vec<u8>,
 }
 
+/// Retry a fallible predicate up to `attempts` times with `delay` between
+/// failed attempts. Used to absorb transient Win11 clipboard contention
+/// (Clipboard History / Explorer holding the clipboard briefly).
+fn retry_until_ok(
+    attempts: usize,
+    delay: std::time::Duration,
+    mut f: impl FnMut() -> bool,
+) -> bool {
+    let tries = attempts.max(1);
+    for i in 0..tries {
+        if f() {
+            return true;
+        }
+        if i + 1 < tries && !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+    }
+    false
+}
+
+/// Open the Windows clipboard with transient-contention retry (10 × 25 ms).
+pub fn open_clipboard_with_retry(owner: HWND) -> bool {
+    retry_until_ok(10, std::time::Duration::from_millis(25), || unsafe {
+        OpenClipboard(owner) != 0
+    })
+}
+
 /// Copy `rgba` (top-down RGBA) onto the clipboard as CF_DIB. Returns false
-/// when the clipboard is held by another process.
+/// when the clipboard stays held by another process after retries.
 pub fn set_image(rgba: &[u8], width: usize, height: usize) -> bool {
     unsafe {
         let owner: HWND = std::ptr::null_mut();
-        if OpenClipboard(owner) == 0 {
+        if !open_clipboard_with_retry(owner) {
             return false;
         }
         let ok = set_image_inner(rgba, width, height);
@@ -123,7 +150,7 @@ unsafe fn set_image_inner(rgba: &[u8], width: usize, height: usize) -> bool {
 pub fn get_image() -> Option<ClipImage> {
     unsafe {
         let owner: HWND = std::ptr::null_mut();
-        if OpenClipboard(owner) == 0 {
+        if !open_clipboard_with_retry(owner) {
             return None;
         }
         let img = get_image_inner();
@@ -310,5 +337,22 @@ mod tests {
         assert_eq!(decoded.width, 1);
         assert_eq!(decoded.height, 1);
         assert_eq!(decoded.rgba, vec![40, 80, 120, 255]);
+    }
+
+    #[test]
+    fn retry_until_ok_succeeds_after_transient_failures_and_stops_at_limit() {
+        let mut calls = 0;
+        assert!(retry_until_ok(5, std::time::Duration::ZERO, || {
+            calls += 1;
+            calls == 3
+        }));
+        assert_eq!(calls, 3);
+
+        let mut fail_calls = 0;
+        assert!(!retry_until_ok(4, std::time::Duration::ZERO, || {
+            fail_calls += 1;
+            false
+        }));
+        assert_eq!(fail_calls, 4);
     }
 }

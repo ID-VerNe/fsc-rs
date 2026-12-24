@@ -341,7 +341,7 @@ fn create_and_run_overlay(t_start: std::time::Instant) -> bool {
             lpszClassName: class_name.as_ptr() as *const u8,
             hIconSm: std::ptr::null_mut(),
         };
-        if RegisterClassExA(&wc) == 0 {
+        if RegisterClassExA(&wc) == 0 && windows_sys::Win32::Foundation::GetLastError() != 1410 {
             crate::capture::note_capture_failure("register rectangle overlay window class failed");
             return false;
         }
