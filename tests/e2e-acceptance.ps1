@@ -379,16 +379,21 @@ function Invoke-Save {
     [FscE2E]::Drag($r.Left + 140, $r.Top + 140, $r.Left + 380, $r.Top + 300, 8)
     Start-Sleep -Milliseconds 500
 
+    $fgDraw = Ensure-Foreground -Hwnd $draw -ShotName '02-draw-fg.png'
+    if (-not $fgDraw.ok) {
+        Write-Host "  WARN: Draw 前台未确认，仍尝试发送 Ctrl+S (fg='$($fgDraw.title)'/$($fgDraw.class))"
+    }
     [FscE2E]::SendCtrlKey($draw, 0x53)  # Ctrl+S
     Start-Sleep -Milliseconds 500
 
     # 另存为对话框可能在几十到几百 ms 后才弹出；轮询等待，避免一次性探测漏判。
     $dialog = Wait-Window { [FscE2E]::FindByClass([uint32]$script:Proc.Id, '#32770', $true) } 3
+    $confirmOk = $false
     if ($dialog -ne [IntPtr]::Zero) {
         $dialogShot = Save-WindowShot $dialog '03-save-dialog.png'
         Add-Result 'save.dialog-visible' 'PASS' '检测到原生另存为对话框' $dialogShot
         if ($ConfirmSavePath) {
-            Confirm-SaveDialog $dialog
+            $confirmOk = Confirm-SaveDialog $dialog
         } else {
             [FscE2E]::SendKey($dialog, 0x1B)  # Esc 取消：不落盘、保留 Draw
             Add-Result 'save.dialog-cancelled' 'PASS' '对话框已取消，未选择路径' $dialogShot
@@ -398,6 +403,14 @@ function Invoke-Save {
     $alive = Assert-ProcessAlive 'save.process-alive'
 
     if ($DefaultSavePath) {
+        if ($ConfirmSavePath) {
+            if ($confirmOk -and $alive) {
+                $afterConfirm = Save-WindowShot $preview '03-after-confirm.png'
+                Add-Result 'save.confirm.preview-restored' ($(if ([FscE2E]::IsWindowVisible($preview)) { 'PASS' } else { 'FAIL' })) '对话框确认后预览应重新显示' $afterConfirm
+                Add-Result 'save.confirm.draw-hidden' ($(if (-not [FscE2E]::IsWindowVisible($draw)) { 'PASS' } else { 'FAIL' })) '对话框确认后 Draw 应关闭' $afterConfirm
+            }
+            return
+        }
         # 取消分支（issue #48 产品定义）：Draw 保留、进程存活、无新落盘文件。
         $cancelShot = Save-WindowShot $draw '03-after-cancel.png'
         Add-Result 'save.draw-retained' ($(if ([FscE2E]::IsWindowVisible($draw)) { 'PASS' } else { 'FAIL' })) '取消后 Draw 仍应可见' $cancelShot
@@ -448,13 +461,15 @@ function Confirm-SaveDialog {
         }
     } catch {
         Add-Result 'save.dialog-confirm' 'SKIP' ("对话框注入异常: " + $_.Exception.Message) ''
-        return
+        return $false
     }
     if (Test-Path -LiteralPath $target) {
         $len = (Get-Item -LiteralPath $target).Length
         Add-Result 'save.dialog-confirm' 'PASS' ("对话框确认落盘 bytes=" + $len) $target
+        return $true
     } else {
         Add-Result 'save.dialog-confirm' 'SKIP' '对话框文件名框注入不稳定：未检测到落盘文件，按口径记 SKIP，不伪造 PASS' ''
+        return $false
     }
 }
 
@@ -477,6 +492,7 @@ function Invoke-RoundTrip {
         $r = [FscE2E]::Rect($draw)
         [FscE2E]::Drag($r.Left + 140, $r.Top + 140, $r.Left + 380, $r.Top + 300, 8)
         Start-Sleep -Milliseconds 500
+        $null = Ensure-Foreground -Hwnd $draw -ShotName ("07-round$i-draw-fg.png")
         [FscE2E]::SendCtrlKey($draw, 0x53)
         Start-Sleep -Seconds 2
 
@@ -511,26 +527,26 @@ function Invoke-EscapeClose {
         Add-Result 'escape.panel-visible' ($(if ([FscE2E]::IsWindowVisible($panel)) { 'PASS' } else { 'FAIL' })) '主面板应恢复' $shot
     }
 }
-# 抢前台：AttachThreadInput 挂到当前前台线程 → SetForegroundWindow(preview) →
-# 轮询最多 ~1s 直到 GetForegroundWindow()==preview；拿不到不盲发 Ctrl+C。
-function Ensure-CopyForeground {
-    param([IntPtr]$Preview)
+# 抢前台：AttachThreadInput 挂到当前前台线程 → SetForegroundWindow(hwnd) →
+# 轮询最多 ~1s 直到 GetForegroundWindow()==hwnd；拿不到不盲发快捷键。
+function Ensure-Foreground {
+    param([IntPtr]$Hwnd, [string]$ShotName = 'foreground.png')
     $fg = [FscE2E]::GetForegroundWindow()
     $fgThread = 0
     [FscE2E]::GetWindowThreadProcessId($fg, [ref]$fgThread)
     $myThread = [FscE2E]::GetCurrentThreadId()
     [FscE2E]::AttachThreadInput($myThread, $fgThread, $true) | Out-Null
-    [FscE2E]::SetForegroundWindow($Preview)
+    [FscE2E]::SetForegroundWindow($Hwnd) | Out-Null
     $ok = $false
     $deadline = (Get-Date).AddSeconds(1)
     while ((Get-Date) -lt $deadline) {
         Start-Sleep -Milliseconds 100
-        if ([FscE2E]::GetForegroundWindow() -eq $Preview) { $ok = $true; break }
+        if ([FscE2E]::GetForegroundWindow() -eq $Hwnd) { $ok = $true; break }
     }
     [FscE2E]::AttachThreadInput($myThread, $fgThread, $false) | Out-Null
     $fgTitle = [FscE2E]::Title($fg)
     $fgClass = [FscE2E]::Class($fg)
-    $shot = Save-WindowShot $Preview '04-foreground.png'
+    $shot = Save-WindowShot $Hwnd $ShotName
     return [pscustomobject]@{ ok = $ok; title = $fgTitle; class = $fgClass; shot = $shot }
 }
 
@@ -576,7 +592,7 @@ function Invoke-Copy {
 
         # 前台保证：确认 GetForegroundWindow()==preview 后再发 Ctrl+C；拿不到记
         # copy.foreground-failed（环境抢占，非产品缺陷）并重试整轮一次，不盲发。
-        $fg = Ensure-CopyForeground -Preview $preview
+        $fg = Ensure-Foreground -Hwnd $preview -ShotName '04-foreground.png'
         if (-not $fg.ok) {
             $detail = "前台未获取（环境抢占，非产品缺陷）；抢占窗口: title='$($fg.title)' class='$($fg.class)'"
             Add-Result 'copy.foreground-failed' 'FAIL' $detail $fg.shot
@@ -606,6 +622,7 @@ function Invoke-CopyNoSelection {
     $panel = Start-App
     $preview = Open-FullScreenPreview
     [FscE2E]::ClearClipboard() | Out-Null
+    $null = Ensure-Foreground -Hwnd $preview -ShotName '05-noselection-fg.png'
     [FscE2E]::SendCtrlKey($preview, 0x43)
     Start-Sleep -Seconds 2
     $alive = Assert-ProcessAlive 'copy.noselection.process-alive'
