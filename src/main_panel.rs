@@ -12,21 +12,25 @@
 //! preview loop; the panel never calls capture code on its own thread.
 
 use std::mem;
+use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreatePen, CreateSolidBrush, DeleteObject, Ellipse as GdiEllipse, EndPaint,
-    FillRect, GetDC, LineTo, MoveToEx, Polygon, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
-    TextOutA, PS_DOT, PS_SOLID, TRANSPARENT,
+    FillRect, GetDC, GetMonitorInfoW, LineTo, MonitorFromWindow, MoveToEx, Polygon, ReleaseDC,
+    SelectObject, SetBkMode, SetTextColor, TextOutA, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    PS_DOT, PS_SOLID, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExA, DefWindowProcA, DestroyMenu, GetClientRect,
-    GetCursorPos, GetWindowLongPtrA, GetWindowRect, LoadCursorA, MoveWindow, PostMessageA,
-    RegisterClassExA, SetForegroundWindow, SetWindowLongPtrA, ShowWindow, TrackPopupMenu,
-    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCLIENT, IDC_ARROW, MF_GRAYED, MF_SEPARATOR, MF_STRING,
-    SW_SHOW, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_LBUTTONUP, WM_NCHITTEST, WM_PAINT, WNDCLASSEXA,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetCursorPos, GetWindowLongPtrA, GetWindowRect, KillTimer, LoadCursorA, MoveWindow,
+    PostMessageA, RegisterClassExA, SetForegroundWindow, SetTimer, SetWindowLongPtrA,
+    SetWindowPos, ShowWindow, TrackPopupMenu, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCLIENT,
+    IDC_ARROW, MF_GRAYED, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_SHOW, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DESTROY, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE,
+    WM_LBUTTONUP, WM_NCHITTEST, WM_PAINT, WM_TIMER, WNDCLASSEXA, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
 use crate::config::IconSize;
@@ -88,6 +92,255 @@ pub fn active_tier() -> IconSize {
         .unwrap_or_default()
 }
 
+/// Screen edge the floating panel is currently docked to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockEdge {
+    Top,
+    Left,
+    Right,
+}
+
+const TIMER_EDGE_HIDE: usize = 0xF5C1;
+const EDGE_POLL_MS: u32 = 150;
+/// Distance (px) from a work-area edge that snaps the panel into edge-hide.
+const DOCK_SNAP_PX: i32 = 16;
+/// Visible strip thickness (px) remaining on-screen when collapsed.
+const DOCK_PEEK_PX: i32 = 3;
+/// Consecutive polls outside the panel before collapsing (2 * 150 ms = 300 ms).
+const DOCK_HIDE_DELAY_TICKS: u32 = 2;
+
+#[derive(Debug, Default)]
+struct DockState {
+    edge: Option<DockEdge>,
+    hidden: bool,
+    dragging: bool,
+    menu_open: bool,
+    leave_ticks: u32,
+}
+
+static DOCK_STATE: Mutex<DockState> = Mutex::new(DockState {
+    edge: None,
+    hidden: false,
+    dragging: false,
+    menu_open: false,
+    leave_ticks: 0,
+});
+
+/// Decide which edge (if any) a panel rectangle should snap to within `work`.
+fn detect_dock_edge(rc: RECT, work: RECT) -> Option<DockEdge> {
+    let d_top = (rc.top - work.top).abs();
+    let d_left = (rc.left - work.left).abs();
+    let d_right = (work.right - rc.right).abs();
+
+    let mut best: Option<(i32, DockEdge)> = None;
+    for (dist, edge) in [
+        (d_top, DockEdge::Top),
+        (d_left, DockEdge::Left),
+        (d_right, DockEdge::Right),
+    ] {
+        if dist <= DOCK_SNAP_PX {
+            match best {
+                Some((best_dist, _)) if dist >= best_dist => {}
+                _ => best = Some((dist, edge)),
+            }
+        }
+    }
+    best.map(|(_, edge)| edge)
+}
+
+/// Compute the target `(x, y)` origin for a docked panel in expanded or hidden state.
+fn dock_origin(
+    edge: DockEdge,
+    hidden: bool,
+    rc: RECT,
+    work: RECT,
+    panel_w: i32,
+    panel_h: i32,
+) -> (i32, i32) {
+    match edge {
+        DockEdge::Top => {
+            let max_x = (work.right - panel_w).max(work.left);
+            let x = rc.left.clamp(work.left, max_x);
+            let y = if hidden {
+                work.top - (panel_h - DOCK_PEEK_PX)
+            } else {
+                work.top
+            };
+            (x, y)
+        }
+        DockEdge::Left => {
+            let max_y = (work.bottom - panel_h).max(work.top);
+            let y = rc.top.clamp(work.top, max_y);
+            let x = if hidden {
+                work.left - (panel_w - DOCK_PEEK_PX)
+            } else {
+                work.left
+            };
+            (x, y)
+        }
+        DockEdge::Right => {
+            let max_y = (work.bottom - panel_h).max(work.top);
+            let y = rc.top.clamp(work.top, max_y);
+            let x = if hidden {
+                work.right - DOCK_PEEK_PX
+            } else {
+                work.right - panel_w
+            };
+            (x, y)
+        }
+    }
+}
+
+/// Whether the cursor hits the collapsed peek strip (with a small tolerance).
+fn cursor_in_peek_zone(pt: POINT, edge: DockEdge, rc: RECT, work: RECT) -> bool {
+    let pad = 2;
+    match edge {
+        DockEdge::Top => {
+            pt.y <= work.top + DOCK_PEEK_PX + pad
+                && pt.y >= work.top - pad
+                && pt.x >= rc.left - pad
+                && pt.x <= rc.right + pad
+        }
+        DockEdge::Left => {
+            pt.x <= work.left + DOCK_PEEK_PX + pad
+                && pt.x >= work.left - pad
+                && pt.y >= rc.top - pad
+                && pt.y <= rc.bottom + pad
+        }
+        DockEdge::Right => {
+            pt.x >= work.right - DOCK_PEEK_PX - pad
+                && pt.x <= work.right + pad
+                && pt.y >= rc.top - pad
+                && pt.y <= rc.bottom + pad
+        }
+    }
+}
+
+fn cursor_in_rect_with_margin(pt: POINT, rc: RECT, margin: i32) -> bool {
+    pt.x >= rc.left - margin
+        && pt.x <= rc.right + margin
+        && pt.y >= rc.top - margin
+        && pt.y <= rc.bottom + margin
+}
+
+fn work_area_for(hwnd: HWND) -> RECT {
+    unsafe {
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if !mon.is_null() {
+            let mut info = MONITORINFO {
+                cbSize: mem::size_of::<MONITORINFO>() as u32,
+                rcMonitor: RECT::default(),
+                rcWork: RECT::default(),
+                dwFlags: 0,
+            };
+            if GetMonitorInfoW(mon, &mut info) != 0 {
+                return info.rcWork;
+            }
+        }
+        let sw = windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics(0);
+        let sh = windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics(1);
+        RECT {
+            left: 0,
+            top: 0,
+            right: sw,
+            bottom: sh,
+        }
+    }
+}
+
+fn move_panel_pos(hwnd: HWND, x: i32, y: i32) {
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+fn poll_edge_hide(hwnd: HWND) {
+    unsafe {
+        if windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) == 0 {
+            return;
+        }
+    }
+    let mut pt = POINT { x: 0, y: 0 };
+    let mut rc = RECT::default();
+    unsafe {
+        if GetCursorPos(&mut pt) == 0 || GetWindowRect(hwnd, &mut rc) == 0 {
+            return;
+        }
+    }
+    let work = work_area_for(hwnd);
+    let m = active_metrics();
+
+    let action = {
+        let Ok(mut st) = DOCK_STATE.lock() else {
+            return;
+        };
+        if st.dragging || st.menu_open {
+            return;
+        }
+        let Some(edge) = st.edge else {
+            return;
+        };
+        if st.hidden {
+            if cursor_in_peek_zone(pt, edge, rc, work) {
+                st.hidden = false;
+                st.leave_ticks = 0;
+                Some((edge, false))
+            } else {
+                None
+            }
+        } else if cursor_in_rect_with_margin(pt, rc, 4) {
+            st.leave_ticks = 0;
+            None
+        } else {
+            st.leave_ticks = st.leave_ticks.saturating_add(1);
+            if st.leave_ticks >= DOCK_HIDE_DELAY_TICKS {
+                st.hidden = true;
+                st.leave_ticks = 0;
+                Some((edge, true))
+            } else {
+                None
+            }
+        }
+    };
+
+    if let Some((edge, hidden)) = action {
+        let (x, y) = dock_origin(edge, hidden, rc, work, m.panel_w, m.panel_h);
+        move_panel_pos(hwnd, x, y);
+    }
+}
+
+fn on_drag_finished(hwnd: HWND) {
+    let mut rc = RECT::default();
+    unsafe {
+        if GetWindowRect(hwnd, &mut rc) == 0 {
+            return;
+        }
+    }
+    let work = work_area_for(hwnd);
+    let m = active_metrics();
+    let new_edge = detect_dock_edge(rc, work);
+
+    if let Ok(mut st) = DOCK_STATE.lock() {
+        st.dragging = false;
+        st.edge = new_edge;
+        st.hidden = false;
+        st.leave_ticks = 0;
+    }
+
+    if let Some(edge) = new_edge {
+        let (x, y) = dock_origin(edge, false, rc, work, m.panel_w, m.panel_h);
+        move_panel_pos(hwnd, x, y);
+    }
+}
+
 /// Re-apply a tier to the already-created panel: refresh the shared slot,
 /// then resize/repaint the existing window so the new button size and panel
 /// dimensions take effect without a restart (issue #22). A null HWND only
@@ -101,8 +354,19 @@ pub fn apply_tier(hwnd: HWND, tier: IconSize) {
     unsafe {
         let mut rc = RECT::default();
         GetWindowRect(hwnd, &mut rc);
+        let (x, y) = match DOCK_STATE.lock() {
+            Ok(st) => {
+                if let Some(edge) = st.edge {
+                    let work = work_area_for(hwnd);
+                    dock_origin(edge, st.hidden, rc, work, m.panel_w, m.panel_h)
+                } else {
+                    (rc.left, rc.top)
+                }
+            }
+            Err(_) => (rc.left, rc.top),
+        };
         // fRepaint=1 queues the repaint so the new metrics show this frame.
-        MoveWindow(hwnd, rc.left, rc.top, m.panel_w, m.panel_h, 1);
+        MoveWindow(hwnd, x, y, m.panel_w, m.panel_h, 1);
     }
 }
 
@@ -615,6 +879,19 @@ fn paint(hwnd: HWND, m: &PanelMetrics) {
                 DeleteObject(sep as *mut _);
             }
         }
+        // Subtle outer border so the collapsed 3px peek strip stays visible
+        // against light desktop/window backgrounds.
+        let border_pen = CreatePen(PS_SOLID, 1, rgb(0x98, 0x98, 0x98));
+        let old_bpen = SelectObject(hdc, border_pen as *mut _);
+        let hollow = windows_sys::Win32::Graphics::Gdi::GetStockObject(
+            windows_sys::Win32::Graphics::Gdi::NULL_BRUSH,
+        );
+        let old_bbrush = SelectObject(hdc, hollow as *mut _);
+        windows_sys::Win32::Graphics::Gdi::Rectangle(hdc, 0, 0, rc.right, rc.bottom);
+        SelectObject(hdc, old_bbrush);
+        SelectObject(hdc, old_bpen);
+        DeleteObject(border_pen as *mut _);
+
         ReleaseDC(hwnd, hdc);
     }
 }
@@ -640,6 +917,10 @@ fn show_more_menu(hwnd: HWND) {
         let mut pt = POINT { x: 0, y: 0 };
         GetCursorPos(&mut pt);
         SetForegroundWindow(hwnd);
+        if let Ok(mut st) = DOCK_STATE.lock() {
+            st.menu_open = true;
+            st.leave_ticks = 0;
+        }
         let cmd = TrackPopupMenu(
             menu,
             TPM_RETURNCMD | TPM_RIGHTBUTTON,
@@ -649,6 +930,10 @@ fn show_more_menu(hwnd: HWND) {
             hwnd,
             std::ptr::null(),
         );
+        if let Ok(mut st) = DOCK_STATE.lock() {
+            st.menu_open = false;
+            st.leave_ticks = 0;
+        }
         DestroyMenu(menu);
         if cmd != 0 {
             let parent = GetWindowLongPtrA(hwnd, GWLP_USERDATA) as HWND;
@@ -719,6 +1004,26 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 HTCLIENT as LRESULT
             }
         }
+        WM_ENTERSIZEMOVE => {
+            if let Ok(mut st) = DOCK_STATE.lock() {
+                st.dragging = true;
+                st.hidden = false;
+                st.leave_ticks = 0;
+            }
+            0
+        }
+        WM_EXITSIZEMOVE => {
+            on_drag_finished(hwnd);
+            0
+        }
+        WM_TIMER if wp == TIMER_EDGE_HIDE => {
+            poll_edge_hide(hwnd);
+            0
+        }
+        WM_DESTROY => {
+            KillTimer(hwnd, TIMER_EDGE_HIDE);
+            0
+        }
         _ => DefWindowProcA(hwnd, msg, wp, lp),
     }
 }
@@ -767,8 +1072,12 @@ pub fn create(parent: HWND, icon: IconSize) -> HWND {
     if hwnd.is_null() {
         return hwnd;
     }
+    if let Ok(mut st) = DOCK_STATE.lock() {
+        *st = DockState::default();
+    }
     unsafe {
         SetWindowLongPtrA(hwnd, GWLP_USERDATA, parent as isize);
+        SetTimer(hwnd, TIMER_EDGE_HIDE, EDGE_POLL_MS, None);
         ShowWindow(hwnd, SW_SHOW);
     }
     hwnd
@@ -885,5 +1194,80 @@ mod tests {
             "XL panel unreasonably wide: {}",
             xl.panel_w
         );
+    }
+
+    #[test]
+    fn dock_edge_detection_and_origin_calculations() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let (pw, ph) = (309, 60);
+
+        let top_rc = RECT {
+            left: 500,
+            top: 8,
+            right: 500 + pw,
+            bottom: 8 + ph,
+        };
+        assert_eq!(detect_dock_edge(top_rc, work), Some(DockEdge::Top));
+        assert_eq!(dock_origin(DockEdge::Top, false, top_rc, work, pw, ph), (500, 0));
+        assert_eq!(
+            dock_origin(DockEdge::Top, true, top_rc, work, pw, ph),
+            (500, -(ph - DOCK_PEEK_PX))
+        );
+
+        let left_rc = RECT {
+            left: 5,
+            top: 200,
+            right: 5 + pw,
+            bottom: 200 + ph,
+        };
+        assert_eq!(detect_dock_edge(left_rc, work), Some(DockEdge::Left));
+        assert_eq!(
+            dock_origin(DockEdge::Left, true, left_rc, work, pw, ph),
+            (-(pw - DOCK_PEEK_PX), 200)
+        );
+
+        let right_rc = RECT {
+            left: 1920 - pw - 6,
+            top: 200,
+            right: 1920 - 6,
+            bottom: 200 + ph,
+        };
+        assert_eq!(detect_dock_edge(right_rc, work), Some(DockEdge::Right));
+        assert_eq!(
+            dock_origin(DockEdge::Right, true, right_rc, work, pw, ph),
+            (1920 - DOCK_PEEK_PX, 200)
+        );
+
+        let free_rc = RECT {
+            left: 300,
+            top: 300,
+            right: 300 + pw,
+            bottom: 300 + ph,
+        };
+        assert_eq!(detect_dock_edge(free_rc, work), None);
+
+        let collapsed_top = RECT {
+            left: 500,
+            top: -(ph - DOCK_PEEK_PX),
+            right: 500 + pw,
+            bottom: DOCK_PEEK_PX,
+        };
+        assert!(cursor_in_peek_zone(
+            POINT { x: 600, y: 1 },
+            DockEdge::Top,
+            collapsed_top,
+            work
+        ));
+        assert!(!cursor_in_peek_zone(
+            POINT { x: 600, y: 40 },
+            DockEdge::Top,
+            collapsed_top,
+            work
+        ));
     }
 }
