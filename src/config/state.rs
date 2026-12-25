@@ -234,7 +234,10 @@ mod tests {
         std::fs::create_dir_all(src.parent().unwrap()).unwrap();
         std::fs::write(&src, b"dummy").unwrap();
 
-        assert!(migrate_db_from_candidates(&target, &[src.clone()]));
+        assert!(migrate_db_from_candidates(
+            &target,
+            std::slice::from_ref(&src)
+        ));
         assert_eq!(std::fs::read(&target).unwrap(), b"dummy");
         // Idempotent: target already exists.
         assert!(!migrate_db_from_candidates(&target, &[src]));
