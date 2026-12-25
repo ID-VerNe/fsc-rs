@@ -726,14 +726,21 @@ impl Preview {
                 });
                 return;
             };
-            self.sync_active_tab();
-            let n = self.tabs.len() + 1;
-            self.tabs.push(Tab::new(
-                crate::i18n::t("prev.tab_clipboard").replace("{n}", &n.to_string()),
-                img,
-            ));
-            self.load_tab_state(self.tabs.len() - 1);
+            self.add_pasted_tab(img);
         }
+    }
+
+    /// Add a clipboard-pasted image as a new dirty tab and switch to it.
+    pub(super) fn add_pasted_tab(&mut self, img: RgbaImage) {
+        self.sync_active_tab();
+        let n = self.tabs.len() + 1;
+        let mut tab = Tab::new(
+            crate::i18n::t("prev.tab_clipboard").replace("{n}", &n.to_string()),
+            img,
+        );
+        tab.dirty = true;
+        self.tabs.push(tab);
+        self.load_tab_state(self.tabs.len() - 1);
     }
 
     /// Print through the registered PNG print verb (the OS print dialog owns
