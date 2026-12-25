@@ -6,6 +6,7 @@
 
 pub mod color_picker;
 pub mod crosshair;
+pub mod dib_copy;
 pub mod fixed_region;
 pub mod focus;
 pub mod freehand;
@@ -13,6 +14,7 @@ pub mod freeze;
 pub mod hit;
 pub mod magnifier;
 pub mod overlay;
+mod overlay_win32;
 pub mod ruler;
 pub mod scroll;
 pub mod scroll_engine;

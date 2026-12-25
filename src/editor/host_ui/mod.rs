@@ -279,6 +279,7 @@ enum PageId {
 
 impl PageId {
     /// The 27 `TTntPageControl.Pages` tabs of TTEXTBOARD, in DFM order.
+    #[cfg(test)]
     const ALL: [PageId; 27] = [
         PageId::Ready,
         PageId::TextBox,
@@ -554,6 +555,9 @@ fn tooltip_rect(anchor: Pos2, align: egui::RectAlign, size: Vec2) -> Rect {
 /// screen rect used for placement. Shared with the host's colour swatch so
 /// every hover tooltip uses the same placement strategy (issue #49).
 pub(super) fn widget_tooltip(ui: &Ui, resp: &egui::Response, text: &str, widget_rect: Rect) {
+    if !resp.hovered() {
+        return;
+    }
     let ctx = ui.ctx();
     let screen = ctx.viewport_rect();
 
@@ -605,6 +609,10 @@ impl Page {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
 
+        if !self.visible {
+            return;
+        }
+
         let mut cancel = false;
         let mut accepted = false;
         self.handle_keys(ui, &ctx, &mut accepted, &mut cancel);
@@ -643,6 +651,10 @@ impl Page {
         if self.show_shadow {
             self.shadow_window(&ctx);
         }
+        let mut confirmed_discard = false;
+        if self.confirm_discard {
+            confirmed_discard = self.confirm_discard_modal(&ctx);
+        }
 
         // --- D-to-first-paint measurement -----------------------------
         if let Some(t) = self.opened_at {
@@ -672,13 +684,15 @@ impl Page {
                     self.board = Board::new();
                     self.uploaded_pixel_version = self.board.pixel_version;
                 }
+                self.mark_session_clean();
                 self.base_dirty = false;
                 self.annot_dirty = false;
             }
             self.visible = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
-        if cancel {
+        if confirmed_discard || (cancel && self.request_cancel()) {
+            self.confirm_discard = false;
             let _ = self.tx.send(Result::Cancelled);
             self.visible = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -690,6 +704,7 @@ impl Page {
             self.is_dirty(),
             self.board.is_pointer_held(),
             awaiting_first_paint,
+            self.board.text_edit.is_some(),
         ) {
             RepaintSchedule::Immediate => ctx.request_repaint(),
             RepaintSchedule::After(d) => ctx.request_repaint_after(d),
@@ -746,6 +761,34 @@ impl Page {
         ctx.set_fonts(fonts);
     }
 
+    /// In-page confirmation modal shown when `Esc` or `Cancel` is triggered
+    /// with unsaved Draw edits. Returns `true` if the user chose `Discard`.
+    fn confirm_discard_modal(&mut self, ctx: &egui::Context) -> bool {
+        let mut discard = false;
+        let mut keep = false;
+        egui::Window::new(crate::i18n::t("draw.confirm_discard_title"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_min_width(280.0);
+                ui.label(crate::i18n::t("draw.confirm_discard_msg"));
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button(crate::i18n::t("draw.discard")).clicked() {
+                        discard = true;
+                    }
+                    if ui.button(crate::i18n::t("draw.keep_editing")).clicked() {
+                        keep = true;
+                    }
+                });
+            });
+        if keep {
+            self.confirm_discard = false;
+        }
+        discard
+    }
+
     // ------------------------------------------------------------------
     // keyboard (spec 05 §3.1 DFM Hint table / §4.1 text edit)
     // ------------------------------------------------------------------
@@ -758,6 +801,26 @@ impl Page {
         cancel: &mut bool,
     ) {
         let events: Vec<egui::Event> = ctx.input(|i| i.events.clone());
+
+        // While the discard-confirmation modal is open, suppress canvas
+        // shortcuts and let `Esc` dismiss the modal ("Keep Editing").
+        if self.confirm_discard {
+            for ev in &events {
+                if matches!(
+                    ev,
+                    egui::Event::Key {
+                        key: egui::Key::Escape,
+                        pressed: true,
+                        ..
+                    }
+                ) {
+                    self.confirm_discard = false;
+                }
+            }
+            let _ = ui;
+            return;
+        }
+
         let editing = self.board.text_edit.is_some();
 
         // Character / IME / multi-line input into the in-progress text edit
@@ -772,8 +835,9 @@ impl Page {
                         let filtered: String = s.chars().filter(|&c| !c.is_control()).collect();
                         if !filtered.is_empty() {
                             if let Some(edit) = self.board.text_edit.as_mut() {
-                                edit.draft.push_str(&filtered);
-                                typed = true;
+                                if edit.insert_str(&filtered) {
+                                    typed = true;
+                                }
                             }
                         }
                     }
@@ -781,8 +845,9 @@ impl Page {
                         let normalized = s.replace("\r\n", "\n").replace('\r', "\n");
                         if !normalized.is_empty() {
                             if let Some(edit) = self.board.text_edit.as_mut() {
-                                edit.draft.push_str(&normalized);
-                                typed = true;
+                                if edit.insert_str(&normalized) {
+                                    typed = true;
+                                }
                             }
                         }
                     }
@@ -796,8 +861,36 @@ impl Page {
                         match key {
                             egui::Key::Backspace => {
                                 if let Some(edit) = self.board.text_edit.as_mut() {
-                                    edit.draft.pop();
-                                    typed = true;
+                                    if edit.backspace() {
+                                        typed = true;
+                                    }
+                                }
+                            }
+                            egui::Key::Delete => {
+                                if let Some(edit) = self.board.text_edit.as_mut() {
+                                    if edit.delete_forward() {
+                                        typed = true;
+                                    }
+                                }
+                            }
+                            egui::Key::ArrowLeft => {
+                                if let Some(edit) = self.board.text_edit.as_mut() {
+                                    edit.move_left();
+                                }
+                            }
+                            egui::Key::ArrowRight => {
+                                if let Some(edit) = self.board.text_edit.as_mut() {
+                                    edit.move_right();
+                                }
+                            }
+                            egui::Key::Home => {
+                                if let Some(edit) = self.board.text_edit.as_mut() {
+                                    edit.move_home();
+                                }
+                            }
+                            egui::Key::End => {
+                                if let Some(edit) = self.board.text_edit.as_mut() {
+                                    edit.move_end();
                                 }
                             }
                             egui::Key::Enter => {
@@ -805,7 +898,7 @@ impl Page {
                                     self.board.commit_text_edit();
                                     typed = true;
                                 } else if let Some(edit) = self.board.text_edit.as_mut() {
-                                    edit.draft.push('\n');
+                                    edit.insert_char('\n');
                                     typed = true;
                                 }
                             }
@@ -1299,7 +1392,10 @@ impl Page {
                 .or_else(|| c_resp.interact_pointer_pos())
             {
                 let local = (p - canvas_rect.min).to_pos2();
-                if self.board.on_pointer_drag(local) {
+                if self
+                    .board
+                    .on_pointer_drag_with_modifiers(local, shift || ctrl)
+                {
                     self.mark_annot_dirty();
                 }
             }
@@ -1335,38 +1431,41 @@ impl Page {
     // ------------------------------------------------------------------
 }
 
-/// Background poll interval while the Draw viewport is hidden so inbound
-/// `Cmd::Open` messages on the mpsc channel are still observed without
-/// high-frequency polling.
-pub(super) const HIDDEN_POLL_MS: u64 = 250;
+/// Caret blink interval (2 Hz) while an inline text object is being edited.
+pub(super) const TEXT_CARET_BLINK_MS: u64 = 500;
 
 /// Event-driven repaint decision for [`Page::page_ui`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RepaintSchedule {
     /// Active interaction, dirty texture, or pending first paint.
     Immediate,
-    /// Low-frequency fallback timer while the viewport is hidden.
+    /// Timed repaint (e.g. 2 Hz text caret blink while editing text).
     After(std::time::Duration),
-    /// Visible and idle: schedule no timer and wake purely on OS input events.
+    /// Hidden or visible-and-idle: schedule no timer and wake purely on OS
+    /// input events or explicit `EditorHandle` command wakeups.
     OnDemand,
 }
 
 /// Decide whether the Draw editor needs to schedule another repaint after the
 /// current frame.
 ///
-/// When visible and idle, returns [`RepaintSchedule::OnDemand`] (0 Hz polling)
-/// so egui/winit sleeps until the next mouse, keyboard, or window event.
+/// Both hidden and visible-idle states return [`RepaintSchedule::OnDemand`]
+/// (0 Hz polling) because `EditorHandle` wakes the bound `egui::Context`
+/// directly whenever a command is sent.
 pub(super) fn decide_repaint_schedule(
     visible: bool,
     is_dirty: bool,
     pointer_held: bool,
     awaiting_first_paint: bool,
+    text_edit_active: bool,
 ) -> RepaintSchedule {
     if !visible {
-        return RepaintSchedule::After(std::time::Duration::from_millis(HIDDEN_POLL_MS));
+        return RepaintSchedule::OnDemand;
     }
     if is_dirty || pointer_held || awaiting_first_paint {
         RepaintSchedule::Immediate
+    } else if text_edit_active {
+        RepaintSchedule::After(std::time::Duration::from_millis(TEXT_CARET_BLINK_MS))
     } else {
         RepaintSchedule::OnDemand
     }

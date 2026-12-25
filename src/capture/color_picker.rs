@@ -90,14 +90,9 @@ pub fn format_hsv(r: u8, g: u8, b: u8) -> String {
 /// Position the floating loupe window offset from `(cx, cy)`, flipping inside
 /// the monitor rectangle when near the right or bottom edge.
 pub fn loupe_origin_for_cursor(
-    cx: i32,
-    cy: i32,
-    win_w: i32,
-    win_h: i32,
-    mon_l: i32,
-    mon_t: i32,
-    mon_r: i32,
-    mon_b: i32,
+    (cx, cy): (i32, i32),
+    (win_w, win_h): (i32, i32),
+    (mon_l, mon_t, mon_r, mon_b): (i32, i32, i32, i32),
 ) -> (i32, i32) {
     let offset = 22;
     let mut x = cx + offset;
@@ -190,7 +185,9 @@ pub fn run(_settings: &ProgramSettings) {
     }
     let mon = unsafe { crate::capture::tips::monitor_at(cur.x, cur.y) };
     let (ox, oy) = loupe_origin_for_cursor(
-        cur.x, cur.y, win_w, win_h, mon.left, mon.top, mon.right, mon.bottom,
+        (cur.x, cur.y),
+        (win_w, win_h),
+        (mon.left, mon.top, mon.right, mon.bottom),
     );
 
     let class_name = crate::i18n::wide_nul("FSCaptureColorPicker");
@@ -329,7 +326,9 @@ fn update_from_cursor(st: &mut PickerState) {
     st.rgb = sample_screen_pixel(cur.x, cur.y);
     let mon = unsafe { crate::capture::tips::monitor_at(cur.x, cur.y) };
     let (ox, oy) = loupe_origin_for_cursor(
-        cur.x, cur.y, st.win_w, st.win_h, mon.left, mon.top, mon.right, mon.bottom,
+        (cur.x, cur.y),
+        (st.win_w, st.win_h),
+        (mon.left, mon.top, mon.right, mon.bottom),
     );
     unsafe {
         MoveWindow(st.hwnd, ox, oy, st.win_w, st.win_h, 0);
@@ -554,7 +553,7 @@ mod tests {
 
     #[test]
     fn loupe_origin_flips_near_bottom_right_edge() {
-        let (x, y) = loupe_origin_for_cursor(1900, 1060, 200, 150, 0, 0, 1920, 1080);
+        let (x, y) = loupe_origin_for_cursor((1900, 1060), (200, 150), (0, 0, 1920, 1080));
         assert!(x + 200 <= 1920);
         assert!(y + 150 <= 1080);
         assert!(x < 1900);

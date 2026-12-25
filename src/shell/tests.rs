@@ -2,12 +2,18 @@ use super::dispatch::{
     explorer_exe_path, explorer_path_from_windows_dir, plan_capture_outcome, resolve_explorer_path,
     resolve_explorer_path_from, windows_directory_with,
 };
-use super::hotkeys::{mode_for_slot, mode_label, vk_label};
-use super::output::{
-    debug_dump_path, find_next_available_path, is_debug_dump_enabled, sanitize_filename_stem,
-    save_rgba_to_path, spawn_background_save,
+use super::hotkeys::{
+    mode_for_slot, mode_label, vk_label, MODE_ACTIVE_WINDOW, MODE_CROSSHAIR, MODE_FIXED_REGION,
+    MODE_FOCUS, MODE_FREEHAND, MODE_FULL_SCREEN, MODE_MAGNIFIER, MODE_PASTE_CLIPBOARD, MODE_PICKER,
+    MODE_REPEAT, MODE_RULER, MODE_SETTINGS,
 };
-use super::tray::{render_tray_bgra, tray_icon_for, TrayLifecycle};
+use super::menu::{delay_menu_index, delay_secs_from_menu_index, CaptureDest};
+use super::output::{
+    auto_save_extension, debug_dump_path, decide_direct_draw_route, expand_filename_template,
+    find_next_available_path, is_debug_dump_enabled, sanitize_filename_stem, save_rgba_to_path,
+    spawn_background_save, DirectDrawRoute, LocalDateTime,
+};
+use super::tray::{render_tray_bgra, tray_icon_for, TrayIconSink, TrayLifecycle};
 use super::*;
 use crate::winvis::{Action, Role, WinEvent};
 
@@ -876,6 +882,39 @@ fn tray_menu_omits_unimplemented_commands_and_empty_separators() {
             "unimplemented menu item {key} ({text:?}) must be omitted from tray menu"
         );
     }
+}
+
+#[test]
+fn direct_draw_routing_copies_to_clipboard_or_falls_back_to_preview() {
+    // When preview_in_editor is true, open Preview directly without touching clipboard.
+    let mut copy_called = false;
+    let route = decide_direct_draw_route(true, || {
+        copy_called = true;
+        true
+    });
+    assert_eq!(route, DirectDrawRoute::OpenPreview);
+    assert!(
+        !copy_called,
+        "preview_in_editor=true must not invoke clipboard copy"
+    );
+
+    // When preview_in_editor is false and clipboard succeeds, route to clipboard.
+    let mut copy_called = false;
+    let route = decide_direct_draw_route(false, || {
+        copy_called = true;
+        true
+    });
+    assert_eq!(route, DirectDrawRoute::CopiedToClipboard);
+    assert!(copy_called);
+
+    // When preview_in_editor is false and clipboard fails, fall back to Preview so edits are kept.
+    let mut copy_called = false;
+    let route = decide_direct_draw_route(false, || {
+        copy_called = true;
+        false
+    });
+    assert_eq!(route, DirectDrawRoute::ClipboardFailedFallbackPreview);
+    assert!(copy_called);
 }
 
 #[test]

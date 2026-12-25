@@ -25,7 +25,14 @@ pub const EN: &[(&str, &str)] = &[
     ("cmd.settings", "Settings"),
     ("cmd.exit", "Exit"),
     // --- Tray menu ---
+    ("tray.show_panel", "Show / Focus Capture Panel"),
     ("tray.minimize", "Minimize"),
+    // --- Main panel dock / pin menu ---
+    ("panel.dock_top", "Dock to Top Edge"),
+    ("panel.dock_left", "Dock to Left Edge"),
+    ("panel.dock_right", "Dock to Right Edge"),
+    ("panel.undock", "Undock Panel"),
+    ("panel.pin", "Keep Expanded (Pin)"),
     ("tray.options", "Options"),
     ("tray.dest_caption", "Destination:"),
     ("tray.delay_auto_reset", "Auto-Reset to 0"),
@@ -118,6 +125,10 @@ pub const EN: &[(&str, &str)] = &[
     ("prev.tab_unnamed", "Tab {n}"),
     ("prev.tab_clipboard", "Clipboard {n}"),
     ("prev.sel_menu", "Selection: {name}"),
+    (
+        "prev.confirm_discard_msg",
+        "You have unsaved edits in open tabs. Discard changes and close?",
+    ),
     // --- Error messages ---
     ("err.open_file", "Could not open"),
     ("err.open_image", "Could not open the image:\n"),
@@ -131,6 +142,13 @@ pub const EN: &[(&str, &str)] = &[
     ("draw.cancel", "Cancel"),
     ("draw.ok_tip", "Apply and close  [Ctrl+S]"),
     ("draw.cancel_tip", "Close without applying  [Esc]"),
+    ("draw.confirm_discard_title", "Unsaved Changes"),
+    (
+        "draw.confirm_discard_msg",
+        "You have unsaved annotations. Discard changes and close?",
+    ),
+    ("draw.discard", "Discard"),
+    ("draw.keep_editing", "Keep Editing"),
     ("draw.col_image", "Image"),
     ("draw.col_zoom", "Zoom"),
     ("draw.zoom_fit", "Fit"),

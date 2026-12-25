@@ -38,7 +38,8 @@ pub(super) fn route_capture_output(
     vis: &mut VisState,
 ) {
     let image = bgr_to_rgba(r);
-    // Optional debug PNG dump (default off; requires explicit FSC_RS_DEBUG_DUMP opt-in).
+    // Leave a debug PNG behind for the harness only when FSC_RS_DEBUG_DUMP is enabled
+    // (uses FSC_RS_OUT when set).
     save_debug_png(&image);
 
     let dest = CaptureDest::from_setting(settings.capture_destination);
@@ -197,6 +198,32 @@ pub(super) fn route_capture_output(
     }
 }
 
+/// Routing decision for an accepted Direct Draw image (`CaptureDest::Draw`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DirectDrawRoute {
+    /// Open accepted image directly in Preview (`preview_in_editor == true`).
+    OpenPreview,
+    /// Clipboard copy succeeded; restore the main panel (`preview_in_editor == false`).
+    CopiedToClipboard,
+    /// Clipboard copy failed; show an error dialog and open Preview as a safe fallback.
+    ClipboardFailedFallbackPreview,
+}
+
+/// Decide where `DrawResult::Accepted` goes in Direct Draw mode without touching
+/// Win32 APIs directly so every branch stays unit-testable.
+pub(super) fn decide_direct_draw_route(
+    preview_in_editor: bool,
+    copy_to_clipboard: impl FnOnce() -> bool,
+) -> DirectDrawRoute {
+    if preview_in_editor {
+        DirectDrawRoute::OpenPreview
+    } else if copy_to_clipboard() {
+        DirectDrawRoute::CopiedToClipboard
+    } else {
+        DirectDrawRoute::ClipboardFailedFallbackPreview
+    }
+}
+
 /// Poll direct-to-Draw replies while `CaptureDest::Draw` is active.
 pub(super) fn poll_direct_draw(
     shell_hwnd: HWND,
@@ -223,12 +250,33 @@ pub(super) fn poll_direct_draw(
                 unsafe {
                     KillTimer(shell_hwnd, DRAW_POLL_TIMER);
                 }
-                if settings.preview_in_editor.unwrap_or(false) {
-                    if let Some(img) =
-                        crate::image::RgbaImage::from_raw(width as usize, height as usize, pixels)
-                    {
-                        open_preview_image(settings, img, editor, panel, vis);
-                        return;
+                let preview_after = settings.preview_in_editor.unwrap_or(false);
+                if let Some(img) =
+                    crate::image::RgbaImage::from_raw(width as usize, height as usize, pixels)
+                {
+                    match decide_direct_draw_route(preview_after, || {
+                        crate::editor::clipboard::set_image_with_owner(
+                            shell_hwnd, &img.data, img.width, img.height,
+                        )
+                    }) {
+                        DirectDrawRoute::OpenPreview => {
+                            open_preview_image(settings, img, editor, panel, vis);
+                            return;
+                        }
+                        DirectDrawRoute::CopiedToClipboard => {
+                            println!(
+                                "[output] copied Direct Draw {}x{} to clipboard",
+                                img.width, img.height
+                            );
+                        }
+                        DirectDrawRoute::ClipboardFailedFallbackPreview => {
+                            eprintln!(
+                                "[output] Direct Draw clipboard copy failed; falling back to Preview"
+                            );
+                            show_messagebox(crate::i18n::t("err.copy_failed"), MB_ICONERROR);
+                            open_preview_image(settings, img, editor, panel, vis);
+                            return;
+                        }
                     }
                 }
                 apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
@@ -495,7 +543,7 @@ pub(crate) fn auto_save_extension(settings: &ProgramSettings) -> &'static str {
 /// file + `flush` + `sync_all` + atomic replace) so the existing destination
 /// file is never deleted before replacement succeeds and no temp file is left
 /// behind on failure.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(super) fn save_rgba_to_path(
     img: &crate::image::RgbaImage,
     path: &Path,
@@ -765,7 +813,13 @@ fn print_image(img: &crate::image::RgbaImage, owner: HWND) -> Result<(), String>
 
         // Top-down 32-bit BGRA for StretchDIBits.
         let mut bgra = vec![0u8; img.width * img.height * 4];
-        for (src, dst) in img.data.chunks_exact(4).zip(bgra.chunks_exact_mut(4)) {
+        for (src, dst) in img
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(bgra.as_chunks_mut::<4>().0.iter_mut())
+        {
             dst[0] = src[2];
             dst[1] = src[1];
             dst[2] = src[0];
@@ -788,7 +842,7 @@ fn print_image(img: &crate::image::RgbaImage, owner: HWND) -> Result<(), String>
             bmiColors: [mem::zeroed()],
         };
 
-        SetStretchBltMode(hdc, HALFTONE as i32);
+        SetStretchBltMode(hdc, HALFTONE);
         let lines = StretchDIBits(
             hdc,
             dst_x,
@@ -817,7 +871,7 @@ fn print_image(img: &crate::image::RgbaImage, owner: HWND) -> Result<(), String>
 /// DIB BGR -> RGBA.
 fn bgr_to_rgba(r: &crate::capture::overlay::CaptureResult) -> crate::image::RgbaImage {
     let mut out = crate::image::RgbaImage::new(r.width as usize, r.height as usize);
-    for (i, px) in r.pixels.chunks_exact(3).enumerate() {
+    for (i, px) in r.pixels.as_chunks::<3>().0.iter().enumerate() {
         let o = i * 4;
         out.data[o] = px[2];
         out.data[o + 1] = px[1];
@@ -825,6 +879,15 @@ fn bgr_to_rgba(r: &crate::capture::overlay::CaptureResult) -> crate::image::Rgba
         out.data[o + 3] = 255;
     }
     out
+}
+
+/// Resolve an explicit debug PNG output path from `FSC_RS_OUT`.
+///
+/// Returns `None` when unset, empty, or whitespace-only.
+fn debug_png_path(env: Option<&str>) -> Option<PathBuf> {
+    env.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
 }
 
 /// Return true only when `FSC_RS_DEBUG_DUMP` is explicitly set to a truthy
@@ -848,13 +911,7 @@ pub(super) fn debug_dump_path(
     if !is_debug_dump_enabled(debug_dump_env) {
         return None;
     }
-    if let Some(out) = out_env {
-        let trimmed = out.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
-        }
-    }
-    Some(std::env::temp_dir().join("fsc-rs-capture.png"))
+    Some(debug_png_path(out_env).unwrap_or_else(|| std::env::temp_dir().join("fsc-rs-capture.png")))
 }
 
 fn save_debug_png(img: &crate::image::RgbaImage) {
@@ -869,5 +926,37 @@ fn save_debug_png(img: &crate::image::RgbaImage) {
     match img.save_png(&path) {
         Ok(_) => println!("[capture] saved debug PNG: {}", path.display()),
         Err(e) => eprintln!("[capture] PNG save failed: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_png_path_returns_none_when_unset() {
+        assert_eq!(debug_png_path(None), None);
+    }
+
+    #[test]
+    fn debug_png_path_returns_none_when_empty() {
+        assert_eq!(debug_png_path(Some("")), None);
+    }
+
+    #[test]
+    fn debug_png_path_returns_none_when_whitespace_only() {
+        assert_eq!(debug_png_path(Some("   \t\r\n  ")), None);
+    }
+
+    #[test]
+    fn debug_png_path_trims_valid_path() {
+        assert_eq!(
+            debug_png_path(Some("  C:/out/shot.png \t ")),
+            Some(PathBuf::from("C:/out/shot.png"))
+        );
+        assert_eq!(
+            debug_png_path(Some("C:/out/shot.png")),
+            Some(PathBuf::from("C:/out/shot.png"))
+        );
     }
 }

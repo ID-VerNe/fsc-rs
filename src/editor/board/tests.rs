@@ -704,12 +704,14 @@ fn shadow_blur_softens_the_edge() {
 fn marker_tool_creates_a_translucent_highlighter_block() {
     let mut b = Board::new();
     b.tool = Tool::Marker;
-    b.set_template(Tool::Marker, &{
-        let mut s = Style::default();
-        s.fill = Some(egui::Color32::YELLOW);
-        s.transparency = 50;
-        s
-    });
+    b.set_template(
+        Tool::Marker,
+        &Style {
+            fill: Some(egui::Color32::YELLOW),
+            transparency: 50,
+            ..Default::default()
+        },
+    );
     b.on_pointer_down(egui::pos2(2.0, 2.0), false);
     b.on_pointer_drag(egui::pos2(18.0, 18.0));
     b.on_pointer_up(egui::pos2(18.0, 18.0));
@@ -729,12 +731,14 @@ fn marker_tool_creates_a_translucent_highlighter_block() {
 fn line_marker_tool_creates_a_stroke() {
     let mut b = Board::new();
     b.tool = Tool::LMarker;
-    b.set_template(Tool::LMarker, &{
-        let mut s = Style::default();
-        s.pen_color = egui::Color32::BLUE;
-        s.pen_width = 6.0;
-        s
-    });
+    b.set_template(
+        Tool::LMarker,
+        &Style {
+            pen_color: egui::Color32::BLUE,
+            pen_width: 6.0,
+            ..Default::default()
+        },
+    );
     b.on_pointer_down(egui::pos2(2.0, 10.0), false);
     b.on_pointer_drag(egui::pos2(18.0, 10.0));
     b.on_pointer_up(egui::pos2(18.0, 10.0));
@@ -1082,9 +1086,11 @@ fn zoom_by_is_continuous_and_scroll_stays_in_bounds() {
 #[test]
 fn new_shape_clones_the_tool_template() {
     let mut b = Board::new();
-    let mut s = Style::default();
-    s.pen_color = egui::Color32::from_rgb(0, 0, 255);
-    s.pen_width = 7.0;
+    let s = Style {
+        pen_color: egui::Color32::from_rgb(0, 0, 255),
+        pen_width: 7.0,
+        ..Default::default()
+    };
     b.set_template(Tool::Rectangle1, &s);
     b.tool = Tool::Rectangle1;
     b.on_pointer_down(egui::pos2(0.0, 0.0), false);
@@ -1100,8 +1106,10 @@ fn new_shape_clones_the_tool_template() {
 #[test]
 fn templates_are_per_tool() {
     let mut b = Board::new();
-    let mut s = Style::default();
-    s.pen_width = 9.0;
+    let s = Style {
+        pen_width: 9.0,
+        ..Default::default()
+    };
     b.set_template(Tool::Rectangle2, &s);
     assert_eq!(b.template(Tool::Rectangle2).pen_width, 9.0);
     // A different tool keeps the default.
@@ -1121,9 +1129,11 @@ fn option_style_returns_selected_object_style_for_any_tool() {
     b.selected = vec![0];
     // A non-shape, non-line tool: Pencil (Polyline).
     b.tool = Tool::Polyline;
-    let mut s = Style::default();
-    s.fill = Some(egui::Color32::from_rgb(0, 128, 255));
-    s.outline_width = 3;
+    let s = Style {
+        fill: Some(egui::Color32::from_rgb(0, 128, 255)),
+        outline_width: 3,
+        ..Default::default()
+    };
     b.apply_option(&s);
     // The write landed on the selected object even though the armed
     // tool is not a shape tool.
@@ -1142,8 +1152,10 @@ fn apply_option_writes_selection_and_template() {
     b.objects.push(rect_obj(20.0, 20.0, 30.0, 30.0));
     b.selected = vec![0, 1];
     b.tool = Tool::Rectangle1;
-    let mut s = Style::default();
-    s.pen_color = egui::Color32::from_rgb(0, 255, 0);
+    let s = Style {
+        pen_color: egui::Color32::from_rgb(0, 255, 0),
+        ..Default::default()
+    };
     b.apply_option(&s);
     assert_eq!(b.objects[0].style.pen_color, s.pen_color);
     assert_eq!(b.objects[1].style.pen_color, s.pen_color);
@@ -1156,8 +1168,10 @@ fn apply_option_writes_selection_and_template() {
 fn apply_option_without_selection_only_writes_template() {
     let mut b = Board::new();
     b.tool = Tool::Ellipse2;
-    let mut s = Style::default();
-    s.transparency = 40;
+    let s = Style {
+        transparency: 40,
+        ..Default::default()
+    };
     b.apply_option(&s);
     assert_eq!(b.template(Tool::Ellipse2).transparency, 40);
     // Nothing to undo: no objects were touched.
@@ -1212,10 +1226,12 @@ fn text_obj(kind: Kind) -> DrawObject {
 #[test]
 fn new_text_object_clones_the_text_template() {
     let mut b = Board::new();
-    let mut ts = TextSpec::default();
-    ts.color = egui::Color32::from_rgb(0, 0, 255);
-    ts.size = 24.0;
-    ts.bg = true;
+    let ts = TextSpec {
+        color: egui::Color32::from_rgb(0, 0, 255),
+        size: 24.0,
+        bg: true,
+        ..Default::default()
+    };
     b.set_text_template(Tool::TextRectBox, &ts);
     b.tool = Tool::TextRectBox;
     b.on_pointer_down(egui::pos2(0.0, 0.0), false);
@@ -1253,9 +1269,11 @@ fn apply_text_option_writes_selection_and_template() {
     b.objects.push(text_obj(Kind::Text));
     b.selected = vec![0, 1];
     b.tool = Tool::Text;
-    let mut ts = TextSpec::default();
-    ts.color = egui::Color32::from_rgb(0, 255, 0);
-    ts.line_spacing = 4.0;
+    let ts = TextSpec {
+        color: egui::Color32::from_rgb(0, 255, 0),
+        line_spacing: 4.0,
+        ..Default::default()
+    };
     b.apply_text_option(&ts);
     assert_eq!(b.objects[0].text.color, ts.color);
     assert_eq!(b.objects[1].text.color, ts.color);
@@ -1289,8 +1307,10 @@ fn apply_text_option_ignores_non_text_objects() {
     b.objects.push(rect_obj(0.0, 0.0, 10.0, 10.0)); // not text
     b.selected = vec![0];
     b.tool = Tool::Text;
-    let mut ts = TextSpec::default();
-    ts.color = egui::Color32::from_rgb(9, 9, 9);
+    let ts = TextSpec {
+        color: egui::Color32::from_rgb(9, 9, 9),
+        ..Default::default()
+    };
     b.apply_text_option(&ts);
     // The rectangle's style is untouched; only the template changed.
     assert_eq!(b.objects[0].style.pen_color, Style::default().pen_color);
@@ -1382,10 +1402,12 @@ fn renumber_all_clamps_to_99() {
 #[test]
 fn new_number_clones_the_badge_template() {
     let mut b = Board::new();
-    let mut bs = BadgeSpec::default();
-    bs.round = false;
-    bs.size_level = 2;
-    bs.font = egui::Color32::from_rgb(255, 0, 0);
+    let bs = BadgeSpec {
+        round: false,
+        size_level: 2,
+        font: egui::Color32::from_rgb(255, 0, 0),
+        ..Default::default()
+    };
     b.set_badge_template(Tool::Number, &bs);
     place_number(&mut b, egui::pos2(10.0, 10.0));
     assert!(!b.objects[0].badge.round);
@@ -1738,7 +1760,7 @@ fn blur_region_shape_oval_leaves_corners() {
         }
     }
     let mut c = raster::Canvas::from_rgba(12, 12, data);
-    c.blur_region(0, 0, 11, 11, 4, true, 2, None);
+    c.blur_region((0, 0, 11, 11), 4, true, 2, None);
     let corner = c.data[0];
     assert_eq!(corner, 0, "oval shape must leave the corner alone");
     let centre = c.data[(6 * 12 + 6) * 4];
@@ -1761,7 +1783,7 @@ fn blur_strength_maps_to_kernel_widths() {
     for alpha in c.data.chunks_mut(4) {
         alpha[3] = 255;
     }
-    c.blur_region(0, 0, 7, 7, 2, true, 0, None);
+    c.blur_region((0, 0, 7, 7), 2, true, 0, None);
     let nb = c.data[(4 * 8 + 3) * 4];
     assert!(nb > 0, "neighbour must pick up the dot's light, got {}", nb);
 }
@@ -2645,7 +2667,14 @@ fn resize_handle_flips_smoothly_when_dragging_past_opposite_edge() {
 #[test]
 fn rounded_rect_stroke_cuts_corners() {
     let mut c = Canvas::new(30, 30);
-    c.stroke_rect(2, 2, 27, 27, [255, 0, 0, 255], 1.0, 1.0, &[], 8.0, false);
+    c.stroke_rect(
+        (2, 2, 27, 27),
+        [255, 0, 0, 255],
+        1.0,
+        (1.0, &[]),
+        8.0,
+        false,
+    );
     // Sharp corner (2, 2) must remain unpainted because of the 8px radius.
     assert_eq!(c.data[(2 * 30 + 2) * 4 + 3], 0);
     // Mid-top edge (15, 2) must be painted.
@@ -3082,4 +3111,206 @@ fn undo_memory_budget_evicts_oldest_entries() {
     );
     // At least the most recent edit must remain undoable.
     assert!(b.can_undo());
+}
+
+#[test]
+fn constrained_line_arrow_and_marker_snap_to_45_degrees() {
+    for tool in [Tool::Line, Tool::LLine, Tool::LMarker] {
+        // Horizontal snap (near 0 deg).
+        let mut b = Board::new();
+        b.tool = tool;
+        let from = Pos2::new(100.0, 100.0);
+        b.on_pointer_down(from, false);
+        assert!(b.on_pointer_drag_with_modifiers(Pos2::new(200.0, 112.0), true));
+        b.on_pointer_up(Pos2::new(200.0, 112.0));
+        let Geom::Points { pts, .. } = &b.objects[0].geom else {
+            panic!("{tool:?} must produce Points");
+        };
+        assert_eq!(pts[0], from);
+        assert!(
+            (pts[1].y - from.y).abs() < 1e-4 && pts[1].x > from.x,
+            "{tool:?} near-horizontal must snap to 0 deg: {:?}",
+            pts
+        );
+
+        // 45-degree diagonal snap (both positive and negative quadrants).
+        for (target, sx, sy) in [
+            (Pos2::new(180.0, 165.0), 1.0_f32, 1.0_f32),
+            (Pos2::new(20.0, 165.0), -1.0, 1.0),
+            (Pos2::new(20.0, 35.0), -1.0, -1.0),
+            (Pos2::new(180.0, 35.0), 1.0, -1.0),
+        ] {
+            let mut b = Board::new();
+            b.tool = tool;
+            b.on_pointer_down(from, false);
+            assert!(b.on_pointer_drag_with_modifiers(target, true));
+            let Geom::Points { pts, .. } = &b.objects[0].geom else {
+                panic!("{tool:?} must produce Points");
+            };
+            let dx = pts[1].x - from.x;
+            let dy = pts[1].y - from.y;
+            assert!(
+                (dx.abs() - dy.abs()).abs() < 1e-3,
+                "{tool:?} diagonal must have |dx|==|dy|, got ({dx}, {dy})"
+            );
+            assert_eq!(dx.signum(), sx);
+            assert_eq!(dy.signum(), sy);
+        }
+
+        // Vertical snap (near 270 deg / -90 deg).
+        let mut b = Board::new();
+        b.tool = tool;
+        b.on_pointer_down(from, false);
+        assert!(b.on_pointer_drag_with_modifiers(Pos2::new(108.0, 20.0), true));
+        let Geom::Points { pts, .. } = &b.objects[0].geom else {
+            panic!("{tool:?} must produce Points");
+        };
+        assert!(
+            (pts[1].x - from.x).abs() < 1e-4 && pts[1].y < from.y,
+            "{tool:?} near-vertical must snap to -90 deg: {:?}",
+            pts
+        );
+    }
+
+    // Zero-length constrained drag must not produce NaN.
+    let mut o = DrawObject::new(
+        1,
+        Kind::Line,
+        Geom::Points {
+            pts: vec![Pos2::new(50.0, 50.0)],
+            closed: false,
+        },
+    );
+    apply_create(
+        &mut o,
+        Pos2::new(50.0, 50.0),
+        Pos2::new(50.0, 50.0),
+        Tool::Line,
+        true,
+    );
+    let Geom::Points { pts, .. } = &o.geom else {
+        panic!("Line must produce Points");
+    };
+    assert_eq!(pts[0], Pos2::new(50.0, 50.0));
+    assert_eq!(pts[1], Pos2::new(50.0, 50.0));
+    assert!(pts[1].x.is_finite() && pts[1].y.is_finite());
+}
+
+#[test]
+fn constrained_rect_and_ellipse_lock_to_square_across_quadrants() {
+    let origin = Pos2::new(100.0, 100.0);
+    let cases = [
+        // (target, expected_min, expected_max)
+        (
+            Pos2::new(180.0, 140.0),
+            Pos2::new(100.0, 100.0),
+            Pos2::new(180.0, 180.0),
+        ),
+        (
+            Pos2::new(40.0, 190.0),
+            Pos2::new(10.0, 100.0),
+            Pos2::new(100.0, 190.0),
+        ),
+        (
+            Pos2::new(170.0, 60.0),
+            Pos2::new(100.0, 30.0),
+            Pos2::new(170.0, 100.0),
+        ),
+        (
+            Pos2::new(60.0, 20.0),
+            Pos2::new(20.0, 20.0),
+            Pos2::new(100.0, 100.0),
+        ),
+    ];
+
+    for tool in [
+        Tool::Rectangle1,
+        Tool::Rectangle2,
+        Tool::Ellipse1,
+        Tool::Ellipse2,
+    ] {
+        for (target, exp_min, exp_max) in cases {
+            let mut b = Board::new();
+            b.tool = tool;
+            b.on_pointer_down(origin, false);
+            assert!(b.on_pointer_drag_with_modifiers(target, true));
+            b.on_pointer_up(target);
+            let r = b.objects[0].geom.bounding();
+            assert!(
+                (r.width() - r.height()).abs() < 1e-4,
+                "{tool:?} constrained box must be 1:1, got {r:?}"
+            );
+            assert_eq!(
+                r.min, exp_min,
+                "{tool:?} min mismatch for target {target:?}"
+            );
+            assert_eq!(
+                r.max, exp_max,
+                "{tool:?} max mismatch for target {target:?}"
+            );
+        }
+    }
+
+    // Zero-length constrained box must stay finite and anchored at origin.
+    let mut o = rect_obj(0.0, 0.0, 0.0, 0.0);
+    apply_create(&mut o, origin, origin, Tool::Rectangle1, true);
+    let r = o.geom.bounding();
+    assert_eq!(r.min, origin);
+    assert_eq!(r.max, origin);
+}
+
+#[test]
+fn text_edit_cursor_supports_utf8_navigation_mid_string_edits_and_clamping() {
+    let mut b = Board::new();
+    let mut o = DrawObject::new(
+        1,
+        Kind::Text,
+        Geom::Box {
+            l: 0.0,
+            t: 0.0,
+            r: 200.0,
+            b: 80.0,
+            round: 0.0,
+            oval: false,
+        },
+    );
+    o.text.text = "你好😀!".to_owned();
+    b.objects.push(o);
+    b.begin_text_edit(0);
+
+    let edit = b.text_edit.as_mut().expect("text_edit active");
+    assert_eq!(edit.cursor, "你好😀!".len());
+
+    // Move left over '!' and '😀', insert '世' between '好' and '😀'.
+    assert!(edit.move_left());
+    assert!(edit.move_left());
+    assert!(edit.insert_str("世"));
+    assert_eq!(edit.draft, "你好世😀!");
+
+    // Delete forward removes '😀' (4-byte UTF-8).
+    assert!(edit.delete_forward());
+    assert_eq!(edit.draft, "你好世!");
+
+    // Backspace removes '世' (3-byte UTF-8).
+    assert!(edit.backspace());
+    assert_eq!(edit.draft, "你好!");
+
+    // Home / End on multi-line text.
+    edit.insert_char('\n');
+    edit.insert_str("abc");
+    assert_eq!(edit.draft, "你好\nabc!");
+    assert_eq!(edit.caret_line_context(), (1, "abc", "abc!"));
+
+    assert!(edit.move_home());
+    assert_eq!(edit.caret_line_context(), (1, "", "abc!"));
+    assert!(edit.move_end());
+    assert_eq!(edit.caret_line_context(), (1, "abc!", "abc!"));
+
+    // Clamping: invalid mid-codepoint and out-of-bounds cursors never panic.
+    edit.cursor = 1; // inside '你' (bytes 0..3)
+    assert_eq!(edit.clamped_cursor(), 0);
+    assert!(!edit.backspace());
+    edit.cursor = 9999;
+    assert_eq!(edit.clamped_cursor(), edit.draft.len());
+    assert!(!edit.delete_forward());
 }
