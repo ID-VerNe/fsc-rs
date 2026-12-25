@@ -64,6 +64,9 @@ pub enum Cmd {
     /// Refresh the toolbar/rail icon tier on the already-spawned page
     /// (issue #22): tier changes apply at runtime, no restart required.
     SetIconSize { tier: IconSize },
+    /// Internal completion notification posted by a background save worker
+    /// thread back onto the page's command channel.
+    SaveFinished { path: PathBuf, ok: bool },
 }
 
 /// What the page reports back.
@@ -449,18 +452,39 @@ impl Page {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 Cmd::Save { path } => {
-                    let _ = self.service_save(path);
+                    let _ = self.service_save_async(path, Some(ctx.clone()));
                 }
                 Cmd::SetIconSize { tier } => {
                     self.icon_size = tier;
+                }
+                Cmd::SaveFinished { path, ok } => {
+                    self.complete_save(path, ok);
                 }
             }
         }
     }
 
-    /// Flatten the current board and write it to `path`. Reports `Result::Saved`
-    /// back through the out channel on success; returns the written path.
-    fn service_save(&mut self, path: PathBuf) -> Option<PathBuf> {
+    /// Apply the outcome of a completed background save on the UI thread.
+    fn complete_save(&mut self, path: PathBuf, ok: bool) {
+        if ok {
+            self.last_save_dir = parent_dir(&path);
+            self.status =
+                crate::i18n::t("status.saved_to").replace("{path}", &path.display().to_string());
+            let _ = self.tx.send(Result::Saved(path));
+        } else {
+            self.status = crate::i18n::t("err.save").into();
+        }
+    }
+
+    /// Flatten the current board and offload encoding/atomic write onto a
+    /// background worker thread so large PNG/JPEG/GIF saves do not block the
+    /// Draw UI thread. Posts `Cmd::SaveFinished` back onto the page channel and
+    /// calls `ctx.request_repaint()` when done.
+    fn service_save_async(
+        &mut self,
+        path: PathBuf,
+        ctx: Option<egui::Context>,
+    ) -> Option<std::thread::JoinHandle<()>> {
         let Some((pixels, w, h)) = self.flatten_current() else {
             self.status = "nothing to save".into();
             return None;
@@ -472,16 +496,34 @@ impl Page {
                 return None;
             }
         };
-        match img.save_auto(&path) {
-            Ok(_) => {
-                self.last_save_dir = parent_dir(&path);
-                self.status = crate::i18n::t("status.saved_to")
-                    .replace("{path}", &path.display().to_string());
-                let _ = self.tx.send(Result::Saved(path.clone()));
-                Some(path)
-            }
+        let notify_tx = self.handle.tx.clone();
+        let path_for_worker = path.clone();
+        let payload = std::sync::Arc::new(std::sync::Mutex::new(Some(img)));
+        let worker_payload = std::sync::Arc::clone(&payload);
+        match std::thread::Builder::new()
+            .name("draw-save".into())
+            .spawn(move || {
+                let ok = worker_payload
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.take())
+                    .is_some_and(|img| img.save_owned_with_quality(&path_for_worker, 90).is_ok());
+                let _ = notify_tx.send(Cmd::SaveFinished {
+                    path: path_for_worker,
+                    ok,
+                });
+                if let Some(c) = ctx {
+                    c.request_repaint();
+                }
+            }) {
+            Ok(handle) => Some(handle),
             Err(_) => {
-                self.status = crate::i18n::t("err.save").into();
+                let ok = payload
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.take())
+                    .is_some_and(|img| img.save_owned_with_quality(&path, 90).is_ok());
+                self.complete_save(path, ok);
                 None
             }
         }
@@ -1698,5 +1740,39 @@ mod tests {
             base_id_1,
             "pixel edit must trigger a fresh base texture upload"
         );
+    }
+
+    #[test]
+    fn service_save_async_writes_atomically_off_thread_and_notifies_host() {
+        let ctx = egui::Context::default();
+        let mut page = test_page_with_base(16, 12);
+        if page.font.is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "fsc_rs_draw_async_save_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("draw_export.png");
+
+        let worker = page
+            .service_save_async(path.clone(), Some(ctx.clone()))
+            .expect("background save worker thread must spawn");
+        worker.join().expect("background save thread panicked");
+
+        // Drain the completion notification posted by the worker thread.
+        page.drain(&ctx);
+
+        assert_eq!(page.last_save_dir, Some(dir.clone()));
+        let replies = page.handle.poll();
+        assert!(
+            matches!(&replies[..], [Result::Saved(p)] if *p == path),
+            "expected Result::Saved({path:?})"
+        );
+        let bytes = std::fs::read(&path).expect("read exported png");
+        assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
