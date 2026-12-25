@@ -123,8 +123,8 @@ pub struct SettingsDialogState {
 impl SettingsDialogState {
     pub fn from_settings(s: &ProgramSettings) -> Self {
         let mut hotkeys = [(0u8, 0u8); 15];
-        for i in 0..15 {
-            hotkeys[i] = read_hotkey_slot(s, i + 1);
+        for (i, slot) in hotkeys.iter_mut().enumerate() {
+            *slot = read_hotkey_slot(s, i + 1);
         }
         let lang = match s.language_no {
             Some(1) => 1,
@@ -192,8 +192,8 @@ impl SettingsDialogState {
         s.new_image_save_format = Some(format_name(fmt_code).to_string());
         s.language_no = Some(self.language_no);
         s.icon_size = Some(self.icon_size.as_i8());
-        for i in 0..15 {
-            write_hotkey_slot(s, i + 1, self.hotkeys[i].0, self.hotkeys[i].1);
+        for (i, &(mods, vk)) in self.hotkeys.iter().enumerate() {
+            write_hotkey_slot(s, i + 1, mods, vk);
         }
     }
 }

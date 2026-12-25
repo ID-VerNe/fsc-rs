@@ -113,6 +113,7 @@ impl Page {
             Undo => crate::i18n::t("rail.undo").into(),
             Redo => crate::i18n::t("rail.redo").into(),
             ZoomIn => crate::i18n::t("rail.zoom_in").into(),
+            ZoomOut => crate::i18n::t("rail.zoom_out").into(),
             ActualSize => crate::i18n::t("rail.actual_size").into(),
             Fit => crate::i18n::t("rail.fit").into(),
         };
@@ -141,6 +142,7 @@ impl Page {
                     Undo => "Undo",
                     Redo => "Redo",
                     ZoomIn => "Zoom In",
+                    ZoomOut => "Zoom Out",
                     ActualSize => "Actual Size",
                     Fit => "Fit",
                     Tool(_) => unreachable!(),
@@ -176,15 +178,10 @@ impl Page {
                     self.sync_base_dimensions();
                     self.mark_annot_dirty();
                 }
-                ZoomIn => {
-                    self.board.zoom_to((self.board.zoom * 1.25).min(1600.0));
-                }
-                ActualSize => self.board.zoom_to(100.0),
-                Fit => {
-                    if let Some((aw, ah)) = self.active_size() {
-                        self.board.fit(aw as u32, ah as u32, self.canvas_size);
-                    }
-                }
+                ZoomIn => self.zoom_step_center(1),
+                ZoomOut => self.zoom_step_center(-1),
+                ActualSize => self.zoom_actual_size(),
+                Fit => self.fit_to_canvas(),
             }
         }
     }
@@ -255,6 +252,7 @@ impl Page {
         );
         if save_as_resp.clicked() {
             self.request_save();
+            col.ctx().request_repaint();
         }
         col.add_space(4.0);
         let copy_clip_resp = col.add_sized(
@@ -288,6 +286,22 @@ impl Page {
             )
             .size(11.0),
         );
+        col.add_space(6.0);
+        col.label(
+            RichText::new(crate::i18n::t("draw.col_zoom"))
+                .size(10.0)
+                .color(MUTED),
+        );
+        let zoom_text = if self.board.fit {
+            format!(
+                "{:.0}%  ({})",
+                self.board.zoom,
+                crate::i18n::t("draw.zoom_fit")
+            )
+        } else {
+            format!("{:.0}%", self.board.zoom)
+        };
+        col.label(RichText::new(zoom_text).size(11.0));
         col.add_space(6.0);
         col.label(
             RichText::new(crate::i18n::t("draw.col_objects"))

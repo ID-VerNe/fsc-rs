@@ -437,6 +437,7 @@ enum RailItem {
     Undo,
     Redo,
     ZoomIn,
+    ZoomOut,
     ActualSize,
     Fit,
 }
@@ -479,7 +480,7 @@ const RAIL: &[&[RailItem]] = &[
     ],
     &[InsertImage, ExpandCanvas],
     &[Delete, Undo, Redo],
-    &[ZoomIn, ActualSize, Fit],
+    &[ZoomIn, ZoomOut, ActualSize, Fit],
 ];
 
 /// Max width of an icon tooltip; longer text wraps instead of being elided.
@@ -683,8 +684,17 @@ impl Page {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
 
-        let tick = if self.visible { 16 } else { 80 };
-        ctx.request_repaint_after(std::time::Duration::from_millis(tick));
+        let awaiting_first_paint = self.opened_at.is_some() && !self.reported_first_paint;
+        match decide_repaint_schedule(
+            self.visible,
+            self.is_dirty(),
+            self.board.is_pointer_held(),
+            awaiting_first_paint,
+        ) {
+            RepaintSchedule::Immediate => ctx.request_repaint(),
+            RepaintSchedule::After(d) => ctx.request_repaint_after(d),
+            RepaintSchedule::OnDemand => {}
+        }
     }
 
     /// Light Windows look + Tahoma, matching `Color = clBtnFace` and the
@@ -911,14 +921,17 @@ impl Page {
                             self.mark_annot_dirty();
                         }
                     }
+                    egui::Key::Num0 if !ctrl => {
+                        self.fit_to_canvas();
+                    }
                     egui::Key::Num1 if !ctrl => {
-                        self.board.zoom_to(100.0);
+                        self.zoom_actual_size();
                     }
                     egui::Key::Plus | egui::Key::Equals if !ctrl => {
-                        self.board.zoom_to((self.board.zoom + 25.0).min(1600.0));
+                        self.zoom_step_center(1);
                     }
                     egui::Key::Minus if !ctrl => {
-                        self.board.zoom_to((self.board.zoom - 25.0).max(10.0));
+                        self.zoom_step_center(-1);
                     }
                     k @ (egui::Key::ArrowLeft
                     | egui::Key::ArrowRight
@@ -952,6 +965,36 @@ impl Page {
     // left rail
     // ------------------------------------------------------------------
 
+    // ------------------------------------------------------------------
+    // zoom / view helpers (rail, keys, action column)
+    // ------------------------------------------------------------------
+
+    /// Step zoom in (`dir > 0`) or out (`dir < 0`) by one standard stop,
+    /// keeping the canvas centre fixed.
+    pub(super) fn zoom_step_center(&mut self, dir: i32) {
+        if let Some((aw, ah)) = self.active_size() {
+            let view = self.canvas_size;
+            self.board
+                .zoom_step(dir, aw as u32, ah as u32, view, view * 0.5);
+        }
+    }
+
+    /// Jump to 100 % keeping the canvas centre fixed.
+    pub(super) fn zoom_actual_size(&mut self) {
+        if let Some((aw, ah)) = self.active_size() {
+            let view = self.canvas_size;
+            self.board
+                .zoom_at(100.0, aw as u32, ah as u32, view, view * 0.5);
+        }
+    }
+
+    /// Fit the whole image into the canvas (sticky Fit mode).
+    pub(super) fn fit_to_canvas(&mut self) {
+        if let Some((aw, ah)) = self.active_size() {
+            self.board.fit(aw as u32, ah as u32, self.canvas_size);
+        }
+    }
+
     fn canvas_panel(&mut self, ui: &mut Ui, ctx: &egui::Context, rect: Rect) {
         self.canvas_size = rect.size();
         if self.base.is_none() {
@@ -981,6 +1024,7 @@ impl Page {
 
         let shift = ctx.input(|i| i.modifiers.shift);
         let ctrl = ctx.input(|i| i.modifiers.ctrl);
+        let view = rect.size();
 
         // Single source for both painting and hit-testing: the shared layout
         // places the image once, and the Board records the same origin so the
@@ -989,8 +1033,71 @@ impl Page {
             .active_size()
             .map(|(w, h)| egui::vec2(w as f32, h as f32))
             .unwrap_or_default();
-        let (off, _) =
-            Board::image_layout(image_size, self.board.zoom, rect.size(), self.board.scroll);
+
+        // Resolve view state before the layout so painting and hit-testing
+        // this frame already use the new zoom / scroll.
+        if let Some((aw, ah)) = self.active_size() {
+            if self.board.fit {
+                // Fit is sticky: follow the live canvas rect (window resize,
+                // crop / expand canvas) until a manual zoom takes over.
+                self.board.fit(aw as u32, ah as u32, view);
+            } else {
+                self.board.clamp_scroll(aw as u32, ah as u32, view);
+            }
+        }
+
+        // Ctrl+wheel / pinch: continuous zoom anchored at the pointer so the
+        // image point under the cursor stays put.
+        let hover = ctx.input(|i| i.pointer.hover_pos());
+        let over_canvas = ui.rect_contains_pointer(rect);
+        let zoom_delta = ctx.input(|i| i.zoom_delta());
+        if over_canvas && (zoom_delta - 1.0).abs() > 1e-4 {
+            if let Some((aw, ah)) = self.active_size() {
+                let anchor = hover.map(|p| p - rect.min).unwrap_or(view * 0.5);
+                self.board
+                    .zoom_by(zoom_delta, aw as u32, ah as u32, view, anchor);
+            }
+        }
+
+        // Plain wheel scrolls vertically; Shift+wheel (or a horizontal
+        // trackpad swipe) scrolls horizontally.
+        let scroll_delta = ctx.input(|i| i.smooth_scroll_delta);
+        if over_canvas && scroll_delta != Vec2::ZERO && (zoom_delta - 1.0).abs() <= 1e-4 {
+            let (dx, dy) = if shift && scroll_delta.x == 0.0 {
+                (scroll_delta.y, 0.0)
+            } else {
+                (scroll_delta.x, scroll_delta.y)
+            };
+            self.board.wheel_scroll(-dx / 40.0, -dy / 40.0);
+            if let Some((aw, ah)) = self.active_size() {
+                self.board.clamp_scroll(aw as u32, ah as u32, view);
+            }
+        }
+
+        // Space+left or middle-button drag pans a zoomed-in image. It must
+        // not start a drawing / selection gesture on the board.
+        let space_down = ctx.input(|i| i.key_down(egui::Key::Space));
+        let primary_down = ctx.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
+        let middle_down = ctx.input(|i| i.pointer.button_down(egui::PointerButton::Middle));
+        let can_pan = self.board.text_edit.is_none() && !self.board.is_pointer_held();
+        let pan_gesture = can_pan && (middle_down || (space_down && primary_down));
+        if pan_gesture {
+            if over_canvas {
+                self.panning = true;
+            }
+            let delta = ctx.input(|i| i.pointer.delta());
+            if self.panning && delta != Vec2::ZERO {
+                if let Some((aw, ah)) = self.active_size() {
+                    let z = (self.board.zoom / 100.0).max(f32::EPSILON);
+                    self.board.scroll -= delta / z;
+                    self.board.clamp_scroll(aw as u32, ah as u32, view);
+                }
+            }
+        } else {
+            self.panning = false;
+        }
+
+        let (off, _) = Board::image_layout(image_size, self.board.zoom, view, self.board.scroll);
         self.board
             .set_canvas_layout(off.to_pos2(), ctx.pixels_per_point());
 
@@ -1013,6 +1120,13 @@ impl Page {
                     ctx.set_cursor_icon(icon);
                 }
             }
+        }
+        // Pan affordance wins over tool cursors: grab while Space is held,
+        // grabbing while a pan drag is in progress.
+        if self.panning {
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else if can_pan && space_down && over_canvas {
+            ctx.set_cursor_icon(egui::CursorIcon::Grab);
         }
 
         // Right-clicking an unselected object selects it before opening the
@@ -1130,7 +1244,7 @@ impl Page {
             i.pointer.any_released() && i.pointer.button_released(egui::PointerButton::Primary)
         });
 
-        if pressed {
+        if pressed && !pan_gesture {
             let Some(p) = ctx
                 .input(|i| i.pointer.press_origin())
                 .or_else(|| c_resp.interact_pointer_pos())
@@ -1210,18 +1324,6 @@ impl Page {
             }
         }
 
-        // Wheel: plain = scroll, Ctrl = Fit <-> 100 % toggle (spec 05 §6).
-        let wheel = ctx.input(|i| i.smooth_scroll_delta.y);
-        if wheel != 0.0 {
-            if ctrl {
-                if let Some((aw, ah)) = self.active_size() {
-                    self.board.toggle_fit_100(aw as u32, ah as u32, rect.size());
-                }
-            } else {
-                self.board.wheel_scroll(-wheel / 40.0);
-            }
-        }
-
         if self.is_dirty() {
             self.retexture(ctx);
         }
@@ -1231,6 +1333,43 @@ impl Page {
     // ------------------------------------------------------------------
     // option pages (spec 06 §1.4/§1.5)
     // ------------------------------------------------------------------
+}
+
+/// Background poll interval while the Draw viewport is hidden so inbound
+/// `Cmd::Open` messages on the mpsc channel are still observed without
+/// high-frequency polling.
+pub(super) const HIDDEN_POLL_MS: u64 = 250;
+
+/// Event-driven repaint decision for [`Page::page_ui`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RepaintSchedule {
+    /// Active interaction, dirty texture, or pending first paint.
+    Immediate,
+    /// Low-frequency fallback timer while the viewport is hidden.
+    After(std::time::Duration),
+    /// Visible and idle: schedule no timer and wake purely on OS input events.
+    OnDemand,
+}
+
+/// Decide whether the Draw editor needs to schedule another repaint after the
+/// current frame.
+///
+/// When visible and idle, returns [`RepaintSchedule::OnDemand`] (0 Hz polling)
+/// so egui/winit sleeps until the next mouse, keyboard, or window event.
+pub(super) fn decide_repaint_schedule(
+    visible: bool,
+    is_dirty: bool,
+    pointer_held: bool,
+    awaiting_first_paint: bool,
+) -> RepaintSchedule {
+    if !visible {
+        return RepaintSchedule::After(std::time::Duration::from_millis(HIDDEN_POLL_MS));
+    }
+    if is_dirty || pointer_held || awaiting_first_paint {
+        RepaintSchedule::Immediate
+    } else {
+        RepaintSchedule::OnDemand
+    }
 }
 
 /// Localised context-menu label for entries not yet in `src/i18n.rs`.

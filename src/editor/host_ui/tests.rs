@@ -472,10 +472,11 @@ fn tool_shortcuts_fit_one_left_hand_on_letters_and_digits() {
                 )),
             "{tool:?} collides with a page editing shortcut"
         );
-        // `1` is Actual Size (100 % zoom); no tool may shadow it.
+        // `0` = Fit to window and `1` = Actual Size (100 %); no tool may
+        // shadow either view key.
         assert!(
-            !(*key == egui::Key::Num1 && !*ctrl),
-            "{tool:?} must not shadow the Actual Size key 1"
+            !(*key == egui::Key::Num1 && !*ctrl) && !(*key == egui::Key::Num0 && !*ctrl),
+            "{tool:?} must not shadow the view keys 0 (Fit) / 1 (Actual Size)"
         );
     }
     // No F-key may come back as a default tool shortcut.
@@ -549,6 +550,7 @@ fn headless_page() -> Page {
         show_shadow: false,
         last_lang: crate::i18n::Lang::EnUs,
         object_clipboard: Vec::new(),
+        panning: false,
     }
 }
 
@@ -667,6 +669,71 @@ fn ctrl_shift_z_redoes_and_ctrl_y_is_unbound() {
     let _ = press_key(&mut page, egui::Key::Z, egui::Modifiers::default());
     assert_eq!(page.board.tool, Tool::Magnifier);
     assert!(page.board.can_redo(), "plain Z must not redo");
+}
+
+/// 打开 Draw 页默认适应窗口：大图缩到完全可见，小图不放大到 1:1 以上；
+/// `0` 回到适应、`1` 回到 100%，`+` / `-` 按标准档位走。
+#[test]
+fn draw_page_opens_fitting_and_zoom_keys_follow_the_ladder() {
+    let mut page = headless_page();
+    page.base = Some(RgbaImage::new(2000, 1000));
+    page.canvas_size = Vec2::new(400.0, 200.0);
+    // Open marks Fit mode; the first canvas frame applies it with the live
+    // rect (same helper the rail Fit button uses).
+    page.board.fit = true;
+    page.fit_to_canvas();
+    assert!(page.board.fit, "open must start in Fit mode");
+    assert!(
+        (page.board.zoom - 20.0).abs() < 0.01,
+        "zoom {}",
+        page.board.zoom
+    );
+    assert_eq!(page.board.scroll, Vec2::ZERO);
+
+    // `+` steps up to the next standard stop and leaves Fit mode.
+    let (accepted, cancel) = press_key(&mut page, egui::Key::Equals, egui::Modifiers::default());
+    assert!(!accepted && !cancel);
+    assert!(
+        (page.board.zoom - 25.0).abs() < 0.01,
+        "zoom {}",
+        page.board.zoom
+    );
+    assert!(!page.board.fit);
+
+    // `1` = 100 %.
+    let _ = press_key(&mut page, egui::Key::Num1, egui::Modifiers::default());
+    assert!(
+        (page.board.zoom - 100.0).abs() < 0.01,
+        "zoom {}",
+        page.board.zoom
+    );
+
+    // `-` steps down the ladder; `0` returns to Fit.
+    let _ = press_key(&mut page, egui::Key::Minus, egui::Modifiers::default());
+    assert!(
+        (page.board.zoom - 75.0).abs() < 0.01,
+        "zoom {}",
+        page.board.zoom
+    );
+    let _ = press_key(&mut page, egui::Key::Num0, egui::Modifiers::default());
+    assert!(page.board.fit);
+    assert!(
+        (page.board.zoom - 20.0).abs() < 0.01,
+        "zoom {}",
+        page.board.zoom
+    );
+
+    // Small image: Fit keeps 100 %, never upscales.
+    let mut page = headless_page();
+    page.base = Some(RgbaImage::new(100, 80));
+    page.canvas_size = Vec2::new(400.0, 200.0);
+    page.fit_to_canvas();
+    assert!(
+        (page.board.zoom - 100.0).abs() < 0.01,
+        "zoom {}",
+        page.board.zoom
+    );
+    assert!(page.board.fit);
 }
 
 #[test]
@@ -926,6 +993,7 @@ fn sync_base_dimensions_tracks_crop_and_undo_redo() {
         show_shadow: false,
         last_lang: crate::i18n::Lang::EnUs,
         object_clipboard: Vec::new(),
+        panning: false,
     };
 
     assert_eq!(page.active_size(), Some((20, 10)));
@@ -966,4 +1034,36 @@ fn sync_base_dimensions_tracks_crop_and_undo_redo() {
         page.base.as_ref().map(|b| (b.width, b.height)),
         Some((cropped_w, cropped_h))
     );
+}
+
+#[test]
+fn idle_visible_draw_editor_schedules_no_polling_repaints() {
+    // Visible + idle: 0 Hz on-demand (no periodic timer).
+    assert_eq!(
+        decide_repaint_schedule(true, false, false, false),
+        RepaintSchedule::OnDemand
+    );
+
+    // Visible + any active work (dirty layer, pointer drag, first paint): immediate.
+    assert_eq!(
+        decide_repaint_schedule(true, true, false, false),
+        RepaintSchedule::Immediate
+    );
+    assert_eq!(
+        decide_repaint_schedule(true, false, true, false),
+        RepaintSchedule::Immediate
+    );
+    assert_eq!(
+        decide_repaint_schedule(true, false, false, true),
+        RepaintSchedule::Immediate
+    );
+
+    // Hidden: low-frequency fallback timer (strictly slower than the old 80ms / 12.5 Hz poll).
+    match decide_repaint_schedule(false, false, false, false) {
+        RepaintSchedule::After(d) => {
+            assert_eq!(d, std::time::Duration::from_millis(HIDDEN_POLL_MS));
+            assert!(d >= std::time::Duration::from_millis(200));
+        }
+        other => panic!("expected After(..), got {other:?}"),
+    }
 }
