@@ -67,7 +67,7 @@ const MAT_COLOR: COLORREF = 0x00C8C8C8;
 /// Top action band ("ImgFrame.MainDock" in `TIMGFRAME.json`, simplified
 /// to the operations this shell implements) and bottom status strip.
 const TOOLBAR_H: i32 = 98;
-const TAB_H: i32 = 22;
+const TAB_H: i32 = crate::dpi::MIN_TARGET_PX;
 const STATUS_H: i32 = 20;
 const TOOLBAR_BG: COLORREF = 0x00F0F0F0;
 const TOOLBAR_EDGE: COLORREF = 0x00A0A0A0;
@@ -134,8 +134,10 @@ mod toolbar;
 
 use render::{make_dib, GdiCache};
 use selection::{DragMode, SelBox, SelMode, Tab};
+#[cfg(test)]
+use toolbar::toolbar_layout;
 pub use toolbar::toolbar_metrics;
-use toolbar::{active_tier, preview_tooltip_specs, toolbar_layout};
+use toolbar::{active_tier, preview_tooltip_specs, tab_strip_layout, toolbar_layout_for_dpi};
 
 // The live preview, reachable from the window procedure.
 //
@@ -419,6 +421,22 @@ pub struct Preview {
 }
 
 impl Preview {
+    pub(super) fn dpi(&self) -> u32 {
+        crate::dpi::window_dpi(self.hwnd)
+    }
+
+    pub(super) fn toolbar_h(&self) -> i32 {
+        crate::dpi::scale_i32(TOOLBAR_H, self.dpi())
+    }
+
+    pub(super) fn tab_h(&self) -> i32 {
+        crate::dpi::scale_i32(TAB_H, self.dpi())
+    }
+
+    pub(super) fn status_h(&self) -> i32 {
+        crate::dpi::scale_i32(STATUS_H, self.dpi())
+    }
+
     pub fn new(settings: ProgramSettings, editor: Option<EditorHandle>) -> Option<Preview> {
         unsafe {
             let hinstance =
@@ -1047,14 +1065,33 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             let x = (lp & 0xFFFF) as i16 as i32;
             let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
             let _ = with_live_dispatch(|p| {
-                if y < TOOLBAR_H {
+                let tb_h = p.toolbar_h();
+                let tab_h = p.tab_h();
+                if y < tb_h {
                     p.toolbar_click(x, y);
-                } else if y < TOOLBAR_H + TAB_H {
+                } else if y < tb_h + tab_h {
                     p.tab_click(x, y);
                 } else {
                     p.start_selection(x, y);
                 }
             });
+            0
+        }
+        WM_DPICHANGED => {
+            let suggested = lp as *const RECT;
+            if !suggested.is_null() {
+                let r = *suggested;
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            let _ = with_live_dispatch(|p| p.invalidate());
             0
         }
         WM_MOUSEMOVE => {

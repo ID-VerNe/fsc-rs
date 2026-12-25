@@ -1234,3 +1234,200 @@ fn clip_stretch_blt_clips_dirty_rects_and_skips_disjoint_regions() {
         "clipped blit must cover only the dirty neighborhood, got {clipped:?}"
     );
 }
+
+#[test]
+fn tab_strip_layout_and_hit_test_keep_24px_logical_targets_across_dpi() {
+    use super::toolbar::{tab_hit_in, tab_strip_layout, TabHit};
+
+    const {
+        assert!(TAB_H >= crate::dpi::MIN_TARGET_PX);
+    }
+    for (dpi, min_px) in [(96u32, 24), (120, 30), (144, 36), (192, 48)] {
+        let client_w = crate::dpi::scale_i32(800, dpi);
+        let layout = tab_strip_layout(2, client_w, dpi);
+        assert_eq!(layout.tabs.len(), 2);
+        let strip_h = layout.strip_rect.bottom - layout.strip_rect.top;
+        assert!(
+            strip_h >= min_px,
+            "strip height {strip_h} < {min_px} at {dpi} DPI"
+        );
+        for slot in &layout.tabs {
+            let cw = slot.close_rect.right - slot.close_rect.left;
+            let ch = slot.close_rect.bottom - slot.close_rect.top;
+            assert!(
+                cw >= min_px && ch >= min_px,
+                "close rect {cw}x{ch} < {min_px}x{min_px} at {dpi} DPI"
+            );
+            assert_eq!(
+                tab_hit_in(slot.close_rect.left, slot.close_rect.top, 2, client_w, dpi),
+                Some(TabHit::CloseTab(slot.idx))
+            );
+            assert_eq!(
+                tab_hit_in(
+                    slot.close_rect.right - 1,
+                    slot.close_rect.bottom - 1,
+                    2,
+                    client_w,
+                    dpi
+                ),
+                Some(TabHit::CloseTab(slot.idx))
+            );
+            assert_eq!(
+                tab_hit_in(slot.rect.left + 2, slot.rect.top + 2, 2, client_w, dpi),
+                Some(TabHit::SelectTab(slot.idx))
+            );
+        }
+        let pw = layout.plus_rect.right - layout.plus_rect.left;
+        let ph = layout.plus_rect.bottom - layout.plus_rect.top;
+        assert!(
+            pw >= min_px && ph >= min_px,
+            "plus rect {pw}x{ph} < {min_px}x{min_px} at {dpi} DPI"
+        );
+        assert_eq!(
+            tab_hit_in(
+                layout.plus_rect.left,
+                layout.plus_rect.top,
+                2,
+                client_w,
+                dpi
+            ),
+            Some(TabHit::NewTab)
+        );
+        assert_eq!(
+            tab_hit_in(
+                layout.plus_rect.right - 1,
+                layout.plus_rect.bottom - 1,
+                2,
+                client_w,
+                dpi
+            ),
+            Some(TabHit::NewTab)
+        );
+        // Outside strip returns None.
+        assert_eq!(
+            tab_hit_in(
+                layout.plus_rect.left,
+                layout.strip_rect.top - 1,
+                2,
+                client_w,
+                dpi
+            ),
+            None
+        );
+        assert_eq!(
+            tab_hit_in(
+                layout.plus_rect.left,
+                layout.strip_rect.bottom,
+                2,
+                client_w,
+                dpi
+            ),
+            None
+        );
+    }
+
+    // Exercise Preview::tab_click directly on a headless Preview (96 DPI).
+    let mut p = preview_for_test(Some(RgbaImage::new(8, 4)));
+    p.tabs = vec![
+        Tab::new("T1".into(), RgbaImage::new(8, 4)),
+        Tab::new("T2".into(), RgbaImage::new(4, 4)),
+    ];
+    p.active_tab = 0;
+    let layout = tab_strip_layout(2, i32::MAX, crate::dpi::BASE_DPI);
+    // Click second tab body -> switches active tab to 1.
+    assert!(p.tab_click(layout.tabs[1].rect.left + 4, layout.tabs[1].rect.top + 4));
+    assert_eq!(p.active_tab, 1);
+    // Click second tab close X -> closes tab 1, leaving 1 tab.
+    assert!(p.tab_click(
+        layout.tabs[1].close_rect.left + 1,
+        layout.tabs[1].close_rect.top + 1
+    ));
+    assert_eq!(p.tabs.len(), 1);
+}
+
+#[test]
+fn preview_toolbar_layout_keeps_24px_logical_targets_across_dpi() {
+    let slots = Preview::toolbar_buttons();
+    for (dpi, min_px) in [(96u32, 24), (120, 30), (144, 36), (192, 48)] {
+        for tier in IconSize::ALL {
+            let laid = toolbar_layout_for_dpi(tier, i32::MAX, &slots, dpi);
+            assert_eq!(laid.len(), slots.len());
+            for r in laid {
+                assert!(
+                    r.w >= min_px && r.h >= min_px,
+                    "tier {tier:?} at {dpi} DPI slot {} size {}x{} < {min_px}x{min_px}",
+                    r.idx,
+                    r.w,
+                    r.h
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn hit_test_handle_exposes_24px_logical_boxes_and_resolves_small_overlap() {
+    use super::selection::hit_test_handle_in_rect;
+
+    // Large selection: verify all 8 handles expose >= 24x24 logical px hit
+    // boxes across 100%, 125%, 150%, and 200% DPI.
+    for (dpi, tol) in [(96u32, 12), (120, 15), (144, 18), (192, 24)] {
+        let (l, t, r, b) = (100, 100, 400, 300);
+        let mx = (l + r) / 2;
+        let my = (t + b) / 2;
+        let handles = [
+            (SelHandle::Nw, l, t),
+            (SelHandle::N, mx, t),
+            (SelHandle::Ne, r, t),
+            (SelHandle::W, l, my),
+            (SelHandle::E, r, my),
+            (SelHandle::Sw, l, b),
+            (SelHandle::S, mx, b),
+            (SelHandle::Se, r, b),
+        ];
+        for (h, hx, hy) in handles {
+            assert_eq!(
+                hit_test_handle_in_rect(hx - tol, hy - tol, l, t, r, b, dpi),
+                Some(h),
+                "handle {h:?} min corner at {dpi} DPI"
+            );
+            assert_eq!(
+                hit_test_handle_in_rect(hx + tol, hy + tol, l, t, r, b, dpi),
+                Some(h),
+                "handle {h:?} max corner at {dpi} DPI"
+            );
+            assert_eq!(
+                hit_test_handle_in_rect(hx + tol + 1, hy, l, t, r, b, dpi),
+                None,
+                "handle {h:?} outside tolerance at {dpi} DPI"
+            );
+        }
+    }
+
+    // Small selection (20x20 < 48 logical px): overlapping handle hit boxes
+    // must resolve deterministically to the nearest handle center.
+    let (l, t, r, b) = (50, 50, 70, 70);
+    let mx = 60;
+    let my = 60;
+    for (h, hx, hy) in [
+        (SelHandle::Nw, l, t),
+        (SelHandle::N, mx, t),
+        (SelHandle::Ne, r, t),
+        (SelHandle::W, l, my),
+        (SelHandle::E, r, my),
+        (SelHandle::Sw, l, b),
+        (SelHandle::S, mx, b),
+        (SelHandle::Se, r, b),
+    ] {
+        assert_eq!(
+            hit_test_handle_in_rect(hx, hy, l, t, r, b, 96),
+            Some(h),
+            "small selection center for {h:?}"
+        );
+    }
+    // Closer to N (60, 50) than Nw (50, 50).
+    assert_eq!(
+        hit_test_handle_in_rect(57, 50, l, t, r, b, 96),
+        Some(SelHandle::N)
+    );
+}

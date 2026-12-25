@@ -364,17 +364,25 @@ pub const HANDLES: [(f32, f32); 8] = [
 ];
 
 /// Which of the eight handles is under `p`, if any. `tol` is in screen px.
+/// When multiple handle hit boxes overlap (e.g. rects smaller than `2 * tol`
+/// on an axis), resolves deterministically to the nearest handle center.
 pub fn handle_at(rect: Rect, p: Pos2, tol: f32) -> Option<usize> {
     let w = rect.width().max(1.0);
     let h = rect.height().max(1.0);
+    let mut best: Option<(usize, f32)> = None;
     for (i, &(fx, fy)) in HANDLES.iter().enumerate() {
         let hx = rect.min.x + fx * w;
         let hy = rect.min.y + fy * h;
-        if (p.x - hx).abs() <= tol && (p.y - hy).abs() <= tol {
-            return Some(i);
+        let dx = p.x - hx;
+        let dy = p.y - hy;
+        if dx.abs() <= tol && dy.abs() <= tol {
+            let d2 = dx * dx + dy * dy;
+            if best.is_none_or(|(_, best_d2)| d2 < best_d2) {
+                best = Some((i, d2));
+            }
         }
     }
-    None
+    best.map(|(i, _)| i)
 }
 
 // Variant names mirror Delphi TPenStyle dash patterns (Dash, DashDot, DashDotDot).
@@ -881,6 +889,23 @@ mod tests {
         assert_eq!(handle_at(r, Pos2::new(0.0, 50.0), 5.0), Some(6));
         assert_eq!(handle_at(r, Pos2::new(50.0, 0.0), 5.0), Some(1));
         assert_eq!(handle_at(r, Pos2::new(50.0, 25.0), 5.0), None);
+    }
+
+    #[test]
+    fn handle_at_prefers_nearest_center_on_small_rects() {
+        // 20x20 rect (< 48 logical px): adjacent handles are 10 px apart while
+        // tol is 12 px, so hit boxes overlap; every handle center must still
+        // resolve to itself deterministically.
+        let r = Rect::from_two_pos(Pos2::new(0.0, 0.0), Pos2::new(20.0, 20.0));
+        let tol = crate::dpi::MIN_HANDLE_TOL_F32;
+        for (i, &(fx, fy)) in HANDLES.iter().enumerate() {
+            let c = Pos2::new(fx * 20.0, fy * 20.0);
+            assert_eq!(handle_at(r, c, tol), Some(i), "handle {i} center");
+        }
+        // Slightly closer to top-midpoint (10, 0) than top-left (0, 0).
+        assert_eq!(handle_at(r, Pos2::new(7.0, 0.0), tol), Some(1));
+        // Slightly closer to top-left (0, 0) than top-midpoint (10, 0).
+        assert_eq!(handle_at(r, Pos2::new(3.0, 0.0), tol), Some(0));
     }
 
     #[test]

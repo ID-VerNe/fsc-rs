@@ -24,7 +24,6 @@ use windows_sys::Win32::Graphics::Gdi::{
     PS_DOT, PS_SOLID, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
-use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, RegisterHotKey, SetFocus, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
     MOD_SHIFT, VK_APPS, VK_ESCAPE, VK_F10, VK_RETURN, VK_SHIFT, VK_SPACE,
@@ -36,51 +35,82 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     ShowWindow, SystemParametersInfoW, TrackPopupMenu, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
     HTCLIENT, IDC_ARROW, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, SPI_GETHIGHCONTRAST,
     SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DESTROY,
-    WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONUP,
-    WM_NCHITTEST, WM_PAINT, WM_SETFOCUS, WM_TIMER, WNDCLASSEXA, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONUP, WM_NCHITTEST, WM_PAINT, WM_SETFOCUS, WM_TIMER, WNDCLASSEXA, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::config::state::{load_panel_state, save_panel_state, PanelState, SavedDockEdge};
 use crate::config::IconSize;
+use crate::dpi::{scale_i32, window_dpi, BASE_DPI, MIN_TARGET_PX};
 use crate::shell::WM_USER_FSC_PANEL;
 
-/// Pure panel geometry derived from the icon tier (issue #14). Kept free of
-/// Win32 handles so the layout can be unit-tested without a window.
+/// Pure panel geometry derived from the icon tier and window DPI (issue #14).
+/// Kept free of Win32 handles so the layout can be unit-tested without a window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PanelMetrics {
     pub panel_w: i32,
     pub panel_h: i32,
     pub header_h: i32,
+    pub title_btn_w: i32,
     pub toolbar_top: i32,
     pub btn: i32,
     pub gap: i32,
     pub left: i32,
     pub icon: i32,
+    pub dpi: u32,
 }
 
-/// Derive every panel dimension from the icon tier. The `Small` tier
-/// reproduces the baseline 309×60 panel, 23 px buttons and 16 px icons
-/// exactly (PIPE-FLAG-001: default must not change the baseline look).
+/// Derive every panel dimension from the icon tier at 96 DPI (100% scale).
+/// Enforces WCAG 2.2 SC 2.5.8 minimum 24×24 logical px pointer targets for
+/// all toolbar buttons and titlebar controls.
 pub const fn panel_metrics(icon: IconSize) -> PanelMetrics {
-    let icon = icon.pixels();
-    let btn = icon + 7;
-    let gap = 2;
-    let left = 5;
-    let header_h = 24;
-    let toolbar_top = 26;
-    // 12 visible buttons in one row; side/bottom margins match the baseline.
-    let panel_w = left + TOOLBAR.len() as i32 * btn + (TOOLBAR.len() as i32 - 1) * gap + 6;
-    let panel_h = toolbar_top + btn + 11;
+    panel_metrics_for_dpi(icon, BASE_DPI)
+}
+
+/// Derive every panel dimension from the icon tier scaled to `dpi`.
+pub const fn panel_metrics_for_dpi(icon: IconSize, dpi: u32) -> PanelMetrics {
+    let eff_dpi = if dpi == 0 { BASE_DPI } else { dpi };
+    let icon_logical = icon.pixels();
+    let raw_btn = icon_logical + 7;
+    let btn_logical = if raw_btn < MIN_TARGET_PX {
+        MIN_TARGET_PX
+    } else {
+        raw_btn
+    };
+    let gap_logical = 2;
+    let left_logical = 5;
+    let right_logical = 6;
+    let header_h_logical = MIN_TARGET_PX;
+    let title_btn_w_logical = MIN_TARGET_PX;
+    let toolbar_top_logical = header_h_logical + 2;
+    let bottom_logical = 11;
+
+    let icon_px = scale_i32(icon_logical, eff_dpi);
+    let btn = scale_i32(btn_logical, eff_dpi);
+    let raw_gap = scale_i32(gap_logical, eff_dpi);
+    let gap = if raw_gap < 1 { 1 } else { raw_gap };
+    let left = scale_i32(left_logical, eff_dpi);
+    let right = scale_i32(right_logical, eff_dpi);
+    let header_h = scale_i32(header_h_logical, eff_dpi);
+    let title_btn_w = scale_i32(title_btn_w_logical, eff_dpi);
+    let toolbar_top = scale_i32(toolbar_top_logical, eff_dpi);
+    let bottom = scale_i32(bottom_logical, eff_dpi);
+
+    // 12 visible buttons in one row.
+    let panel_w = left + TOOLBAR.len() as i32 * btn + (TOOLBAR.len() as i32 - 1) * gap + right;
+    let panel_h = toolbar_top + btn + bottom;
     PanelMetrics {
         panel_w,
         panel_h,
         header_h,
+        title_btn_w,
         toolbar_top,
         btn,
         gap,
         left,
-        icon,
+        icon: icon_px,
+        dpi: eff_dpi,
     }
 }
 
@@ -94,9 +124,8 @@ thread_local! {
         const { RefCell::new((crate::win32_tooltip::TooltipHost::empty(), None)) };
 }
 
-fn active_metrics() -> PanelMetrics {
-    let tier = active_tier();
-    panel_metrics(tier)
+fn active_metrics_for_hwnd(hwnd: HWND) -> PanelMetrics {
+    panel_metrics_for_dpi(active_tier(), window_dpi(hwnd))
 }
 
 /// Tier the visible panel currently follows. Reads the shared slot without
@@ -150,20 +179,6 @@ const fn dock_peek_px(dpi: u32) -> i32 {
         DOCK_PEEK_LOGICAL_PX
     } else {
         scaled
-    }
-}
-
-/// Query the window's effective DPI via `GetDpiForWindow`, falling back to 96 DPI
-/// when `hwnd` is null (headless tests) or the query returns 0.
-fn window_dpi(hwnd: HWND) -> u32 {
-    if hwnd.is_null() {
-        return DEFAULT_DPI;
-    }
-    let dpi = unsafe { GetDpiForWindow(hwnd) };
-    if dpi == 0 {
-        DEFAULT_DPI
-    } else {
-        dpi
     }
 }
 
@@ -434,7 +449,7 @@ fn apply_dock_transition(hwnd: HWND, edge: DockEdge, hidden: bool) {
     }
     let work = work_area_for(hwnd);
     let dpi = window_dpi(hwnd);
-    let m = active_metrics();
+    let m = active_metrics_for_hwnd(hwnd);
     let (x, y) = dock_origin(edge, hidden, rc, work, m.panel_w, m.panel_h, dpi);
     move_panel_pos(hwnd, x, y);
     unsafe {
@@ -482,7 +497,7 @@ fn undock_panel(hwnd: HWND) {
     }
     let work = work_area_for(hwnd);
     let dpi = window_dpi(hwnd);
-    let m = active_metrics();
+    let m = active_metrics_for_hwnd(hwnd);
     let inset = dock_snap_px(dpi) + scale_px(8, dpi);
     let min_x = (work.left + inset).min((work.right - m.panel_w).max(work.left));
     let max_x = (work.right - m.panel_w - inset).max(min_x);
@@ -549,7 +564,7 @@ fn poll_edge_hide(hwnd: HWND) {
     }
     let work = work_area_for(hwnd);
     let dpi = window_dpi(hwnd);
-    let m = active_metrics();
+    let m = active_metrics_for_hwnd(hwnd);
 
     let action = {
         let Ok(mut st) = DOCK_STATE.lock() else {
@@ -595,7 +610,7 @@ fn persist_panel_state(hwnd: HWND) {
     }
     let work = work_area_for(hwnd);
     let dpi = window_dpi(hwnd);
-    let m = active_metrics();
+    let m = active_metrics_for_hwnd(hwnd);
     let (edge, hidden, pinned) = match DOCK_STATE.lock() {
         Ok(st) => (st.edge, st.hidden, st.pinned),
         Err(_) => return,
@@ -711,7 +726,7 @@ fn on_drag_finished(hwnd: HWND) {
     }
     let work = work_area_for(hwnd);
     let dpi = window_dpi(hwnd);
-    let m = active_metrics();
+    let m = active_metrics_for_hwnd(hwnd);
     let new_edge = detect_dock_edge(rc, work, dpi);
 
     if let Ok(mut st) = DOCK_STATE.lock() {
@@ -738,8 +753,8 @@ pub fn apply_tier(hwnd: HWND, tier: IconSize) {
     if hwnd.is_null() {
         return;
     }
-    let m = panel_metrics(tier);
     let dpi = window_dpi(hwnd);
+    let m = panel_metrics_for_dpi(tier, dpi);
     unsafe {
         let mut rc = RECT::default();
         GetWindowRect(hwnd, &mut rc);
@@ -1093,26 +1108,28 @@ fn hit(x: i32, y: i32, m: &PanelMetrics) -> Option<i32> {
         .map(|(_, cmd)| cmd)
 }
 
+fn close_button_rect(m: &PanelMetrics) -> RECT {
+    RECT {
+        left: m.panel_w - m.title_btn_w,
+        top: 0,
+        right: m.panel_w,
+        bottom: m.header_h,
+    }
+}
+
+fn minimize_button_rect(m: &PanelMetrics) -> RECT {
+    RECT {
+        left: m.panel_w - 2 * m.title_btn_w,
+        top: 0,
+        right: m.panel_w - m.title_btn_w,
+        bottom: m.header_h,
+    }
+}
+
 fn title_button_rects(m: &PanelMetrics) -> [(RECT, &'static str); 2] {
     [
-        (
-            RECT {
-                left: m.panel_w - 44,
-                top: 0,
-                right: m.panel_w - 22,
-                bottom: m.header_h,
-            },
-            "tray.minimize",
-        ),
-        (
-            RECT {
-                left: m.panel_w - 22,
-                top: 0,
-                right: m.panel_w,
-                bottom: m.header_h,
-            },
-            "panel.close_tip",
-        ),
+        (minimize_button_rect(m), "tray.minimize"),
+        (close_button_rect(m), "panel.close_tip"),
     ]
 }
 
@@ -1168,17 +1185,16 @@ fn sync_panel_tooltips_if_lang_changed(m: &PanelMetrics) {
 }
 
 fn title_hit(x: i32, y: i32, m: &PanelMetrics) -> Option<i32> {
-    if y >= m.header_h {
-        return None;
+    let close = close_button_rect(m);
+    if (close.left..close.right).contains(&x) && (close.top..close.bottom).contains(&y) {
+        return Some(CMD_EXIT);
     }
-    if x >= m.panel_w - 22 {
-        Some(CMD_EXIT)
-    } else if x >= m.panel_w - 44 {
+    let min = minimize_button_rect(m);
+    if (min.left..min.right).contains(&x) && (min.top..min.bottom).contains(&y) {
         // Minimise is panel-local, not a capture command.
-        Some(CMD_MORE + 1)
-    } else {
-        None
+        return Some(CMD_MORE + 1);
     }
+    None
 }
 
 unsafe fn line(hdc: *mut core::ffi::c_void, x0: i32, y0: i32, x1: i32, y1: i32) {
@@ -1364,13 +1380,22 @@ fn paint(hwnd: HWND, m: &PanelMetrics) {
         FillRect(hdc, &rc, bg);
         DeleteObject(bg as *mut _);
 
-        // Title row: silver gradient approximated with three bands (or flat system bg in HC).
-        for (i, c) in pal.header_bands.iter().enumerate() {
+        // Title row: silver gradient approximated with bands scaled to header height
+        // (or flat system bg in HC).
+        let bands = pal.header_bands;
+        let band_h = (m.header_h / bands.len() as i32).max(1);
+        for (i, c) in bands.iter().enumerate() {
+            let top = i as i32 * band_h;
+            let bottom = if i + 1 == bands.len() {
+                m.header_h
+            } else {
+                top + band_h
+            };
             let band = RECT {
                 left: 0,
-                top: i as i32 * 8,
+                top,
                 right: rc.right,
-                bottom: (i as i32 + 1) * 8,
+                bottom,
             };
             let br = CreateSolidBrush(*c);
             FillRect(hdc, &band, br);
@@ -1386,13 +1411,15 @@ fn paint(hwnd: HWND, m: &PanelMetrics) {
         FillRect(hdc, &line_rc, edge);
         DeleteObject(edge as *mut _);
 
+        let s = |v: i32| scale_i32(v, m.dpi);
+
         // App mark: red/green triangle from the DFM icon.
         let red = CreateSolidBrush(rgb(0xD8, 0x10, 0x10));
         let old = SelectObject(hdc, red as *mut _);
         let mut tri = [
-            POINT { x: 7, y: 18 },
-            POINT { x: 7, y: 6 },
-            POINT { x: 17, y: 10 },
+            POINT { x: s(7), y: s(18) },
+            POINT { x: s(7), y: s(6) },
+            POINT { x: s(17), y: s(10) },
         ];
         Polygon(hdc, tri.as_mut_ptr(), 3);
         SelectObject(hdc, old);
@@ -1400,9 +1427,9 @@ fn paint(hwnd: HWND, m: &PanelMetrics) {
         let green = CreateSolidBrush(rgb(0x20, 0x90, 0x30));
         let old = SelectObject(hdc, green as *mut _);
         let mut tri = [
-            POINT { x: 7, y: 18 },
-            POINT { x: 17, y: 10 },
-            POINT { x: 14, y: 19 },
+            POINT { x: s(7), y: s(18) },
+            POINT { x: s(17), y: s(10) },
+            POINT { x: s(14), y: s(19) },
         ];
         Polygon(hdc, tri.as_mut_ptr(), 3);
         SelectObject(hdc, old);
@@ -1410,14 +1437,34 @@ fn paint(hwnd: HWND, m: &PanelMetrics) {
 
         SetBkMode(hdc, TRANSPARENT as i32);
         SetTextColor(hdc, pal.text);
-        crate::win32_gdi::text_out_w(hdc, 22, 5, crate::i18n::t("app.title"));
+        crate::win32_gdi::text_out_w(hdc, s(22), s(5), crate::i18n::t("app.title"));
 
-        // Minimise and close glyphs.
-        let ink = CreatePen(PS_SOLID, 1, pal.glyph_ink);
+        // Minimise and close button bounds + centered glyphs (matching title_hit).
+        let min_rc = minimize_button_rect(m);
+        let close_rc = close_button_rect(m);
+        let ink = CreatePen(PS_SOLID, s(1).max(1), pal.glyph_ink);
         let oldp = SelectObject(hdc, ink as *mut _);
-        line(hdc, m.panel_w - 36, 12, m.panel_w - 28, 12);
-        line(hdc, m.panel_w - 17, 9, m.panel_w - 10, 16);
-        line(hdc, m.panel_w - 10, 9, m.panel_w - 17, 16);
+        let min_cx = (min_rc.left + min_rc.right) / 2;
+        let min_cy = (min_rc.top + min_rc.bottom) / 2;
+        let min_half = s(4).max(3);
+        line(hdc, min_cx - min_half, min_cy, min_cx + min_half, min_cy);
+        let close_cx = (close_rc.left + close_rc.right) / 2;
+        let close_cy = (close_rc.top + close_rc.bottom) / 2;
+        let close_half = s(4).max(3);
+        line(
+            hdc,
+            close_cx - close_half,
+            close_cy - close_half,
+            close_cx + close_half,
+            close_cy + close_half,
+        );
+        line(
+            hdc,
+            close_cx + close_half,
+            close_cy - close_half,
+            close_cx - close_half,
+            close_cy + close_half,
+        );
         SelectObject(hdc, oldp);
         DeleteObject(ink as *mut _);
 
@@ -1640,12 +1687,35 @@ fn show_more_menu(hwnd: HWND, keyboard_anchor: bool) {
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_PAINT => {
-            let m = active_metrics();
+            let m = active_metrics_for_hwnd(hwnd);
             sync_panel_tooltips_if_lang_changed(&m);
             let mut ps = mem::zeroed();
             BeginPaint(hwnd, &mut ps);
             paint(hwnd, &m);
             EndPaint(hwnd, &ps);
+            0
+        }
+        WM_DPICHANGED => {
+            let new_dpi = (wp & 0xFFFF) as u32;
+            let m = panel_metrics_for_dpi(active_tier(), new_dpi);
+            let suggested = lp as *const RECT;
+            let (x, y) = if !suggested.is_null() {
+                ((*suggested).left, (*suggested).top)
+            } else {
+                let mut rc = RECT::default();
+                GetWindowRect(hwnd, &mut rc);
+                (rc.left, rc.top)
+            };
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                x,
+                y,
+                m.panel_w,
+                m.panel_h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            InvalidateRect(hwnd, std::ptr::null(), 1);
             0
         }
         m if m == WM_USER_FSC_PANEL => {
@@ -1717,7 +1787,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             let x = (lp & 0xFFFF) as i16 as i32;
             let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
-            let m = active_metrics();
+            let m = active_metrics_for_hwnd(hwnd);
             if let Some(cmd) = title_hit(x, y, &m) {
                 if cmd == CMD_EXIT {
                     let parent = GetWindowLongPtrA(hwnd, GWLP_USERDATA) as HWND;
@@ -1753,8 +1823,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut wr);
             let cx = x - wr.left;
             let cy = y - wr.top;
-            let m = active_metrics();
-            if cy < m.header_h && cx < m.panel_w - 44 {
+            let m = active_metrics_for_hwnd(hwnd);
+            if cy < m.header_h && cx < m.panel_w - 2 * m.title_btn_w {
                 windows_sys::Win32::UI::WindowsAndMessaging::HTCAPTION as LRESULT
             } else {
                 HTCLIENT as LRESULT
@@ -1851,6 +1921,19 @@ pub fn create(parent: HWND, icon: IconSize) -> HWND {
     }
     unsafe {
         SetWindowLongPtrA(hwnd, GWLP_USERDATA, parent as isize);
+        let dpi = window_dpi(hwnd);
+        if dpi != BASE_DPI {
+            let scaled = panel_metrics_for_dpi(icon, dpi);
+            let (sx, sy) = if let Some(e) = edge {
+                let mut rc = RECT::default();
+                GetWindowRect(hwnd, &mut rc);
+                let work = work_area_for(hwnd);
+                dock_origin(e, hidden, rc, work, scaled.panel_w, scaled.panel_h, dpi)
+            } else {
+                (x, y)
+            };
+            MoveWindow(hwnd, sx, sy, scaled.panel_w, scaled.panel_h, 1);
+        }
         SetTimer(hwnd, TIMER_EDGE_HIDE, EDGE_POLL_MS, None);
         if RegisterHotKey(
             hwnd,
@@ -1884,17 +1967,74 @@ mod tests {
 
     #[test]
     fn default_tier_matches_baseline_geometry() {
-        // PIPE-FLAG-001: the Small tier must reproduce the baseline numbers
-        // exactly (309×60 panel, 23 px buttons, 16 px icons).
+        // WCAG 2.2 SC 2.5.8: Small tier enforces >= 24x24 logical px targets
+        // for all 12 toolbar buttons and titlebar Minimize/Close buttons.
         let m = panel_metrics(IconSize::Small);
-        assert_eq!(m.panel_w, 309);
-        assert_eq!(m.panel_h, 60);
-        assert_eq!(m.btn, 23);
+        assert_eq!(m.panel_w, 321);
+        assert_eq!(m.panel_h, 61);
+        assert_eq!(m.btn, 24);
+        assert_eq!(m.title_btn_w, 24);
         assert_eq!(m.icon, 16);
         assert_eq!(m.gap, 2);
         assert_eq!(m.left, 5);
         assert_eq!(m.toolbar_top, 26);
         assert_eq!(m.header_h, 24);
+        assert_eq!(m.dpi, BASE_DPI);
+    }
+
+    #[test]
+    fn panel_metrics_and_title_hit_keep_24px_logical_targets_across_dpi() {
+        for (dpi, expected_min_px) in [(96u32, 24), (120, 30), (144, 36), (192, 48)] {
+            for tier in IconSize::ALL {
+                let m = panel_metrics_for_dpi(tier, dpi);
+                assert!(
+                    m.btn >= expected_min_px,
+                    "tier {tier:?} at {dpi} DPI: btn {} < {expected_min_px}",
+                    m.btn
+                );
+                assert!(
+                    m.title_btn_w >= expected_min_px,
+                    "tier {tier:?} at {dpi} DPI: title_btn_w {} < {expected_min_px}",
+                    m.title_btn_w
+                );
+                assert!(
+                    m.header_h >= expected_min_px,
+                    "tier {tier:?} at {dpi} DPI: header_h {} < {expected_min_px}",
+                    m.header_h
+                );
+                let close = close_button_rect(&m);
+                let min = minimize_button_rect(&m);
+                assert_eq!(close.right - close.left, m.title_btn_w);
+                assert_eq!(close.bottom - close.top, m.header_h);
+                assert_eq!(min.right - min.left, m.title_btn_w);
+                assert_eq!(min.bottom - min.top, m.header_h);
+                assert_eq!(
+                    title_hit(close.left, close.top, &m),
+                    Some(CMD_EXIT),
+                    "close left edge at {dpi} DPI"
+                );
+                assert_eq!(
+                    title_hit(close.right - 1, close.bottom - 1, &m),
+                    Some(CMD_EXIT),
+                    "close right edge at {dpi} DPI"
+                );
+                assert_eq!(
+                    title_hit(min.left, min.top, &m),
+                    Some(CMD_MORE + 1),
+                    "minimize left edge at {dpi} DPI"
+                );
+                assert_eq!(
+                    title_hit(min.right - 1, min.bottom - 1, &m),
+                    Some(CMD_MORE + 1),
+                    "minimize right edge at {dpi} DPI"
+                );
+                assert_eq!(
+                    title_hit(min.left - 1, min.top, &m),
+                    None,
+                    "draggable title area left of minimize at {dpi} DPI"
+                );
+            }
+        }
     }
 
     #[test]

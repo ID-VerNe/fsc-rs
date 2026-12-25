@@ -1379,6 +1379,118 @@ fn escape_cancels_active_operation_then_guards_dirty_close_with_modal() {
 }
 
 #[test]
+fn draw_controls_and_hover_cursor_enforce_24px_minimum_targets() {
+    // 1. Expand Canvas 3x3 anchor buttons are at least 24x24 logical px.
+    const {
+        assert!(pages::EXPAND_ANCHOR_BTN_SIZE[0] >= crate::dpi::MIN_TARGET_F32);
+        assert!(pages::EXPAND_ANCHOR_BTN_SIZE[1] >= crate::dpi::MIN_TARGET_F32);
+    }
+
+    // 2. Canvas hover cursor stays synchronized with Board::handle_tol (>= 12.0).
+    let mut board = Board::new();
+    let mut rect_obj = obj(Kind::Rect);
+    rect_obj.id = 1;
+    rect_obj.geom = Geom::Box {
+        l: 100.0,
+        t: 100.0,
+        r: 200.0,
+        b: 200.0,
+        round: 0.0,
+        oval: false,
+    };
+    board.objects.push(rect_obj);
+    board.selected = vec![0];
+    let tol = board.handle_tol();
+    assert!(tol >= crate::dpi::MIN_HANDLE_TOL_F32);
+    assert_eq!(
+        canvas_hover_cursor(&board, egui::pos2(100.0 - tol, 100.0 - tol)),
+        Some(egui::CursorIcon::ResizeNwSe)
+    );
+    assert_eq!(
+        canvas_hover_cursor(&board, egui::pos2(100.0 - tol - 1.0, 100.0)),
+        None
+    );
+
+    // 3. Theme interact_size.y, compact action button ("…"), and alignment
+    //    toggles ("L"/"C"/"R") all render >= 24x24 logical px in egui.
+    let (in_tx, rx) = std::sync::mpsc::channel();
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
+    let (save_tx, save_rx) = std::sync::mpsc::channel();
+    let handle = EditorHandle {
+        tx: in_tx,
+        out: std::sync::Arc::new(std::sync::Mutex::new(out_rx)),
+        ctx: std::sync::Arc::new(std::sync::OnceLock::new()),
+    };
+    let mut page = Page {
+        rx,
+        tx: out_tx,
+        handle,
+        board: Board::new(),
+        base: None,
+        base_tex: None,
+        annot_tex: None,
+        chess_tex: None,
+        font: None,
+        opened_at: None,
+        reported_first_paint: false,
+        visible: true,
+        base_dirty: false,
+        annot_dirty: false,
+        uploaded_pixel_version: 0,
+        annot_buf: Vec::new(),
+        log_once: false,
+        trace_ui: false,
+        trace_io: false,
+        countered_show: true,
+        last_image_dir: None,
+        last_save_dir: None,
+        expand: ExpandState::default(),
+        show_expand: false,
+        status: String::new(),
+        theme: Theme::default(),
+        icon_size: IconSize::Small,
+        themed: false,
+        canvas_size: Vec2::new(200.0, 200.0),
+        emoji_picker: false,
+        cursor_picker: false,
+        show_shadow: false,
+        last_lang: crate::i18n::Lang::EnUs,
+        object_clipboard: Vec::new(),
+        panning: false,
+        widget_had_focus: false,
+        session_dirty: Default::default(),
+        confirm_discard: false,
+        save_tx,
+        save_rx,
+    };
+    let ctx = egui::Context::default();
+    page.install_theme(&ctx);
+    let interact_y = ctx.style_of(egui::Theme::Light).spacing.interact_size.y;
+    assert!(
+        interact_y >= crate::dpi::MIN_TARGET_F32,
+        "interact_size.y {interact_y} < 24.0"
+    );
+
+    let mut rects = Vec::new();
+    let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        rects.push(pages::min_target_button(ui, "…").rect);
+        for label in ["L", "C", "R"] {
+            rects.push(pages::min_target_toggle(ui, false, label).rect);
+        }
+    });
+    // Headless test: no backend to apply texture deltas to.
+    output.drop_without_applying_deltas();
+    assert_eq!(rects.len(), 4);
+    for (i, r) in rects.iter().enumerate() {
+        assert!(
+            r.width() >= crate::dpi::MIN_TARGET_F32 && r.height() >= crate::dpi::MIN_TARGET_F32,
+            "compact control {i} rect {:?} smaller than 24x24 logical px",
+            r.size()
+        );
+    }
+}
+
+#[test]
 fn idle_visible_draw_editor_schedules_no_polling_repaints() {
     // Visible + idle: 0 Hz on-demand (no periodic timer).
     assert_eq!(

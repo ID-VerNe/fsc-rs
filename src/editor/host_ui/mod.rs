@@ -783,7 +783,7 @@ impl Page {
         ctx.all_styles_mut(|style| {
             style.spacing.item_spacing = egui::vec2(5.0, 4.0);
             style.spacing.button_padding = egui::vec2(6.0, 2.0);
-            style.spacing.interact_size.y = 20.0;
+            style.spacing.interact_size.y = crate::dpi::MIN_TARGET_F32;
             style.spacing.slider_width = 70.0;
             style.text_styles = [
                 (egui::TextStyle::Small, FontId::proportional(9.5)),
@@ -1581,14 +1581,14 @@ pub(super) fn canvas_hover_cursor(board: &Board, local: Pos2) -> Option<egui::Cu
     if board.state == State::Dragging {
         return Some(egui::CursorIcon::Grabbing);
     }
-    if let Some(r) = board.selection_rect() {
-        let sr = board.to_screen_rect(r);
-        let tol = board::HANDLE_BOX / 2.0 + board::HANDLE_GRAB;
-        if let Some(h) = model::handle_at(sr, local, tol) {
-            return Some(handle_cursor(h));
-        }
-    }
     if board.tool == Tool::Select {
+        if let Some(r) = board.selection_rect() {
+            let sr = board.to_screen_rect(r);
+            let tol = board.handle_tol();
+            if let Some(h) = model::handle_at(sr, local, tol) {
+                return Some(handle_cursor(h));
+            }
+        }
         if board.object_at(local).is_some() {
             return Some(egui::CursorIcon::Move);
         }
