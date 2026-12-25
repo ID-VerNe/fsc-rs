@@ -36,7 +36,7 @@ pub(super) fn route_capture_output(
     vis: &mut VisState,
 ) {
     let image = bgr_to_rgba(r);
-    // Always leave a debug PNG behind for the harness when requested.
+    // Leave a debug PNG behind for the harness only when FSC_RS_OUT is explicitly set.
     save_debug_png(r);
 
     let dest = CaptureDest::from_setting(settings.capture_destination);
@@ -741,12 +741,23 @@ fn bgr_to_rgba(r: &crate::capture::overlay::CaptureResult) -> crate::image::Rgba
     out
 }
 
+/// Resolve the optional debug PNG output path from `FSC_RS_OUT`.
+///
+/// Returns `None` when unset, empty, or whitespace-only so normal captures
+/// never silently write screenshots to the temporary directory.
+fn debug_png_path(env: Option<&str>) -> Option<PathBuf> {
+    env.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
 fn save_debug_png(r: &crate::capture::overlay::CaptureResult) {
     use image::ColorType;
-    // FSC_RS_OUT lets the test harness pick a distinct file per run.
-    let path = std::env::var_os("FSC_RS_OUT")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join("fsc-rs-capture.png"));
+    // FSC_RS_OUT lets the test harness opt into a debug PNG per run.
+    let env = std::env::var_os("FSC_RS_OUT").and_then(|s| s.into_string().ok());
+    let Some(path) = debug_png_path(env.as_deref()) else {
+        return;
+    };
     // Pixels are BGR (DIB order); image crate expects RGB.
     let mut rgb = r.pixels.clone();
     for px in rgb.chunks_exact_mut(3) {
@@ -766,4 +777,36 @@ fn save_debug_png(r: &crate::capture::overlay::CaptureResult) {
         }
     }
     let _ = ColorType::Rgb8;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_png_path_returns_none_when_unset() {
+        assert_eq!(debug_png_path(None), None);
+    }
+
+    #[test]
+    fn debug_png_path_returns_none_when_empty() {
+        assert_eq!(debug_png_path(Some("")), None);
+    }
+
+    #[test]
+    fn debug_png_path_returns_none_when_whitespace_only() {
+        assert_eq!(debug_png_path(Some("   \t\r\n  ")), None);
+    }
+
+    #[test]
+    fn debug_png_path_trims_valid_path() {
+        assert_eq!(
+            debug_png_path(Some("  C:/out/shot.png \t ")),
+            Some(PathBuf::from("C:/out/shot.png"))
+        );
+        assert_eq!(
+            debug_png_path(Some("C:/out/shot.png")),
+            Some(PathBuf::from("C:/out/shot.png"))
+        );
+    }
 }
