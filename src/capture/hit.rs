@@ -41,7 +41,10 @@ fn dwm_get_window_attribute_fn() -> Option<DwumGetAttrFn> {
             lib,
             c"DwmGetWindowAttribute".as_ptr().cast(),
         )?;
-        Some(std::mem::transmute::<_, DwumGetAttrFn>(p))
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            DwumGetAttrFn,
+        >(p))
     })
 }
 

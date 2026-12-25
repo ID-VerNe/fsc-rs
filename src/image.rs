@@ -45,6 +45,7 @@ impl RgbaImage {
 
     /// Copy one pixel out as `RGB` (alpha forced opaque — the screen never
     /// has meaningful alpha).
+    #[cfg(test)]
     pub fn get_rgb(&self, x: usize, y: usize) -> [u8; 3] {
         let i = self.idx(x, y);
         [self.data[i], self.data[i + 1], self.data[i + 2]]
@@ -71,6 +72,7 @@ impl RgbaImage {
     /// is returned rather than panicking, so a selection that slid off the
     /// screen degrades instead of crashing (spec 04 §4.2 records the
     /// original's `EInvalidImageSize` here).
+    #[cfg(test)]
     pub fn crop(&self, x0: i64, y0: i64, w: i64, h: i64) -> RgbaImage {
         let x0 = x0.clamp(0, self.width as i64);
         let y0 = y0.clamp(0, self.height as i64);
@@ -281,6 +283,7 @@ fn encode_rgba_atomic(
 ///   bytes when `height > 0` and `width > 0`.
 /// - `stride` must be at least `width * 3`, and `height * stride` must not
 ///   overflow `isize`.
+#[cfg(test)]
 pub unsafe fn dib24_to_rgba(
     bits: *const u8,
     width: usize,

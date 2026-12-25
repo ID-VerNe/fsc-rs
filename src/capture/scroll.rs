@@ -1300,9 +1300,7 @@ unsafe fn run_loop_detached(
         // Stall accounting (spec 02 §9.2): blank frames relax stall limit to 20.
         let stall_limit = if is_blank { 20 } else { 5 };
         let mut cap_reached = false;
-        if delta < 1 {
-            stall += 1;
-        } else if eng::micro_stall(step_cnt, delta, max_d, 1, 2) {
+        if delta < 1 || eng::micro_stall(step_cnt, delta, max_d, 1, 2) {
             stall += 1;
         } else {
             stall = 0;

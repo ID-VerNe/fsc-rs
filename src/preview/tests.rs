@@ -115,14 +115,14 @@ fn restored_geometry_is_kept_fully_on_screen() {
     // 2066x1055 saved at x=1968 on a 2560x1440 desktop used to leave
     // 1000 px of the frame off the right edge because only x was
     // clamped. The size and origin must both be clamped.
-    let (x, y, w, h) = clamp_geometry(1968, 154, 2066, 1055, 0, 0, 2560, 1440);
+    let (x, y, w, h) = clamp_geometry((1968, 154, 2066, 1055), (0, 0, 2560, 1440));
     assert!(x + w <= 2560, "right edge {} > 2560", x + w);
     assert!(y + h <= 1440, "bottom edge {} > 1440", y + h);
     assert_eq!(w, 2066);
     assert_eq!(h, 1055);
 
     // A window larger than the desktop is shrunk, not just moved.
-    let (x, y, w, h) = clamp_geometry(5000, 5000, 5000, 4000, 0, 0, 2560, 1440);
+    let (x, y, w, h) = clamp_geometry((5000, 5000, 5000, 4000), (0, 0, 2560, 1440));
     assert_eq!((w, h), (2520, 1360));
     assert_eq!((x, y), (40, 80));
 }

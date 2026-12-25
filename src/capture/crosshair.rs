@@ -42,14 +42,9 @@ pub fn format_coords(x: i32, y: i32) -> String {
 /// Compute HUD top-left `(x, y)` in screen coordinates near the cursor,
 /// flipping inside the monitor when near edges.
 pub fn hud_origin_for_cursor(
-    cx: i32,
-    cy: i32,
-    hud_w: i32,
-    hud_h: i32,
-    mon_l: i32,
-    mon_t: i32,
-    mon_r: i32,
-    mon_b: i32,
+    (cx, cy): (i32, i32),
+    (hud_w, hud_h): (i32, i32),
+    (mon_l, mon_t, mon_r, mon_b): (i32, i32, i32, i32),
 ) -> (i32, i32) {
     let gap = 14;
     let mut x = cx + gap;
@@ -264,14 +259,9 @@ fn paint_crosshair(st: &CrosshairState) {
         let hud_h = s(24);
         let mon = crate::capture::tips::monitor_at(st.cursor.x, st.cursor.y);
         let (sx, sy) = hud_origin_for_cursor(
-            st.cursor.x,
-            st.cursor.y,
-            hud_w,
-            hud_h,
-            mon.left,
-            mon.top,
-            mon.right,
-            mon.bottom,
+            (st.cursor.x, st.cursor.y),
+            (hud_w, hud_h),
+            (mon.left, mon.top, mon.right, mon.bottom),
         );
         let hx = sx - st.desktop.left;
         let hy = sy - st.desktop.top;
@@ -378,7 +368,7 @@ mod tests {
 
     #[test]
     fn hud_origin_flips_at_edges() {
-        let (x, y) = hud_origin_for_cursor(1900, 1070, 120, 24, 0, 0, 1920, 1080);
+        let (x, y) = hud_origin_for_cursor((1900, 1070), (120, 24), (0, 0, 1920, 1080));
         assert!(x + 120 <= 1920);
         assert!(y + 24 <= 1080);
         assert!(x < 1900 && y < 1070);

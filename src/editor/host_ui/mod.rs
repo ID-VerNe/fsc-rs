@@ -279,6 +279,7 @@ enum PageId {
 
 impl PageId {
     /// The 27 `TTntPageControl.Pages` tabs of TTEXTBOARD, in DFM order.
+    #[cfg(test)]
     const ALL: [PageId; 27] = [
         PageId::Ready,
         PageId::TextBox,

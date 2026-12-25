@@ -64,14 +64,10 @@ pub fn resize_spotlight(current: i32, wheel_delta: i16) -> i32 {
 /// Compute the spotlight cutout rectangle `(left, top, right, bottom)` in
 /// screen coordinates for cursor `(cx, cy)` on monitor `(mon_l, mon_t, mon_r, mon_b)`.
 pub fn compute_spotlight_rect(
-    cx: i32,
-    cy: i32,
+    (cx, cy): (i32, i32),
     size: i32,
     band_mode: bool,
-    mon_l: i32,
-    mon_t: i32,
-    mon_r: i32,
-    mon_b: i32,
+    (mon_l, mon_t, mon_r, mon_b): (i32, i32, i32, i32),
 ) -> (i32, i32, i32, i32) {
     let mon_w = (mon_r - mon_l).max(1);
     let mon_h = (mon_b - mon_t).max(1);
@@ -274,14 +270,10 @@ fn paint_focus(st: &FocusState) {
 
         let mon = crate::capture::tips::monitor_at(st.cursor.x, st.cursor.y);
         let (sl, st_top, sr, sb) = compute_spotlight_rect(
-            st.cursor.x,
-            st.cursor.y,
+            (st.cursor.x, st.cursor.y),
             st.size,
             st.band_mode,
-            mon.left,
-            mon.top,
-            mon.right,
-            mon.bottom,
+            (mon.left, mon.top, mon.right, mon.bottom),
         );
         let spot = RECT {
             left: sl - st.desktop.left,
@@ -403,10 +395,10 @@ mod tests {
 
     #[test]
     fn compute_spotlight_rect_band_and_box_clamping() {
-        let band = compute_spotlight_rect(500, 10, 200, true, 0, 0, 1920, 1080);
+        let band = compute_spotlight_rect((500, 10), 200, true, (0, 0, 1920, 1080));
         assert_eq!(band, (0, 0, 1920, 200));
 
-        let box_r = compute_spotlight_rect(1900, 1070, 200, false, 0, 0, 1920, 1080);
+        let box_r = compute_spotlight_rect((1900, 1070), 200, false, (0, 0, 1920, 1080));
         assert_eq!(box_r.2, 1920);
         assert_eq!(box_r.3, 1080);
         assert_eq!(box_r.3 - box_r.1, 200);
