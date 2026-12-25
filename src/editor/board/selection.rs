@@ -209,14 +209,16 @@ impl Board {
         self.pointer_held = true;
         self.press_local = p;
 
-        // 1. A handle on the current selection beats everything else.
-        if let Some(r) = self.selection_rect() {
-            let sr = self.to_screen_rect(r);
-            if let Some(h) = handle_at(sr, p, self.handle_tol()) {
-                self.resize_handle = h;
-                self.resize_start_bbox = Some(r);
-                self.state = State::Resizing;
-                return;
+        // 1. A handle on the current selection beats everything else in Select mode.
+        if self.tool == Tool::Select {
+            if let Some(r) = self.selection_rect() {
+                let sr = self.to_screen_rect(r);
+                if let Some(h) = handle_at(sr, p, self.handle_tol()) {
+                    self.resize_handle = h;
+                    self.resize_start_bbox = Some(r);
+                    self.state = State::Resizing;
+                    return;
+                }
             }
         }
 

@@ -1400,14 +1400,14 @@ pub(super) fn canvas_hover_cursor(board: &Board, local: Pos2) -> Option<egui::Cu
     if board.state == State::Dragging {
         return Some(egui::CursorIcon::Grabbing);
     }
-    if let Some(r) = board.selection_rect() {
-        let sr = board.to_screen_rect(r);
-        let tol = board.handle_tol();
-        if let Some(h) = model::handle_at(sr, local, tol) {
-            return Some(handle_cursor(h));
-        }
-    }
     if board.tool == Tool::Select {
+        if let Some(r) = board.selection_rect() {
+            let sr = board.to_screen_rect(r);
+            let tol = board.handle_tol();
+            if let Some(h) = model::handle_at(sr, local, tol) {
+                return Some(handle_cursor(h));
+            }
+        }
         if board.object_at(local).is_some() {
             return Some(egui::CursorIcon::Move);
         }
