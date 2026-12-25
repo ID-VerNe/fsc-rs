@@ -151,7 +151,7 @@ pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(),
         }
     }
 
-    add_tray(hwnd, settings.icon_size());
+    let mut tray_guard = add_tray(hwnd, settings.icon_size());
     let panel = crate::main_panel::create(hwnd, settings.icon_size());
     if panel.is_null() {
         eprintln!("[panel] creation failed; tray and hotkeys remain usable");
@@ -238,6 +238,7 @@ pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(),
     SHELL.with(|c| {
         *c.borrow_mut() = None;
     });
+    tray_guard.remove();
     unsafe {
         DestroyWindow(hwnd);
     }
