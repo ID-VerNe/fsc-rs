@@ -530,7 +530,10 @@ pub unsafe fn make_tips_fonts(dpi: i32) -> (HFONT, HFONT) {
     )
 }
 
+// Retain Win32 GDI handle naming convention to match windows_sys signatures.
+#[allow(clippy::upper_case_acronyms)]
 type HDC = *mut std::ffi::c_void;
+#[allow(clippy::upper_case_acronyms)]
 type HFONT = *mut std::ffi::c_void;
 
 #[cfg(test)]
@@ -601,6 +604,22 @@ mod tests {
         let wide: Vec<u16> = "中文".encode_utf16().collect();
         let narrow_ranges = wrap_utf16_lines(&wide, 4, measure);
         assert_eq!(narrow_ranges.len(), 2);
+    }
+
+    #[test]
+    fn hints_document_adjust_right_click_and_direct_shortcuts() {
+        let joined = HINT_KEYS
+            .iter()
+            .map(|k| crate::i18n::tr(crate::i18n::Lang::EnUs, k))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("adjust"), "missing adjust hint");
+        assert!(joined.contains("Right-click"), "missing right-click hint");
+        assert!(joined.contains("Ctrl+C"), "missing Ctrl+C hint");
+        assert!(joined.contains("Ctrl+S"), "missing Ctrl+S hint");
+        for k in HINT_KEYS {
+            assert!(!crate::i18n::tr(crate::i18n::Lang::ZhCn, k).is_empty());
+        }
     }
 
     #[test]

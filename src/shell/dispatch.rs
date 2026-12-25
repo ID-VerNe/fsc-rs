@@ -1,8 +1,11 @@
+use std::ffi::{OsStr, OsString};
+use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+use windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, MessageBoxW, ShowWindow, MB_ICONERROR, MB_ICONWARNING, MB_OK, SW_HIDE, SW_SHOW,
 };
@@ -234,6 +237,32 @@ fn import_from_clipboard(
     }
 }
 
+/// Query the Windows directory via a `GetWindowsDirectoryW`-compatible closure,
+/// retrying once if the initial buffer is too small.
+pub(super) fn windows_directory_with<F>(mut query: F) -> Option<PathBuf>
+where
+    F: FnMut(&mut [u16]) -> u32,
+{
+    const INITIAL_LEN: usize = 260;
+    let mut buf = vec![0u16; INITIAL_LEN];
+    let mut len = query(&mut buf);
+    if len == 0 {
+        return None;
+    }
+    if len as usize >= buf.len() {
+        buf.resize(len as usize, 0);
+        len = query(&mut buf);
+        if len == 0 || len as usize >= buf.len() {
+            return None;
+        }
+    }
+    let slice = &buf[..len as usize];
+    if slice.is_empty() || slice.contains(&0) {
+        return None;
+    }
+    Some(PathBuf::from(OsString::from_wide(slice)))
+}
+
 /// Validate that `dir` is an absolute local Windows directory without
 /// traversal components or NUL bytes, and return `<dir>\explorer.exe`.
 fn validate_windows_root(dir: &Path) -> Option<PathBuf> {
@@ -274,6 +303,17 @@ fn validate_windows_root(dir: &Path) -> Option<PathBuf> {
     Some(dir.join("explorer.exe"))
 }
 
+/// Validate a resolved Windows directory and return the absolute path to
+/// `explorer.exe` inside it if it exists as a regular file.
+pub(super) fn explorer_path_from_windows_dir(windows_dir: &Path) -> Option<PathBuf> {
+    let candidate = validate_windows_root(windows_dir)?;
+    if candidate.is_absolute() && candidate.is_file() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
 /// Resolve the controlled absolute path to `explorer.exe`, preferring the
 /// Win32 `GetWindowsDirectoryW` result and falling back to `%SystemRoot%`.
 pub(super) fn resolve_explorer_path_from(
@@ -296,46 +336,40 @@ pub(super) fn resolve_explorer_path_from(
     None
 }
 
-/// Query the OS Windows directory via `GetWindowsDirectoryW`.
-fn query_windows_directory() -> Option<PathBuf> {
-    use std::ffi::OsString;
-    use std::os::windows::ffi::OsStringExt;
-    use windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW;
-
-    let mut buf = vec![0u16; 260];
-    let len = unsafe { GetWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
-    if len == 0 {
-        return None;
+/// Resolve `explorer.exe` to an existing absolute system path on this machine,
+/// preferring `GetWindowsDirectoryW` and falling back to `%SystemRoot%`.
+pub(super) fn explorer_exe_path() -> Option<PathBuf> {
+    let win_dir = windows_directory_with(|buf| unsafe {
+        GetWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32)
+    });
+    if let Some(path) = win_dir.as_deref().and_then(explorer_path_from_windows_dir) {
+        return Some(path);
     }
-    if len > buf.len() {
-        buf.resize(len, 0);
-        let len2 = unsafe { GetWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
-        if len2 == 0 || len2 >= buf.len() {
-            return None;
-        }
-        buf.truncate(len2);
+    let env_root = std::env::var("SystemRoot").ok();
+    let candidate = resolve_explorer_path_from(None, env_root.as_deref())?;
+    if candidate.is_absolute() && candidate.is_file() {
+        Some(candidate)
     } else {
-        buf.truncate(len);
+        None
     }
-    Some(PathBuf::from(OsString::from_wide(&buf)))
 }
 
-/// Resolve `explorer.exe` to an absolute system path on this machine.
-pub(super) fn explorer_exe_path() -> Option<PathBuf> {
-    let win_dir = query_windows_directory();
-    let env_root = std::env::var("SystemRoot").ok();
-    resolve_explorer_path_from(win_dir.as_deref(), env_root.as_deref())
+/// Resolve the trusted `%SystemRoot%\explorer.exe` path so `Command::new`
+/// never searches the application directory or `PATH` (CWE-427).
+pub(super) fn resolve_explorer_path() -> Option<PathBuf> {
+    explorer_exe_path()
 }
 
 /// Spawn Windows Explorer using its controlled absolute system path.
-fn spawn_explorer(arg: impl AsRef<std::ffi::OsStr>) {
-    let Some(exe) = explorer_exe_path() else {
+fn spawn_explorer_with_arg(arg: impl AsRef<OsStr>) {
+    let Some(explorer_path) = resolve_explorer_path() else {
         eprintln!(
             "[shell] failed to resolve system path for explorer.exe; refusing unqualified launch"
         );
+        show_messagebox(crate::i18n::t("err.explorer_not_found"), MB_ICONWARNING);
         return;
     };
-    let _ = std::process::Command::new(exe).arg(arg).spawn();
+    let _ = std::process::Command::new(&explorer_path).arg(arg).spawn();
 }
 
 /// `TRAY` Open Last File Location: reveal the most recently saved file in
@@ -355,11 +389,11 @@ pub(super) fn open_last_saved_location(settings: &ProgramSettings) {
     if let Some(path) = saved_file {
         if path.is_file() {
             let arg = format!("/select,{}", path.display());
-            spawn_explorer(arg);
+            spawn_explorer_with_arg(arg);
             return;
         }
         if path.is_dir() {
-            spawn_explorer(&path);
+            spawn_explorer_with_arg(&path);
             return;
         }
     }
@@ -370,7 +404,7 @@ pub(super) fn open_last_saved_location(settings: &ProgramSettings) {
         .map(PathBuf::from)
     {
         if dir.is_dir() {
-            spawn_explorer(&dir);
+            spawn_explorer_with_arg(&dir);
             return;
         }
     }
@@ -467,8 +501,7 @@ fn handle_capture_result(
     settings: &mut ProgramSettings,
     db_path: Option<&Path>,
     editor: &Option<EditorHandle>,
-    shell_hwnd: HWND,
-    panel: HWND,
+    (shell_hwnd, panel): (HWND, HWND),
     vis: &mut VisState,
 ) {
     match result {
@@ -567,8 +600,7 @@ pub(crate) fn dispatch_mode(
                 settings,
                 db_path,
                 editor,
-                shell_hwnd,
-                panel,
+                (shell_hwnd, panel),
                 vis,
             );
         }
@@ -587,8 +619,7 @@ pub(crate) fn dispatch_mode(
                 settings,
                 db_path,
                 editor,
-                shell_hwnd,
-                panel,
+                (shell_hwnd, panel),
                 vis,
             );
         }
@@ -607,8 +638,7 @@ pub(crate) fn dispatch_mode(
                 settings,
                 db_path,
                 editor,
-                shell_hwnd,
-                panel,
+                (shell_hwnd, panel),
                 vis,
             );
         }
@@ -627,8 +657,7 @@ pub(crate) fn dispatch_mode(
                 settings,
                 db_path,
                 editor,
-                shell_hwnd,
-                panel,
+                (shell_hwnd, panel),
                 vis,
             );
         }
@@ -647,8 +676,7 @@ pub(crate) fn dispatch_mode(
                 settings,
                 db_path,
                 editor,
-                shell_hwnd,
-                panel,
+                (shell_hwnd, panel),
                 vis,
             );
         }
@@ -679,8 +707,7 @@ pub(crate) fn dispatch_mode(
                 settings,
                 db_path,
                 editor,
-                shell_hwnd,
-                panel,
+                (shell_hwnd, panel),
                 vis,
             );
         }

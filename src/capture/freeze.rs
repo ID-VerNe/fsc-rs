@@ -358,6 +358,7 @@ impl FrozenDesktop {
     }
 
     /// Read a pixel as (b, g, r) from the frozen bitmap (DIB order).
+    #[cfg(test)]
     pub fn pixel(&self, x: i32, y: i32) -> (u8, u8, u8) {
         unsafe {
             let p = self.bits.add((y as usize) * self.stride + (x as usize) * 3);

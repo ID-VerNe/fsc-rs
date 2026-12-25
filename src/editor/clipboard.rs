@@ -25,6 +25,7 @@ const CF_DIBV5: u32 = 17;
 /// Uncompressed RGB DIB compression value.
 const BI_RGB: u32 = 0;
 /// Bitfields DIB compression value.
+#[cfg(test)]
 const BI_BITFIELDS: u32 = 3;
 /// Upper bound per dimension for decoded clipboard DIBs to prevent OOM/overflow.
 const MAX_DIB_DIM: usize = 32_768;
@@ -257,7 +258,7 @@ fn encode_dib(rgba: &[u8], width: usize, height: usize) -> Vec<u8> {
         bi_height: height as i32,
         bi_planes: 1,
         bi_bit_count: 32,
-        bi_compression: 0, // BI_RGB
+        bi_compression: BI_RGB,
         bi_size_image: (stride * height) as u32,
         bi_x_pels_per_meter: 0,
         bi_y_pels_per_meter: 0,
@@ -289,84 +290,14 @@ pub fn get_image() -> Option<ClipImage> {
     unsafe { get_image_inner() }
 }
 
-/// Decode a `CF_DIB` or `CF_DIBV5` memory block into top-down RGBA.
-/// Respects `bi.bi_size` (40 for `BITMAPINFOHEADER`, 124 for `BITMAPV5HEADER`)
-/// and negative `bi_height` (top-down DIBs).
-unsafe fn decode_dib_ptr(ptr: *const u8, max_len: Option<usize>) -> Option<ClipImage> {
-    let min_header = std::mem::size_of::<BitmapInfoHeader>();
-    if let Some(len) = max_len {
-        if len < min_header {
-            return None;
-        }
-    }
-    let bi = (ptr as *const BitmapInfoHeader).read_unaligned();
-    let header_size = bi.bi_size as usize;
-    if header_size < min_header {
-        return None;
-    }
-    // Only uncompressed BI_RGB (0) and BI_BITFIELDS (3) are supported;
-    // reject compressed formats such as BI_RLE8, BI_RLE4, BI_JPEG, BI_PNG.
-    if bi.bi_compression != BI_RGB && bi.bi_compression != BI_BITFIELDS {
-        return None;
-    }
-    // For BITMAPINFOHEADER (40 bytes) with BI_BITFIELDS (3), three 4-byte
-    // channel masks follow the header before the pixel data.
-    let mask_bytes = if header_size == min_header && bi.bi_compression == BI_BITFIELDS {
-        12
-    } else {
-        0
-    };
-    let pixel_offset = header_size.checked_add(mask_bytes)?;
-    let width = bi.bi_width.unsigned_abs() as usize;
-    let height = bi.bi_height.unsigned_abs() as usize;
-    let top_down = bi.bi_height < 0;
-    let bpp = (bi.bi_bit_count / 8) as usize;
-    if width == 0
-        || height == 0
-        || width > MAX_DIB_DIM
-        || height > MAX_DIB_DIM
-        || (bpp != 4 && bpp != 3)
-    {
-        return None;
-    }
-    let stride = width.checked_mul(bpp)?.checked_add(3)? & !3;
-    let payload_bytes = stride.checked_mul(height)?;
-    if let Some(len) = max_len {
-        if pixel_offset.checked_add(payload_bytes)? > len {
-            return None;
-        }
-    }
-    let rgba_len = width.checked_mul(height)?.checked_mul(4)?;
-    let mut rgba = vec![0u8; rgba_len];
-    let base = ptr.add(pixel_offset);
-    for y in 0..height {
-        let src_row = if top_down { y } else { height - 1 - y };
-        let src = base.add(src_row * stride);
-        let dst = y * width * 4;
-        for x in 0..width {
-            let s = src.add(x * bpp);
-            let d = dst + x * 4;
-            let (b, g, r, a) = if bpp == 4 {
-                (*s, *s.add(1), *s.add(2), *s.add(3))
-            } else {
-                (*s, *s.add(1), *s.add(2), 255)
-            };
-            rgba[d] = r;
-            rgba[d + 1] = g;
-            rgba[d + 2] = b;
-            rgba[d + 3] = a;
-        }
-    }
-    Some(ClipImage {
-        width,
-        height,
-        rgba,
-    })
-}
-
-#[cfg(test)]
+/// Decode a `CF_DIB` or `CF_DIBV5` buffer into top-down RGBA, preserving
+/// 32-bpp alpha and enforcing `MAX_DIB_DIM`.
 fn decode_dib(dib: &[u8]) -> Option<ClipImage> {
-    unsafe { decode_dib_ptr(dib.as_ptr(), Some(dib.len())) }
+    crate::image::decode_dib(dib, true, Some(MAX_DIB_DIM)).map(|img| ClipImage {
+        width: img.width,
+        height: img.height,
+        rgba: img.data,
+    })
 }
 
 unsafe fn get_image_inner() -> Option<ClipImage> {
@@ -386,7 +317,8 @@ unsafe fn get_image_inner() -> Option<ClipImage> {
         return None;
     }
     let lock = GlobalLockGuard::lock(h as HANDLE)?;
-    decode_dib_ptr(lock.as_ptr(), Some(size))
+    let slice = std::slice::from_raw_parts(lock.as_ptr(), size);
+    decode_dib(slice)
 }
 
 /// Reinterpret a `BitmapInfoHeader` as bytes without pulling in a serde

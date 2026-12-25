@@ -382,10 +382,7 @@ impl Preview {
             CMD_SAVE_ALL => self.save_all_tabs(),
             CMD_PRINT => self.print_image(),
             CMD_CLOSE_WIN => {
-                self.closed = true;
-                if !self.hwnd.is_null() {
-                    unsafe { DestroyWindow(self.hwnd) };
-                }
+                self.request_close_window();
             }
             CMD_UNDO => {
                 self.undo();
@@ -695,8 +692,7 @@ impl Preview {
             }
             Some(5) => self.paste_clipboard(),
             Some(6) => {
-                self.closed = true;
-                unsafe { DestroyWindow(self.hwnd) };
+                self.request_close_window();
             }
             Some(7) => self.crop_selection(),
             Some(8) => self.delete_selection(),

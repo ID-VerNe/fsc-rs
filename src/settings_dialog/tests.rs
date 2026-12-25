@@ -4,21 +4,23 @@ use super::*;
 
 #[test]
 fn settings_dialog_state_round_trips_all_fields() {
-    let mut s = ProgramSettings::default();
-    s.delay_before_capture = Some(5);
-    s.display_mouse_cursor = Some(true);
-    s.auto_copy_to_clipboard = Some(true);
-    s.preview_in_editor = Some(false);
-    s.minimize_at_start_up = Some(true);
-    s.start_to_tray = Some(true);
-    s.capture_destination = Some(9); // Draw
-    s.last_save_as_path_w = Some(r"C:\Shots".to_string());
-    s.filename_template_w = Some("$Y-$M-$D_#####".to_string());
-    s.auto_output_format = Some(2); // JPEG
-    s.language_no = Some(2); // ZhCn
-    s.icon_size = Some(IconSize::Large.as_i8());
-    s.hotkey_ctrl3 = Some(1); // Alt
-    s.hotkey_code3 = Some(0x41); // 'A'
+    let s = ProgramSettings {
+        delay_before_capture: Some(5),
+        display_mouse_cursor: Some(true),
+        auto_copy_to_clipboard: Some(true),
+        preview_in_editor: Some(false),
+        minimize_at_start_up: Some(true),
+        start_to_tray: Some(true),
+        capture_destination: Some(9), // Draw
+        last_save_as_path_w: Some(r"C:\Shots".to_string()),
+        filename_template_w: Some("$Y-$M-$D_#####".to_string()),
+        auto_output_format: Some(2), // JPEG
+        language_no: Some(2),        // ZhCn
+        icon_size: Some(IconSize::Large.as_i8()),
+        hotkey_ctrl3: Some(1),    // Alt
+        hotkey_code3: Some(0x41), // 'A'
+        ..Default::default()
+    };
 
     let mut st = SettingsDialogState::from_settings(&s);
     assert_eq!(st.delay_seconds, 5);

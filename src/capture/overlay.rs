@@ -17,29 +17,43 @@
 
 use std::mem;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 
 /// Short alias so the window procedure reads like the original's C.
 type HdcAlias = windows_sys::Win32::Graphics::Gdi::HDC;
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, DeleteObject, EndPaint, R2_XORPEN, SRCCOPY,
+    BeginPaint, BitBlt, CreateSolidBrush, DeleteObject, EndPaint, FillRect, FrameRect, R2_XORPEN,
+    SRCCOPY,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    VK_DOWN, VK_ESCAPE, VK_F1, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
+    GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F1, VK_LEFT,
+    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExA, DefWindowProcA, DestroyWindow, DispatchMessageA, GetCursorPos,
-    GetForegroundWindow, GetMessageA, GetWindowThreadProcessId, LoadCursorA, RegisterClassExA,
-    SetCursor, SetForegroundWindow, ShowWindow, TranslateMessage, WindowFromPoint, SW_SHOW,
-    WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
-    WNDCLASSEXA, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExA, DefWindowProcA, DestroyWindow, DispatchMessageA, GetCursorPos, GetMessageA,
+    LoadCursorA, RegisterClassExA, SetCursor, ShowWindow, TranslateMessage, CS_DBLCLKS,
+    IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, OCR_CROSS, SW_SHOW, WM_CLOSE,
+    WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
+    WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSEXA, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::capture::freeze::{DesktopRect, FrozenDesktop};
+use crate::capture::overlay_win32::force_foreground;
 use crate::capture::tips::{
-    draw_tips, make_tips_fonts, monitor_at, place_tips_panels, screen_dpi, update_tips_visibility,
+    draw_tips, make_tips_fonts, monitor_at, place_tips_panels, scale, screen_dpi,
+    update_tips_visibility,
 };
 use crate::config::ProgramSettings;
+
+/// Per-capture output override requested directly from the region capture
+/// overlay (`Ctrl+C` or `Ctrl+S`), without mutating `settings.capture_destination`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CaptureOutputOverride {
+    #[default]
+    Default,
+    Clipboard,
+    SavePng,
+}
 
 /// Result of an accepted capture: 24-bit RGB pixels, top-down, plus the
 /// selection rect in desktop coordinates.
@@ -49,19 +63,58 @@ pub struct CaptureResult {
     pub width: i32,
     pub height: i32,
     pub pixels: Vec<u8>, // width*height*3, BGR order (DIB)
+    pub output_override: CaptureOutputOverride,
 }
 
 // --- state -------------------------------------------------------------
 
 const NOT_SET: i32 = -1;
+const EMPTY_RECT: (i32, i32, i32, i32) = (NOT_SET, NOT_SET, NOT_SET, NOT_SET);
 
-#[derive(PartialEq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum State {
     Dormant,
     Hover,
     Drag,
     ClickWait,
+    Adjust,
     Done,
+}
+
+/// The eight resize handles rendered in `State::Adjust` (four corners and four
+/// edge midpoints).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Handle {
+    TopLeft,
+    Top,
+    TopRight,
+    Right,
+    BottomRight,
+    Bottom,
+    BottomLeft,
+    Left,
+}
+
+/// Hit-test classification for pointer interactions in `State::Adjust`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HitZone {
+    Handle(Handle),
+    Inside,
+    Outside,
+}
+
+/// Active mouse drag interaction while in `State::Adjust`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdjustDrag {
+    None,
+    Resize {
+        handle: Handle,
+        orig: (i32, i32, i32, i32),
+    },
+    Move {
+        start_pt: (i32, i32),
+        orig: (i32, i32, i32, i32),
+    },
 }
 
 pub struct Overlay {
@@ -85,6 +138,12 @@ pub struct Overlay {
     band: (i32, i32, i32, i32),
     /// Size-label rect in work coords, NOT_SET.x = none.
     label_rect: (i32, i32, i32, i32),
+    /// Last drawn resize-handle rects in work coords (for clean restore from master_bits).
+    handle_rects: [(i32, i32, i32, i32); 8],
+    /// Active drag sub-mode while adjusting a selection in `State::Adjust`.
+    adjust_drag: AdjustDrag,
+    /// Current Win32 cursor resource ID for `WM_SETCURSOR`.
+    active_cursor: *const u8,
     pub tips_visible: bool,
     tips_session_override: bool,
     /// Tips panel state: two 244x359 panels, top-left and bottom-right
@@ -242,8 +301,11 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
             corner2: (NOT_SET, NOT_SET),
             crosshair: (NOT_SET, NOT_SET),
             cursor: (NOT_SET, NOT_SET),
-            band: (NOT_SET, NOT_SET, NOT_SET, NOT_SET),
-            label_rect: (NOT_SET, NOT_SET, NOT_SET, NOT_SET),
+            band: EMPTY_RECT,
+            label_rect: EMPTY_RECT,
+            handle_rects: [EMPTY_RECT; 8],
+            adjust_drag: AdjustDrag::None,
+            active_cursor: OCR_CROSS as *const u8,
             tips_visible: false,
             tips_session_override: false,
             tips_panel1: TipsPanel::hidden(),
@@ -339,7 +401,7 @@ fn create_and_run_overlay(t_start: std::time::Instant) -> bool {
 
         let wc = WNDCLASSEXA {
             cbSize: mem::size_of::<WNDCLASSEXA>() as u32,
-            style: 0,
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(wnd_proc),
             cbClsExtra: 0,
             cbWndExtra: 0,
@@ -348,7 +410,7 @@ fn create_and_run_overlay(t_start: std::time::Instant) -> bool {
             hCursor: std::ptr::null_mut(),
             hbrBackground: std::ptr::null_mut(),
             lpszMenuName: std::ptr::null(),
-            lpszClassName: class_name.as_ptr() as *const u8,
+            lpszClassName: class_name.as_ptr(),
             hIconSm: std::ptr::null_mut(),
         };
         if RegisterClassExA(&wc) == 0 && windows_sys::Win32::Foundation::GetLastError() != 1410 {
@@ -359,8 +421,8 @@ fn create_and_run_overlay(t_start: std::time::Instant) -> bool {
         let d = with_overlay(|o| o.desktop).expect("overlay missing");
         let hwnd = CreateWindowExA(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-            class_name.as_ptr() as *const u8,
-            b"FSCaptureRect\0".as_ptr() as *const u8,
+            class_name.as_ptr(),
+            c"FSCaptureRect".as_ptr().cast(),
             WS_POPUP,
             d.left,
             d.top,
@@ -391,7 +453,9 @@ fn create_and_run_overlay(t_start: std::time::Instant) -> bool {
 
         // Force-foreground loop (spec 01 §2.1: poll WindowFromPoint at the
         // window's bottom-right corner, <=1000 ms, pumping messages).
-        force_foreground(hwnd, d);
+        force_foreground(hwnd, d, true, || {
+            with_overlay(|o| o.state == State::Done).unwrap_or(false)
+        });
         eprintln!(
             "[bench] window shown + foreground {} us",
             t_start.elapsed().as_micros()
@@ -431,55 +495,6 @@ fn create_and_run_overlay(t_start: std::time::Instant) -> bool {
     }
 }
 
-/// Force-foreground loop (spec 01 §2.1, `0x88b6d8`): poll
-/// WindowFromPoint at the overlay's top-left corner until it returns
-/// our handle, <=1000 ms, pumping messages (attaching to the foreground
-/// thread's input queue so SetForegroundWindow succeeds).
-unsafe fn force_foreground(hwnd: HWND, d: DesktopRect) {
-    let fg = GetForegroundWindow();
-    let fg_tid = GetWindowThreadProcessId(fg, std::ptr::null_mut());
-    let my_tid = windows_sys::Win32::System::Threading::GetCurrentThreadId();
-    if fg_tid != 0 && fg_tid != my_tid {
-        windows_sys::Win32::System::Threading::AttachThreadInput(my_tid, fg_tid, 1);
-    }
-
-    let start = windows_sys::Win32::System::SystemInformation::GetTickCount();
-    let mut msg = mem::zeroed();
-    loop {
-        if with_overlay(|o| o.state == State::Done).unwrap_or(false) {
-            break;
-        }
-        let pt = POINT {
-            x: d.left + 5,
-            y: d.top + 5,
-        };
-        if WindowFromPoint(pt) == hwnd {
-            break;
-        }
-        if windows_sys::Win32::System::SystemInformation::GetTickCount() - start > 1000 {
-            break;
-        }
-        // Pump messages to keep the UI responsive.
-        if windows_sys::Win32::UI::WindowsAndMessaging::PeekMessageA(
-            &mut msg,
-            std::ptr::null_mut(),
-            0,
-            0,
-            1, /* PM_REMOVE */
-        ) != 0
-        {
-            TranslateMessage(&msg);
-            DispatchMessageA(&msg);
-        }
-    }
-    if !with_overlay(|o| o.state == State::Done).unwrap_or(false) {
-        SetForegroundWindow(hwnd);
-    }
-    if fg_tid != 0 && fg_tid != my_tid {
-        windows_sys::Win32::System::Threading::AttachThreadInput(my_tid, fg_tid, 0);
-    }
-}
-
 // --- window procedure ---------------------------------------------------
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -508,6 +523,29 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let y = ((lp >> 16) & 0xFFFF) as u16 as i16 as i32;
             with_overlay(|ov| handle_mouse_up(ov, x, y));
             0
+        }
+        WM_LBUTTONDBLCLK => {
+            let x = (lp & 0xFFFF) as u16 as i16 as i32;
+            let y = ((lp >> 16) & 0xFFFF) as u16 as i16 as i32;
+            with_overlay(|ov| handle_double_click(ov, x, y));
+            0
+        }
+        WM_RBUTTONUP => {
+            let should_destroy = with_overlay(|ov| handle_right_up(ov)).unwrap_or(false);
+            if should_destroy {
+                DestroyWindow(hwnd);
+            }
+            0
+        }
+        WM_SETCURSOR => {
+            let cursor_id = with_overlay(|ov| ov.active_cursor).unwrap_or(OCR_CROSS as *const u8);
+            let hcur = LoadCursorA(std::ptr::null_mut(), cursor_id);
+            if !hcur.is_null() {
+                SetCursor(hcur);
+                1
+            } else {
+                DefWindowProcA(hwnd, msg, wp, lp)
+            }
         }
         WM_KEYDOWN => {
             let should_destroy = with_overlay(|ov| handle_key_down(ov, wp as u16)).unwrap_or(false);
@@ -542,13 +580,72 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     }
 }
 
-// --- mouse state machine (spec 01 §3) -----------------------------------
+// --- mouse state machine (spec 01 §3 + post-drag adjust) ---------------
+
+fn clamp_point(ov: &Overlay, x: i32, y: i32) -> (i32, i32) {
+    let max_x = (ov.desktop.width - 1).max(0);
+    let max_y = (ov.desktop.height - 1).max(0);
+    (x.clamp(0, max_x), y.clamp(0, max_y))
+}
+
+fn handle_half_px(dpi: i32) -> i32 {
+    scale(4, dpi).max(3)
+}
+
+fn handle_hit_half_px(dpi: i32) -> i32 {
+    handle_half_px(dpi) + scale(2, dpi).max(2)
+}
+
+fn cursor_for_hit_zone(zone: HitZone) -> *const u8 {
+    match zone {
+        HitZone::Handle(Handle::TopLeft | Handle::BottomRight) => IDC_SIZENWSE as *const u8,
+        HitZone::Handle(Handle::TopRight | Handle::BottomLeft) => IDC_SIZENESW as *const u8,
+        HitZone::Handle(Handle::Top | Handle::Bottom) => IDC_SIZENS as *const u8,
+        HitZone::Handle(Handle::Left | Handle::Right) => IDC_SIZEWE as *const u8,
+        HitZone::Inside => IDC_SIZEALL as *const u8,
+        HitZone::Outside => OCR_CROSS as *const u8,
+    }
+}
+
+unsafe fn set_overlay_cursor(ov: &mut Overlay, cursor_id: *const u8) {
+    ov.active_cursor = cursor_id;
+    let hcur = LoadCursorA(std::ptr::null_mut(), cursor_id);
+    if !hcur.is_null() {
+        SetCursor(hcur);
+    }
+}
 
 unsafe fn handle_mouse_move(ov: &mut Overlay, x: i32, y: i32) {
     if ov.state == State::Dormant || ov.state == State::Done {
         return;
     }
-    ov.cursor = (x, y);
+    let (cx, cy) = clamp_point(ov, x, y);
+    ov.cursor = (cx, cy);
+
+    if ov.state == State::Adjust {
+        match ov.adjust_drag {
+            AdjustDrag::Resize { handle, orig } => {
+                let (nl, nt, nr, nb) =
+                    apply_handle_resize(orig, handle, cx, cy, ov.desktop.width, ov.desktop.height);
+                ov.anchor = (nl, nt);
+                ov.corner2 = (nr, nb);
+            }
+            AdjustDrag::Move { start_pt, orig } => {
+                let dx = cx - start_pt.0;
+                let dy = cy - start_pt.1;
+                let (nl, nt, nr, nb) =
+                    apply_move_rect(orig, dx, dy, ov.desktop.width, ov.desktop.height);
+                ov.anchor = (nl, nt);
+                ov.corner2 = (nr, nb);
+            }
+            AdjustDrag::None => {
+                let (l, t, r, b) = normalize_rect(ov.anchor, ov.corner2);
+                let zone = hit_test_selection(l, t, r, b, cx, cy, handle_hit_half_px(ov.dpi));
+                set_overlay_cursor(ov, cursor_for_hit_zone(zone));
+            }
+        }
+    }
+
     // Spec 01 §3.3: hover mode repaints immediately; drag mode is
     // throttled to 20 ms by the original's timer. We redraw every move
     // (the work is a few blits; the 20 ms coalescing was a Delphi
@@ -560,17 +657,61 @@ unsafe fn handle_mouse_down(ov: &mut Overlay, x: i32, y: i32) {
     if ov.state == State::Dormant || ov.state == State::Done {
         return;
     }
+    let (cx, cy) = clamp_point(ov, x, y);
+    ov.cursor = (cx, cy);
+
+    if ov.state == State::Adjust {
+        let (l, t, r, b) = normalize_rect(ov.anchor, ov.corner2);
+        let zone = hit_test_selection(l, t, r, b, cx, cy, handle_hit_half_px(ov.dpi));
+        set_overlay_cursor(ov, cursor_for_hit_zone(zone));
+        match zone {
+            HitZone::Handle(handle) => {
+                ov.adjust_drag = AdjustDrag::Resize {
+                    handle,
+                    orig: (l, t, r, b),
+                };
+                if !ov.hwnd.is_null() {
+                    SetCapture(ov.hwnd);
+                }
+            }
+            HitZone::Inside => {
+                ov.adjust_drag = AdjustDrag::Move {
+                    start_pt: (cx, cy),
+                    orig: (l, t, r, b),
+                };
+                if !ov.hwnd.is_null() {
+                    SetCapture(ov.hwnd);
+                }
+            }
+            HitZone::Outside => {
+                // Dragging outside the active selection starts a new selection.
+                ov.adjust_drag = AdjustDrag::None;
+                ov.anchor = (cx, cy);
+                ov.corner2 = (NOT_SET, NOT_SET);
+                ov.state = State::Drag;
+                if !ov.hwnd.is_null() {
+                    SetCapture(ov.hwnd);
+                }
+                update_tick(ov);
+            }
+        }
+        return;
+    }
+
     if ov.state == State::ClickWait {
-        // Second click of click-click: record corner2 here, finish on
-        // WM_LBUTTONUP (spec 01 §3.3) so the release does not leak to
-        // the underlying window.
-        ov.corner2 = (x, y);
+        // Second click of click-click: record corner2 here, enter Adjust on
+        // WM_LBUTTONUP (spec 01 §3.3) so the release does not leak to the
+        // underlying window.
+        ov.corner2 = (cx, cy);
         return;
     }
     if ov.anchor.0 == NOT_SET {
-        ov.anchor = (x, y);
+        ov.anchor = (cx, cy);
         ov.corner2 = (NOT_SET, NOT_SET);
         ov.state = State::Drag;
+        if !ov.hwnd.is_null() {
+            SetCapture(ov.hwnd);
+        }
     }
 }
 
@@ -578,22 +719,103 @@ unsafe fn handle_mouse_up(ov: &mut Overlay, x: i32, y: i32) {
     if ov.state == State::Dormant || ov.state == State::Done {
         return;
     }
+    ReleaseCapture();
+    let (cx, cy) = clamp_point(ov, x, y);
+    ov.cursor = (cx, cy);
+
+    if ov.state == State::Adjust {
+        ov.adjust_drag = AdjustDrag::None;
+        let (l, t, r, b) = normalize_rect(ov.anchor, ov.corner2);
+        let zone = hit_test_selection(l, t, r, b, cx, cy, handle_hit_half_px(ov.dpi));
+        set_overlay_cursor(ov, cursor_for_hit_zone(zone));
+        return;
+    }
+
     if ov.anchor.0 == NOT_SET {
         return;
     }
     // Spec 01 §3.3: press+release on the same pixel in Drag does NOT
     // accept; the gesture becomes click-click (S3).
-    if ov.state == State::Drag && ov.anchor.0 == x && ov.anchor.1 == y {
+    if ov.state == State::Drag && ov.anchor.0 == cx && ov.anchor.1 == cy {
         ov.corner2 = (NOT_SET, NOT_SET);
         ov.state = State::ClickWait;
         return;
     }
-    ov.corner2 = (x, y);
-    finish_selection(ov);
+
+    // Enter post-drag adjustment state with normalised corners and eight handles.
+    let end_pt = if ov.state == State::ClickWait && ov.corner2.0 != NOT_SET {
+        ov.corner2
+    } else {
+        (cx, cy)
+    };
+    let (l, t, r, b) = normalize_rect(ov.anchor, end_pt);
+    ov.anchor = (l, t);
+    ov.corner2 = (r, b);
+    ov.adjust_drag = AdjustDrag::None;
+    ov.state = State::Adjust;
+    let zone = hit_test_selection(l, t, r, b, cx, cy, handle_hit_half_px(ov.dpi));
+    set_overlay_cursor(ov, cursor_for_hit_zone(zone));
+    update_tick(ov);
+}
+
+unsafe fn handle_double_click(ov: &mut Overlay, x: i32, y: i32) {
+    if ov.state == State::Dormant || ov.state == State::Done {
+        return;
+    }
+    let (cx, cy) = clamp_point(ov, x, y);
+    ov.cursor = (cx, cy);
+    if ov.state == State::Adjust {
+        let (l, t, r, b) = normalize_rect(ov.anchor, ov.corner2);
+        let zone = hit_test_selection(l, t, r, b, cx, cy, handle_hit_half_px(ov.dpi));
+        if zone == HitZone::Inside {
+            finish_selection(ov, CaptureOutputOverride::Default);
+            return;
+        }
+    }
+    handle_mouse_down(ov, cx, cy);
+}
+
+/// Handle `WM_RBUTTONUP`: clear any active selection back to `State::Hover`;
+/// right-clicking in `State::Hover` cancels the overlay.
+unsafe fn handle_right_up(ov: &mut Overlay) -> bool {
+    if ov.state == State::Dormant || ov.state == State::Done {
+        return false;
+    }
+    ReleaseCapture();
+    if ov.state == State::Hover {
+        ov.result = None;
+        ov.state = State::Done;
+        return true;
+    }
+
+    // Clear active selection (Drag / ClickWait / Adjust) back to Hover.
+    let mut dirty = DirtyRects::new();
+    erase_selection_visuals(ov, &mut dirty);
+    ov.anchor = (NOT_SET, NOT_SET);
+    ov.corner2 = (NOT_SET, NOT_SET);
+    ov.adjust_drag = AdjustDrag::None;
+    ov.crosshair = (NOT_SET, NOT_SET);
+    ov.state = State::Hover;
+    set_overlay_cursor(ov, OCR_CROSS as *const u8);
+
+    // Draw hover crosshair immediately and flush combined dirty rects.
+    let (cx, cy) = ov.cursor;
+    if cx != NOT_SET && cy != NOT_SET {
+        ov.crosshair = (cx, cy);
+        draw_crosshair(ov, cx, cy, &mut dirty);
+    }
+    let tips_dirty = update_tips(ov);
+    dirty.push(tips_dirty);
+    let mut tips_draw_dirty = Rect::INVALID;
+    draw_tips(ov, &mut tips_draw_dirty);
+    dirty.push(tips_draw_dirty);
+    dirty.finalize(2, ov.desktop.width, ov.desktop.height);
+    flush_rects(ov, &dirty);
+    false
 }
 
 /// Normalise and accept the current selection (spec 01 §8).
-unsafe fn finish_selection(ov: &mut Overlay) {
+unsafe fn finish_selection(ov: &mut Overlay, output_override: CaptureOutputOverride) {
     let (ax, ay) = ov.anchor;
     let (bx, by) = ov.corner2;
     if ax == NOT_SET || bx == NOT_SET {
@@ -610,9 +832,119 @@ unsafe fn finish_selection(ov: &mut Overlay) {
             width: w,
             height: h,
             pixels,
+            output_override,
         });
         ov.state = State::Done;
     }
+}
+
+// --- pure adjustment geometry helpers -----------------------------------
+
+fn normalize_rect(a: (i32, i32), b: (i32, i32)) -> (i32, i32, i32, i32) {
+    (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1))
+}
+
+fn handle_centers(l: i32, t: i32, r: i32, b: i32) -> [(Handle, (i32, i32)); 8] {
+    let mx = l + (r - l) / 2;
+    let my = t + (b - t) / 2;
+    [
+        (Handle::TopLeft, (l, t)),
+        (Handle::Top, (mx, t)),
+        (Handle::TopRight, (r, t)),
+        (Handle::Right, (r, my)),
+        (Handle::BottomRight, (r, b)),
+        (Handle::Bottom, (mx, b)),
+        (Handle::BottomLeft, (l, b)),
+        (Handle::Left, (l, my)),
+    ]
+}
+
+fn handle_rect_for_center(cx: i32, cy: i32, half: i32) -> (i32, i32, i32, i32) {
+    (cx - half, cy - half, cx + half, cy + half)
+}
+
+/// Hit-test a pointer at `(x, y)` against selection `(l, t, r, b)`.
+/// Corners are checked before edge midpoints so corners remain grabbable on
+/// small selections.
+fn hit_test_selection(l: i32, t: i32, r: i32, b: i32, x: i32, y: i32, hit_half: i32) -> HitZone {
+    let centers = handle_centers(l, t, r, b);
+    // Check corners first (indices 0, 2, 4, 6), then edge midpoints (1, 3, 5, 7).
+    for idx in [0usize, 2, 4, 6, 1, 3, 5, 7] {
+        let (handle, (hx, hy)) = centers[idx];
+        if (x - hx).abs() <= hit_half && (y - hy).abs() <= hit_half {
+            return HitZone::Handle(handle);
+        }
+    }
+    if x >= l && x <= r && y >= t && y <= b {
+        HitZone::Inside
+    } else {
+        HitZone::Outside
+    }
+}
+
+/// Resize selection `orig = (l, t, r, b)` by dragging `handle` to `(x, y)`,
+/// clamped to `[0, desktop_w - 1]` x `[0, desktop_h - 1]`. Always returns a
+/// normalised rect with inclusive size >= 1x1.
+fn apply_handle_resize(
+    orig: (i32, i32, i32, i32),
+    handle: Handle,
+    x: i32,
+    y: i32,
+    desktop_w: i32,
+    desktop_h: i32,
+) -> (i32, i32, i32, i32) {
+    let max_x = (desktop_w - 1).max(0);
+    let max_y = (desktop_h - 1).max(0);
+    let (l, t, r, b) = orig;
+    let cx = x.clamp(0, max_x);
+    let cy = y.clamp(0, max_y);
+    match handle {
+        Handle::TopLeft => (cx.min(r), cy.min(b), cx.max(r), cy.max(b)),
+        Handle::Top => (l, cy.min(b), r, cy.max(b)),
+        Handle::TopRight => (l.min(cx), cy.min(b), l.max(cx), cy.max(b)),
+        Handle::Right => (l.min(cx), t, l.max(cx), b),
+        Handle::BottomRight => (l.min(cx), t.min(cy), l.max(cx), t.max(cy)),
+        Handle::Bottom => (l, t.min(cy), r, t.max(cy)),
+        Handle::BottomLeft => (cx.min(r), t.min(cy), cx.max(r), t.max(cy)),
+        Handle::Left => (cx.min(r), t, cx.max(r), b),
+    }
+}
+
+/// Move selection `orig = (l, t, r, b)` by `(dx, dy)` while preserving its
+/// width and height and keeping it within `[0, desktop_w - 1]` x `[0, desktop_h - 1]`.
+fn apply_move_rect(
+    orig: (i32, i32, i32, i32),
+    dx: i32,
+    dy: i32,
+    desktop_w: i32,
+    desktop_h: i32,
+) -> (i32, i32, i32, i32) {
+    let (l, t, r, b) = orig;
+    let span_x = (r - l).max(0);
+    let span_y = (b - t).max(0);
+    let max_l = (desktop_w - 1 - span_x).max(0);
+    let max_t = (desktop_h - 1 - span_y).max(0);
+    let nl = (l + dx).clamp(0, max_l);
+    let nt = (t + dy).clamp(0, max_t);
+    (nl, nt, nl + span_x, nt + span_y)
+}
+
+/// Resize the bottom or right edge of selection `(l, t, r, b)` by `(dr, db)`
+/// (used for `Shift+Arrow` in `State::Adjust`), clamping to at least 1x1 and
+/// within `[0, desktop_w - 1]` x `[0, desktop_h - 1]`.
+fn apply_shift_resize(
+    rect: (i32, i32, i32, i32),
+    dr: i32,
+    db: i32,
+    desktop_w: i32,
+    desktop_h: i32,
+) -> (i32, i32, i32, i32) {
+    let (l, t, r, b) = rect;
+    let max_x = (desktop_w - 1).max(l);
+    let max_y = (desktop_h - 1).max(t);
+    let nr = (r + dr).clamp(l, max_x);
+    let nb = (b + db).clamp(t, max_y);
+    (l, t, nr, nb)
 }
 
 /// Pure selection normalisation + crop (spec 01 §8.4).
@@ -672,6 +1004,7 @@ fn crop_rect(
 
 /// Validated, clamped 24-bpp DIB sub-rectangle copy parameters guaranteed to
 /// stay within both source and destination buffer bounds.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ClampedCopy24 {
     x_bytes: usize,
@@ -683,6 +1016,7 @@ struct ClampedCopy24 {
 /// Clamp a signed inclusive rectangle `(l, t, r, b)` to a `buf_w x buf_h`
 /// 24-bpp DIB and validate that every copied row stays within `src_stride`,
 /// `dst_stride`, and both full buffer byte extents without overflow.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn clamp_copy_rect_24bpp(
     l: i32,
@@ -833,6 +1167,198 @@ mod tests {
         assert!(clamp_copy_rect_24bpp(0, 0, 3, 1, 10, 10, 9, 32).is_none());
         assert!(clamp_copy_rect_24bpp(0, 0, 3, 1, 10, 10, 32, 9).is_none());
     }
+
+    #[test]
+    fn hit_test_detects_all_eight_handles_inside_and_outside() {
+        let (l, t, r, b) = (100, 100, 300, 200);
+        let hit_half = 6;
+        for (handle, (hx, hy)) in handle_centers(l, t, r, b) {
+            assert_eq!(
+                hit_test_selection(l, t, r, b, hx, hy, hit_half),
+                HitZone::Handle(handle),
+                "expected handle {handle:?} at ({hx},{hy})"
+            );
+        }
+        assert_eq!(
+            hit_test_selection(l, t, r, b, 200, 150, hit_half),
+            HitZone::Inside
+        );
+        assert_eq!(
+            hit_test_selection(l, t, r, b, 50, 50, hit_half),
+            HitZone::Outside
+        );
+        assert_eq!(
+            hit_test_selection(l, t, r, b, 350, 250, hit_half),
+            HitZone::Outside
+        );
+    }
+
+    #[test]
+    fn apply_handle_resize_handles_all_edges_flips_and_clamps() {
+        let orig = (100, 100, 200, 200);
+        assert_eq!(
+            apply_handle_resize(orig, Handle::TopLeft, 80, 90, 800, 600),
+            (80, 90, 200, 200)
+        );
+        assert_eq!(
+            apply_handle_resize(orig, Handle::Top, 150, 50, 800, 600),
+            (100, 50, 200, 200)
+        );
+        assert_eq!(
+            apply_handle_resize(orig, Handle::TopRight, 260, 80, 800, 600),
+            (100, 80, 260, 200)
+        );
+        assert_eq!(
+            apply_handle_resize(orig, Handle::Right, 250, 150, 800, 600),
+            (100, 100, 250, 200)
+        );
+        assert_eq!(
+            apply_handle_resize(orig, Handle::BottomRight, 900, 700, 800, 600),
+            (100, 100, 799, 599)
+        );
+        assert_eq!(
+            apply_handle_resize(orig, Handle::Bottom, 150, 240, 800, 600),
+            (100, 100, 200, 240)
+        );
+        assert_eq!(
+            apply_handle_resize(orig, Handle::BottomLeft, -20, 250, 800, 600),
+            (0, 100, 200, 250)
+        );
+        assert_eq!(
+            apply_handle_resize(orig, Handle::Left, 120, 150, 800, 600),
+            (120, 100, 200, 200)
+        );
+        // Dragging left edge past right edge flips cleanly.
+        assert_eq!(
+            apply_handle_resize(orig, Handle::Left, 250, 150, 800, 600),
+            (200, 100, 250, 200)
+        );
+    }
+
+    #[test]
+    fn apply_move_rect_preserves_size_and_clamps_to_desktop() {
+        let orig = (100, 100, 199, 149); // 100x50 inclusive
+        assert_eq!(
+            apply_move_rect(orig, 10, -20, 800, 600),
+            (110, 80, 209, 129)
+        );
+        // Clamp to top-left without shrinking.
+        assert_eq!(apply_move_rect(orig, -500, -500, 800, 600), (0, 0, 99, 49));
+        // Clamp to bottom-right without shrinking.
+        assert_eq!(
+            apply_move_rect(orig, 2000, 2000, 800, 600),
+            (700, 550, 799, 599)
+        );
+    }
+
+    #[test]
+    fn apply_shift_resize_respects_1x1_floor_and_desktop_bounds() {
+        let rect = (100, 100, 100, 100); // 1x1
+                                         // Cannot shrink below 1x1.
+        assert_eq!(
+            apply_shift_resize(rect, -1, 0, 800, 600),
+            (100, 100, 100, 100)
+        );
+        assert_eq!(
+            apply_shift_resize(rect, 0, -1, 800, 600),
+            (100, 100, 100, 100)
+        );
+        // Growing by 1 px works.
+        assert_eq!(
+            apply_shift_resize(rect, 1, 0, 800, 600),
+            (100, 100, 101, 100)
+        );
+        assert_eq!(
+            apply_shift_resize(rect, 0, 1, 800, 600),
+            (100, 100, 100, 101)
+        );
+        // Clamps to desktop edge.
+        let at_edge = (790, 590, 799, 599);
+        assert_eq!(
+            apply_shift_resize(at_edge, 1, 1, 800, 600),
+            (790, 590, 799, 599)
+        );
+    }
+
+    #[test]
+    fn crosshair_strips_do_not_collapse_to_full_desktop() {
+        let (w, h) = (1920, 1080);
+        let full_area = (w as u64) * (h as u64);
+
+        let mut dirty = DirtyRects::new();
+        // Previous crosshair at (500, 400), new crosshair at (504, 403), pw = 1.
+        let (oh, ov) = crosshair_strips(500, 400, w, h, 1);
+        let (nh, nv) = crosshair_strips(504, 403, w, h, 1);
+        dirty.push(oh);
+        dirty.push(ov);
+        dirty.push(nh);
+        dirty.push(nv);
+        // Bottom-right tips/loupe panel (244x359).
+        let panel = Rect::from_ltrb(w - 244, h - 359, w - 1, h - 1);
+        dirty.push(panel);
+        dirty.push(panel); // duplicate panel rect should coalesce
+
+        dirty.finalize(2, w, h);
+
+        // Nearby horizontal strips coalesce into 1 strip, nearby vertical strips
+        // coalesce into 1 strip, and the panel stays separate -> 3 rects total.
+        assert_eq!(dirty.len(), 3, "expected 3 coalesced dirty rects");
+        let blitted = dirty.total_pixels();
+        assert!(
+            blitted * 15 < full_area,
+            "expected >15x pixel reduction at 1080p: blitted={blitted}, full={full_area}"
+        );
+    }
+
+    #[test]
+    fn crosshair_partial_redraw_scales_to_ultrawide_multimonitor() {
+        let (w, h) = (7680, 1600);
+        let full_area = (w as u64) * (h as u64);
+
+        let mut dirty = DirtyRects::new();
+        // Fast mouse jump across monitors: old (200, 200) -> new (4200, 900), thick pen (3 px).
+        let (oh, ov) = crosshair_strips(200, 200, w, h, 3);
+        let (nh, nv) = crosshair_strips(4200, 900, w, h, 3);
+        dirty.push(oh);
+        dirty.push(ov);
+        dirty.push(nh);
+        dirty.push(nv);
+        dirty.push(Rect::from_ltrb(w - 244, h - 359, w - 1, h - 1));
+        dirty.finalize(2, w, h);
+
+        assert!(dirty.len() <= 5);
+        let blitted = dirty.total_pixels();
+        assert!(
+            blitted * 40 < full_area,
+            "expected >40x pixel reduction at 7680x1600: blitted={blitted}, full={full_area}"
+        );
+    }
+
+    #[test]
+    fn dirty_rects_falls_back_to_full_desktop_when_coverage_is_high() {
+        let (w, h) = (1000, 1000);
+        let mut dirty = DirtyRects::new();
+        // A huge drag box covering 80% of the desktop triggers the full-desktop fallback.
+        dirty.push(Rect::from_ltrb(0, 0, 999, 799));
+        dirty.finalize(2, w, h);
+
+        assert_eq!(dirty.len(), 1);
+        assert_eq!(dirty.as_slice()[0], Rect::from_ltrb(0, 0, w - 1, h - 1));
+    }
+
+    #[test]
+    fn dirty_rects_keeps_drag_band_label_and_corner_tips_separate() {
+        let (w, h) = (1920, 1080);
+        let mut dirty = DirtyRects::new();
+        // Small drag box near top-left + dimension label + tips panel at bottom-right.
+        dirty.push(Rect::from_ltrb(50, 50, 250, 200));
+        dirty.push(Rect::from_ltrb(265, 50, 340, 70));
+        dirty.push(Rect::from_ltrb(w - 244, h - 359, w - 1, h - 1));
+        dirty.finalize(2, w, h);
+
+        assert!(dirty.len() >= 2 && dirty.len() <= 3);
+        assert!(dirty.total_pixels() < 200_000);
+    }
 }
 
 // --- update tick (spec 01 §3.4) -----------------------------------------
@@ -842,7 +1368,7 @@ unsafe fn update_tick(ov: &mut Overlay) {
         return;
     }
     let (cx, cy) = ov.cursor;
-    let mut dirty = Rect::INVALID;
+    let mut dirty = DirtyRects::new();
 
     if ov.anchor.0 == NOT_SET {
         // ---- HOVER: full-screen crosshair ----
@@ -853,57 +1379,56 @@ unsafe fn update_tick(ov: &mut Overlay) {
         ov.crosshair = (cx, cy);
         draw_crosshair(ov, cx, cy, &mut dirty);
     } else {
-        // ---- SELECTION: rubber band + size label ----
-        // Erase the previous band and label from the work copy.
-        if ov.band.0 != NOT_SET {
-            let b = ov.band;
-            dirty.union(Rect::from_ltrb(b.0, b.1, b.2, b.3));
-            draw_band_rect(ov, b.0, b.1, b.2, b.3); // XOR off
-            ov.band = (NOT_SET, NOT_SET, NOT_SET, NOT_SET);
+        // ---- SELECTION: rubber band + size label (+ handles in Adjust) ----
+        // Erase any leftover hover crosshair before drawing the selection.
+        if ov.crosshair.0 != NOT_SET {
+            let old = ov.crosshair;
+            draw_crosshair(ov, old.0, old.1, &mut dirty);
+            ov.crosshair = (NOT_SET, NOT_SET);
         }
-        if ov.label_rect.0 != NOT_SET {
-            let lr = ov.label_rect;
-            dirty.union(Rect::from_ltrb(lr.0, lr.1, lr.2, lr.3));
-            restore_label_area(ov);
+        // Erase the previous band, label, and handles from the work copy.
+        erase_selection_visuals(ov, &mut dirty);
+        if ov.state != State::Adjust {
+            ov.corner2 = (cx, cy);
         }
-        ov.corner2 = (cx, cy);
-        let (ax, ay) = ov.anchor;
-        let (bx, by) = ov.corner2;
-        let l = ax.min(bx);
-        let t = ay.min(by);
-        let r = ax.max(bx);
-        let b = ay.max(by);
+        let (l, t, r, b) = normalize_rect(ov.anchor, ov.corner2);
         ov.band = (l, t, r, b);
         draw_size_label(ov);
         if ov.label_rect.0 != NOT_SET {
             let lr = ov.label_rect;
-            dirty.union(Rect::from_ltrb(lr.0, lr.1, lr.2, lr.3));
+            dirty.push(Rect::from_ltrb(lr.0, lr.1, lr.2, lr.3));
         }
         draw_band_rect(ov, l, t, r, b);
-        dirty.union(Rect::from_ltrb(l, t, r, b));
+        dirty.push(Rect::from_ltrb(l, t, r, b));
+        if ov.state == State::Adjust {
+            draw_handles(ov, l, t, r, b, &mut dirty);
+        }
     }
 
     // Tips panels follow the cursor's monitor; their loupe tracks the
-    // cursor, so they are dirty on every tick too.
+    // cursor, so they are dirty on every tick too. Keep them as separate
+    // dirty rects so a corner panel never inflates a local crosshair or
+    // drag-box rect into a full-screen blit.
     let tips_dirty = update_tips(ov);
-    dirty.union(tips_dirty);
-    draw_tips(ov, &mut dirty);
+    dirty.push(tips_dirty);
+    let mut tips_draw_dirty = Rect::INVALID;
+    draw_tips(ov, &mut tips_draw_dirty);
+    dirty.push(tips_draw_dirty);
 
-    // Spec 01 §3.4: inflate by 2, clamp, then one blit.
-    dirty.inflate(2);
-    dirty.clamp_to(ov.desktop.width, ov.desktop.height);
-    flush_rect(ov, dirty);
+    // Spec 01 §3.4: inflate by 2, clamp, coalesce nearby strips, then blit
+    // only the affected regions (falling back to full desktop if coverage is high).
+    dirty.finalize(2, ov.desktop.width, ov.desktop.height);
+    flush_rects(ov, &dirty);
 }
 
-/// Bounding box touched by the crosshair through (x, y): the full-width
-/// horizontal line plus the full-height vertical line.
-fn crosshair_rect(x: i32, y: i32, w: i32, h: i32, pw: i32) -> Rect {
+/// Separate horizontal and vertical strip bounding boxes touched by the
+/// crosshair through `(x, y)`. Keeping the two strips separate avoids
+/// collapsing their union into the full virtual desktop on every mouse move.
+fn crosshair_strips(x: i32, y: i32, w: i32, h: i32, pw: i32) -> (Rect, Rect) {
     let half = (pw / 2).max(0);
     let hline = Rect::from_ltrb(0, y - half, w - 1, y + half);
     let vline = Rect::from_ltrb(x - half, 0, x + half, h - 1);
-    let mut r = hline;
-    r.union(vline);
-    r
+    (hline, vline)
 }
 
 // --- drawing (spec 01 §3.6) ----------------------------------------------
@@ -919,7 +1444,7 @@ fn pen_width(ov: &Overlay) -> i32 {
 /// XOR-yellow crosshair through (x, y), full desktop span (spec 01 §3.6:
 /// pen is `pmXor`, colour clYellow, width 1 or 3). Calling it twice with
 /// the same coordinates erases it.
-unsafe fn draw_crosshair(ov: &Overlay, x: i32, y: i32, dirty: &mut Rect) {
+unsafe fn draw_crosshair(ov: &Overlay, x: i32, y: i32, dirty: &mut DirtyRects) {
     if x == NOT_SET {
         return;
     }
@@ -932,13 +1457,9 @@ unsafe fn draw_crosshair(ov: &Overlay, x: i32, y: i32, dirty: &mut Rect) {
         windows_sys::Win32::Graphics::Gdi::LineTo(dc, x, ov.desktop.height - 1);
     });
 
-    dirty.union(crosshair_rect(
-        x,
-        y,
-        ov.desktop.width,
-        ov.desktop.height,
-        pw,
-    ));
+    let (hline, vline) = crosshair_strips(x, y, ov.desktop.width, ov.desktop.height, pw);
+    dirty.push(hline);
+    dirty.push(vline);
 }
 
 /// XOR-yellow rubber-band rectangle (spec 01 §3.6 `DrawRubberBand`:
@@ -957,33 +1478,94 @@ unsafe fn draw_band_rect(ov: &Overlay, l: i32, t: i32, r: i32, b: i32) {
     });
 }
 
-/// Restore the label area from the clean master.
-unsafe fn restore_label_area(ov: &mut Overlay) {
-    let (l, t, r, b) = ov.label_rect;
-    ov.label_rect = (NOT_SET, NOT_SET, NOT_SET, NOT_SET);
+/// Copy clean pixels from `master_bits` back into `work_bits_ptr` for an
+/// inclusive client rect `(l, t, r, b)`.
+unsafe fn restore_rect_from_master(ov: &Overlay, l: i32, t: i32, r: i32, b: i32) {
     if l == NOT_SET || ov.master_bits == 0 || ov.work_bits_ptr.is_null() {
         return;
     }
-    let Some(plan) = clamp_copy_rect_24bpp(
+    let Some(master_len) =
+        crate::capture::dib_copy::dib_byte_len(ov.master_stride, ov.desktop.height)
+    else {
+        return;
+    };
+    let Some(work_len) = crate::capture::dib_copy::dib_byte_len(ov.work_stride, ov.desktop.height)
+    else {
+        return;
+    };
+    let master = std::slice::from_raw_parts(ov.master_bits as *const u8, master_len);
+    let work = std::slice::from_raw_parts_mut(ov.work_bits_ptr, work_len);
+    let _ = crate::capture::dib_copy::restore_dib_rect_24(
+        master,
+        ov.master_stride,
+        work,
+        ov.work_stride,
+        ov.desktop.width,
+        ov.desktop.height,
         l,
         t,
         r,
         b,
-        ov.desktop.width,
-        ov.desktop.height,
-        ov.master_stride,
-        ov.work_stride,
-    ) else {
-        return;
-    };
-    // Copy master pixels back into the work DIB (offsets validated by plan).
-    let src_base = ov.master_bits as *const u8;
-    for row in 0..plan.height {
-        let y = plan.top + row;
-        let src = src_base.add(y * ov.master_stride + plan.x_bytes);
-        let dst = ov.work_bits_ptr.add(y * ov.work_stride + plan.x_bytes);
-        std::ptr::copy_nonoverlapping(src, dst, plan.row_bytes);
+    );
+}
+
+/// Erase previously drawn band, size label, and resize handles from `work_dc`,
+/// restoring clean pixels from `master_bits` and recording dirty bounds.
+unsafe fn erase_selection_visuals(ov: &mut Overlay, dirty: &mut DirtyRects) {
+    let mut selection_dirty = Rect::INVALID;
+    if ov.band.0 != NOT_SET {
+        let b = ov.band;
+        selection_dirty.union(Rect::from_ltrb(b.0, b.1, b.2, b.3));
+        draw_band_rect(ov, b.0, b.1, b.2, b.3); // XOR off
+        ov.band = EMPTY_RECT;
     }
+    if ov.label_rect.0 != NOT_SET {
+        let lr = ov.label_rect;
+        dirty.push(Rect::from_ltrb(lr.0, lr.1, lr.2, lr.3));
+        restore_label_area(ov);
+    }
+    let old_handles = ov.handle_rects;
+    ov.handle_rects = [EMPTY_RECT; 8];
+    for hr in old_handles {
+        if hr.0 != NOT_SET {
+            selection_dirty.union(Rect::from_ltrb(hr.0, hr.1, hr.2, hr.3));
+            restore_rect_from_master(ov, hr.0, hr.1, hr.2, hr.3);
+        }
+    }
+    dirty.push(selection_dirty);
+}
+
+/// Render the eight GDI resize handles (four corners and four edge midpoints)
+/// on `work_dc` during `State::Adjust`.
+unsafe fn draw_handles(ov: &mut Overlay, l: i32, t: i32, r: i32, b: i32, dirty: &mut DirtyRects) {
+    let half = handle_half_px(ov.dpi);
+    let fill = CreateSolidBrush(0x00FFFFFF); // white fill
+    let border = CreateSolidBrush(0x00000000); // black 1-px border
+    let centers = handle_centers(l, t, r, b);
+    let mut handles_dirty = Rect::INVALID;
+    for (i, &(_, (hx, hy))) in centers.iter().enumerate() {
+        let (hl, ht, hr, hb) = handle_rect_for_center(hx, hy, half);
+        let rc = RECT {
+            left: hl,
+            top: ht,
+            right: hr + 1,
+            bottom: hb + 1,
+        };
+        FillRect(ov.work_dc, &rc, fill);
+        FrameRect(ov.work_dc, &rc, border);
+        ov.handle_rects[i] = (hl, ht, hr, hb);
+        handles_dirty.union(Rect::from_ltrb(hl, ht, hr, hb));
+    }
+    dirty.push(handles_dirty);
+    DeleteObject(fill as _);
+    DeleteObject(border as _);
+}
+
+/// Restore the label area from the clean master.
+unsafe fn restore_label_area(ov: &mut Overlay) {
+    let (l, t, r, b) = ov.label_rect;
+    ov.label_rect = EMPTY_RECT;
+    restore_rect_from_master(ov, l, t, r, b);
 }
 
 /// Size label: "W x H" outside the selection, pale-yellow background,
@@ -1001,7 +1583,7 @@ unsafe fn draw_size_label(ov: &mut Overlay) {
     let mut sz = windows_sys::Win32::Foundation::SIZE { cx: 0, cy: 0 };
     windows_sys::Win32::Graphics::Gdi::GetTextExtentPoint32A(
         dc,
-        bytes.as_ptr() as *const u8,
+        bytes.as_ptr(),
         bytes.len() as i32,
         &mut sz,
     );
@@ -1039,13 +1621,7 @@ unsafe fn draw_size_label(ov: &mut Overlay) {
     // Text in dark blue.
     let old_text = windows_sys::Win32::Graphics::Gdi::SetTextColor(dc, 0x4D1100u32);
     let old_bk = windows_sys::Win32::Graphics::Gdi::SetBkMode(dc, 2 /* OPAQUE */);
-    windows_sys::Win32::Graphics::Gdi::TextOutA(
-        dc,
-        lx,
-        ly,
-        bytes.as_ptr() as *const u8,
-        bytes.len() as i32,
-    );
+    windows_sys::Win32::Graphics::Gdi::TextOutA(dc, lx, ly, bytes.as_ptr(), bytes.len() as i32);
     windows_sys::Win32::Graphics::Gdi::SetBkMode(dc, old_bk);
     windows_sys::Win32::Graphics::Gdi::SetTextColor(dc, old_text);
 
@@ -1059,11 +1635,21 @@ unsafe fn draw_size_label(ov: &mut Overlay) {
     windows_sys::Win32::Graphics::Gdi::DeleteObject(grey as _);
 
     windows_sys::Win32::Graphics::Gdi::SelectObject(dc, old_font);
-    ov.label_rect = (lx - 2, ly - 2, lx + tw + 2, ly + th + 2);
+    ov.label_rect = match crate::capture::dib_copy::clamp_inclusive_rect(
+        lx.saturating_sub(2),
+        ly.saturating_sub(2),
+        lx.saturating_add(tw).saturating_add(2),
+        ly.saturating_add(th).saturating_add(2),
+        ov.desktop.width,
+        ov.desktop.height,
+    ) {
+        Some(rect) => rect.as_ltrb(),
+        None => (NOT_SET, NOT_SET, NOT_SET, NOT_SET),
+    };
 }
 
 /// An axis-aligned rectangle in client (= desktop-relative) coordinates.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Rect {
     pub l: i32,
     pub t: i32,
@@ -1109,13 +1695,20 @@ impl Rect {
 
     /// Clamp to a bitmap of `w` x `h`; collapses to empty when outside.
     pub fn clamp_to(&mut self, w: i32, h: i32) {
-        if self.is_empty() {
+        if self.is_empty() || w <= 0 || h <= 0 {
+            *self = Rect::INVALID;
             return;
         }
-        self.l = self.l.clamp(0, w.saturating_sub(1));
-        self.t = self.t.clamp(0, h.saturating_sub(1));
-        self.r = self.r.clamp(0, w.saturating_sub(1));
-        self.b = self.b.clamp(0, h.saturating_sub(1));
+        let max_x = w - 1;
+        let max_y = h - 1;
+        if self.r < 0 || self.b < 0 || self.l > max_x || self.t > max_y {
+            *self = Rect::INVALID;
+            return;
+        }
+        self.l = self.l.clamp(0, max_x);
+        self.t = self.t.clamp(0, max_y);
+        self.r = self.r.clamp(0, max_x);
+        self.b = self.b.clamp(0, max_y);
         if self.r < self.l || self.b < self.t {
             *self = Rect::INVALID;
         }
@@ -1128,19 +1721,145 @@ impl Rect {
         self.b - self.t + 1
     }
 
+    pub fn area(&self) -> u64 {
+        if self.is_empty() {
+            0
+        } else {
+            (self.width() as u64).saturating_mul(self.height() as u64)
+        }
+    }
+
     fn from_ltrb(l: i32, t: i32, r: i32, b: i32) -> Rect {
         Rect { l, t, r, b }
     }
 }
 
-/// Push only `dirty` from the work bitmap to the window (spec 01 §3.4:
-/// "if dirty valid: BitBlt(PaintBox1, dirty, work, dirty, SRCCOPY)").
+/// Fixed-capacity list of disjoint/coalesced dirty rectangles for partial
+/// overlay blitting without heap allocations on `WM_MOUSEMOVE`.
+const MAX_DIRTY_RECTS: usize = 12;
+
+struct DirtyRects {
+    rects: [Rect; MAX_DIRTY_RECTS],
+    len: usize,
+    overflowed: bool,
+}
+
+impl DirtyRects {
+    fn new() -> Self {
+        Self {
+            rects: [Rect::INVALID; MAX_DIRTY_RECTS],
+            len: 0,
+            overflowed: false,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn as_slice(&self) -> &[Rect] {
+        &self.rects[..self.len]
+    }
+
+    #[cfg(test)]
+    fn total_pixels(&self) -> u64 {
+        self.as_slice()
+            .iter()
+            .fold(0u64, |acc, r| acc.saturating_add(r.area()))
+    }
+
+    fn push(&mut self, r: Rect) {
+        if r.is_empty() || self.overflowed {
+            return;
+        }
+        if self.len < MAX_DIRTY_RECTS {
+            self.rects[self.len] = r;
+            self.len += 1;
+        } else {
+            self.overflowed = true;
+        }
+    }
+
+    /// Inflate every rect by `inflate`, clamp to `(w, h)`, coalesce pairs
+    /// whose union area does not exceed the sum of their individual areas
+    /// (merging nearby parallel strips and duplicate/overlapping rects while
+    /// never collapsing perpendicular crosshair strips into a full-desktop
+    /// rect), and fall back to a single full-desktop rect when dirty coverage
+    /// exceeds 75% of the desktop or capacity overflowed.
+    fn finalize(&mut self, inflate: i32, w: i32, h: i32) {
+        if w <= 0 || h <= 0 {
+            self.len = 0;
+            self.overflowed = false;
+            return;
+        }
+        let full = Rect::from_ltrb(0, 0, w - 1, h - 1);
+        if self.overflowed {
+            self.rects[0] = full;
+            self.len = 1;
+            self.overflowed = false;
+            return;
+        }
+        // Inflate, clamp, and compact out any empty rects.
+        let mut write = 0;
+        for read in 0..self.len {
+            let mut r = self.rects[read];
+            r.inflate(inflate);
+            r.clamp_to(w, h);
+            if !r.is_empty() {
+                self.rects[write] = r;
+                write += 1;
+            }
+        }
+        self.len = write;
+
+        // Fixed-point pairwise coalescing: merge two rects iff their bounding
+        // union adds zero wasted area (`union.area() <= a.area() + b.area()`).
+        let mut merged = true;
+        while merged {
+            merged = false;
+            'outer: for i in 0..self.len {
+                for j in (i + 1)..self.len {
+                    let a = self.rects[i];
+                    let b = self.rects[j];
+                    let mut u = a;
+                    u.union(b);
+                    if u.area() <= a.area().saturating_add(b.area()) {
+                        self.rects[i] = u;
+                        self.len -= 1;
+                        self.rects[j] = self.rects[self.len];
+                        merged = true;
+                        break 'outer;
+                    }
+                }
+            }
+        }
+
+        // Fall back to a single full-desktop blit when dirty coverage is high
+        // (e.g. very large drag box).
+        let desktop_area = full.area();
+        let total: u64 = self
+            .as_slice()
+            .iter()
+            .fold(0u64, |acc, r| acc.saturating_add(r.area()));
+        if desktop_area > 0 && total.saturating_mul(4) >= desktop_area.saturating_mul(3) {
+            self.rects[0] = full;
+            self.len = 1;
+        }
+    }
+}
+
+/// Push only the dirty rectangles from the work bitmap to the window
+/// (spec 01 §3.4: "if dirty valid: BitBlt(PaintBox1, dirty, work, dirty, SRCCOPY)").
 ///
 /// A full-virtual-screen blit is 7680x1600 = 12.3 M pixels per mouse
-/// move; the dirty-rect form is a few thousand. This is the single
-/// biggest contributor to the "selection box appears slowly" defect the
-/// rewrite exists to fix.
-unsafe fn flush_rect(ov: &Overlay, dirty: Rect) {
+/// move; blitting the separate crosshair strips + tips panel is a tiny
+/// fraction of that.
+unsafe fn flush_rects(ov: &Overlay, dirty: &DirtyRects) {
     if dirty.is_empty() || ov.hwnd.is_null() {
         return;
     }
@@ -1148,11 +1867,22 @@ unsafe fn flush_rect(ov: &Overlay, dirty: Rect) {
     if hdc_win.is_null() {
         return;
     }
-    let w = dirty.width();
-    let h = dirty.height();
-    BitBlt(
-        hdc_win, dirty.l, dirty.t, w, h, ov.work_dc, dirty.l, dirty.t, SRCCOPY,
-    );
+    for r in dirty.as_slice() {
+        if r.is_empty() {
+            continue;
+        }
+        BitBlt(
+            hdc_win,
+            r.l,
+            r.t,
+            r.width(),
+            r.height(),
+            ov.work_dc,
+            r.l,
+            r.t,
+            SRCCOPY,
+        );
+    }
     windows_sys::Win32::Graphics::Gdi::ReleaseDC(ov.hwnd, hdc_win);
 }
 
@@ -1162,32 +1892,65 @@ unsafe fn update_tips(ov: &mut Overlay) -> Rect {
     update_tips_visibility(ov)
 }
 
-// --- keyboard (spec 01 §4) ------------------------------------------------
+// --- keyboard (spec 01 §4 + Flameshot-style adjust shortcuts) -------------
+
+unsafe fn is_key_down(vk: u16) -> bool {
+    (GetKeyState(vk as i32) as u16 & 0x8000) != 0
+}
 
 unsafe fn handle_key_down(ov: &mut Overlay, vk: u16) -> bool {
     if ov.state == State::Done {
         return false;
     }
     if vk == VK_ESCAPE {
+        ReleaseCapture();
         ov.state = State::Done;
         return true;
     }
     if ov.state == State::Dormant {
         return false;
     }
+
+    let ctrl = is_key_down(VK_CONTROL);
+    let shift = is_key_down(VK_SHIFT);
+
+    if ctrl && (vk == b'C' as u16 || vk == b'S' as u16) {
+        if ov.anchor.0 != NOT_SET {
+            if ov.state != State::Adjust {
+                ov.corner2 = ov.cursor;
+            }
+            let override_mode = if vk == b'C' as u16 {
+                CaptureOutputOverride::Clipboard
+            } else {
+                CaptureOutputOverride::SavePng
+            };
+            ReleaseCapture();
+            finish_selection(ov, override_mode);
+        }
+        return false;
+    }
+
     match vk {
         VK_RETURN | VK_SPACE => {
-            // Synthesise a click at the current cursor (spec 01 §4).
-            if ov.anchor.0 == NOT_SET {
+            if ov.state == State::Adjust {
+                finish_selection(ov, CaptureOutputOverride::Default);
+            } else if ov.anchor.0 == NOT_SET {
+                // Start click-click at the current cursor (spec 01 §4).
                 handle_mouse_down(ov, ov.cursor.0, ov.cursor.1);
                 handle_mouse_up(ov, ov.cursor.0, ov.cursor.1);
             } else {
-                handle_mouse_up(ov, ov.cursor.0, ov.cursor.1);
+                ov.corner2 = ov.cursor;
+                ReleaseCapture();
+                finish_selection(ov, CaptureOutputOverride::Default);
             }
         }
         VK_TAB => {
             // Swap anchor/corner2 mid-selection (spec 01 §4).
-            if ov.anchor.0 != NOT_SET && ov.corner2.0 != NOT_SET && ov.anchor != ov.corner2 {
+            if (ov.state == State::Drag || ov.state == State::ClickWait)
+                && ov.anchor.0 != NOT_SET
+                && ov.corner2.0 != NOT_SET
+                && ov.anchor != ov.corner2
+            {
                 std::mem::swap(&mut ov.anchor, &mut ov.corner2);
                 // Warp the mouse to the new anchor.
                 let wx = ov.desktop.left + ov.anchor.0;
@@ -1203,10 +1966,28 @@ unsafe fn handle_key_down(ov: &mut Overlay, vk: u16) -> bool {
             ov.tips_session_override = true;
             update_tick(ov);
         }
-        VK_UP => move_cursor(ov, 0, -1),
-        VK_DOWN => move_cursor(ov, 0, 1),
-        VK_LEFT => move_cursor(ov, -1, 0),
-        VK_RIGHT => move_cursor(ov, 1, 0),
+        VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT => {
+            let (dx, dy) = match vk {
+                VK_UP => (0, -1),
+                VK_DOWN => (0, 1),
+                VK_LEFT => (-1, 0),
+                VK_RIGHT => (1, 0),
+                _ => (0, 0),
+            };
+            if ov.state == State::Adjust && !ctrl {
+                let rect = normalize_rect(ov.anchor, ov.corner2);
+                let (nl, nt, nr, nb) = if shift {
+                    apply_shift_resize(rect, dx, dy, ov.desktop.width, ov.desktop.height)
+                } else {
+                    apply_move_rect(rect, dx, dy, ov.desktop.width, ov.desktop.height)
+                };
+                ov.anchor = (nl, nt);
+                ov.corner2 = (nr, nb);
+                update_tick(ov);
+            } else if !ctrl {
+                move_cursor(ov, dx, dy);
+            }
+        }
         _ => {}
     }
     false

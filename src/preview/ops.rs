@@ -634,54 +634,7 @@ pub(super) fn format_status_bar(
 /// Decode a `CF_DIB` or `CF_DIBV5` buffer (`BI_RGB` or `BI_BITFIELDS`, 24/32bpp,
 /// bottom-up or top-down) into an `RgbaImage`.
 pub(super) fn decode_dib(bytes: &[u8]) -> Option<RgbaImage> {
-    if bytes.len() < 40 {
-        return None;
-    }
-    let rd_u32 = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
-    let rd_i32 = |o: usize| i32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
-    let rd_u16 = |o: usize| u16::from_le_bytes(bytes[o..o + 2].try_into().unwrap());
-
-    let header = rd_u32(0) as usize;
-    if header < 40 || header > bytes.len() {
-        return None;
-    }
-    let bw = rd_i32(4);
-    let bh = rd_i32(8);
-    let bpp = rd_u16(14);
-    let comp = rd_u32(16);
-    // Accept BI_RGB (0) and BI_BITFIELDS (3) for 24/32bpp.
-    if bw <= 0 || bh == 0 || !(comp == 0 || comp == 3) || !(bpp == 24 || bpp == 32) {
-        return None;
-    }
-    // For BITMAPINFOHEADER (40 bytes) with BI_BITFIELDS (3), 3 DWORD colour masks
-    // immediately follow the 40-byte header. BITMAPV4/V5 (>= 108 bytes) embed
-    // those masks inside the header itself.
-    let pixel_offset = if header == 40 && comp == 3 {
-        header + 12
-    } else {
-        header
-    };
-    let w = bw as usize;
-    let h = bh.unsigned_abs() as usize;
-    let top_down = bh < 0;
-    let bytes_per_px = (bpp / 8) as usize;
-    let src_stride = ((w * bytes_per_px) + 3) & !3;
-    if bytes.len() < pixel_offset.checked_add(src_stride.checked_mul(h)?)? {
-        return None;
-    }
-    let mut img = RgbaImage::new(w, h);
-    for y in 0..h {
-        let sy = if top_down { y } else { h - 1 - y };
-        let row_base = pixel_offset + sy * src_stride;
-        for x in 0..w {
-            let o = row_base + x * bytes_per_px;
-            let b = bytes[o];
-            let g = bytes[o + 1];
-            let r = bytes[o + 2];
-            img.put(x as u32, y as u32, [r, g, b, 255]);
-        }
-    }
-    Some(img)
+    crate::image::decode_dib(bytes, false, None)
 }
 
 #[cfg(test)]

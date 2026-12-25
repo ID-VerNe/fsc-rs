@@ -535,15 +535,8 @@ impl Page {
         }
 
         field(ui, crate::i18n::t("fld.font"));
-        let families: Vec<String> = ui.ctx().memory_mut(|m| {
-            let slot = m
-                .data
-                .get_temp_mut_or_default::<Vec<String>>(egui::Id::unique("fsc-rs-font-families"));
-            if slot.is_empty() {
-                *slot = raster::font_families();
-            }
-            slot.clone()
-        });
+        static FONT_FAMILIES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+        let families: &[String] = FONT_FAMILIES.get_or_init(raster::font_families);
         let preview = if ts.font.is_empty() {
             crate::i18n::t("opt.default_font").to_string()
         } else {
@@ -553,7 +546,7 @@ impl Page {
             .selected_text(preview)
             .width(110.0)
             .show_ui(ui, |ui| {
-                for f in &families {
+                for f in families {
                     if ui.selectable_label(ts.font == *f, f).clicked() {
                         ts.font = f.clone();
                     }
