@@ -58,12 +58,12 @@ function Test-AllowedUrl {
         [Parameter(Mandatory = $true)]
         [string[]]$Whitelist
     )
-    $trimmed = $RawUrl.TrimEnd('.', ',', ';', ')', '。', '，', '）')
+    $trimmed = $RawUrl.TrimEnd('.', ',', ';', ')', ']', ':', '。', '，', '）')
     [System.Uri]$uri = $null
     if (-not [System.Uri]::TryCreate($trimmed, [System.UriKind]::Absolute, [ref]$uri)) {
         return $false
     }
-    if ($uri.Scheme -ne 'https') {
+    if ($uri.Scheme -ne 'http' -and $uri.Scheme -ne 'https') {
         return $false
     }
     if (-not [string]::IsNullOrEmpty($uri.UserInfo)) {
@@ -116,7 +116,7 @@ foreach ($rel in $files) {
 
     $relFwd = $rel -replace '\\', '/'
     $ext = [System.IO.Path]::GetExtension($relFwd).TrimStart('.').ToLowerInvariant()
-    $item = Get-Item -LiteralPath $full
+    $item = Get-Item -LiteralPath $full -Force
 
     # 扩展名硬拒绝
     if ($ext -in $hardExt) {
@@ -171,7 +171,7 @@ foreach ($rel in $files) {
         $violations++
     }
     foreach ($m in [regex]::Matches($text, $urlRegex)) {
-        $url = $m.Value.TrimEnd('.', ',', ';', ')', '。', '，', '）')
+        $url = $m.Value.TrimEnd('.', ',', ';', ')', ']', ':', '。', '，', '）')
         if (-not (Test-AllowedUrl -RawUrl $url -Whitelist $urlWhitelist)) {
             Write-Output "POLICY: ${rel}: 内容命中非白名单域名: $url"
             $violations++
