@@ -162,6 +162,51 @@ const WM_APP_ADD_TAB: u32 = 0x8000 + 0x51;
 /// so the preview UI thread displays `show_error_box(hwnd, t("err.save"))`.
 const WM_APP_SAVE_ERR: u32 = 0x8000 + 0x52;
 const WM_APP_A11Y_ACTION: u32 = 0x8000 + 0x53;
+/// Posted by the background save worker when a Preview save or Save All
+/// succeeds, carrying the saved paths and tab edit revisions in `lParam`.
+const WM_APP_SAVE_OK: u32 = 0x8000 + 0x54;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SavedTabEntry {
+    pub(super) tab_id: Option<u64>,
+    pub(super) edit_rev: u64,
+    pub(super) path: std::path::PathBuf,
+}
+
+pub(super) struct ActiveTabSaveSnapshot {
+    pub(super) image: Arc<RgbaImage>,
+    pub(super) tab_meta: Option<(u64, u64)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SaveCompletedPayload {
+    pub(super) entries: Vec<SavedTabEntry>,
+}
+
+fn post_save_completed(hwnd_raw: usize, payload: SaveCompletedPayload) {
+    let fallback_path = payload.entries.first().map(|e| e.path.clone());
+    if hwnd_raw == 0 {
+        if let Some(p) = fallback_path {
+            crate::shell::record_last_saved_path_from_ui(&p);
+        }
+        return;
+    }
+    let lp = Box::into_raw(Box::new(payload)) as LPARAM;
+    let posted = unsafe { PostMessageW(hwnd_raw as HWND, WM_APP_SAVE_OK, 0, lp) } != 0;
+    if !posted {
+        let reclaimed = unsafe { Box::from_raw(lp as *mut SaveCompletedPayload) };
+        if let Some(entry) = reclaimed.entries.first() {
+            crate::shell::record_last_saved_path_from_ui(&entry.path);
+        }
+    }
+}
+
+fn take_save_completed_payload(lp: LPARAM) -> Option<SaveCompletedPayload> {
+    if lp == 0 {
+        return None;
+    }
+    Some(*unsafe { Box::from_raw(lp as *mut SaveCompletedPayload) })
+}
 
 const A11Y_ACTION_INVOKE: usize = 1;
 const A11Y_ACTION_SELECT: usize = 2;
@@ -189,6 +234,16 @@ pub(super) enum CloseDecision {
 pub(super) enum DeferredAction {
     DestroyWindow(HWND),
     ConfirmCloseWindow(HWND),
+    ConfirmCloseTab {
+        hwnd: HWND,
+        tab_id: u64,
+        tab_name: String,
+    },
+    ConfirmCloseOtherTabs {
+        hwnd: HWND,
+        keep_tab_id: u64,
+        dirty_count: usize,
+    },
     MessageBoxError {
         hwnd: HWND,
         text: String,
@@ -247,9 +302,9 @@ fn show_error_box(hwnd: HWND, text: &str) {
     }
 }
 
-fn confirm_discard_box(hwnd: HWND) -> bool {
+fn confirm_discard_message_box(hwnd: HWND, text: &str) -> bool {
     unsafe {
-        let msg = wide(crate::i18n::t("prev.confirm_discard_msg"));
+        let msg = wide(text);
         let caption = wide("FastStone Editor");
         MessageBoxW(
             hwnd,
@@ -258,6 +313,10 @@ fn confirm_discard_box(hwnd: HWND) -> bool {
             MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
         ) == IDYES
     }
+}
+
+fn confirm_discard_box(hwnd: HWND) -> bool {
+    confirm_discard_message_box(hwnd, crate::i18n::t("prev.confirm_discard_msg"))
 }
 
 fn drain_deferred_actions() {
@@ -286,6 +345,28 @@ fn drain_deferred_actions() {
                         }
                     }
                 }
+                DeferredAction::ConfirmCloseTab {
+                    hwnd,
+                    tab_id,
+                    tab_name,
+                } => {
+                    let msg =
+                        crate::i18n::t("prev.confirm_discard_tab_msg").replace("{name}", &tab_name);
+                    if confirm_discard_message_box(hwnd, &msg) {
+                        let _ = with_live(|p| p.force_close_tab_by_id(tab_id));
+                    }
+                }
+                DeferredAction::ConfirmCloseOtherTabs {
+                    hwnd,
+                    keep_tab_id,
+                    dirty_count,
+                } => {
+                    let msg = crate::i18n::t("prev.confirm_discard_other_tabs_msg")
+                        .replace("{n}", &dirty_count.to_string());
+                    if confirm_discard_message_box(hwnd, &msg) {
+                        let _ = with_live(|p| p.force_close_other_tabs(keep_tab_id));
+                    }
+                }
                 DeferredAction::MessageBoxError { hwnd, text } => {
                     show_error_box(hwnd, &text);
                 }
@@ -303,40 +384,112 @@ fn drain_deferred_actions() {
                     render::execute_print_file(hwnd, path);
                 }
                 DeferredAction::SaveDialog { hwnd, all_tabs } => {
-                    if let Some(path) =
-                        crate::editor::filedialog::save_image("Screenshot.png", None, hwnd)
-                    {
+                    let (defaults, jpeg_quality) = with_live(|p| {
+                        let defaults =
+                            crate::shell::output::resolve_save_dialog_defaults(&p.settings);
+                        let quality = p.settings.jpeg_quality.unwrap_or(90).clamp(1, 100) as u8;
+                        (defaults, Some(quality))
+                    })
+                    .unwrap_or_else(|| {
+                        let s = ProgramSettings::default();
+                        (
+                            crate::shell::output::resolve_save_dialog_defaults(&s),
+                            Some(90),
+                        )
+                    });
+                    if let Some(path) = crate::editor::filedialog::save_image(
+                        &defaults.filename,
+                        Some(&defaults.initial_dir),
+                        hwnd,
+                    ) {
                         let hwnd_raw = hwnd as usize;
                         if all_tabs {
-                            let items = with_live(|p| p.snapshot_all_tab_saves(&path));
+                            let items = with_live(|p| p.snapshot_all_tab_saves_with_meta(&path));
                             match items {
                                 Some(items) if !items.is_empty() => {
-                                    crate::save_worker::submit_batch(items, None, move |res| {
-                                        if res.is_err() && hwnd_raw != 0 {
-                                            unsafe {
-                                                PostMessageW(
-                                                    hwnd_raw as HWND,
-                                                    WM_APP_SAVE_ERR,
-                                                    0,
-                                                    0,
+                                    let mut worker_items = Vec::with_capacity(items.len());
+                                    let mut meta = Vec::with_capacity(items.len());
+                                    for (img, p, tab_id, edit_rev) in items {
+                                        worker_items.push((img, p));
+                                        meta.push((tab_id, edit_rev));
+                                    }
+                                    crate::save_worker::submit_batch(
+                                        worker_items,
+                                        jpeg_quality,
+                                        move |res| match res {
+                                            Ok(paths) => {
+                                                let entries = paths
+                                                    .into_iter()
+                                                    .zip(meta)
+                                                    .map(|(path, (tab_id, edit_rev))| {
+                                                        SavedTabEntry {
+                                                            tab_id: Some(tab_id),
+                                                            edit_rev,
+                                                            path,
+                                                        }
+                                                    })
+                                                    .collect();
+                                                post_save_completed(
+                                                    hwnd_raw,
+                                                    SaveCompletedPayload { entries },
                                                 );
                                             }
-                                        }
-                                    });
+                                            Err(_) => {
+                                                if hwnd_raw != 0 {
+                                                    unsafe {
+                                                        PostMessageW(
+                                                            hwnd_raw as HWND,
+                                                            WM_APP_SAVE_ERR,
+                                                            0,
+                                                            0,
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        },
+                                    );
                                 }
                                 Some(_) => show_error_box(hwnd, crate::i18n::t("err.save")),
                                 None => {}
                             }
                         } else {
-                            let image = with_live(|p| p.image.clone()).flatten();
-                            if let Some(image) = image {
-                                crate::save_worker::submit_single(image, path, None, move |res| {
-                                    if res.is_err() && hwnd_raw != 0 {
-                                        unsafe {
-                                            PostMessageW(hwnd_raw as HWND, WM_APP_SAVE_ERR, 0, 0);
+                            let snap = with_live(|p| p.snapshot_active_tab_save()).flatten();
+                            if let Some(ActiveTabSaveSnapshot { image, tab_meta }) = snap {
+                                crate::save_worker::submit_single(
+                                    image,
+                                    path,
+                                    jpeg_quality,
+                                    move |res| match res {
+                                        Ok(saved_path) => {
+                                            let (tab_id, edit_rev) = match tab_meta {
+                                                Some((id, rev)) => (Some(id), rev),
+                                                None => (None, 0),
+                                            };
+                                            post_save_completed(
+                                                hwnd_raw,
+                                                SaveCompletedPayload {
+                                                    entries: vec![SavedTabEntry {
+                                                        tab_id,
+                                                        edit_rev,
+                                                        path: saved_path,
+                                                    }],
+                                                },
+                                            );
                                         }
-                                    }
-                                });
+                                        Err(_) => {
+                                            if hwnd_raw != 0 {
+                                                unsafe {
+                                                    PostMessageW(
+                                                        hwnd_raw as HWND,
+                                                        WM_APP_SAVE_ERR,
+                                                        0,
+                                                        0,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    },
+                                );
                             } else {
                                 show_error_box(hwnd, crate::i18n::t("err.save"));
                             }
@@ -1357,6 +1510,47 @@ impl Preview {
         }
     }
 
+    /// Apply a completed background Save As / Save All result on the Preview UI
+    /// thread: clear `tab.dirty` only when the tab's current `edit_rev` still
+    /// matches the saved revision, update last-saved tracking, show a transient
+    /// status-bar confirmation, and invalidate the tab strip.
+    pub(super) fn apply_save_completed(&mut self, payload: SaveCompletedPayload) {
+        if payload.entries.is_empty() {
+            return;
+        }
+        for entry in &payload.entries {
+            if let Some(tab_id) = entry.tab_id {
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    if tab.edit_rev == entry.edit_rev {
+                        tab.dirty = false;
+                    }
+                }
+            }
+        }
+        let primary_path = payload.entries[0].path.clone();
+        self.last_saved = Some(primary_path.clone());
+        self.settings.lastest_file_name_w = Some(primary_path.to_string_lossy().into_owned());
+        if let Some(parent) = primary_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                self.settings.last_save_as_path_w = Some(parent.to_string_lossy().into_owned());
+            }
+        }
+        crate::shell::record_last_saved_path_from_ui(&primary_path);
+        let msg = if payload.entries.len() == 1 {
+            let name = primary_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| primary_path.display().to_string());
+            crate::i18n::t("prev.status_saved").replace("{name}", &name)
+        } else {
+            crate::i18n::t("prev.status_saved_all")
+                .replace("{n}", &payload.entries.len().to_string())
+        };
+        self.set_status_message(msg);
+        self.notify_status_changed();
+        self.invalidate();
+    }
+
     /// Consume a `Saved` result from the Draw page: reload the saved pixels
     /// back into the preview copy and record the path. The write itself
     /// already happened in the page's save service; this side only picks up
@@ -1367,6 +1561,14 @@ impl Preview {
                 println!("[preview] draw saved {}", path.display());
                 self.reload_image(img);
                 self.clear_active_tab_dirty();
+                self.settings.lastest_file_name_w = Some(path.to_string_lossy().into_owned());
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        self.settings.last_save_as_path_w =
+                            Some(parent.to_string_lossy().into_owned());
+                    }
+                }
+                crate::shell::record_last_saved_path_from_ui(&path);
                 self.last_saved = Some(path);
             }
             Err(err) => eprintln!(
@@ -1775,6 +1977,15 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         // on the preview UI thread.
         WM_APP_SAVE_ERR => {
             show_error_box(hwnd, crate::i18n::t("err.save"));
+            0
+        }
+        // A background save or Save All succeeded on the save worker: clear
+        // matching tab dirty flags, update last-saved tracking, and show a
+        // transient status-bar confirmation.
+        WM_APP_SAVE_OK => {
+            if let Some(payload) = take_save_completed_payload(lp) {
+                let _ = with_live_dispatch(|p| p.apply_save_completed(payload));
+            }
             0
         }
         WM_COMMAND => {

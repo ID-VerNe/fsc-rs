@@ -1105,3 +1105,59 @@ fn spawn_background_save_writes_valid_png_atomically_off_thread() {
     assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn resolve_save_dialog_defaults_expands_template_extension_and_directory() {
+    let dt = LocalDateTime {
+        year: 2026,
+        month: 4,
+        day: 9,
+        hour: 7,
+        minute: 5,
+        second: 3,
+    };
+
+    // Configured template, serial, JPG format, and explicit last_save_as_path_w.
+    let settings = ProgramSettings {
+        filename_template_w: Some("Shot_$Y$M$D_###".into()),
+        auto_serial: Some(41),
+        auto_output_format: Some(2), // jpg
+        last_save_as_path_w: Some("D:\\Captures\\Work".into()),
+        ..ProgramSettings::default()
+    };
+    let defaults = super::output::resolve_save_dialog_defaults_at(&settings, dt);
+    assert_eq!(defaults.filename, "Shot_20260409_042.jpg");
+    assert_eq!(defaults.initial_dir, PathBuf::from("D:\\Captures\\Work"));
+
+    // Falls back to NewImageSaveFormat when AutoOutputFormat is unset, and non-empty dir.
+    let fallback = ProgramSettings {
+        filename_template_w: None,
+        auto_serial: Some(0),
+        auto_output_format: None,
+        new_image_save_format: Some("tif".into()),
+        last_save_as_path_w: Some("   ".into()),
+        ..ProgramSettings::default()
+    };
+    let fb_defaults = super::output::resolve_save_dialog_defaults_at(&fallback, dt);
+    assert_eq!(fb_defaults.filename, "2026-04-09_00001.tif");
+    assert!(!fb_defaults.initial_dir.as_os_str().is_empty());
+}
+
+#[test]
+fn record_last_saved_path_from_ui_updates_shared_state() {
+    let path = PathBuf::from("D:\\Captures\\Saved\\clip_001.png");
+    super::record_last_saved_path_from_ui(&path);
+
+    let recorded = LAST_SAVED_PATH.lock().ok().and_then(|g| g.clone());
+    assert_eq!(recorded, Some(path.clone()));
+
+    let snap = super::current_settings_snapshot();
+    assert_eq!(
+        snap.lastest_file_name_w.as_deref(),
+        Some("D:\\Captures\\Saved\\clip_001.png")
+    );
+    assert_eq!(
+        snap.last_save_as_path_w.as_deref(),
+        Some("D:\\Captures\\Saved")
+    );
+}

@@ -556,6 +556,7 @@ impl Page {
         if ok {
             self.last_save_dir = parent_dir(&path);
             self.mark_session_clean();
+            crate::shell::record_last_saved_path_from_ui(&path);
             self.status =
                 crate::i18n::t("status.saved_to").replace("{path}", &path.display().to_string());
             let _ = self.tx.send(Result::Saved(path));
@@ -680,10 +681,14 @@ impl Page {
         let pick = if env_override(env.as_deref()).is_some() {
             None
         } else {
-            let seed = save_dialog_seed(self.last_save_dir.clone());
+            let mut settings = crate::shell::current_settings_snapshot();
+            if let Some(dir) = save_dialog_seed(self.last_save_dir.clone()) {
+                settings.last_save_as_path_w = Some(dir.to_string_lossy().into_owned());
+            }
+            let defaults = crate::shell::output::resolve_save_dialog_defaults(&settings);
             crate::editor::filedialog::save_image(
-                "Screenshot.png",
-                seed.as_deref(),
+                &defaults.filename,
+                Some(&defaults.initial_dir),
                 std::ptr::null_mut(),
             )
         };

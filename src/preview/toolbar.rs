@@ -733,8 +733,12 @@ impl Preview {
             }
             CMD_ZOOM_SEL => self.zoom_selection(),
             CMD_ZOOM_900 => self.zoom_to(900.0),
-            CMD_CLOSE_TAB => self.close_tab(self.active_tab),
-            CMD_CLOSE_OTHER => self.close_other_tabs(),
+            CMD_CLOSE_TAB => {
+                let _ = self.close_tab(self.active_tab);
+            }
+            CMD_CLOSE_OTHER => {
+                let _ = self.close_other_tabs();
+            }
             CMD_CLOSE_ALL => self.close_all_tabs(),
             CMD_NEXT_TAB => self.cycle_tab(),
             CMD_PREV_TAB => {

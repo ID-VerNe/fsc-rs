@@ -147,6 +147,8 @@ pub const EN: &[(&str, &str)] = &[
     ("prev.status_save", "Save"),
     ("prev.status_close", "Close"),
     ("prev.status_copied", "Copied to clipboard"),
+    ("prev.status_saved", "Saved: {name}"),
+    ("prev.status_saved_all", "Saved {n} images"),
     ("prev.tab_image", "Image"),
     ("prev.no_image", "No image loaded."),
     ("prev.tab_capture", "Capture {n}"),
@@ -158,6 +160,14 @@ pub const EN: &[(&str, &str)] = &[
     (
         "prev.confirm_discard_msg",
         "You have unsaved edits in open tabs. Discard changes and close?",
+    ),
+    (
+        "prev.confirm_discard_tab_msg",
+        "\"{name}\" has unsaved edits. Discard changes and close this tab?",
+    ),
+    (
+        "prev.confirm_discard_other_tabs_msg",
+        "{n} other tab(s) have unsaved edits. Discard changes and close other tabs?",
     ),
     // --- Error messages ---
     ("err.open_file", "Could not open"),

@@ -32,7 +32,7 @@ mod countdown;
 mod dispatch;
 mod hotkeys;
 mod menu;
-mod output;
+pub(crate) mod output;
 #[cfg(test)]
 mod tests;
 mod tray;
@@ -191,8 +191,9 @@ pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(),
     }
     eprintln!("press Ctrl+C to exit");
 
-    // Sync runtime atomics from persisted settings (spec 04 §4.1 / §3.1).
+    // Sync runtime atomics and shared settings snapshot from persisted settings (spec 04 §4.1 / §3.1).
     sync_atomics_from_settings(&settings);
+    sync_shared_settings(&settings, Some(&db_path));
     if let Some(ref p) = settings.lastest_file_name_w {
         if !p.is_empty() {
             if let Ok(mut g) = LAST_SAVED_PATH.lock() {
@@ -322,6 +323,38 @@ pub(super) static DELAY_SECS: std::sync::atomic::AtomicI32 = std::sync::atomic::
 pub(super) static INCLUDE_CURSOR: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 pub(super) static LAST_SAVED_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
+static SHARED_SETTINGS: std::sync::OnceLock<Mutex<ProgramSettings>> = std::sync::OnceLock::new();
+static SHARED_DB_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+fn shared_settings_lock() -> &'static Mutex<ProgramSettings> {
+    SHARED_SETTINGS.get_or_init(|| Mutex::new(ProgramSettings::default()))
+}
+
+fn sync_shared_settings(settings: &ProgramSettings, db_path: Option<&Path>) {
+    if let Ok(mut g) = shared_settings_lock().lock() {
+        *g = settings.clone();
+    }
+    if let Some(p) = db_path {
+        if let Ok(mut g) = SHARED_DB_PATH.lock() {
+            *g = Some(p.to_path_buf());
+        }
+    }
+}
+
+/// Snapshot the latest `ProgramSettings` safely from any thread (Shell, Preview, or Draw).
+pub(crate) fn current_settings_snapshot() -> ProgramSettings {
+    if let Some(s) = SHELL.with(|c| {
+        c.try_borrow()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|st| st.settings.clone()))
+    }) {
+        return s;
+    }
+    shared_settings_lock()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
 
 pub(super) fn sync_atomics_from_settings(settings: &ProgramSettings) {
     let dest = CaptureDest::from_setting(settings.capture_destination);
@@ -335,6 +368,7 @@ pub(super) fn sync_atomics_from_settings(settings: &ProgramSettings) {
 }
 
 pub(super) fn persist_settings(db_path: Option<&Path>, settings: &ProgramSettings, label: &str) {
+    sync_shared_settings(settings, db_path);
     if let Some(path) = db_path {
         if let Err(e) = crate::config::save(path, settings) {
             eprintln!("[settings] {label} not persisted: {e}");
@@ -369,6 +403,41 @@ pub(super) fn record_last_saved_path(
         }
     }
     persist_settings(db_path, settings, "last save path");
+}
+
+/// Record a completed save path from Preview or Draw into shared `LAST_SAVED_PATH`
+/// and persist `lastest_file_name_w` / `last_save_as_path_w` safely across threads.
+pub(crate) fn record_last_saved_path_from_ui(path: &Path) {
+    let handled_on_shell = SHELL.with(|c| {
+        if let Ok(mut slot) = c.try_borrow_mut() {
+            if let Some(st) = slot.as_mut() {
+                let db = st.db_path.clone();
+                record_last_saved_path(path, &mut st.settings, Some(&db));
+                return true;
+            }
+        }
+        false
+    });
+    if handled_on_shell {
+        return;
+    }
+    if let Ok(mut g) = LAST_SAVED_PATH.lock() {
+        *g = Some(path.to_path_buf());
+    }
+    let db_path = SHARED_DB_PATH.lock().ok().and_then(|g| g.clone());
+    if let Ok(mut s) = shared_settings_lock().lock() {
+        s.lastest_file_name_w = Some(path.to_string_lossy().into_owned());
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                s.last_save_as_path_w = Some(parent.to_string_lossy().into_owned());
+            }
+        }
+        if let Some(ref db) = db_path {
+            if let Err(e) = crate::config::save(db, &s) {
+                eprintln!("[settings] last save path not persisted: {e}");
+            }
+        }
+    }
 }
 
 struct ShellState {

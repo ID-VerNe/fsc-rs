@@ -607,6 +607,23 @@ pub(super) fn truncate_tab_name(name: &str, max_chars: usize) -> String {
     out
 }
 
+/// Format a tab label for the tab strip, keeping the total Unicode scalar
+/// count within `max_chars` and prefixing `*` when `dirty` is true so unsaved
+/// edits are visibly indicated without overflowing the tab bounds.
+pub(super) fn format_tab_label(name: &str, dirty: bool, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if !dirty {
+        return truncate_tab_name(name, max_chars);
+    }
+    if max_chars == 1 {
+        return "*".to_string();
+    }
+    let truncated = truncate_tab_name(name, max_chars - 1);
+    format!("*{truncated}")
+}
+
 /// Format the preview bottom status bar with `1/N` tab counter, dimensions,
 /// zoom percentage, optional selection `W×H`, and optional transient status
 /// text (no hardcoded object count).

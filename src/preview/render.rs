@@ -551,7 +551,7 @@ impl Preview {
                     };
                     FillRect(hdc, &ar, self.gdi.active_accent_brush);
                 }
-                let display_name = ops::truncate_tab_name(&tab.name, 14);
+                let display_name = ops::format_tab_label(&tab.name, tab.dirty, 14);
                 let name = wide(&display_name);
                 TextOutW(
                     hdc,
@@ -885,7 +885,7 @@ impl Preview {
             crate::i18n::t("prev.tab_clipboard").replace("{n}", &n.to_string()),
             img,
         );
-        tab.dirty = true;
+        tab.mark_dirty();
         self.tabs.push(tab);
         self.load_tab_state(self.tabs.len() - 1);
         self.notify_tabs_added();
@@ -959,13 +959,29 @@ impl Preview {
         }
     }
 
-    /// Snapshot all open tabs as `(Arc<RgbaImage>, PathBuf)` pairs using
-    /// `<base_path>` for tab 0 and `<stem>_<i+1>.<ext>` for tab `i >= 1`.
-    /// O(1) per tab (atomic refcount bump only, zero pixel buffer clones).
-    pub(super) fn snapshot_all_tab_saves(
+    /// Snapshot the active tab's image along with its stable `(tab_id, edit_rev)`
+    /// for asynchronous single-tab Save As.
+    pub(super) fn snapshot_active_tab_save(&mut self) -> Option<ActiveTabSaveSnapshot> {
+        self.sync_active_tab();
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            return Some(ActiveTabSaveSnapshot {
+                image: Arc::clone(&tab.image),
+                tab_meta: Some((tab.id, tab.edit_rev)),
+            });
+        }
+        self.image.as_ref().map(|img| ActiveTabSaveSnapshot {
+            image: Arc::clone(img),
+            tab_meta: None,
+        })
+    }
+
+    /// Snapshot all open tabs as `(Arc<RgbaImage>, PathBuf, tab_id, edit_rev)`
+    /// tuples using `<base_path>` for tab 0 and `<stem>_<i+1>.<ext>` for tab
+    /// `i >= 1`. O(1) per tab (atomic refcount bump only, zero pixel clones).
+    pub(super) fn snapshot_all_tab_saves_with_meta(
         &mut self,
         base_path: &std::path::Path,
-    ) -> Vec<(Arc<RgbaImage>, std::path::PathBuf)> {
+    ) -> Vec<(Arc<RgbaImage>, std::path::PathBuf, u64, u64)> {
         self.sync_active_tab();
         let parent = base_path
             .parent()
@@ -988,8 +1004,22 @@ impl Preview {
                 } else {
                     parent.join(format!("{stem}_{}.{ext}", i + 1))
                 };
-                (Arc::clone(&tab.image), p)
+                (Arc::clone(&tab.image), p, tab.id, tab.edit_rev)
             })
+            .collect()
+    }
+
+    /// Snapshot all open tabs as `(Arc<RgbaImage>, PathBuf)` pairs using
+    /// `<base_path>` for tab 0 and `<stem>_<i+1>.<ext>` for tab `i >= 1`.
+    /// O(1) per tab (atomic refcount bump only, zero pixel buffer clones).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn snapshot_all_tab_saves(
+        &mut self,
+        base_path: &std::path::Path,
+    ) -> Vec<(Arc<RgbaImage>, std::path::PathBuf)> {
+        self.snapshot_all_tab_saves_with_meta(base_path)
+            .into_iter()
+            .map(|(img, path, _, _)| (img, path))
             .collect()
     }
 

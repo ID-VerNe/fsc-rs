@@ -1663,3 +1663,215 @@ fn hit_test_handle_exposes_24px_logical_boxes_and_resolves_small_overlap() {
         Some(SelHandle::N)
     );
 }
+
+#[test]
+fn tab_close_guards_prompt_for_dirty_tabs_and_close_clean_tabs_immediately() {
+    PENDING_ACTIONS.with(|q| q.borrow_mut().clear());
+
+    // 1. Multi-tab: closing a clean tab closes it immediately without prompting.
+    let mut p = preview_for_test(Some(RgbaImage::new(8, 4)));
+    p.tabs = vec![
+        Tab::new("Clean1".into(), RgbaImage::new(8, 4)),
+        Tab::new("Clean2".into(), RgbaImage::new(4, 4)),
+    ];
+    p.active_tab = 0;
+    assert_eq!(p.close_tab(1), CloseDecision::CloseImmediately);
+    assert_eq!(p.tabs.len(), 1);
+    assert!(!p.closed);
+
+    // 2. Last tab clean: routes through request_close_window and marks closed.
+    assert_eq!(p.close_tab(0), CloseDecision::CloseImmediately);
+    assert!(p.closed);
+    PENDING_ACTIONS.with(|q| q.borrow_mut().clear());
+
+    // 3. Last tab dirty: routes through request_close_window, prompts, and preserves tab.
+    let mut p_last_dirty = preview_for_test(Some(RgbaImage::new(8, 4)));
+    p_last_dirty.tabs = vec![Tab::new("DirtyOnly".into(), RgbaImage::new(8, 4))];
+    p_last_dirty.active_tab = 0;
+    p_last_dirty.rotate_cw();
+    assert!(p_last_dirty.tabs[0].dirty);
+    assert_eq!(p_last_dirty.close_tab(0), CloseDecision::NeedsConfirmation);
+    assert!(!p_last_dirty.closed);
+    assert_eq!(p_last_dirty.tabs.len(), 1);
+    PENDING_ACTIONS.with(|q| {
+        let mut actions = q.borrow_mut();
+        assert!(matches!(
+            actions.as_slice(),
+            [DeferredAction::ConfirmCloseWindow(_)]
+        ));
+        actions.clear();
+    });
+
+    // 4. Multi-tab: closing a dirty tab queues ConfirmCloseTab with stable tab_id.
+    let mut p_multi = preview_for_test(Some(RgbaImage::new(8, 4)));
+    p_multi.tabs = vec![
+        Tab::new("Alpha".into(), RgbaImage::new(8, 4)),
+        Tab::new("Beta".into(), RgbaImage::new(6, 4)),
+        Tab::new("Gamma".into(), RgbaImage::new(4, 4)),
+    ];
+    p_multi.active_tab = 1;
+    p_multi.rotate_cw();
+    let dirty_id = p_multi.tabs[1].id;
+    assert_eq!(p_multi.close_tab(1), CloseDecision::NeedsConfirmation);
+    assert_eq!(p_multi.tabs.len(), 3, "aborting confirmation keeps tab");
+    PENDING_ACTIONS.with(|q| {
+        let mut actions = q.borrow_mut();
+        assert!(matches!(
+            actions.as_slice(),
+            [DeferredAction::ConfirmCloseTab { tab_id, tab_name, .. }]
+                if *tab_id == dirty_id && tab_name == "Beta"
+        ));
+        actions.clear();
+    });
+
+    // 5. Close Other Tabs with a dirty inactive tab queues ConfirmCloseOtherTabs.
+    p_multi.switch_tab(0);
+    let keep_id = p_multi.tabs[0].id;
+    assert_eq!(p_multi.close_other_tabs(), CloseDecision::NeedsConfirmation);
+    assert_eq!(p_multi.tabs.len(), 3);
+    PENDING_ACTIONS.with(|q| {
+        let mut actions = q.borrow_mut();
+        assert!(matches!(
+            actions.as_slice(),
+            [DeferredAction::ConfirmCloseOtherTabs {
+                keep_tab_id,
+                dirty_count: 1,
+                ..
+            }] if *keep_tab_id == keep_id
+        ));
+        actions.clear();
+    });
+
+    // Confirming closes the dirty tab by stable id.
+    p_multi.force_close_tab_by_id(dirty_id);
+    assert_eq!(p_multi.tabs.len(), 2);
+    assert!(p_multi.tabs.iter().all(|t| t.id != dirty_id));
+
+    // 6. Close Other Tabs when only the active tab is dirty closes clean others immediately.
+    p_multi.rotate_cw();
+    assert!(p_multi.tabs[p_multi.active_tab].dirty);
+    assert_eq!(p_multi.close_other_tabs(), CloseDecision::CloseImmediately);
+    assert_eq!(p_multi.tabs.len(), 1);
+    assert!(p_multi.tabs[0].dirty);
+}
+
+#[test]
+fn async_save_completion_clears_dirty_only_when_revision_matches() {
+    let mut p = preview_for_test(Some(RgbaImage::new(8, 4)));
+    p.tabs = vec![
+        Tab::new("TabA".into(), RgbaImage::new(8, 4)),
+        Tab::new("TabB".into(), RgbaImage::new(6, 4)),
+    ];
+    p.active_tab = 0;
+
+    // Initial edit increments edit_rev and marks dirty.
+    p.rotate_cw();
+    let rev_after_edit = p.tabs[0].edit_rev;
+    assert!(p.tabs[0].dirty);
+    assert!(rev_after_edit > 0);
+
+    // Snapshot for async Save As before a second edit happens.
+    let snap = p.snapshot_active_tab_save().expect("snapshot active tab");
+    let (tab0_id, saved_rev) = snap.tab_meta.expect("tab metadata");
+    assert_eq!(saved_rev, rev_after_edit);
+
+    // User edits (via undo) while background save is still in flight.
+    assert!(p.undo());
+    assert!(p.tabs[0].dirty, "undo must mark tab dirty");
+    assert!(
+        p.tabs[0].edit_rev > saved_rev,
+        "undo must advance edit_rev so stale save cannot clear dirty"
+    );
+
+    // Stale async save completes: tab.dirty must stay true!
+    let save_dir = std::env::temp_dir().join("fsc_rs_async_save_test");
+    let stale_path = save_dir.join("stale.png");
+    p.apply_save_completed(SaveCompletedPayload {
+        entries: vec![SavedTabEntry {
+            tab_id: Some(tab0_id),
+            edit_rev: saved_rev,
+            path: stale_path.clone(),
+        }],
+    });
+    assert!(
+        p.tabs[0].dirty,
+        "stale save completion must not clear dirty after subsequent edit"
+    );
+    assert_eq!(p.last_saved.as_deref(), Some(stale_path.as_path()));
+    assert_eq!(
+        p.settings.last_save_as_path_w.as_deref(),
+        Some(save_dir.to_string_lossy().as_ref())
+    );
+    assert!(
+        p.status_message
+            .as_deref()
+            .is_some_and(|m| m.contains("stale.png")),
+        "status bar must confirm completed save"
+    );
+
+    // Matching save completes for current revision: dirty clears and close needs no prompt.
+    let current_rev = p.tabs[0].edit_rev;
+    let fresh_path = save_dir.join("fresh.png");
+    p.apply_save_completed(SaveCompletedPayload {
+        entries: vec![SavedTabEntry {
+            tab_id: Some(tab0_id),
+            edit_rev: current_rev,
+            path: fresh_path,
+        }],
+    });
+    assert!(!p.tabs[0].dirty, "matching revision must clear tab.dirty");
+    assert!(!p.has_dirty_tabs());
+    assert_eq!(p.request_close_window(), CloseDecision::CloseImmediately);
+
+    // Save All batch: clears tab 0 (matching rev) while keeping tab 1 dirty (edited mid-save).
+    p.closed = false;
+    p.rotate_cw();
+    p.switch_tab(1);
+    p.rotate_cw();
+    let batch = p.snapshot_all_tab_saves_with_meta(&save_dir.join("batch.png"));
+    assert_eq!(batch.len(), 2);
+    // Edit tab 1 again while batch is in flight.
+    p.rotate_cw();
+    let entries = batch
+        .into_iter()
+        .map(|(_, path, tab_id, edit_rev)| SavedTabEntry {
+            tab_id: Some(tab_id),
+            edit_rev,
+            path,
+        })
+        .collect();
+    p.apply_save_completed(SaveCompletedPayload { entries });
+    assert!(!p.tabs[0].dirty, "unchanged tab 0 clears dirty");
+    assert!(p.tabs[1].dirty, "edited tab 1 stays dirty");
+    assert_eq!(
+        p.status_message.as_deref(),
+        Some(
+            crate::i18n::t("prev.status_saved_all")
+                .replace("{n}", "2")
+                .as_str()
+        )
+    );
+}
+
+#[test]
+fn format_tab_label_prefixes_dirty_marker_within_char_limit() {
+    assert_eq!(ops::format_tab_label("Capture 1", false, 14), "Capture 1");
+    assert_eq!(ops::format_tab_label("Capture 1", true, 14), "*Capture 1");
+
+    let long_ascii = "VeryLongScreenshotName";
+    let clean = ops::format_tab_label(long_ascii, false, 14);
+    let dirty = ops::format_tab_label(long_ascii, true, 14);
+    assert_eq!(clean.chars().count(), 14);
+    assert_eq!(dirty.chars().count(), 14);
+    assert!(dirty.starts_with('*'));
+    assert!(dirty.ends_with('…'));
+
+    let long_cjk = "超长中文屏幕截图标签页名称测试";
+    let dirty_cjk = ops::format_tab_label(long_cjk, true, 10);
+    assert_eq!(dirty_cjk.chars().count(), 10);
+    assert!(dirty_cjk.starts_with('*'));
+    assert!(dirty_cjk.ends_with('…'));
+
+    assert_eq!(ops::format_tab_label("abc", true, 0), "");
+    assert_eq!(ops::format_tab_label("abc", true, 1), "*");
+}
