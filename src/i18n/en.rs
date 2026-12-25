@@ -513,11 +513,20 @@ pub const EN: &[(&str, &str)] = &[
         "Scrolling...  Press ESC key to stop manually.",
     ),
     ("tips.window.0", "- F1 key to hide / show this window"),
-    ("tips.window.1", "- Click with left mouse button to select"),
+    ("tips.window.1", "- Click or Enter/Space to select"),
     (
         "tips.window.2",
-        "- [CTRL + Click] to make multiple selections",
+        "- Arrows / Tab / Shift+Tab to move target",
     ),
-    ("tips.window.3", "- SHIFT key to see captured region"),
-    ("tips.window.4", "- ENTER key to accept, ESC key to cancel"),
+    (
+        "tips.window.3",
+        "- Wheel / PgUp / PgDn / [ / ] for parent",
+    ),
+    (
+        "tips.window.4",
+        "- Ctrl+Click / Ctrl+Space / M: multi-select",
+    ),
+    ("tips.window.5", "- SHIFT key to see captured region"),
+    ("tips.window.6", "- ENTER key to accept, ESC key to cancel"),
+    ("tips.window.7", "- Shift/Ctrl+Arrows: 10px / 50px step"),
 ];

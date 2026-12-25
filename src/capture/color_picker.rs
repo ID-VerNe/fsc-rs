@@ -453,7 +453,7 @@ fn paint_picker(st: &PickerState) {
 
         // Footer hint across the bottom.
         SetTextColor(hdc, 0x00B0B0B0);
-        let hint = crate::i18n::wide_nul("Click: Copy HEX  |  Esc: Cancel");
+        let hint = crate::i18n::wide_nul("Click/Enter: Copy  |  Arrows: Move  |  Esc: Cancel");
         TextOutW(
             hdc,
             pad,
@@ -500,11 +500,35 @@ unsafe extern "system" fn kbd_ll_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRES
     if code == HC_ACTION as i32 {
         let info = lp as *const KBDLLHOOKSTRUCT;
         if !info.is_null() && wp as u32 == 0x0100 {
-            let vk = (*info).vkCode;
-            if vk == 0x1B {
-                // VK_ESCAPE
-                close_picker(None);
-                return 1;
+            if crate::capture::a11y::has_screen_reader_or_os_modifier() {
+                return CallNextHookEx(ptr::null_mut(), code, wp, lp);
+            }
+            let vk = (*info).vkCode as u16;
+            match vk {
+                0x1B => {
+                    // VK_ESCAPE
+                    close_picker(None);
+                    return 1;
+                }
+                0x0D | 0x20 => {
+                    // VK_RETURN | VK_SPACE: sample pixel under cursor and copy.
+                    let mut cur = POINT { x: 0, y: 0 };
+                    GetCursorPos(&mut cur);
+                    let rgb = sample_screen_pixel(cur.x, cur.y);
+                    close_picker(Some(rgb));
+                    return 1;
+                }
+                0x23..=0x28 => {
+                    // VK_END, VK_HOME, VK_LEFT..VK_DOWN
+                    let (shift, ctrl) = crate::capture::a11y::current_modifiers();
+                    let desktop = crate::capture::freeze::DesktopRect::virtual_screen();
+                    if crate::capture::a11y::move_cursor_by_key(vk, shift, ctrl, desktop).is_some()
+                    {
+                        with_state(update_from_cursor);
+                        return 1;
+                    }
+                }
+                _ => {}
             }
         }
     }

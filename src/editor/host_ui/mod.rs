@@ -1209,6 +1209,9 @@ impl Page {
         if c_resp.hovered() {
             if let Some(p) = ctx.input(|i| i.pointer.hover_pos()) {
                 let local = (p - canvas_rect.min).to_pos2();
+                if self.board.is_handle_grab_active() && self.board.on_pointer_hover(local) {
+                    self.mark_annot_dirty();
+                }
                 if let Some(icon) = canvas_hover_cursor(&self.board, local) {
                     ctx.set_cursor_icon(icon);
                 }

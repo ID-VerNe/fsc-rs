@@ -30,7 +30,8 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     mouse_event, RegisterHotKey, UnregisterHotKey, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_WHEEL, VK_CONTROL, VK_ESCAPE, VK_SPACE,
+    MOUSEEVENTF_WHEEL, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN,
+    VK_RIGHT, VK_SPACE, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExA, DefWindowProcA, DestroyWindow, DispatchMessageA, GetCursorPos, GetMessageA,
@@ -40,6 +41,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOPMOST, WS_POPUP,
 };
 
+use crate::capture::a11y::{self, StatusAnnouncer};
 use crate::capture::freeze::{DesktopRect, FrozenDesktop};
 use crate::capture::hit::{self, WindowItem};
 use crate::capture::overlay::CaptureResult;
@@ -117,6 +119,10 @@ struct Overlay {
     atom_space: u16,
     /// Tip window shown during the run.
     tip_hwnd: HWND,
+    /// True when Custom mode was toggled on via `C` key (so Ctrl-up does not exit it).
+    custom_toggled: bool,
+    /// Hidden live-status child for screen-reader mode announcements (WCAG 4.1.3).
+    announcer: StatusAnnouncer,
     /// Per-session cache of DWM/Win32 window bounds and process-ID queries.
     query_cache: hit::WindowQueryCache,
 }
@@ -186,6 +192,8 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
             atom_esc: 0,
             atom_space: 0,
             tip_hwnd: std::ptr::null_mut(),
+            custom_toggled: false,
+            announcer: StatusAnnouncer::empty(),
             query_cache: hit::WindowQueryCache::new(),
         });
 
@@ -212,6 +220,7 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
 }
 
 unsafe fn destroy_resources(ov: &mut Overlay) {
+    ov.announcer.detach();
     if !ov.tips_font.is_null() {
         DeleteObject(ov.tips_font as _);
     }
@@ -270,7 +279,11 @@ fn create_and_run() -> bool {
             crate::capture::note_capture_failure("create scroll overlay window failed");
             return false;
         }
-        with(|o| o.hwnd = hwnd).expect("overlay missing");
+        with(|o| {
+            o.hwnd = hwnd;
+            o.announcer.attach(hwnd);
+        })
+        .expect("overlay missing");
 
         // Build the window grid while the overlay is still hidden
         // (spec 03 §3.4): once shown, WindowFromPoint returns us at
@@ -791,19 +804,134 @@ unsafe fn define_region(ov: &mut Overlay, region: (i32, i32, i32, i32)) {
     ov.mode = Mode::Region;
     ov.anchor = (-1, -1);
     ov.corner = (-1, -1);
+    ov.announcer
+        .announce_immediate(&a11y::format_scroll_mode_status(
+            "Region defined",
+            Some("Move to scroll target and click or press Enter"),
+        ));
     repaint(ov);
 }
 
-unsafe fn handle_key_down(ov: &mut Overlay, vk: u16) -> bool {
-    if ov.done {
-        return false;
+enum KeyAction {
+    None,
+    Destroy,
+    StartLoop(StartLoopRequest),
+}
+
+unsafe fn confirm_region_target(ov: &Overlay, sx: i32, sy: i32) -> StartLoopRequest {
+    let (ax, ay) = eng::clamp_arrow(
+        sx,
+        sy,
+        (
+            ov.desktop.left,
+            ov.desktop.top,
+            ov.desktop.left + ov.desktop.width - 1,
+            ov.desktop.top + ov.desktop.height - 1,
+        ),
+    );
+    StartLoopRequest {
+        region: ov.region,
+        target: (ax, ay),
+        use_wheel: false,
     }
+}
+
+unsafe fn handle_key_down(ov: &mut Overlay, vk: u16) -> KeyAction {
+    if ov.done {
+        return KeyAction::None;
+    }
+    let (shift, ctrl) = a11y::current_modifiers();
     match vk {
+        VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END => {
+            if let Some((nx, ny)) = a11y::move_cursor_by_key(vk, shift, ctrl, ov.desktop) {
+                update_hover(ov, nx, ny);
+            }
+        }
+        0x43 => {
+            // 'C': toggle Custom scroll mode without holding Ctrl.
+            match ov.mode {
+                Mode::Auto => {
+                    ov.mode = Mode::Custom;
+                    ov.custom_toggled = true;
+                    ov.anchor = (-1, -1);
+                    ov.corner = (-1, -1);
+                    ov.announcer.announce_immediate(&a11y::format_scroll_mode_status(
+                        "Custom",
+                        Some("Press Enter or Space to set start corner"),
+                    ));
+                    repaint(ov);
+                }
+                Mode::Custom | Mode::Region => {
+                    ov.mode = Mode::Auto;
+                    ov.custom_toggled = false;
+                    ov.anchor = (-1, -1);
+                    ov.corner = (-1, -1);
+                    ov.announcer
+                        .announce_immediate(&a11y::format_scroll_mode_status("Auto", None));
+                    repaint(ov);
+                }
+            }
+        }
         VK_CONTROL => {
             // Enter custom mode (spec 02 §5.1).
             if ov.mode == Mode::Auto {
                 ov.mode = Mode::Custom;
+                ov.announcer.announce_immediate(&a11y::format_scroll_mode_status(
+                    "Custom",
+                    Some("Select scrollable region"),
+                ));
                 repaint(ov);
+            }
+        }
+        VK_RETURN | VK_SPACE => {
+            if !ov.activated {
+                return KeyAction::None;
+            }
+            let mut sp = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut sp);
+            match ov.mode {
+                Mode::Auto => {
+                    if let Some(req) = handle_left_up(ov, sp.x, sp.y) {
+                        ov.announcer.announce_immediate(&a11y::format_scroll_mode_status(
+                            "Starting auto scroll",
+                            None,
+                        ));
+                        return KeyAction::StartLoop(req);
+                    }
+                }
+                Mode::Custom => {
+                    let pt = (sp.x - ov.desktop.left, sp.y - ov.desktop.top);
+                    if ov.anchor.0 < 0 {
+                        ov.anchor = pt;
+                        ov.corner = pt;
+                        ov.announcer.announce_immediate(&a11y::format_scroll_mode_status(
+                            "Custom",
+                            Some("Start corner set. Move to opposite corner and press Enter or Space"),
+                        ));
+                        repaint(ov);
+                    } else {
+                        ov.corner = pt;
+                        let (al, at) = ov.anchor;
+                        let (bl, bt) = ov.corner;
+                        if (bl - al).abs() >= 2 && (bt - at).abs() >= 2 {
+                            let l = ov.desktop.left + al.min(bl);
+                            let t = ov.desktop.top + at.min(bt);
+                            let r = ov.desktop.left + al.max(bl);
+                            let b = ov.desktop.top + at.max(bt);
+                            define_region(ov, (l, t, r, b));
+                        } else {
+                            repaint(ov);
+                        }
+                    }
+                }
+                Mode::Region => {
+                    let req = confirm_region_target(ov, sp.x, sp.y);
+                    ov.announcer.announce_immediate(&a11y::format_scroll_mode_status(
+                        "Starting custom scroll",
+                        None,
+                    ));
+                    return KeyAction::StartLoop(req);
+                }
             }
         }
         VK_ESCAPE
@@ -812,11 +940,11 @@ unsafe fn handle_key_down(ov: &mut Overlay, vk: u16) -> bool {
             if !ov.stop_requested => {
                 ov.cancelled = true;
                 ov.done = true;
-                return true;
+                return KeyAction::Destroy;
             }
         _ => {}
     }
-    false
+    KeyAction::None
 }
 
 unsafe fn handle_key_up(ov: &mut Overlay, vk: u16) {
@@ -824,10 +952,12 @@ unsafe fn handle_key_up(ov: &mut Overlay, vk: u16) {
         return;
     }
     if vk == VK_CONTROL {
-        // Leave custom mode only while no anchor exists (spec 02 §11 S4:
-        // the CTRL-up gate is on anchor == -1).
-        if ov.mode == Mode::Custom && ov.anchor.0 < 0 {
+        // Leave custom mode only while no anchor exists and not explicitly
+        // toggled via `C` (spec 02 §11 S4: the CTRL-up gate is on anchor == -1).
+        if ov.mode == Mode::Custom && !ov.custom_toggled && ov.anchor.0 < 0 {
             ov.mode = Mode::Auto;
+            ov.announcer
+                .announce_immediate(&a11y::format_scroll_mode_status("Auto", None));
             repaint(ov);
         }
     }
@@ -1336,9 +1466,15 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_KEYDOWN => {
             let vk = wp as u16;
-            let destroy = with(|ov| handle_key_down(ov, vk)).unwrap_or(false);
-            if destroy {
-                DestroyWindow(hwnd);
+            let action = with(|ov| handle_key_down(ov, vk)).unwrap_or(KeyAction::None);
+            match action {
+                KeyAction::Destroy => {
+                    DestroyWindow(hwnd);
+                }
+                KeyAction::StartLoop(req) => {
+                    start_loop_detached(req);
+                }
+                KeyAction::None => {}
             }
             0
         }

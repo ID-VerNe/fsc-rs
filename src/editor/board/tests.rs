@@ -3114,6 +3114,85 @@ fn undo_memory_budget_evicts_oldest_entries() {
 }
 
 #[test]
+fn two_click_creates_rect_ellipse_line_arrow_and_text_without_dragging() {
+    for tool in [
+        Tool::Rectangle1,
+        Tool::Ellipse1,
+        Tool::Line,
+        Tool::Line2,
+        Tool::Text,
+    ] {
+        let mut b = Board::new();
+        b.tool = tool;
+        // First click sets start corner without leaving a phantom object.
+        b.on_pointer_down(egui::pos2(10.0, 15.0), false);
+        b.on_pointer_up(egui::pos2(10.0, 15.0));
+        assert!(
+            b.objects.is_empty(),
+            "{tool:?}: first click alone must not leave a phantom object"
+        );
+        // Second click commits the shape without any drag.
+        b.on_pointer_down(egui::pos2(70.0, 55.0), false);
+        b.on_pointer_up(egui::pos2(70.0, 55.0));
+        assert_eq!(
+            b.objects.len(),
+            1,
+            "{tool:?}: second click must create object"
+        );
+        assert_eq!(b.selected, vec![0]);
+        let r = b.objects[0].geom.bounding();
+        assert!(
+            r.width() >= 59.0 && r.height() >= 39.0,
+            "{tool:?}: bbox {r:?}"
+        );
+        if tool == Tool::Text {
+            assert_eq!(b.state, State::TextEditing);
+        } else {
+            assert_eq!(b.state, State::Idle);
+        }
+    }
+}
+
+#[test]
+fn click_to_grab_handle_resizes_object_without_dragging() {
+    let mut b = Board::new();
+    b.objects.push(rect_obj(10.0, 10.0, 60.0, 40.0));
+    b.selected = vec![0];
+
+    // Plain click on bottom-right handle (60, 40) grabs the handle.
+    b.on_pointer_down(egui::pos2(60.0, 40.0), false);
+    b.on_pointer_up(egui::pos2(60.0, 40.0));
+    assert!(b.is_handle_grab_active());
+    assert_eq!(b.state, State::Resizing);
+
+    // Moving the pointer (hover) previews the resize; second click commits.
+    assert!(b.on_pointer_hover(egui::pos2(85.0, 65.0)));
+    b.on_pointer_down(egui::pos2(90.0, 70.0), false);
+    b.on_pointer_up(egui::pos2(90.0, 70.0));
+    assert!(!b.is_handle_grab_active());
+    assert_eq!(b.state, State::Idle);
+    let r = b.objects[0].geom.bounding();
+    assert!((r.max.x - 90.0).abs() < 0.5, "max.x {}", r.max.x);
+    assert!((r.max.y - 70.0).abs() < 0.5, "max.y {}", r.max.y);
+
+    // One undo restores original bbox.
+    b.undo_step();
+    let r = b.objects[0].geom.bounding();
+    assert!((r.max.x - 60.0).abs() < 0.5);
+    assert!((r.max.y - 40.0).abs() < 0.5);
+}
+
+#[test]
+fn shift_ctrl_arrow_resizes_by_10px() {
+    let mut b = Board::new();
+    b.objects.push(rect_obj(10.0, 10.0, 60.0, 40.0));
+    b.selected = vec![0];
+    b.on_nav_key(egui::Key::ArrowRight, true, true, egui::vec2(200.0, 200.0));
+    let r = b.objects[0].geom.bounding();
+    assert!((r.max.x - 70.0).abs() < 0.5, "max.x {}", r.max.x);
+}
+
+#[test]
 fn constrained_line_arrow_and_marker_snap_to_45_degrees() {
     for tool in [Tool::Line, Tool::LLine, Tool::LMarker] {
         // Horizontal snap (near 0 deg).
