@@ -28,16 +28,12 @@ jobs:
         shell: pwsh
         run: cargo fmt --all -- --check
 
-      # lint：warn 级，不加 `-D warnings`。
+      # lint：恢复默认 deny 级门禁（rustc / clippy::correctness 命中将直接失败 CI），
+      # 暂不加 `-- -D warnings`，避免历史 warn 级告警阻断构建。
       # #38 已清零 `#[cfg(test)]` 测试代码里 13 条 correctness 组（deny-by-default）
       # erasing_op 命中（src/editor/board.rs 测试模块）；当前残留 warn 级历史告警
-      # 以 CI fresh 构建汇总为准（example 1 / bin 129 / test 142；重复条数随增量
-      # 缓存波动），全部归 follow-up issue #75 分批清理。
-      # `--cap-lints warn` 保留仅作为未来 deny 命中不直接炸 CI 的兜底；待 #75
-      # 清零后再评估去掉 cap 并挂 `-D warnings`。
-      - name: clippy (warn-level)
-        env:
-          RUSTFLAGS: --cap-lints warn
+      # 全部归 follow-up issue #75 分批清理，待 #75 清零后再在后续 PR 中启用 `-- -D warnings`。
+      - name: clippy
         shell: pwsh
         run: cargo clippy --all-targets
 
