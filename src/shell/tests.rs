@@ -1,6 +1,8 @@
-use super::dispatch::plan_capture_outcome;
+use super::dispatch::{explorer_exe_path, plan_capture_outcome, resolve_explorer_path_from};
 use super::hotkeys::{mode_for_slot, mode_label, vk_label};
-use super::output::{sanitize_filename_stem, save_rgba_to_path};
+use super::output::{
+    debug_dump_path, is_debug_dump_enabled, sanitize_filename_stem, save_rgba_to_path,
+};
 use super::tray::{render_tray_bgra, tray_icon_for, TrayLifecycle};
 use super::*;
 use crate::winvis::{Action, Role, WinEvent};
@@ -558,4 +560,93 @@ fn sanitize_filename_strips_control_chars_traversal_trailing_dots_and_reserved_n
         "2026-04-09_00004"
     );
     assert_eq!(sanitize_filename_stem("", ""), "capture");
+}
+
+#[test]
+fn resolve_explorer_path_prefers_windows_dir_and_falls_back_to_system_root() {
+    let win_dir = Path::new(r"C:\Windows");
+    assert_eq!(
+        resolve_explorer_path_from(Some(win_dir), Some(r"D:\AltWindows")),
+        Some(PathBuf::from(r"C:\Windows\explorer.exe"))
+    );
+
+    // Falls back to %SystemRoot% when GetWindowsDirectoryW result is absent or invalid.
+    assert_eq!(
+        resolve_explorer_path_from(None, Some(r"  C:\Windows  ")),
+        Some(PathBuf::from(r"C:\Windows\explorer.exe"))
+    );
+    assert_eq!(
+        resolve_explorer_path_from(Some(Path::new("relative\\dir")), Some(r"C:\Windows")),
+        Some(PathBuf::from(r"C:\Windows\explorer.exe"))
+    );
+}
+
+#[test]
+fn resolve_explorer_path_rejects_relative_empty_traversal_unc_and_nul() {
+    for bad in [
+        "",
+        "   ",
+        "Windows",
+        r".\Windows",
+        r"\Windows",
+        r"C:\Windows\..\evil",
+        "C:\\Windows\0evil",
+        r"\\attacker\share\Windows",
+    ] {
+        assert_eq!(
+            resolve_explorer_path_from(Some(Path::new(bad)), Some(bad)),
+            None,
+            "untrusted windows root {bad:?} must be rejected"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn explorer_exe_path_resolves_to_existing_system_binary() {
+    let path = explorer_exe_path().expect("explorer.exe path must resolve on Windows");
+    assert!(path.is_absolute(), "path must be absolute: {path:?}");
+    assert_eq!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some("explorer.exe")
+    );
+    assert!(path.is_file(), "resolved explorer.exe must exist: {path:?}");
+}
+
+#[test]
+fn debug_dump_is_disabled_by_default_and_requires_explicit_opt_in() {
+    // Default off: unset, empty, whitespace, or falsy values never dump even if FSC_RS_OUT is set.
+    for val in [
+        None,
+        Some(""),
+        Some("   "),
+        Some("0"),
+        Some("false"),
+        Some("off"),
+        Some("no"),
+    ] {
+        assert!(!is_debug_dump_enabled(val), "val={val:?} should be off");
+        assert_eq!(
+            debug_dump_path(val, Some(r"C:\tmp\custom.png")),
+            None,
+            "val={val:?} must not produce a dump path"
+        );
+    }
+
+    // Explicit opt-in truthy values enable dumping.
+    for val in ["1", "true", "TRUE", " yes ", "On"] {
+        assert!(is_debug_dump_enabled(Some(val)), "val={val:?} should be on");
+        let default_path = debug_dump_path(Some(val), None)
+            .expect("enabled debug dump without FSC_RS_OUT should use temp dir");
+        assert_eq!(
+            default_path,
+            std::env::temp_dir().join("fsc-rs-capture.png")
+        );
+        let custom = debug_dump_path(Some(val), Some("  /tmp/out.png  "))
+            .expect("enabled debug dump with FSC_RS_OUT should use custom path");
+        assert_eq!(custom, PathBuf::from("/tmp/out.png"));
+        let blank_out = debug_dump_path(Some(val), Some("   "))
+            .expect("blank FSC_RS_OUT should fall back to temp dir");
+        assert_eq!(blank_out, std::env::temp_dir().join("fsc-rs-capture.png"));
+    }
 }
