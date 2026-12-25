@@ -1,7 +1,11 @@
-use super::dispatch::{explorer_exe_path, plan_capture_outcome, resolve_explorer_path_from};
+use super::dispatch::{
+    explorer_exe_path, explorer_path_from_windows_dir, plan_capture_outcome, resolve_explorer_path,
+    resolve_explorer_path_from, windows_directory_with,
+};
 use super::hotkeys::{mode_for_slot, mode_label, vk_label};
 use super::output::{
-    debug_dump_path, is_debug_dump_enabled, sanitize_filename_stem, save_rgba_to_path,
+    debug_dump_path, find_next_available_path, is_debug_dump_enabled, sanitize_filename_stem,
+    save_rgba_to_path, spawn_background_save,
 };
 use super::tray::{render_tray_bgra, tray_icon_for, TrayLifecycle};
 use super::*;
@@ -563,6 +567,105 @@ fn sanitize_filename_strips_control_chars_traversal_trailing_dots_and_reserved_n
 }
 
 #[test]
+fn explorer_path_from_windows_dir_rejects_empty_relative_and_missing_paths() {
+    assert_eq!(explorer_path_from_windows_dir(Path::new("")), None);
+    assert_eq!(explorer_path_from_windows_dir(Path::new(".")), None);
+    assert_eq!(explorer_path_from_windows_dir(Path::new("Windows")), None);
+    assert_eq!(
+        explorer_path_from_windows_dir(Path::new("..\\Windows")),
+        None
+    );
+    assert_eq!(explorer_path_from_windows_dir(Path::new("\\Windows")), None);
+    assert_eq!(explorer_path_from_windows_dir(Path::new("C:Windows")), None);
+
+    let dir =
+        std::env::temp_dir().join(format!("fsc_rs_explorer_path_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    // Absolute directory without explorer.exe must fail closed.
+    assert_eq!(explorer_path_from_windows_dir(&dir), None);
+
+    // A directory named explorer.exe is not a file and must be rejected.
+    let fake_dir = dir.join("explorer.exe");
+    std::fs::create_dir(&fake_dir).expect("create fake explorer.exe dir");
+    assert_eq!(explorer_path_from_windows_dir(&dir), None);
+    std::fs::remove_dir(&fake_dir).expect("remove fake explorer.exe dir");
+
+    // A regular file named explorer.exe inside an absolute directory is accepted.
+    let fake_exe = dir.join("explorer.exe");
+    std::fs::write(&fake_exe, b"stub").expect("create stub explorer.exe");
+    let resolved = explorer_path_from_windows_dir(&dir).expect("valid explorer path");
+    assert!(
+        resolved.is_absolute(),
+        "path must be absolute: {resolved:?}"
+    );
+    assert_eq!(resolved, fake_exe);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn windows_directory_with_handles_zero_retry_and_failure() {
+    // Returning 0 signals GetWindowsDirectoryW failure.
+    assert_eq!(windows_directory_with(|_| 0), None);
+
+    // Fits in the initial buffer on the first call.
+    let mut calls = 0usize;
+    let short = windows_directory_with(|buf| {
+        calls += 1;
+        let units: Vec<u16> = "C:\\Windows".encode_utf16().collect();
+        buf[..units.len()].copy_from_slice(&units);
+        units.len() as u32
+    });
+    assert_eq!(calls, 1);
+    assert_eq!(short, Some(PathBuf::from("C:\\Windows")));
+
+    // Requires a larger buffer than INITIAL_LEN (260): first call returns the
+    // required length including NUL, second call fills the resized buffer.
+    let long_path = format!("C:\\{}", "w".repeat(300));
+    let long_units: Vec<u16> = long_path.encode_utf16().collect();
+    let mut retry_calls = 0usize;
+    let retried = windows_directory_with(|buf| {
+        retry_calls += 1;
+        let required = long_units.len() + 1;
+        if buf.len() < required {
+            required as u32
+        } else {
+            buf[..long_units.len()].copy_from_slice(&long_units);
+            long_units.len() as u32
+        }
+    });
+    assert_eq!(retry_calls, 2);
+    assert_eq!(retried, Some(PathBuf::from(&long_path)));
+
+    // Fails closed if the retry still fails or returns an oversized length.
+    assert_eq!(windows_directory_with(|buf| (buf.len() + 10) as u32), None);
+}
+
+#[test]
+#[cfg(windows)]
+fn resolve_explorer_path_returns_absolute_existing_system_explorer() {
+    let resolved = resolve_explorer_path().expect("system explorer.exe must resolve on Windows");
+    assert!(
+        resolved.is_absolute(),
+        "resolved explorer path must be absolute: {resolved:?}"
+    );
+    assert!(
+        resolved.is_file(),
+        "resolved explorer path must exist as a file: {resolved:?}"
+    );
+    assert_eq!(
+        resolved
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("explorer.exe")
+    );
+}
+
+#[test]
 fn resolve_explorer_path_prefers_windows_dir_and_falls_back_to_system_root() {
     let win_dir = Path::new(r"C:\Windows");
     assert_eq!(
@@ -773,4 +876,83 @@ fn tray_menu_omits_unimplemented_commands_and_empty_separators() {
             "unimplemented menu item {key} ({text:?}) must be omitted from tray menu"
         );
     }
+}
+
+#[test]
+fn find_next_available_path_skips_many_existing_files_and_in_flight_reservations() {
+    use std::collections::HashSet;
+
+    let dir = std::env::temp_dir().join(format!("fsc_rs_seq_probe_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let dt = LocalDateTime {
+        year: 2026,
+        month: 4,
+        day: 9,
+        hour: 7,
+        minute: 5,
+        second: 3,
+    };
+
+    // Fast path: empty directory picks serial 1 immediately.
+    let empty_reserved = HashSet::new();
+    let (p0, s0) = find_next_available_path(&dir, "$Y-$M-$D_#####", dt, "png", 1, &empty_reserved);
+    assert_eq!(s0, 1);
+    assert_eq!(p0, dir.join("2026-04-09_00001.png"));
+
+    // Populate 500 sequential files (simulating a busy screenshot folder).
+    for i in 1..=500u32 {
+        let name = format!("2026-04-09_{i:05}.png");
+        std::fs::write(dir.join(name), b"").expect("create placeholder file");
+    }
+
+    // Reserve slot 501 as in-flight (e.g. concurrent background auto-save).
+    let mut reserved = HashSet::new();
+    reserved.insert(
+        dir.join("2026-04-09_00501.png")
+            .to_string_lossy()
+            .to_ascii_lowercase(),
+    );
+
+    let (p_next, s_next) =
+        find_next_available_path(&dir, "$Y-$M-$D_#####", dt, "png", 1, &reserved);
+    assert_eq!(s_next, 502);
+    assert_eq!(p_next, dir.join("2026-04-09_00502.png"));
+
+    // Non-serial template collision uses _2, _3, ... suffix.
+    std::fs::write(dir.join("2026-04-09.png"), b"").expect("create base file");
+    std::fs::write(dir.join("2026-04-09_2.png"), b"").expect("create _2 file");
+    let (p_noserial, s_noserial) =
+        find_next_available_path(&dir, "$Y-$M-$D", dt, "png", 1, &empty_reserved);
+    assert_eq!(s_noserial, 3);
+    assert_eq!(p_noserial, dir.join("2026-04-09_3.png"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn spawn_background_save_writes_valid_png_atomically_off_thread() {
+    use std::sync::{Arc, Mutex};
+
+    let dir = std::env::temp_dir().join(format!("fsc_rs_bg_save_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let path = dir.join("bg_capture.png");
+
+    let img = crate::image::RgbaImage::from_raw(4, 3, [12, 34, 56, 255].repeat(12))
+        .expect("valid 4x3 image");
+    let outcome: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
+    let outcome_cb = Arc::clone(&outcome);
+
+    let handle = spawn_background_save(img, path.clone(), 90, move |res| {
+        *outcome_cb.lock().expect("lock outcome") = Some(res.is_ok());
+    })
+    .expect("background save thread must spawn");
+    handle.join().expect("background save thread panicked");
+
+    assert_eq!(*outcome.lock().expect("lock outcome"), Some(true));
+    let bytes = std::fs::read(&path).expect("read background-saved png");
+    assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+    let _ = std::fs::remove_dir_all(&dir);
 }
