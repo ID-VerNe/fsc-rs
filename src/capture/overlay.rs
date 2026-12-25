@@ -702,6 +702,77 @@ mod tests {
         assert_eq!((w, h), (4, 3));
         assert_eq!(px, m); // entire buffer, row-for-row
     }
+
+    #[test]
+    fn crosshair_strips_geometry_corners_and_center() {
+        let desktops = [(1920, 1080), (3840, 2160), (7680, 1600)];
+        for &(w, h) in &desktops {
+            let points = [
+                (0, 0),
+                (w - 1, 0),
+                (0, h - 1),
+                (w - 1, h - 1),
+                (w / 2, h / 2),
+            ];
+            for &(x, y) in &points {
+                for pw in [1, 3] {
+                    let half = pw / 2;
+                    let [hline, vline] = crosshair_strips(x, y, w, h, pw);
+                    assert_eq!(hline, Rect::from_ltrb(0, y - half, w - 1, y + half));
+                    assert_eq!(vline, Rect::from_ltrb(x - half, 0, x + half, h - 1));
+                    assert_eq!(hline.width(), w);
+                    assert_eq!(hline.height(), pw);
+                    assert_eq!(vline.width(), pw);
+                    assert_eq!(vline.height(), h);
+
+                    // Inflated + clamped strips must stay strictly within desktop bounds.
+                    for mut strip in [hline, vline] {
+                        strip.inflate(2);
+                        strip.clamp_to(w, h);
+                        assert!(!strip.is_empty());
+                        assert!(strip.l >= 0 && strip.r < w);
+                        assert!(strip.t >= 0 && strip.b < h);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hover_crosshair_strips_cover_under_one_percent_on_7680x1600() {
+        let (w, h) = (7680, 1600);
+        let desktop_pixels = (w as u64) * (h as u64);
+        let positions = [
+            ((0, 0), (w - 1, h - 1)),
+            ((w / 2, h / 2), (w / 2 + 10, h / 2 + 10)),
+            ((100, 200), (7000, 1400)),
+        ];
+
+        for &(old_pos, new_pos) in &positions {
+            let old_strips = crosshair_strips(old_pos.0, old_pos.1, w, h, 1);
+            let new_strips = crosshair_strips(new_pos.0, new_pos.1, w, h, 1);
+
+            let mut total_pixels: u64 = 0;
+            for mut strip in [old_strips[0], old_strips[1], new_strips[0], new_strips[1]] {
+                strip.inflate(2);
+                strip.clamp_to(w, h);
+                assert!(!strip.is_empty());
+                assert!(strip.l >= 0 && strip.r < w);
+                assert!(strip.t >= 0 && strip.b < h);
+                total_pixels += (strip.width() as u64) * (strip.height() as u64);
+            }
+
+            // Old + new inflated 1px strips on 7680x1600 are at most 92,800 px (< 0.76% of 12,288,000 px).
+            assert!(
+                total_pixels <= 92_800,
+                "expected <= 92,800 blitted pixels, got {total_pixels}"
+            );
+            assert!(
+                total_pixels * 100 < desktop_pixels,
+                "expected < 1% desktop coverage, got {total_pixels} / {desktop_pixels}"
+            );
+        }
+    }
 }
 
 // --- update tick (spec 01 §3.4) -----------------------------------------
@@ -711,18 +782,25 @@ unsafe fn update_tick(ov: &mut Overlay) {
         return;
     }
     let (cx, cy) = ov.cursor;
-    let mut dirty = Rect::INVALID;
-
-    if ov.anchor.0 == NOT_SET {
+    let mut dirty_rects = [Rect::INVALID; 5];
+    let count = if ov.anchor.0 == NOT_SET {
         // ---- HOVER: full-screen crosshair ----
+        let mut n = 0;
         if ov.crosshair.0 != NOT_SET {
             let old = ov.crosshair;
-            draw_crosshair(ov, old.0, old.1, &mut dirty);
+            let [h, v] = draw_crosshair(ov, old.0, old.1);
+            dirty_rects[n] = h;
+            dirty_rects[n + 1] = v;
+            n += 2;
         }
         ov.crosshair = (cx, cy);
-        draw_crosshair(ov, cx, cy, &mut dirty);
+        let [h, v] = draw_crosshair(ov, cx, cy);
+        dirty_rects[n] = h;
+        dirty_rects[n + 1] = v;
+        n + 2
     } else {
         // ---- SELECTION: rubber band + size label ----
+        let mut dirty = Rect::INVALID;
         // Erase the previous band and label from the work copy.
         if ov.band.0 != NOT_SET {
             let b = ov.band;
@@ -750,29 +828,28 @@ unsafe fn update_tick(ov: &mut Overlay) {
         }
         draw_band_rect(ov, l, t, r, b);
         dirty.union(Rect::from_ltrb(l, t, r, b));
-    }
+        dirty_rects[0] = dirty;
+        1
+    };
 
     // Tips panels follow the cursor's monitor; their loupe tracks the
     // cursor, so they are dirty on every tick too.
-    let tips_dirty = update_tips(ov);
-    dirty.union(tips_dirty);
-    draw_tips(ov, &mut dirty);
+    let mut tips_dirty = update_tips(ov);
+    draw_tips(ov, &mut tips_dirty);
+    dirty_rects[count] = tips_dirty;
 
-    // Spec 01 §3.4: inflate by 2, clamp, then one blit.
-    dirty.inflate(2);
-    dirty.clamp_to(ov.desktop.width, ov.desktop.height);
-    flush_rect(ov, dirty);
+    // Spec 01 §3.4: inflate each dirty rect by 2, clamp, then blit.
+    flush_rects(ov, &dirty_rects[..=count]);
 }
 
-/// Bounding box touched by the crosshair through (x, y): the full-width
-/// horizontal line plus the full-height vertical line.
-fn crosshair_rect(x: i32, y: i32, w: i32, h: i32, pw: i32) -> Rect {
+/// Horizontal and vertical strips touched by the crosshair through (x, y).
+/// Kept separate so flushing does not union orthogonal full-span strips
+/// into the entire desktop rectangle.
+fn crosshair_strips(x: i32, y: i32, w: i32, h: i32, pw: i32) -> [Rect; 2] {
     let half = (pw / 2).max(0);
     let hline = Rect::from_ltrb(0, y - half, w - 1, y + half);
     let vline = Rect::from_ltrb(x - half, 0, x + half, h - 1);
-    let mut r = hline;
-    r.union(vline);
-    r
+    [hline, vline]
 }
 
 // --- drawing (spec 01 §3.6) ----------------------------------------------
@@ -788,9 +865,9 @@ fn pen_width(ov: &Overlay) -> i32 {
 /// XOR-yellow crosshair through (x, y), full desktop span (spec 01 §3.6:
 /// pen is `pmXor`, colour clYellow, width 1 or 3). Calling it twice with
 /// the same coordinates erases it.
-unsafe fn draw_crosshair(ov: &Overlay, x: i32, y: i32, dirty: &mut Rect) {
+unsafe fn draw_crosshair(ov: &Overlay, x: i32, y: i32) -> [Rect; 2] {
     if x == NOT_SET {
-        return;
+        return [Rect::INVALID; 2];
     }
     let pw = pen_width(ov);
     let yellow = 0x00FFFFu32; // COLORREF: yellow = R255 G255 B0
@@ -801,13 +878,7 @@ unsafe fn draw_crosshair(ov: &Overlay, x: i32, y: i32, dirty: &mut Rect) {
         windows_sys::Win32::Graphics::Gdi::LineTo(dc, x, ov.desktop.height - 1);
     });
 
-    dirty.union(crosshair_rect(
-        x,
-        y,
-        ov.desktop.width,
-        ov.desktop.height,
-        pw,
-    ));
+    crosshair_strips(x, y, ov.desktop.width, ov.desktop.height, pw)
 }
 
 /// XOR-yellow rubber-band rectangle (spec 01 §3.6 `DrawRubberBand`:
@@ -929,7 +1000,7 @@ unsafe fn draw_size_label(ov: &mut Overlay) {
 }
 
 /// An axis-aligned rectangle in client (= desktop-relative) coordinates.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rect {
     pub l: i32,
     pub t: i32,
@@ -1006,6 +1077,7 @@ impl Rect {
 /// move; the dirty-rect form is a few thousand. This is the single
 /// biggest contributor to the "selection box appears slowly" defect the
 /// rewrite exists to fix.
+#[allow(dead_code)]
 unsafe fn flush_rect(ov: &Overlay, dirty: Rect) {
     if dirty.is_empty() || ov.hwnd.is_null() {
         return;
@@ -1019,6 +1091,42 @@ unsafe fn flush_rect(ov: &Overlay, dirty: Rect) {
     BitBlt(
         hdc_win, dirty.l, dirty.t, w, h, ov.work_dc, dirty.l, dirty.t, SRCCOPY,
     );
+    windows_sys::Win32::Graphics::Gdi::ReleaseDC(ov.hwnd, hdc_win);
+}
+
+/// Push each valid dirty rectangle from the work bitmap to the window under a
+/// single `GetDC`/`ReleaseDC` pair, inflating each by 2 px and clamping to
+/// desktop bounds before `BitBlt`.
+unsafe fn flush_rects(ov: &Overlay, rects: &[Rect]) {
+    if ov.hwnd.is_null() || rects.iter().all(|r| r.is_empty()) {
+        return;
+    }
+    let hdc_win = windows_sys::Win32::Graphics::Gdi::GetDC(ov.hwnd);
+    if hdc_win.is_null() {
+        return;
+    }
+    for &rect in rects {
+        if rect.is_empty() {
+            continue;
+        }
+        let mut r = rect;
+        r.inflate(2);
+        r.clamp_to(ov.desktop.width, ov.desktop.height);
+        if r.is_empty() {
+            continue;
+        }
+        BitBlt(
+            hdc_win,
+            r.l,
+            r.t,
+            r.width(),
+            r.height(),
+            ov.work_dc,
+            r.l,
+            r.t,
+            SRCCOPY,
+        );
+    }
     windows_sys::Win32::Graphics::Gdi::ReleaseDC(ov.hwnd, hdc_win);
 }
 
