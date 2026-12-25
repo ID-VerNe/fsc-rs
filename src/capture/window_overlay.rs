@@ -268,7 +268,7 @@ fn create_and_run() -> bool {
             hCursor: std::ptr::null_mut(),
             hbrBackground: std::ptr::null_mut(),
             lpszMenuName: std::ptr::null(),
-            lpszClassName: class_name.as_ptr() as *const u8,
+            lpszClassName: class_name.as_ptr(),
             hIconSm: std::ptr::null_mut(),
         };
         if RegisterClassExA(&wc) == 0 && windows_sys::Win32::Foundation::GetLastError() != 1410 {
@@ -279,8 +279,8 @@ fn create_and_run() -> bool {
         let d = with(|o| o.desktop).expect("overlay missing");
         let hwnd = CreateWindowExA(
             WS_EX_TOPMOST,
-            class_name.as_ptr() as *const u8,
-            b"FSCaptureWindow\0".as_ptr() as *const u8,
+            class_name.as_ptr(),
+            c"FSCaptureWindow".as_ptr().cast(),
             WS_POPUP,
             d.left,
             d.top,
@@ -768,7 +768,7 @@ unsafe fn draw_panel(ov: &Overlay, dc: HDC, px: i32, py: i32) {
             dc,
             px + scale(10, ov.dpi),
             py + scale(6, ov.dpi) + i as i32 * lh,
-            bytes.as_ptr() as *const u8,
+            bytes.as_ptr(),
             bytes.len() as i32,
         );
     }

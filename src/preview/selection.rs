@@ -305,7 +305,7 @@ impl SelectionMask {
             xs.sort_unstable_by(|a, b| a.total_cmp(b));
 
             let row_base = row * w;
-            for span in xs.chunks_exact(2) {
+            for span in xs.as_chunks::<2>().0 {
                 let s = col_bound(span[0], sel.l, sel.r);
                 let e = col_bound(span[1], sel.l, sel.r);
                 if e <= s {
