@@ -53,6 +53,125 @@ pub struct TextEdit {
     pub object_id: u64,
     pub before: Box<DrawObject>,
     pub draft: String,
+    /// UTF-8 byte offset into `draft` (always clamped to a char boundary).
+    pub cursor: usize,
+}
+
+impl TextEdit {
+    /// Clamp `self.cursor` to a valid UTF-8 character boundary within `self.draft`.
+    pub fn clamped_cursor(&self) -> usize {
+        let mut pos = self.cursor.min(self.draft.len());
+        while pos > 0 && !self.draft.is_char_boundary(pos) {
+            pos -= 1;
+        }
+        pos
+    }
+
+    /// Insert `s` at the current cursor position and advance the cursor past it.
+    pub fn insert_str(&mut self, s: &str) -> bool {
+        if s.is_empty() {
+            return false;
+        }
+        let pos = self.clamped_cursor();
+        self.draft.insert_str(pos, s);
+        self.cursor = pos + s.len();
+        true
+    }
+
+    /// Insert a single character at the current cursor position and advance the cursor.
+    pub fn insert_char(&mut self, ch: char) {
+        let pos = self.clamped_cursor();
+        self.draft.insert(pos, ch);
+        self.cursor = pos + ch.len_utf8();
+    }
+
+    /// Delete the character immediately before the cursor.
+    pub fn backspace(&mut self) -> bool {
+        let pos = self.clamped_cursor();
+        if let Some((prev, _)) = self.draft[..pos].char_indices().next_back() {
+            self.draft.drain(prev..pos);
+            self.cursor = prev;
+            true
+        } else {
+            self.cursor = pos;
+            false
+        }
+    }
+
+    /// Delete the character immediately after the cursor.
+    pub fn delete_forward(&mut self) -> bool {
+        let pos = self.clamped_cursor();
+        if let Some(ch) = self.draft[pos..].chars().next() {
+            self.draft.drain(pos..pos + ch.len_utf8());
+            self.cursor = pos;
+            true
+        } else {
+            self.cursor = pos;
+            false
+        }
+    }
+
+    /// Move the cursor one Unicode scalar value to the left.
+    pub fn move_left(&mut self) -> bool {
+        let pos = self.clamped_cursor();
+        if let Some((prev, _)) = self.draft[..pos].char_indices().next_back() {
+            self.cursor = prev;
+            true
+        } else {
+            self.cursor = pos;
+            false
+        }
+    }
+
+    /// Move the cursor one Unicode scalar value to the right.
+    pub fn move_right(&mut self) -> bool {
+        let pos = self.clamped_cursor();
+        if let Some(ch) = self.draft[pos..].chars().next() {
+            self.cursor = pos + ch.len_utf8();
+            true
+        } else {
+            self.cursor = pos;
+            false
+        }
+    }
+
+    /// Move the cursor to the start of the current line.
+    pub fn move_home(&mut self) -> bool {
+        let pos = self.clamped_cursor();
+        let line_start = self.draft[..pos].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let changed = line_start != self.cursor;
+        self.cursor = line_start;
+        changed
+    }
+
+    /// Move the cursor to the end of the current line.
+    pub fn move_end(&mut self) -> bool {
+        let pos = self.clamped_cursor();
+        let line_end = self.draft[pos..]
+            .find('\n')
+            .map(|rel| pos + rel)
+            .unwrap_or(self.draft.len());
+        let changed = line_end != self.cursor;
+        self.cursor = line_end;
+        changed
+    }
+
+    /// Return `(line_idx, text_before_cursor_on_line, full_line_text)` for caret layout.
+    pub fn caret_line_context(&self) -> (usize, &str, &str) {
+        let pos = self.clamped_cursor();
+        let prefix = &self.draft[..pos];
+        let line_idx = prefix.bytes().filter(|&b| b == b'\n').count();
+        let line_start = prefix.rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let line_end = self.draft[pos..]
+            .find('\n')
+            .map(|rel| pos + rel)
+            .unwrap_or(self.draft.len());
+        (
+            line_idx,
+            &self.draft[line_start..pos],
+            &self.draft[line_start..line_end],
+        )
+    }
 }
 
 /// Drag threshold in screen px (spec 05 §3.2: "< 3 px movement is a click").
