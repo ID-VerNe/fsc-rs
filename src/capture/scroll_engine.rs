@@ -515,7 +515,7 @@ fn match_offset(
             let py = (y + d) as usize;
             let diff = prev_sums[py].abs_diff(cur_sums[y as usize]);
             if diff > 0 {
-                lb_mismatches += ((diff + 764) / 765) as i32;
+                lb_mismatches += diff.div_ceil(765) as i32;
                 if lb_mismatches > limit {
                     pruned = true;
                     break;

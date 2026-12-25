@@ -143,6 +143,10 @@ fn scanline_pixel_ceil(threshold: f64, x_min: i32, x_max: i32) -> i32 {
 /// Crop the bounding box of `poly` from a 24-bit BGR `master` image and mask
 /// every pixel whose centre lies outside `poly` to `backdrop_bgr`.
 ///
+/// Uses an Active Edge Table (scanline intersection filling) over `[y0, y0 + h)`
+/// so complexity is `O(W * H + H * K + V)` instead of `O(W * H * V)` while
+/// preserving exact pixel-centre parity with [`point_in_polygon`].
+///
 /// Returns `(min_x, min_y, width, height, pixels_bgr)` in image coordinates.
 pub fn crop_polygon_bgr(
     master: &[u8],
@@ -206,7 +210,7 @@ pub fn crop_polygon_bgr(
         if !bucket.is_empty() {
             active.extend_from_slice(bucket);
         }
-        if active.is_empty() {
+        if active.len() < 2 {
             continue;
         }
 
@@ -428,7 +432,7 @@ fn paint_overlay(st: &FreehandState) {
         // Draw live freehand outline.
         if st.points.len() >= 2 {
             let pen_w = if st.dpi >= 192 { 3 } else { 2 };
-            let pen = CreatePen(PS_SOLID as i32, pen_w, OUTLINE_COLOR);
+            let pen = CreatePen(PS_SOLID, pen_w, OUTLINE_COLOR);
             if !pen.is_null() {
                 let old_pen = SelectObject(st.work.dc(), pen as _);
                 let gdi_pts: Vec<POINT> = st.points.iter().map(|&(x, y)| POINT { x, y }).collect();
@@ -438,7 +442,7 @@ fn paint_overlay(st: &FreehandState) {
             }
             // Faint closing segment from last point back to first.
             if st.points.len() >= 3 {
-                let pen = CreatePen(PS_SOLID as i32, 1, CLOSE_LINE_COLOR);
+                let pen = CreatePen(PS_SOLID, 1, CLOSE_LINE_COLOR);
                 if !pen.is_null() {
                     let old_pen = SelectObject(st.work.dc(), pen as _);
                     let close_pts = [
@@ -776,5 +780,92 @@ mod tests {
             assert!(res.2 > 1800 && res.3 > 900);
             assert_eq!(res.4.len(), (res.2 as usize) * (res.3 as usize) * 3);
         }
+    }
+
+    #[test]
+    fn crop_polygon_bgr_matches_point_in_polygon_bit_for_bit() {
+        let w = 64i32;
+        let h = 48i32;
+        let stride = ((w as usize * 3) + 3) & !3;
+        let mut master = vec![0u8; stride * h as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let i = y * stride + x * 3;
+                master[i] = ((x * 7 + y * 13) % 251) as u8;
+                master[i + 1] = ((x * 11 + y * 5) % 251) as u8;
+                master[i + 2] = ((x * 17 + y * 3) % 251) as u8;
+            }
+        }
+
+        // Concave C-shape, self-intersecting hourglass, and out-of-bounds clipped star.
+        let cases: &[&[(i32, i32)]] = &[
+            &[
+                (5, 5),
+                (55, 5),
+                (55, 14),
+                (18, 14),
+                (18, 34),
+                (55, 34),
+                (55, 43),
+                (5, 43),
+            ],
+            &[(8, 4), (54, 42), (54, 4), (8, 42)],
+            &[(-10, 10), (30, -8), (72, 24), (40, 56), (12, 28)],
+        ];
+
+        for poly in cases {
+            let (x0, y0, cw, ch, actual) =
+                crop_polygon_bgr(&master, stride, w, h, poly, BACKDROP_BGR).expect("crop");
+            let mut expected = vec![0u8; (cw as usize) * (ch as usize) * 3];
+            for row in 0..ch {
+                let sy = y0 + row;
+                let py = sy as f64 + 0.5;
+                let src_row = sy as usize * stride;
+                let dst_row = row as usize * (cw as usize) * 3;
+                for col in 0..cw {
+                    let sx = x0 + col;
+                    let px = sx as f64 + 0.5;
+                    let dst = dst_row + col as usize * 3;
+                    if point_in_polygon(px, py, poly) {
+                        let src = src_row + sx as usize * 3;
+                        expected[dst..dst + 3].copy_from_slice(&master[src..src + 3]);
+                    } else {
+                        expected[dst..dst + 3].copy_from_slice(&BACKDROP_BGR);
+                    }
+                }
+            }
+            assert_eq!(actual, expected, "scanline crop diverged from ray-casting");
+        }
+    }
+
+    #[test]
+    fn crop_polygon_bgr_handles_1000_vertex_polygon_quickly() {
+        let w = 640i32;
+        let h = 480i32;
+        let stride = ((w as usize * 3) + 3) & !3;
+        let master = vec![42u8; stride * h as usize];
+        let n = 1000usize;
+        let mut poly = Vec::with_capacity(n);
+        for i in 0..n {
+            let theta = (i as f64) * std::f64::consts::TAU / (n as f64);
+            let r = 180.0 + 30.0 * (theta * 7.0).sin();
+            let x = (320.0 + r * theta.cos()).round() as i32;
+            let y = (240.0 + r * theta.sin()).round() as i32;
+            poly.push((x, y));
+        }
+        let t0 = std::time::Instant::now();
+        let (_, _, cw, ch, px) =
+            crop_polygon_bgr(&master, stride, w, h, &poly, BACKDROP_BGR).expect("crop");
+        let elapsed = t0.elapsed();
+        assert!(cw > 300 && ch > 300);
+        assert_eq!(px.len(), (cw as usize) * (ch as usize) * 3);
+        // Centre pixel is inside the star; corner pixel is outside.
+        let center_idx = ((ch / 2) as usize * cw as usize + (cw / 2) as usize) * 3;
+        assert_eq!(&px[center_idx..center_idx + 3], &[42, 42, 42]);
+        assert_eq!(&px[0..3], &BACKDROP_BGR);
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "scanline 1000-vertex crop took unexpectedly long: {elapsed:?}"
+        );
     }
 }

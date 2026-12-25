@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::Arc;
 
 pub(super) const MAX_UNDO: usize = 20;
 
@@ -181,17 +182,17 @@ pub(super) fn point_in_selection(
             if freehand.len() < 3 {
                 return true;
             }
-            // Ray-casting point-in-polygon.
-            let px = x as f32 + 0.5;
-            let py = y as f32 + 0.5;
+            // Ray-casting point-in-polygon (exact f64 match with `SelectionMask`).
+            let px = x as f64 + 0.5;
+            let py = y as f64 + 0.5;
             let mut inside = false;
             let n = freehand.len();
             let mut j = n - 1;
             for i in 0..n {
-                let (xi, yi) = (freehand[i].0 as f32, freehand[i].1 as f32);
-                let (xj, yj) = (freehand[j].0 as f32, freehand[j].1 as f32);
-                let intersects = ((yi > py) != (yj > py))
-                    && (px < (xj - xi) * (py - yi) / ((yj - yi) + 1e-6) + xi);
+                let (xi, yi) = (freehand[i].0 as f64, freehand[i].1 as f64);
+                let (xj, yj) = (freehand[j].0 as f64, freehand[j].1 as f64);
+                let intersects =
+                    ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi);
                 if intersects {
                     inside = !inside;
                 }
@@ -202,225 +203,171 @@ pub(super) fn point_in_selection(
     }
 }
 
-/// Non-horizontal polygon edge stored in original vertex order `(i, j)` so the
-/// scanline crossing calculation matches `point_in_selection` bit-for-bit.
-#[derive(Clone, Copy)]
-struct ScanEdgeF32 {
-    xi: f32,
-    yi: f32,
-    xj: f32,
-    yj: f32,
-    y_max: i32,
-}
-
-/// Find the smallest integer `sx` in `[x_min, x_max]` whose pixel centre
-/// `sx as f32 + 0.5` is `>= threshold`.
-#[inline]
-fn scanline_pixel_ceil_f32(threshold: f32, x_min: i32, x_max: i32) -> i32 {
-    let mut sx = (threshold - 0.5).ceil().clamp(x_min as f32, x_max as f32) as i32;
-    while sx > x_min && ((sx - 1) as f32 + 0.5) >= threshold {
-        sx -= 1;
-    }
-    while sx < x_max && (sx as f32 + 0.5) < threshold {
-        sx += 1;
-    }
-    sx
-}
-
-enum SelectionMaskKind {
-    /// Every pixel inside `bounds` is selected (`Rect`, `Pan`, or `Freehand*` with < 3 vertices).
-    All,
-    /// Analytic ellipse test matching `point_in_selection`.
-    Oval { cx: f32, cy: f32, rx: f32, ry: f32 },
-    /// Analytic rounded-rectangle test matching `point_in_selection`.
-    RoundRect {
-        cx: f32,
-        cy: f32,
-        qx: f32,
-        qy: f32,
-        rad: f32,
-    },
-    /// Pre-rasterized scanline byte mask over `bounds` (`width = bounds.r - bounds.l`).
-    Bitmap { width: usize, data: Vec<u8> },
-}
-
-/// Precomputed `O(1)`-per-pixel selection mask.
+/// Precomputed selection mask for whole-region operations (`crop_selection`,
+/// `delete_selection`, `apply_masked_effect`, `effect_spotlight`,
+/// `copy_rect_to_clipboard`).
 ///
-/// For `SelMode::Freehand` and `SelMode::Freehand2`, rasterizes the polygon once
-/// with a scanline edge table using the exact `f32` crossing formula from
-/// `point_in_selection`. For analytic shapes (`Rect`, `Pan`, `Oval`, `RoundRect`),
-/// evaluates the shape in `O(1)` without allocating a bitmap.
+/// For `SelMode::Freehand | SelMode::Freehand2`, rasterizes the polygon once
+/// with an Active Edge Table (scanline intersection filling) into a compact
+/// 1-bit-per-pixel mask over `sel`, reducing per-pixel queries from `O(V)` to
+/// `O(1)` while preserving exact parity with [`point_in_selection`].
 pub(super) struct SelectionMask {
-    bounds: SelBox,
-    kind: SelectionMaskKind,
+    sel: SelBox,
+    mode: SelMode,
+    /// Tightly packed row-major bitset for freehand polygons (`None` for
+    /// analytic shapes or degenerate `< 3`-vertex freehand paths).
+    bits: Option<Vec<u64>>,
+    width: usize,
 }
 
 impl SelectionMask {
-    pub(super) fn new(
-        sel: SelBox,
-        mode: SelMode,
-        freehand: &[(i32, i32)],
-        img_w: i32,
-        img_h: i32,
-    ) -> Self {
-        let bounds = SelBox {
-            l: sel.l.max(0),
-            t: sel.t.max(0),
-            r: sel.r.min(img_w),
-            b: sel.b.min(img_h),
-        };
-        if bounds.l >= bounds.r || bounds.t >= bounds.b {
+    pub(super) fn new(sel: SelBox, mode: SelMode, freehand: &[(i32, i32)]) -> Self {
+        let w = sel.width().max(0) as usize;
+        let h = sel.height().max(0) as usize;
+        if !matches!(mode, SelMode::Freehand | SelMode::Freehand2)
+            || freehand.len() < 3
+            || w == 0
+            || h == 0
+        {
             return Self {
-                bounds,
-                kind: SelectionMaskKind::All,
+                sel,
+                mode,
+                bits: None,
+                width: w,
             };
         }
-        let kind = match mode {
-            SelMode::Rect | SelMode::Pan => SelectionMaskKind::All,
-            SelMode::Oval => SelectionMaskKind::Oval {
-                cx: (sel.l + sel.r) as f32 * 0.5,
-                cy: (sel.t + sel.b) as f32 * 0.5,
-                rx: ((sel.r - sel.l) as f32 * 0.5).max(0.5),
-                ry: ((sel.b - sel.t) as f32 * 0.5).max(0.5),
-            },
-            SelMode::RoundRect => {
-                let w = (sel.r - sel.l) as f32;
-                let h = (sel.b - sel.t) as f32;
-                let rad = 14.0_f32.min(w * 0.25).min(h * 0.25).max(1.0);
-                SelectionMaskKind::RoundRect {
-                    cx: (sel.l + sel.r) as f32 * 0.5,
-                    cy: (sel.t + sel.b) as f32 * 0.5,
-                    qx: (w * 0.5 - rad).max(0.0),
-                    qy: (h * 0.5 - rad).max(0.0),
-                    rad,
-                }
-            }
-            SelMode::Freehand | SelMode::Freehand2 => {
-                if freehand.len() < 3 {
-                    SelectionMaskKind::All
-                } else {
-                    Self::rasterize_freehand(bounds, freehand)
-                }
-            }
-        };
-        Self { bounds, kind }
-    }
 
-    fn rasterize_freehand(bounds: SelBox, freehand: &[(i32, i32)]) -> SelectionMaskKind {
-        let x0 = bounds.l;
-        let y0 = bounds.t;
-        let x1 = bounds.r;
-        let y1 = bounds.b;
-        let w = (x1 - x0) as usize;
-        let h = (y1 - y0) as usize;
-        let mut data = vec![0u8; w * h];
+        #[derive(Clone, Copy)]
+        struct Edge {
+            xi: f64,
+            yi: f64,
+            xj: f64,
+            yj: f64,
+            y_end: i32,
+        }
 
-        let mut buckets: Vec<Vec<ScanEdgeF32>> = vec![Vec::new(); h];
+        #[inline]
+        fn col_bound(x_int: f64, min_x: i32, max_x: i32) -> i32 {
+            let mut sx = (x_int - 0.5).ceil().clamp(min_x as f64, max_x as f64) as i32;
+            while sx > min_x && ((sx - 1) as f64 + 0.5) >= x_int {
+                sx -= 1;
+            }
+            while sx < max_x && (sx as f64 + 0.5) < x_int {
+                sx += 1;
+            }
+            sx
+        }
+
+        let mut buckets: Vec<Vec<Edge>> = vec![Vec::new(); h];
         let n = freehand.len();
         let mut j = n - 1;
         for i in 0..n {
-            let (p_ix, p_iy) = freehand[i];
-            let (p_jx, p_jy) = freehand[j];
-            if p_iy != p_jy {
-                let y_min = p_iy.min(p_jy);
-                let y_max = p_iy.max(p_jy);
-                let start_sy = y_min.max(y0);
-                let end_sy = y_max.min(y1);
-                if start_sy < end_sy {
-                    buckets[(start_sy - y0) as usize].push(ScanEdgeF32 {
-                        xi: p_ix as f32,
-                        yi: p_iy as f32,
-                        xj: p_jx as f32,
-                        yj: p_jy as f32,
-                        y_max,
-                    });
-                }
-            }
+            let (p_xi, p_yi) = freehand[i];
+            let (p_xj, p_yj) = freehand[j];
             j = i;
+            if p_yi == p_yj {
+                continue;
+            }
+            let y_min = p_yi.min(p_yj);
+            let y_max = p_yi.max(p_yj);
+            let sy_start = y_min.max(sel.t);
+            let sy_end = y_max.min(sel.b);
+            if sy_start >= sy_end {
+                continue;
+            }
+            buckets[(sy_start - sel.t) as usize].push(Edge {
+                xi: p_xi as f64,
+                yi: p_yi as f64,
+                xj: p_xj as f64,
+                yj: p_yj as f64,
+                y_end: sy_end,
+            });
         }
 
-        let mut active: Vec<ScanEdgeF32> = Vec::new();
-        let mut crossings: Vec<f32> = Vec::new();
+        let total_bits = w.saturating_mul(h);
+        let mut bits = vec![0u64; total_bits.div_ceil(64)];
+        let mut active: Vec<Edge> = Vec::new();
+        let mut xs: Vec<f64> = Vec::new();
+
         for (row, bucket) in buckets.iter().enumerate() {
-            let sy = y0 + row as i32;
-            active.retain(|e| sy < e.y_max);
+            let sy = sel.t + row as i32;
+            active.retain(|e| sy < e.y_end);
             if !bucket.is_empty() {
                 active.extend_from_slice(bucket);
             }
-            if active.is_empty() {
+            if active.len() < 2 {
                 continue;
             }
-
-            let py = sy as f32 + 0.5;
-            crossings.clear();
+            let py = sy as f64 + 0.5;
+            xs.clear();
             for e in &active {
-                crossings.push((e.xj - e.xi) * (py - e.yi) / ((e.yj - e.yi) + 1e-6_f32) + e.xi);
+                xs.push((e.xj - e.xi) * (py - e.yi) / (e.yj - e.yi) + e.xi);
             }
-            crossings.sort_unstable_by(f32::total_cmp);
+            xs.sort_unstable_by(f64::total_cmp);
 
-            let row_offset = row * w;
-            for &[x_left, x_right] in crossings.as_chunks::<2>().0 {
-                let sx_start = scanline_pixel_ceil_f32(x_left, x0, x1);
-                let sx_end = scanline_pixel_ceil_f32(x_right, x0, x1);
-                if sx_start < sx_end {
-                    let col_start = (sx_start - x0) as usize;
-                    let col_end = (sx_end - x0) as usize;
-                    data[row_offset + col_start..row_offset + col_end].fill(1);
+            let row_base = row * w;
+            for &[x_left, x_right] in xs.as_chunks::<2>().0 {
+                let s = col_bound(x_left, sel.l, sel.r);
+                let e = col_bound(x_right, sel.l, sel.r);
+                if e <= s {
+                    continue;
+                }
+                let start_bit = row_base + (s - sel.l) as usize;
+                let end_bit = row_base + (e - sel.l) as usize;
+                let first_word = start_bit >> 6;
+                let last_word = (end_bit - 1) >> 6;
+                let first_mask = !0u64 << (start_bit & 63);
+                let last_shift = end_bit & 63;
+                let last_mask = if last_shift == 0 {
+                    !0u64
+                } else {
+                    (1u64 << last_shift) - 1
+                };
+                if first_word == last_word {
+                    bits[first_word] |= first_mask & last_mask;
+                } else {
+                    bits[first_word] |= first_mask;
+                    for word in &mut bits[first_word + 1..last_word] {
+                        *word = !0u64;
+                    }
+                    bits[last_word] |= last_mask;
                 }
             }
         }
 
-        SelectionMaskKind::Bitmap { width: w, data }
+        Self {
+            sel,
+            mode,
+            bits: Some(bits),
+            width: w,
+        }
     }
 
     #[inline]
     pub(super) fn contains(&self, x: i32, y: i32) -> bool {
-        if x < self.bounds.l || x >= self.bounds.r || y < self.bounds.t || y >= self.bounds.b {
+        if x < self.sel.l || x >= self.sel.r || y < self.sel.t || y >= self.sel.b {
             return false;
         }
-        match &self.kind {
-            SelectionMaskKind::All => true,
-            SelectionMaskKind::Oval { cx, cy, rx, ry } => {
-                let nx = (x as f32 + 0.5 - cx) / rx;
-                let ny = (y as f32 + 0.5 - cy) / ry;
-                nx * nx + ny * ny <= 1.0
-            }
-            SelectionMaskKind::RoundRect {
-                cx,
-                cy,
-                qx,
-                qy,
-                rad,
-            } => {
-                let dx = (x as f32 + 0.5 - cx).abs();
-                let dy = (y as f32 + 0.5 - cy).abs();
-                if dx <= *qx || dy <= *qy {
-                    return true;
-                }
-                let ux = (dx - qx) / rad;
-                let uy = (dy - qy) / rad;
-                ux * ux + uy * uy <= 1.0
-            }
-            SelectionMaskKind::Bitmap { width, data } => {
-                let idx = (y - self.bounds.t) as usize * width + (x - self.bounds.l) as usize;
-                data[idx] != 0
-            }
+        if let Some(bits) = &self.bits {
+            let idx = (y - self.sel.t) as usize * self.width + (x - self.sel.l) as usize;
+            return (bits[idx >> 6] & (1u64 << (idx & 63))) != 0;
         }
+        point_in_selection(x, y, self.sel, self.mode, &[])
     }
 }
 
 pub(super) struct Tab {
     pub(super) name: String,
-    pub(super) image: RgbaImage,
-    pub(super) undo: Vec<RgbaImage>,
-    pub(super) redo: Vec<RgbaImage>,
+    pub(super) image: Arc<RgbaImage>,
+    pub(super) undo: Vec<Arc<RgbaImage>>,
+    pub(super) redo: Vec<Arc<RgbaImage>>,
 }
 
 impl Tab {
-    pub(super) fn new(name: String, image: RgbaImage) -> Self {
+    pub(super) fn new(name: String, image: impl Into<Arc<RgbaImage>>) -> Self {
         Self {
             name,
-            image,
+            image: image.into(),
             undo: Vec::new(),
             redo: Vec::new(),
         }
@@ -430,7 +377,7 @@ impl Tab {
 impl Preview {
     pub(super) fn sync_active_tab(&mut self) {
         if let (Some(img), Some(tab)) = (&self.image, self.tabs.get_mut(self.active_tab)) {
-            tab.image = img.clone();
+            tab.image = Arc::clone(img);
             tab.undo = self.undo.clone();
             tab.redo = self.redo.clone();
         }
@@ -438,10 +385,10 @@ impl Preview {
 
     pub(super) fn load_tab_state(&mut self, i: usize) {
         self.active_tab = i;
-        let img = self.tabs[i].image.clone();
+        let img = Arc::clone(&self.tabs[i].image);
         self.undo = self.tabs[i].undo.clone();
         self.redo = self.tabs[i].redo.clone();
-        self.image = Some(img.clone());
+        self.image = Some(Arc::clone(&img));
         unsafe { self.reload_dib(&img) };
         self.sel = None;
         self.drag_mode = DragMode::None;
@@ -497,7 +444,7 @@ impl Preview {
     }
 
     pub(super) fn push_undo(&mut self) {
-        let Some(cur) = self.image.clone() else {
+        let Some(cur) = self.image.as_ref().map(Arc::clone) else {
             return;
         };
         if self.undo.len() >= MAX_UNDO {
@@ -511,10 +458,10 @@ impl Preview {
         let Some(prev) = self.undo.pop() else {
             return false;
         };
-        if let Some(cur) = self.image.clone() {
+        if let Some(cur) = self.image.take() {
             self.redo.push(cur);
         }
-        self.image = Some(prev.clone());
+        self.image = Some(Arc::clone(&prev));
         unsafe { self.reload_dib(&prev) };
         self.sync_active_tab();
         self.sel = None;
@@ -526,10 +473,10 @@ impl Preview {
         let Some(next) = self.redo.pop() else {
             return false;
         };
-        if let Some(cur) = self.image.clone() {
+        if let Some(cur) = self.image.take() {
             self.undo.push(cur);
         }
-        self.image = Some(next.clone());
+        self.image = Some(Arc::clone(&next));
         unsafe { self.reload_dib(&next) };
         self.sync_active_tab();
         self.sel = None;
@@ -795,13 +742,7 @@ impl Preview {
         if x1 <= x0 || y1 <= y0 {
             return;
         }
-        let mask = SelectionMask::new(
-            sel,
-            self.sel_mode,
-            &self.freehand,
-            img.width as i32,
-            img.height as i32,
-        );
+        let mask = SelectionMask::new(sel, self.sel_mode, &self.freehand);
         let mut out = RgbaImage::new((x1 - x0) as usize, (y1 - y0) as usize);
         for y in y0..y1 {
             for x in x0..x1 {
@@ -820,19 +761,10 @@ impl Preview {
         let Some(sel) = self.sel else {
             return;
         };
-        let Some(img) = self.image.as_ref() else {
-            return;
-        };
-        if sel.is_empty() {
+        if self.image.is_none() || sel.is_empty() {
             return;
         }
-        let mask = SelectionMask::new(
-            sel,
-            self.sel_mode,
-            &self.freehand,
-            img.width as i32,
-            img.height as i32,
-        );
+        let mask = SelectionMask::new(sel, self.sel_mode, &self.freehand);
         self.delete_selection_with_mask(sel, &mask);
     }
 
@@ -843,7 +775,7 @@ impl Preview {
         if sel.is_empty() {
             return;
         }
-        let mut out = img.clone();
+        let mut out = (**img).clone();
         for y in sel.t.max(0)..sel.b.min(out.height as i32) {
             for x in sel.l.max(0)..sel.r.min(out.width as i32) {
                 if mask.contains(x, y) {
@@ -861,8 +793,9 @@ impl Preview {
     }
 
     pub(super) fn replace_image(&mut self, image: RgbaImage) {
-        self.image = Some(image.clone());
-        unsafe { self.reload_dib(&image) };
+        let shared = Arc::new(image);
+        self.image = Some(Arc::clone(&shared));
+        unsafe { self.reload_dib(&shared) };
         self.sync_active_tab();
         self.sel = None;
         self.invalidate();
@@ -922,13 +855,7 @@ impl Preview {
         let sel = self.sel.filter(|s| !s.is_empty());
         let next = match sel {
             Some(s) => {
-                let mask = SelectionMask::new(
-                    s,
-                    self.sel_mode,
-                    &self.freehand,
-                    img.width as i32,
-                    img.height as i32,
-                );
+                let mask = SelectionMask::new(s, self.sel_mode, &self.freehand);
                 f(img, &|x, y| mask.contains(x, y))
             }
             None => f(img, &|_, _| true),
@@ -965,13 +892,7 @@ impl Preview {
         let Some(img) = self.image.as_ref() else {
             return;
         };
-        let mask = SelectionMask::new(
-            sel,
-            self.sel_mode,
-            &self.freehand,
-            img.width as i32,
-            img.height as i32,
-        );
+        let mask = SelectionMask::new(sel, self.sel_mode, &self.freehand);
         let next = ops::spotlight(img, 0.35, |x, y| mask.contains(x, y));
         self.apply_image_edit(next);
     }
