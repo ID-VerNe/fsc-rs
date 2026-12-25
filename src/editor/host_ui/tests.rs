@@ -515,6 +515,7 @@ fn headless_page() -> Page {
     let handle = EditorHandle {
         tx,
         out: Arc::new(Mutex::new(out_rx)),
+        ctx: Arc::new(std::sync::OnceLock::new()),
     };
     Page {
         rx,
@@ -524,6 +525,7 @@ fn headless_page() -> Page {
         base: None,
         base_tex: None,
         annot_tex: None,
+        chess_tex: None,
         font: None,
         opened_at: None,
         reported_first_paint: false,
@@ -1081,9 +1083,9 @@ fn test_page(visible: bool) -> Page {
         emoji_picker: false,
         cursor_picker: false,
         show_shadow: false,
-        save_then_close: SaveThenClose::default(),
         last_lang: crate::i18n::Lang::EnUs,
         object_clipboard: Vec::new(),
+        panning: false,
     }
 }
 
