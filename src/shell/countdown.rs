@@ -191,7 +191,7 @@ fn run_countdown(delay_secs: i32, show_countdown: bool) -> bool {
             let hwnd = CreateWindowExA(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 class.as_ptr(),
-                b"Countdown\0".as_ptr(),
+                c"Countdown".as_ptr().cast(),
                 WS_POPUP,
                 x.max(0),
                 y.max(0),

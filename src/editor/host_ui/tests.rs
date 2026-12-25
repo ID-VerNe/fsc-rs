@@ -551,6 +551,8 @@ fn headless_page() -> Page {
         last_lang: crate::i18n::Lang::EnUs,
         object_clipboard: Vec::new(),
         panning: false,
+        session_dirty: SessionDirty::default(),
+        confirm_discard: false,
     }
 }
 
@@ -994,6 +996,8 @@ fn sync_base_dimensions_tracks_crop_and_undo_redo() {
         last_lang: crate::i18n::Lang::EnUs,
         object_clipboard: Vec::new(),
         panning: false,
+        session_dirty: SessionDirty::default(),
+        confirm_discard: false,
     };
 
     assert_eq!(page.active_size(), Some((20, 10)));
@@ -1034,4 +1038,77 @@ fn sync_base_dimensions_tracks_crop_and_undo_redo() {
         page.base.as_ref().map(|b| (b.width, b.height)),
         Some((cropped_w, cropped_h))
     );
+}
+
+#[test]
+fn escape_cancels_active_operation_then_guards_dirty_close_with_modal() {
+    let mut page = headless_page();
+    page.mark_session_clean();
+
+    // Clean canvas: Esc requests cancel, and request_cancel() allows immediate close.
+    let (accepted, cancel) = press_key(&mut page, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(!accepted);
+    assert!(cancel);
+    assert!(page.request_cancel());
+    assert!(!page.confirm_discard);
+
+    // Dirty canvas with a committed object: Esc triggers cancel -> request_cancel()
+    // opens confirmation modal instead of closing immediately.
+    page.board.add_object(model::DrawObject::new(
+        1,
+        model::Kind::Rect,
+        Geom::Box {
+            l: 10.0,
+            t: 10.0,
+            r: 50.0,
+            b: 40.0,
+            round: 0.0,
+            oval: false,
+        },
+    ));
+    let (accepted, cancel) = press_key(&mut page, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(!accepted);
+    assert!(cancel);
+    assert!(!page.request_cancel());
+    assert!(page.confirm_discard);
+
+    // While the modal is open, pressing Esc dismisses the modal ("Keep Editing")
+    // without closing Draw or discarding the annotation.
+    let (accepted, cancel) = press_key(&mut page, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(!accepted);
+    assert!(!cancel);
+    assert!(!page.confirm_discard);
+    assert_eq!(page.board.objects.len(), 1);
+}
+
+#[test]
+fn idle_visible_draw_editor_schedules_no_polling_repaints() {
+    // Visible + idle: 0 Hz on-demand (no periodic timer).
+    assert_eq!(
+        decide_repaint_schedule(true, false, false, false),
+        RepaintSchedule::OnDemand
+    );
+
+    // Visible + any active work (dirty layer, pointer drag, first paint): immediate.
+    assert_eq!(
+        decide_repaint_schedule(true, true, false, false),
+        RepaintSchedule::Immediate
+    );
+    assert_eq!(
+        decide_repaint_schedule(true, false, true, false),
+        RepaintSchedule::Immediate
+    );
+    assert_eq!(
+        decide_repaint_schedule(true, false, false, true),
+        RepaintSchedule::Immediate
+    );
+
+    // Hidden: low-frequency fallback timer (strictly slower than the old 80ms / 12.5 Hz poll).
+    match decide_repaint_schedule(false, false, false, false) {
+        RepaintSchedule::After(d) => {
+            assert_eq!(d, std::time::Duration::from_millis(HIDDEN_POLL_MS));
+            assert!(d >= std::time::Duration::from_millis(200));
+        }
+        other => panic!("expected After(..), got {other:?}"),
+    }
 }

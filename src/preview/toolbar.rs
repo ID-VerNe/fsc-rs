@@ -328,7 +328,7 @@ impl Preview {
 
     /// Hit-test a click on the top tab strip (`TOOLBAR_H .. TOOLBAR_H + TAB_H`).
     pub(super) fn tab_click(&mut self, x: i32, y: i32) -> bool {
-        if y < TOOLBAR_H || y >= TOOLBAR_H + TAB_H {
+        if !(TOOLBAR_H..TOOLBAR_H + TAB_H).contains(&y) {
             return false;
         }
         unsafe {
@@ -405,10 +405,7 @@ impl Preview {
             CMD_SAVE_ALL => self.save_all_tabs(),
             CMD_PRINT => self.print_image(),
             CMD_CLOSE_WIN => {
-                self.closed = true;
-                if !self.hwnd.is_null() {
-                    unsafe { DestroyWindow(self.hwnd) };
-                }
+                self.request_close_window();
             }
             CMD_UNDO => {
                 self.undo();
@@ -779,8 +776,7 @@ impl Preview {
             }
             5 => self.paste_clipboard(),
             6 => {
-                self.closed = true;
-                unsafe { DestroyWindow(self.hwnd) };
+                self.request_close_window();
             }
             7 => self.crop_selection(),
             8 => self.delete_selection(),
