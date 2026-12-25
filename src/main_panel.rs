@@ -1650,9 +1650,22 @@ fn paint(hwnd: HWND, m: &PanelMetrics) {
         SelectObject(hdc, old);
         DeleteObject(green as *mut _);
 
+        let title_font = crate::win32_gdi::create_dpi_font(m.dpi as i32, 13, 400, b"Segoe UI\0");
+        let old_font = if !title_font.is_null() {
+            SelectObject(hdc, title_font as *mut _)
+        } else {
+            std::ptr::null_mut()
+        };
         SetBkMode(hdc, TRANSPARENT as i32);
         SetTextColor(hdc, pal.text);
-        crate::win32_gdi::text_out_w(hdc, s(22), s(5), crate::i18n::t("app.title"));
+        let title_y = ((m.header_h - s(13)) / 2).max(1);
+        crate::win32_gdi::text_out_w(hdc, s(22), title_y, crate::i18n::t("app.title"));
+        if !old_font.is_null() {
+            SelectObject(hdc, old_font);
+        }
+        if !title_font.is_null() {
+            DeleteObject(title_font as *mut _);
+        }
 
         // Minimise and close button bounds + centered glyphs (matching title_hit).
         let min_rc = minimize_button_rect(m);
@@ -1965,6 +1978,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 m.panel_h,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
+            sync_panel_tooltips(&m);
             InvalidateRect(hwnd, std::ptr::null(), 1);
             0
         }
@@ -2213,7 +2227,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 
 /// Create the panel and show it at the upper-right of the primary work area.
 pub fn create(parent: HWND, icon: IconSize) -> HWND {
-    let m = panel_metrics(icon);
+    let saved = load_panel_state();
+    let initial_dpi = unsafe {
+        if let (Some(sx), Some(sy)) = (saved.x, saved.y) {
+            crate::capture::tips::monitor_dpi_at(sx, sy) as u32
+        } else {
+            crate::capture::tips::monitor_dpi_at(0, 0) as u32
+        }
+    };
+    let m = panel_metrics_for_dpi(icon, initial_dpi);
     ACTIVE_ICON.store(icon.as_i8() as i32, std::sync::atomic::Ordering::Relaxed);
     let class = b"FSCaptureMainPanel\0";
     let hinst = unsafe { GetModuleHandleA(std::ptr::null()) };
@@ -2234,7 +2256,6 @@ pub fn create(parent: HWND, icon: IconSize) -> HWND {
     unsafe {
         RegisterClassExA(&wc);
     }
-    let saved = load_panel_state();
     let (x, y, edge, hidden, pinned) = restore_initial_placement(saved, &m);
     let hwnd = unsafe {
         CreateWindowExA(
@@ -2270,7 +2291,7 @@ pub fn create(parent: HWND, icon: IconSize) -> HWND {
     unsafe {
         SetWindowLongPtrA(hwnd, GWLP_USERDATA, parent as isize);
         let dpi = window_dpi(hwnd);
-        if dpi != BASE_DPI {
+        if dpi != initial_dpi {
             let scaled = panel_metrics_for_dpi(icon, dpi);
             let (sx, sy) = if let Some(e) = edge {
                 let mut rc = RECT::default();
@@ -2396,6 +2417,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn panel_metrics_for_dpi_scales_cleanly_and_preserves_96_dpi_baseline() {
+        let m96 = panel_metrics_for_dpi(IconSize::Small, 96);
+        assert_eq!(m96, panel_metrics(IconSize::Small));
+
+        let m144 = panel_metrics_for_dpi(IconSize::Small, 144);
+        assert_eq!(m144.header_h, 36);
+        assert!(m144.panel_w > m96.panel_w);
+        assert!(m144.panel_h > m96.panel_h);
+
+        let m192 = panel_metrics_for_dpi(IconSize::Small, 192);
+        assert_eq!(m192.header_h, 48);
+        assert_eq!(m192.panel_w, m96.panel_w * 2);
+        assert_eq!(m192.panel_h, m96.panel_h * 2);
+        assert_eq!(title_hit(m192.panel_w - 10, 10, &m192), Some(CMD_EXIT));
+        assert_eq!(title_hit(m192.panel_w - 60, 10, &m192), Some(CMD_MORE + 1));
     }
 
     #[test]

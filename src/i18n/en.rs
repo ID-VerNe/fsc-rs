@@ -193,6 +193,8 @@ pub const EN: &[(&str, &str)] = &[
     ("draw.object_count", "{n} object(s)"),
     ("draw.pick_emoji", "Pick emoji…"),
     ("draw.pick_cursor", "Pick cursor…"),
+    ("draw.text_scale", "Text scale"),
+    ("draw.text_scale_tip", "Resize Draw UI text (100%–200%)"),
     (
         "draw.ready_hint",
         "This tool allows you to add annotation objects such as Text, Lines, Rectangles, Ovals and Highlights to the image.",

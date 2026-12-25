@@ -119,6 +119,9 @@ fn dummy_dialog_runtime() -> Box<DialogRuntime> {
     let hotkeys: HotkeyControls = unsafe { std::mem::zeroed() };
     Box::new(DialogRuntime {
         hwnd: std::ptr::null_mut(),
+        dpi: 96,
+        font: std::ptr::null_mut(),
+        layouts: Vec::new(),
         tab_ctrl: std::ptr::null_mut(),
         error_label: std::ptr::null_mut(),
         bg_brush: std::ptr::null_mut(),
@@ -184,6 +187,18 @@ fn dialog_session_guard_clears_dlg_and_pending_actions_on_panic() {
         remaining, 0,
         "PENDING_ACTIONS must be cleared after panic unwind"
     );
+}
+
+#[test]
+fn scaled_control_rect_scales_linearly_across_dpis() {
+    assert_eq!(scaled_control_rect(20, 62, 140, 22, 96), (20, 62, 140, 22));
+    assert_eq!(scaled_control_rect(20, 62, 140, 22, 144), (30, 93, 210, 33));
+    assert_eq!(
+        scaled_control_rect(20, 62, 140, 22, 192),
+        (40, 124, 280, 44)
+    );
+    // Zero/invalid DPI falls back safely to 96 DPI.
+    assert_eq!(scaled_control_rect(20, 62, 140, 22, 0), (20, 62, 140, 22));
 }
 
 #[test]

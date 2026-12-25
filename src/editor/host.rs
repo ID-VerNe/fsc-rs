@@ -320,6 +320,10 @@ struct Page {
     last_lang: crate::i18n::Lang,
     /// In-page object clipboard for Ctrl+C / Ctrl+X / Ctrl+V.
     object_clipboard: Vec<model::DrawObject>,
+    /// UI text scale factor (1.0..=2.0), independent of canvas image zoom.
+    ui_text_scale: f32,
+    /// Last UI text scale applied to egui `Style`.
+    applied_text_scale: f32,
     /// Completion channel for background save worker jobs.
     save_tx: Sender<std::result::Result<PathBuf, ()>>,
     save_rx: Receiver<std::result::Result<PathBuf, ()>>,
@@ -394,8 +398,9 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Result>, handle: EditorHandle, theme: Theme
             .with_title(crate::i18n::t("tb.draw"))
             // TTextBoard.ClientWidth/Height = 1182x572 at 96 dpi.
             .with_inner_size([1182.0, 572.0])
-            // Below this the left rail (17 rows) no longer fits.
-            .with_min_inner_size([900.0, 560.0])
+            // Scrollable rail, action column, and option body allow compact
+            // viewports (WCAG 2.2 SC 1.4.10 reflow on 200%-scaled displays).
+            .with_min_inner_size([640.0, 400.0])
             // The whole point: the window exists before anyone presses D.
             .with_visible(false),
         // winit refuses to build an event loop off the main thread unless
@@ -460,6 +465,8 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Result>, handle: EditorHandle, theme: Theme
                 show_shadow: false,
                 last_lang: crate::i18n::current(),
                 object_clipboard: Vec::new(),
+                ui_text_scale: 1.0,
+                applied_text_scale: 1.0,
                 save_tx,
                 save_rx,
                 widget_had_focus: false,
@@ -1938,6 +1945,8 @@ mod tests {
             show_shadow: false,
             last_lang: crate::i18n::current(),
             object_clipboard: Vec::new(),
+            ui_text_scale: 1.0,
+            applied_text_scale: 1.0,
             save_tx,
             save_rx,
             widget_had_focus: false,

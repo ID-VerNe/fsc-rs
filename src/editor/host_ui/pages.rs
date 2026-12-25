@@ -28,9 +28,13 @@ impl Page {
         );
 
         // One visible tab, like `TTntPageControl` with TabVisible=false:
-        // the active page's caption, then a 24-px content strip.
-        let tab_w = (page.title().len() as f32 * 6.2 + 26.0).max(90.0);
-        let tab = Rect::from_min_max(rect.min, egui::pos2(rect.min.x + tab_w, rect.min.y + 22.0));
+        // the active page's caption, then a scrollable content strip.
+        let s = self.ui_text_scale.clamp(1.0, 2.0);
+        let tab_h = (22.0 * s).min((rect.height() * 0.45).max(22.0));
+        let tab_w = ((page.title().len() as f32 * 6.2 + 26.0) * s)
+            .max(90.0 * s)
+            .min(rect.width());
+        let tab = Rect::from_min_max(rect.min, egui::pos2(rect.min.x + tab_w, rect.min.y + tab_h));
         p.rect_filled(tab, 0.0, pal.surface_bg.to_color32());
         p.line_segment(
             [
@@ -43,7 +47,7 @@ impl Page {
             egui::pos2(tab.min.x + 10.0, tab.center().y),
             Align2::LEFT_CENTER,
             page.title(),
-            FontId::proportional(10.5),
+            FontId::proportional(10.5 * s),
             pal.ink.to_color32(),
         );
         let header_resp = ui.interact(tab, ui.scope_id().with("option_header"), Sense::hover());
@@ -51,23 +55,30 @@ impl Page {
             .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Heading, true, page.title()));
         p.line_segment(
             [
-                egui::pos2(rect.min.x, rect.min.y + 22.0),
-                egui::pos2(rect.max.x, rect.min.y + 22.0),
+                egui::pos2(rect.min.x, rect.min.y + tab_h),
+                egui::pos2(rect.max.x, rect.min.y + tab_h),
             ],
             Stroke::new(1.0, pal.border.to_color32()),
         );
 
         let body = Rect::from_min_max(
-            egui::pos2(rect.min.x + 8.0, rect.min.y + 25.0),
+            egui::pos2(rect.min.x + 8.0, (rect.min.y + tab_h + 3.0).min(rect.max.y)),
             egui::pos2(rect.max.x - 8.0, rect.max.y - 3.0),
         );
         let mut body_ui = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(body)
-                .layout(egui::Layout::left_to_right(egui::Align::TOP).with_main_wrap(true)),
+                .layout(egui::Layout::top_down(egui::Align::LEFT)),
         );
-        body_ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
-        self.page_body(&mut body_ui, page, canvas_size);
+        egui::ScrollArea::vertical()
+            .id_salt("draw_option_body")
+            .auto_shrink([false, false])
+            .show(&mut body_ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0 * s, 3.0 * s);
+                    self.page_body(ui, page, canvas_size);
+                });
+            });
     }
 
     fn page_body(&mut self, ui: &mut Ui, page: PageId, canvas_size: Vec2) {
@@ -1117,85 +1128,102 @@ impl Page {
     /// The Expand Canvas panel (spec 07 §12 `TExpandCanvas`, modeless).
     pub(super) fn expand_window(&mut self, ui: &mut Ui, canvas: Rect) {
         let mut open = true;
+        let s = self.ui_text_scale.clamp(1.0, 2.0);
         let pos = canvas.center() - egui::vec2(130.0, 120.0);
         egui::Window::new(crate::i18n::t("dlg.expand_canvas"))
             .collapsible(false)
-            .resizable(false)
+            .resizable(true)
+            .constrain(true)
             .open(&mut open)
             .default_pos(pos)
             .show(ui.ctx(), |ui| {
-                ui.horizontal(|ui| {
-                    let w_lbl = ui.label(crate::i18n::t("fld.width"));
-                    if ui
-                        .add(egui::DragValue::new(&mut self.expand.width).range(-4000..=4000))
-                        .labelled_by(w_lbl.id)
-                        .changed()
-                    {
-                        self.apply_expand();
-                    }
-                    let h_lbl = ui.label(crate::i18n::t("dlg.height"));
-                    if ui
-                        .add(egui::DragValue::new(&mut self.expand.height).range(-4000..=4000))
-                        .labelled_by(h_lbl.id)
-                        .changed()
-                    {
-                        self.apply_expand();
-                    }
-                });
-                let (cur_w, cur_h) = self.active_size().unwrap_or((0, 0));
-                let nw = (cur_w as i64 + self.expand.width).max(0);
-                let nh = (cur_h as i64 + self.expand.height).max(0);
-                ui.label(
-                    crate::i18n::t("dlg.new_size")
-                        .replace("{w}", &nw.to_string())
-                        .replace("{h}", &nh.to_string()),
-                );
-                ui.label(crate::i18n::t("dlg.anchor"));
-                egui::Grid::new("expand_anchor")
-                    .spacing([2.0, 2.0])
+                egui::ScrollArea::vertical()
+                    .id_salt("expand_window_scroll")
+                    .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        for row in 0..3 {
-                            for col in 0..3 {
-                                let idx = row * 3 + col;
-                                let sel = self.expand.anchor == idx;
-                                let anchor_btn = ui.add_sized(
-                                    EXPAND_ANCHOR_BTN_SIZE,
-                                    egui::Button::new(if sel { "*" } else { "." }).selected(sel),
-                                );
-                                let anchor_name = crate::i18n::t(ANCHOR_KEYS[idx as usize]);
-                                anchor_btn.widget_info(|| {
-                                    egui::WidgetInfo::selected(
-                                        egui::Role::Button,
-                                        ui.is_enabled(),
-                                        sel,
-                                        anchor_name,
-                                    )
-                                });
-                                widget_tooltip(
-                                    ui,
-                                    &anchor_btn,
-                                    &crate::i18n::t("dlg.anchor_tip")
-                                        .replace("{idx}", &idx.to_string()),
-                                    anchor_btn.rect,
-                                );
-                                if anchor_btn.clicked() {
-                                    self.expand.anchor = idx;
-                                    self.apply_expand();
-                                }
+                        ui.horizontal_wrapped(|ui| {
+                            let w_lbl = ui.label(crate::i18n::t("fld.width"));
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut self.expand.width)
+                                        .range(-4000..=4000),
+                                )
+                                .labelled_by(w_lbl.id)
+                                .changed()
+                            {
+                                self.apply_expand();
                             }
-                            ui.end_row();
-                        }
+                            let h_lbl = ui.label(crate::i18n::t("dlg.height"));
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut self.expand.height)
+                                        .range(-4000..=4000),
+                                )
+                                .labelled_by(h_lbl.id)
+                                .changed()
+                            {
+                                self.apply_expand();
+                            }
+                        });
+                        let (cur_w, cur_h) = self.active_size().unwrap_or((0, 0));
+                        let nw = (cur_w as i64 + self.expand.width).max(0);
+                        let nh = (cur_h as i64 + self.expand.height).max(0);
+                        ui.label(
+                            crate::i18n::t("dlg.new_size")
+                                .replace("{w}", &nw.to_string())
+                                .replace("{h}", &nh.to_string()),
+                        );
+                        ui.label(crate::i18n::t("dlg.anchor"));
+                        egui::Grid::new("expand_anchor")
+                            .spacing([2.0 * s, 2.0 * s])
+                            .show(ui, |ui| {
+                                for row in 0..3 {
+                                    for col in 0..3 {
+                                        let idx = row * 3 + col;
+                                        let sel = self.expand.anchor == idx;
+                                        let anchor_btn = ui.add_sized(
+                                            [
+                                                EXPAND_ANCHOR_BTN_SIZE[0] * s,
+                                                EXPAND_ANCHOR_BTN_SIZE[1] * s,
+                                            ],
+                                            egui::Button::new(if sel { "*" } else { "." })
+                                                .selected(sel),
+                                        );
+                                        let anchor_name = crate::i18n::t(ANCHOR_KEYS[idx]);
+                                        anchor_btn.widget_info(|| {
+                                            egui::WidgetInfo::selected(
+                                                egui::Role::Button,
+                                                ui.is_enabled(),
+                                                sel,
+                                                anchor_name,
+                                            )
+                                        });
+                                        widget_tooltip(
+                                            ui,
+                                            &anchor_btn,
+                                            &crate::i18n::t("dlg.anchor_tip")
+                                                .replace("{idx}", &idx.to_string()),
+                                            anchor_btn.rect,
+                                        );
+                                        if anchor_btn.clicked() {
+                                            self.expand.anchor = idx;
+                                            self.apply_expand();
+                                        }
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                        ui.horizontal(|ui| {
+                            let bg_text = crate::i18n::t("fld.bg");
+                            let bg_lbl = ui.label(bg_text);
+                            let before = self.expand.color;
+                            color_swatch(ui, &mut self.expand.color, "opt expand bg", bg_text)
+                                .labelled_by(bg_lbl.id);
+                            if self.expand.color != before {
+                                self.apply_expand();
+                            }
+                        });
                     });
-                ui.horizontal(|ui| {
-                    let bg_text = crate::i18n::t("fld.bg");
-                    let bg_lbl = ui.label(bg_text);
-                    let before = self.expand.color;
-                    color_swatch(ui, &mut self.expand.color, "opt expand bg", bg_text)
-                        .labelled_by(bg_lbl.id);
-                    if self.expand.color != before {
-                        self.apply_expand();
-                    }
-                });
             });
         self.show_expand = open;
     }
@@ -1208,42 +1236,48 @@ impl Page {
         let before = st.clone();
         egui::Window::new(crate::i18n::t("dlg.shadow_options"))
             .collapsible(false)
-            .resizable(false)
+            .resizable(true)
+            .constrain(true)
             .open(&mut open)
             .show(ctx, |ui| {
-                ui.checkbox(&mut st.shadow.on, crate::i18n::t("dlg.enable_shadow"));
-                ui.horizontal(|ui| {
-                    let dx_lbl = ui.label(crate::i18n::t("dlg.offset_x"));
-                    ui.add(egui::DragValue::new(&mut st.shadow.dx).range(-100.0..=100.0))
-                        .labelled_by(dx_lbl.id);
-                    let dy_lbl = ui.label(crate::i18n::t("dlg.offset_y"));
-                    ui.add(egui::DragValue::new(&mut st.shadow.dy).range(-100.0..=100.0))
-                        .labelled_by(dy_lbl.id);
-                });
-                ui.horizontal(|ui| {
-                    let blur_lbl = ui.label(crate::i18n::t("page.blur"));
-                    ui.add(egui::DragValue::new(&mut st.shadow.blur).range(0.0..=40.0))
-                        .labelled_by(blur_lbl.id);
-                });
-                ui.horizontal(|ui| {
-                    let op_lbl = ui.label(crate::i18n::t("fld.opacity"));
-                    ui.add(egui::Slider::new(&mut st.shadow.opacity, 0..=100).suffix("%"))
-                        .labelled_by(op_lbl.id);
-                });
-                ui.horizontal(|ui| {
-                    let color_text = crate::i18n::t("fld.color");
-                    let color_lbl = ui.label(color_text);
-                    let mut c = st.shadow.color;
-                    color_swatch(ui, &mut c, "opt shadow settings color", color_text)
-                        .labelled_by(color_lbl.id);
-                    if c != st.shadow.color {
-                        st.shadow.color = c;
-                    }
-                });
-                if ui.button(crate::i18n::t("dlg.reset")).clicked() {
-                    st.shadow = model::Shadow::default();
-                    st.shadow.on = true;
-                }
+                egui::ScrollArea::vertical()
+                    .id_salt("shadow_window_scroll")
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.checkbox(&mut st.shadow.on, crate::i18n::t("dlg.enable_shadow"));
+                        ui.horizontal_wrapped(|ui| {
+                            let dx_lbl = ui.label(crate::i18n::t("dlg.offset_x"));
+                            ui.add(egui::DragValue::new(&mut st.shadow.dx).range(-100.0..=100.0))
+                                .labelled_by(dx_lbl.id);
+                            let dy_lbl = ui.label(crate::i18n::t("dlg.offset_y"));
+                            ui.add(egui::DragValue::new(&mut st.shadow.dy).range(-100.0..=100.0))
+                                .labelled_by(dy_lbl.id);
+                        });
+                        ui.horizontal(|ui| {
+                            let blur_lbl = ui.label(crate::i18n::t("page.blur"));
+                            ui.add(egui::DragValue::new(&mut st.shadow.blur).range(0.0..=40.0))
+                                .labelled_by(blur_lbl.id);
+                        });
+                        ui.horizontal(|ui| {
+                            let op_lbl = ui.label(crate::i18n::t("fld.opacity"));
+                            ui.add(egui::Slider::new(&mut st.shadow.opacity, 0..=100).suffix("%"))
+                                .labelled_by(op_lbl.id);
+                        });
+                        ui.horizontal(|ui| {
+                            let color_text = crate::i18n::t("fld.color");
+                            let color_lbl = ui.label(color_text);
+                            let mut c = st.shadow.color;
+                            color_swatch(ui, &mut c, "opt shadow settings color", color_text)
+                                .labelled_by(color_lbl.id);
+                            if c != st.shadow.color {
+                                st.shadow.color = c;
+                            }
+                        });
+                        if ui.button(crate::i18n::t("dlg.reset")).clicked() {
+                            st.shadow = model::Shadow::default();
+                            st.shadow.on = true;
+                        }
+                    });
             });
         if st != before {
             self.board.apply_option(&st);
@@ -1271,39 +1305,48 @@ impl Page {
     pub(super) fn emoji_window(&mut self, ctx: &egui::Context) {
         let mut open = true;
         let mut picked: Option<char> = None;
+        let s = self.ui_text_scale.clamp(1.0, 2.0);
         egui::Window::new(crate::i18n::t("dlg.emoji_picker"))
             .collapsible(false)
-            .resizable(false)
+            .resizable(true)
+            .constrain(true)
             .open(&mut open)
             .show(ctx, |ui| {
-                ui.label(
-                    RichText::new(crate::i18n::t("dlg.emoji_hint"))
-                        .size(10.0)
-                        .color(self.ui_palette.muted_text.to_color32()),
-                );
-                egui::Grid::new("emoji_grid")
-                    .spacing([4.0, 4.0])
+                egui::ScrollArea::vertical()
+                    .id_salt("emoji_window_scroll")
+                    .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        for (i, ch) in EMOJI.iter().enumerate() {
-                            let emoji_btn = ui.add_sized(
-                                [30.0, 28.0],
-                                egui::Button::new(RichText::new(ch.to_string()).size(18.0)),
-                            );
-                            let emoji_name = crate::i18n::t(EMOJI_KEYS[i]);
-                            emoji_btn.widget_info(|| {
-                                egui::WidgetInfo::labeled(
-                                    egui::Role::Button,
-                                    ui.is_enabled(),
-                                    emoji_name,
-                                )
+                        ui.label(
+                            RichText::new(crate::i18n::t("dlg.emoji_hint"))
+                                .small()
+                                .color(crate::theme::current().muted_text.to_color32()),
+                        );
+                        egui::Grid::new("emoji_grid")
+                            .spacing([4.0 * s, 4.0 * s])
+                            .show(ui, |ui| {
+                                for (i, ch) in EMOJI.iter().enumerate() {
+                                    let emoji_btn = ui.add_sized(
+                                        [30.0 * s, 28.0 * s],
+                                        egui::Button::new(
+                                            RichText::new(ch.to_string()).size(18.0 * s),
+                                        ),
+                                    );
+                                    let emoji_name = crate::i18n::t(EMOJI_KEYS[i]);
+                                    emoji_btn.widget_info(|| {
+                                        egui::WidgetInfo::labeled(
+                                            egui::Role::Button,
+                                            ui.is_enabled(),
+                                            emoji_name,
+                                        )
+                                    });
+                                    if emoji_btn.clicked() {
+                                        picked = Some(*ch);
+                                    }
+                                    if i % 8 == 7 {
+                                        ui.end_row();
+                                    }
+                                }
                             });
-                            if emoji_btn.clicked() {
-                                picked = Some(*ch);
-                            }
-                            if i % 8 == 7 {
-                                ui.end_row();
-                            }
-                        }
                     });
             });
         if let Some(ch) = picked {
@@ -1320,34 +1363,41 @@ impl Page {
     pub(super) fn cursor_window(&mut self, ctx: &egui::Context) {
         let mut open = true;
         let mut picked: Option<u8> = None;
+        let s = self.ui_text_scale.clamp(1.0, 2.0);
         egui::Window::new(crate::i18n::t("dlg.cursor_picker"))
             .collapsible(false)
-            .resizable(false)
+            .resizable(true)
+            .constrain(true)
             .open(&mut open)
             .show(ctx, |ui| {
-                ui.label(
-                    RichText::new(crate::i18n::t("dlg.cursor_hint"))
-                        .size(10.0)
-                        .color(self.ui_palette.muted_text.to_color32()),
-                );
-                egui::Grid::new("cursor_grid")
-                    .spacing([4.0, 4.0])
+                egui::ScrollArea::vertical()
+                    .id_salt("cursor_window_scroll")
+                    .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        for (i, key) in CURSOR_KEYS.iter().enumerate() {
-                            let name = crate::i18n::t(key);
-                            if ui
-                                .add_sized(
-                                    [92.0, crate::dpi::MIN_TARGET_F32],
-                                    egui::Button::new(format!("{}  {name}", i + 1)),
-                                )
-                                .clicked()
-                            {
-                                picked = Some(i as u8 + 1);
-                            }
-                            if i % 3 == 2 {
-                                ui.end_row();
-                            }
-                        }
+                        ui.label(
+                            RichText::new(crate::i18n::t("dlg.cursor_hint"))
+                                .small()
+                                .color(crate::theme::current().muted_text.to_color32()),
+                        );
+                        egui::Grid::new("cursor_grid")
+                            .spacing([4.0 * s, 4.0 * s])
+                            .show(ui, |ui| {
+                                for (i, key) in CURSOR_KEYS.iter().enumerate() {
+                                    let name = crate::i18n::t(key);
+                                    if ui
+                                        .add_sized(
+                                            [92.0 * s, crate::dpi::MIN_TARGET_F32 * s],
+                                            egui::Button::new(format!("{}  {name}", i + 1)),
+                                        )
+                                        .clicked()
+                                    {
+                                        picked = Some(i as u8 + 1);
+                                    }
+                                    if i % 3 == 2 {
+                                        ui.end_row();
+                                    }
+                                }
+                            });
                     });
             });
         if let Some(id) = picked {
@@ -1435,7 +1485,7 @@ pub(super) fn min_target_toggle(ui: &mut Ui, selected: bool, label: &str) -> egu
     )
 }
 
-/// Render a compact 10-pt muted field label and associate it with its paired
+/// Render a compact muted field label and associate it with its paired
 /// input control via `Response::labelled_by`, preserving the 24-px option strip
 /// layout without introducing extra wrapper containers.
 fn labeled_field(
@@ -1445,18 +1495,18 @@ fn labeled_field(
 ) -> egui::Response {
     let label = ui.label(
         RichText::new(text)
-            .size(10.0)
+            .small()
             .color(crate::theme::current().muted_text.to_color32()),
     );
     add_control(ui).labelled_by(label.id)
 }
 
-/// Render a compact 10-pt muted field label for a multi-control field group
+/// Render a compact muted field label for a multi-control field group
 /// (e.g. shape toggles or spotlight parameters) and pass its `Id` to the group.
 fn labeled_field_group(ui: &mut Ui, text: &str, add_controls: impl FnOnce(&mut Ui, egui::Id)) {
     let label = ui.label(
         RichText::new(text)
-            .size(10.0)
+            .small()
             .color(crate::theme::current().muted_text.to_color32()),
     );
     add_controls(ui, label.id);
