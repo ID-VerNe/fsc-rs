@@ -1293,7 +1293,12 @@ fn composite_region_over_base(
         comp.extend_from_slice(&base[src_start..src_end]);
         let dst_row = &mut comp[dst_start..];
         let canvas_row = &canvas.data[src_start..src_end];
-        for (dst, src_px) in dst_row.chunks_exact_mut(4).zip(canvas_row.chunks_exact(4)) {
+        for (dst, src_px) in dst_row
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(canvas_row.as_chunks::<4>().0.iter())
+        {
             let sa = src_px[3] as f32 / 255.0;
             if sa >= 0.999 {
                 dst.copy_from_slice(src_px);

@@ -822,8 +822,10 @@ fn number_badge_flattens_visible_pixels() {
     };
     let flat = b.flatten(&base, 40, 40, &font);
     let changed = flat
-        .chunks_exact(4)
-        .zip(base.chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(base.as_chunks::<4>().0.iter())
         .filter(|(a, c)| a != c)
         .count();
     assert!(changed > 20, "number badge painted only {changed} px");
@@ -963,6 +965,118 @@ fn fit_picks_the_smaller_axis() {
     b.fit(100, 100, egui::vec2(500.0, 50.0));
     // Height-limited: 50/100 = 50 %.
     assert!((b.zoom - 50.0).abs() < 0.01, "zoom {}", b.zoom);
+}
+
+/// Fit never upscales (same rule as the preview's Fit), marks Fit mode and
+/// recentres; degenerate inputs leave the view untouched.
+#[test]
+fn fit_never_upscales_and_marks_fit_mode() {
+    let mut b = Board::new();
+    b.zoom = 250.0;
+    b.scroll = egui::vec2(40.0, 30.0);
+    b.fit(100, 80, egui::vec2(600.0, 400.0));
+    assert!((b.zoom - 100.0).abs() < 0.01, "zoom {}", b.zoom);
+    assert!(b.fit, "fit() must enter Fit mode");
+    assert_eq!(b.scroll, egui::Vec2::ZERO, "fit() recentres");
+    assert_eq!(Board::fit_percent(0, 10, egui::vec2(100.0, 100.0)), None);
+    assert_eq!(Board::fit_percent(10, 10, egui::vec2(0.0, 100.0)), None);
+}
+
+/// `zoom_at` keeps the image point under the anchor fixed on screen.
+#[test]
+fn zoom_at_keeps_the_anchored_pixel_in_place() {
+    let (iw, ih, view) = (1000u32, 1000u32, egui::vec2(400.0, 300.0));
+    let mut b = Board::new();
+    b.zoom = 100.0;
+    b.scroll = egui::vec2(200.0, 100.0);
+    let anchor = egui::vec2(300.0, 100.0);
+    let (off0, _) = Board::image_layout(egui::vec2(iw as f32, ih as f32), b.zoom, view, b.scroll);
+    let img_pt = (anchor - off0) / (b.zoom / 100.0);
+
+    b.zoom_at(200.0, iw, ih, view, anchor);
+    assert!((b.zoom - 200.0).abs() < 0.01, "zoom {}", b.zoom);
+    assert!(!b.fit, "zoom_at leaves Fit mode");
+    let (off1, _) = Board::image_layout(egui::vec2(iw as f32, ih as f32), b.zoom, view, b.scroll);
+    let local_after = off1 + img_pt * (b.zoom / 100.0);
+    assert!(
+        (local_after - anchor).length() < 0.05,
+        "anchored pixel drifted: {local_after:?} vs {anchor:?}"
+    );
+}
+
+/// `+` / `-` walk the standard ladder from whatever zoom is current.
+#[test]
+fn zoom_step_walks_the_standard_ladder() {
+    let view = egui::vec2(400.0, 300.0);
+    let mut b = Board::new();
+    b.fit(2000, 1000, view);
+    assert!((b.zoom - 20.0).abs() < 0.01 && b.fit, "zoom {}", b.zoom);
+    let mid = view * 0.5;
+    b.zoom_step(1, 2000, 1000, view, mid);
+    assert!((b.zoom - 25.0).abs() < 0.01, "zoom {}", b.zoom);
+    assert!(!b.fit, "stepping zoom leaves Fit mode");
+    b.zoom_step(1, 2000, 1000, view, mid);
+    assert!((b.zoom - 33.0).abs() < 0.01, "zoom {}", b.zoom);
+    b.zoom_step(-1, 2000, 1000, view, mid);
+    assert!((b.zoom - 25.0).abs() < 0.01, "zoom {}", b.zoom);
+    b.zoom_step(-1, 2000, 1000, view, mid);
+    assert!((b.zoom - 10.0).abs() < 0.01, "zoom {}", b.zoom);
+    // Clamped at the bottom stop.
+    b.zoom_step(-1, 2000, 1000, view, mid);
+    assert!((b.zoom - 10.0).abs() < 0.01, "zoom {}", b.zoom);
+    // Clamped at the top stop.
+    b.zoom_at(1600.0, 2000, 1000, view, mid);
+    b.zoom_step(1, 2000, 1000, view, mid);
+    assert!((b.zoom - 1600.0).abs() < 0.01, "zoom {}", b.zoom);
+}
+
+/// Continuous zoom (Ctrl+wheel / pinch) multiplies around the anchor, and
+/// scrolling clamps to the image bounds instead of accumulating dead travel.
+#[test]
+fn zoom_by_is_continuous_and_scroll_stays_in_bounds() {
+    let (iw, ih, view) = (1000u32, 1000u32, egui::vec2(400.0, 300.0));
+    let mut b = Board::new();
+    b.zoom = 100.0;
+    b.scroll = egui::vec2(200.0, 100.0);
+    let anchor = egui::vec2(300.0, 100.0);
+    let (off0, _) = Board::image_layout(egui::vec2(iw as f32, ih as f32), b.zoom, view, b.scroll);
+    let img_pt = (anchor - off0) / (b.zoom / 100.0);
+
+    b.zoom_by(1.25, iw, ih, view, anchor);
+    assert!((b.zoom - 125.0).abs() < 0.01, "zoom {}", b.zoom);
+    let (off1, _) = Board::image_layout(egui::vec2(iw as f32, ih as f32), b.zoom, view, b.scroll);
+    let local_after = off1 + img_pt * (b.zoom / 100.0);
+    assert!(
+        (local_after - anchor).length() < 0.05,
+        "continuous zoom drifted: {local_after:?} vs {anchor:?}"
+    );
+
+    b.wheel_scroll(10_000.0, 10_000.0);
+    b.clamp_scroll(iw, ih, view);
+    let max_x = iw as f32 - view.x / (b.zoom / 100.0);
+    let max_y = ih as f32 - view.y / (b.zoom / 100.0);
+    assert!((b.scroll.x - max_x).abs() < 0.01, "scroll {:?}", b.scroll);
+    assert!((b.scroll.y - max_y).abs() < 0.01, "scroll {:?}", b.scroll);
+    b.wheel_scroll(-10_000.0, -10_000.0);
+    b.clamp_scroll(iw, ih, view);
+    assert_eq!(b.scroll, egui::Vec2::ZERO);
+
+    // From Fit, the centring offset on the letterboxed axis is part of the
+    // anchor: the image point under the pointer stays put once the zoomed
+    // image overflows both axes.
+    let mut b = Board::new();
+    b.fit(2000, 1000, view); // 20 %, image drawn 400×200 centred vertically
+    let anchor = egui::vec2(320.0, 180.0);
+    let (off0, _) = Board::image_layout(egui::vec2(2000.0, 1000.0), b.zoom, view, b.scroll);
+    let img_pt = (anchor - off0) / (b.zoom / 100.0);
+    b.zoom_by(2.5, 2000, 1000, view, anchor);
+    assert!((b.zoom - 50.0).abs() < 0.01, "zoom {}", b.zoom);
+    let (off1, _) = Board::image_layout(egui::vec2(2000.0, 1000.0), b.zoom, view, b.scroll);
+    let local_after = off1 + img_pt * (b.zoom / 100.0);
+    assert!(
+        (local_after - anchor).length() < 0.05,
+        "zoom from Fit drifted: {local_after:?} vs {anchor:?}"
+    );
 }
 
 #[test]
@@ -2331,7 +2445,7 @@ fn paint_with_base_magnifier_samples_base_and_below_objects() {
     let (w, h) = (40usize, 40usize);
     // Base screenshot: solid blue.
     let mut base = vec![0u8; w * h * 4];
-    for px in base.chunks_exact_mut(4) {
+    for px in base.as_chunks_mut::<4>().0 {
         px.copy_from_slice(&[0, 0, 220, 255]);
     }
     // Put a green filled rect right at the center (18..22, 18..22) below the
@@ -2543,7 +2657,14 @@ fn text_bold_italic_underline_render_distinctly() {
     let Some(font) = raster::default_font() else {
         return;
     };
-    let count_lit = |c: &Canvas| c.data.chunks_exact(4).filter(|p| p[3] > 0).count();
+    let count_lit = |c: &Canvas| {
+        c.data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[3] > 0)
+            .count()
+    };
 
     let mut plain = Canvas::new(80, 40);
     plain.draw_text_styled(
@@ -2881,7 +3002,7 @@ fn spotlight_partial_blur_keeps_selection_sharp_and_blurs_background() {
 fn pixel_patch_undo_redo_roundtrips_and_saves_memory() {
     let (w, h) = (128usize, 128usize);
     let mut data = vec![0u8; w * h * 4];
-    for (idx, chunk) in data.chunks_exact_mut(4).enumerate() {
+    for (idx, chunk) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         chunk[0] = (idx % 251) as u8;
         chunk[1] = ((idx * 3) % 251) as u8;
         chunk[2] = ((idx * 7) % 251) as u8;
