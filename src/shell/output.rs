@@ -23,7 +23,7 @@ use super::menu::CaptureDest;
 use super::{
     post_shell_save_event, reacquire_dispatch_after_preview, record_last_saved_path,
     release_dispatch_for_preview, set_direct_draw_active, show_messagebox, ShellSaveEvent,
-    DRAW_POLL_TIMER, LAST_SAVED_PATH,
+    DRAW_POLL_TIMER,
 };
 
 /// Route an accepted capture according to `settings.capture_destination`,
@@ -160,18 +160,12 @@ pub(super) fn route_capture_output(
             }
         }
         CaptureDest::File => {
-            let initial_dir = auto_save_dir(settings);
-            let serial = settings.auto_serial.unwrap_or(0).saturating_add(1);
-            let tpl = settings
-                .filename_template_w
-                .as_deref()
-                .unwrap_or("$Y-$M-$D_#####");
-            let stem = expand_filename_template(tpl, LocalDateTime::now(), serial);
-            let ext = auto_save_extension(settings);
-            let default_name = format!("{stem}.{ext}");
-            if let Some(path) =
-                crate::editor::filedialog::save_image(&default_name, Some(&initial_dir), panel)
-            {
+            let defaults = resolve_save_dialog_defaults(settings);
+            if let Some(path) = crate::editor::filedialog::save_image(
+                &defaults.filename,
+                Some(&defaults.initial_dir),
+                panel,
+            ) {
                 let quality = settings.jpeg_quality.unwrap_or(90).clamp(1, 100) as u8;
                 let hwnd_raw = shell_hwnd as usize;
                 let (save_img, preview_img) = if preview_after {
@@ -357,9 +351,7 @@ pub(super) fn poll_direct_draw(
             }
             DrawResult::Saved(path) => {
                 set_direct_draw_active(false);
-                if let Ok(mut g) = LAST_SAVED_PATH.lock() {
-                    *g = Some(path);
-                }
+                super::record_last_saved_path_from_ui(&path);
                 unsafe {
                     KillTimer(shell_hwnd, DRAW_POLL_TIMER);
                 }
@@ -557,6 +549,38 @@ fn is_windows_reserved_name(name: &str) -> bool {
             | "LPT8"
             | "LPT9"
     )
+}
+
+/// Default Save As dialog seed resolved from [`ProgramSettings`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SaveDialogDefaults {
+    pub(crate) initial_dir: PathBuf,
+    pub(crate) filename: String,
+}
+
+/// Resolve Save As dialog defaults (initial folder and suggested filename with
+/// extension) from `ProgramSettings` at a deterministic timestamp.
+pub(crate) fn resolve_save_dialog_defaults_at(
+    settings: &ProgramSettings,
+    dt: LocalDateTime,
+) -> SaveDialogDefaults {
+    let initial_dir = auto_save_dir(settings);
+    let serial = settings.auto_serial.unwrap_or(0).saturating_add(1);
+    let tpl = settings
+        .filename_template_w
+        .as_deref()
+        .unwrap_or("$Y-$M-$D_#####");
+    let stem = expand_filename_template(tpl, dt, serial);
+    let ext = auto_save_extension(settings);
+    SaveDialogDefaults {
+        initial_dir,
+        filename: format!("{stem}.{ext}"),
+    }
+}
+
+/// Resolve Save As dialog defaults using the current local time.
+pub(crate) fn resolve_save_dialog_defaults(settings: &ProgramSettings) -> SaveDialogDefaults {
+    resolve_save_dialog_defaults_at(settings, LocalDateTime::now())
 }
 
 /// Resolve the target directory for Auto Save / Save As.

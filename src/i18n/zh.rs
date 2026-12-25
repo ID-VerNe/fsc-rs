@@ -140,6 +140,8 @@ pub const ZH: &[(&str, &str)] = &[
     ("prev.status_save", "保存"),
     ("prev.status_close", "关闭"),
     ("prev.status_copied", "已复制到剪贴板"),
+    ("prev.status_saved", "已保存：{name}"),
+    ("prev.status_saved_all", "已保存 {n} 张图像"),
     ("prev.tab_image", "图像"),
     ("prev.no_image", "未加载图像。"),
     ("prev.tab_capture", "捕获 {n}"),
@@ -151,6 +153,14 @@ pub const ZH: &[(&str, &str)] = &[
     (
         "prev.confirm_discard_msg",
         "打开的标签页中有未保存的编辑。是否放弃更改并关闭？",
+    ),
+    (
+        "prev.confirm_discard_tab_msg",
+        "“{name}”有未保存的编辑。是否放弃更改并关闭此标签页？",
+    ),
+    (
+        "prev.confirm_discard_other_tabs_msg",
+        "其他 {n} 个标签页有未保存的编辑。是否放弃更改并关闭其他标签页？",
     ),
     ("err.open_file", "无法打开"),
     ("err.open_image", "无法打开图像：\n"),

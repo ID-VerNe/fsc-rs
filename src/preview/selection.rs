@@ -381,23 +381,35 @@ impl SelectionMask {
     }
 }
 
+static NEXT_TAB_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub(super) struct Tab {
+    pub(super) id: u64,
     pub(super) name: String,
     pub(super) image: Arc<RgbaImage>,
     pub(super) undo: Vec<Arc<RgbaImage>>,
     pub(super) redo: Vec<Arc<RgbaImage>>,
     pub(super) dirty: bool,
+    pub(super) edit_rev: u64,
 }
 
 impl Tab {
     pub(super) fn new(name: String, image: impl Into<Arc<RgbaImage>>) -> Self {
+        let id = NEXT_TAB_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self {
+            id,
             name,
             image: image.into(),
             undo: Vec::new(),
             redo: Vec::new(),
             dirty: false,
+            edit_rev: 0,
         }
+    }
+
+    pub(super) fn mark_dirty(&mut self) {
+        self.dirty = true;
+        self.edit_rev = self.edit_rev.wrapping_add(1);
     }
 }
 
@@ -444,7 +456,7 @@ pub(super) fn hit_test_handle_in_rect(
 impl Preview {
     pub(super) fn mark_active_tab_dirty(&mut self) {
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-            tab.dirty = true;
+            tab.mark_dirty();
         }
     }
 
@@ -487,7 +499,28 @@ impl Preview {
         self.notify_tab_selected();
     }
 
-    pub(super) fn close_tab(&mut self, i: usize) {
+    pub(super) fn close_tab(&mut self, i: usize) -> CloseDecision {
+        if i >= self.tabs.len() {
+            return CloseDecision::CloseImmediately;
+        }
+        if self.tabs.len() == 1 {
+            return self.request_close_window();
+        }
+        if self.tabs[i].dirty {
+            let tab_id = self.tabs[i].id;
+            let tab_name = self.tabs[i].name.clone();
+            defer_action(DeferredAction::ConfirmCloseTab {
+                hwnd: self.hwnd,
+                tab_id,
+                tab_name,
+            });
+            return CloseDecision::NeedsConfirmation;
+        }
+        self.force_close_tab_at(i);
+        CloseDecision::CloseImmediately
+    }
+
+    pub(super) fn force_close_tab_at(&mut self, i: usize) {
         if i >= self.tabs.len() {
             return;
         }
@@ -496,22 +529,62 @@ impl Preview {
         if self.tabs.is_empty() {
             self.closed = true;
             if !self.hwnd.is_null() {
-                unsafe { DestroyWindow(self.hwnd) };
+                defer_action(DeferredAction::DestroyWindow(self.hwnd));
             }
             return;
         }
-        let next = self.active_tab.min(self.tabs.len() - 1);
+        let next = if i < self.active_tab {
+            self.active_tab - 1
+        } else {
+            self.active_tab.min(self.tabs.len() - 1)
+        };
         self.load_tab_state(next);
         self.notify_tabs_removed();
     }
 
-    pub(super) fn close_other_tabs(&mut self) {
+    pub(super) fn force_close_tab_by_id(&mut self, tab_id: u64) {
+        if let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) {
+            self.force_close_tab_at(idx);
+        }
+    }
+
+    pub(super) fn close_other_tabs(&mut self) -> CloseDecision {
+        if self.tabs.len() <= 1 {
+            return CloseDecision::CloseImmediately;
+        }
+        let dirty_count = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|&(idx, t)| idx != self.active_tab && t.dirty)
+            .count();
+        let keep_tab_id = self.tabs[self.active_tab].id;
+        if dirty_count > 0 {
+            defer_action(DeferredAction::ConfirmCloseOtherTabs {
+                hwnd: self.hwnd,
+                keep_tab_id,
+                dirty_count,
+            });
+            return CloseDecision::NeedsConfirmation;
+        }
+        self.force_close_other_tabs(keep_tab_id);
+        CloseDecision::CloseImmediately
+    }
+
+    pub(super) fn force_close_other_tabs(&mut self, keep_tab_id: u64) {
+        if self.tabs.len() <= 1 {
+            return;
+        }
         self.sync_active_tab();
-        let keep = self.tabs.remove(self.active_tab);
+        let keep_idx = self
+            .tabs
+            .iter()
+            .position(|t| t.id == keep_tab_id)
+            .unwrap_or_else(|| self.active_tab.min(self.tabs.len() - 1));
+        let keep = self.tabs.remove(keep_idx);
         self.tabs = vec![keep];
         self.active_tab = 0;
-        self.sync_tooltips();
-        self.invalidate();
+        self.load_tab_state(0);
         self.notify_tabs_removed();
     }
 
@@ -550,6 +623,7 @@ impl Preview {
         self.image = Some(Arc::clone(&prev));
         unsafe { self.reload_dib(&prev) };
         self.sync_active_tab();
+        self.mark_active_tab_dirty();
         self.sel = None;
         self.invalidate();
         true
@@ -565,6 +639,7 @@ impl Preview {
         self.image = Some(Arc::clone(&next));
         unsafe { self.reload_dib(&next) };
         self.sync_active_tab();
+        self.mark_active_tab_dirty();
         self.sel = None;
         self.invalidate();
         true
