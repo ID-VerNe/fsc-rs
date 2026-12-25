@@ -204,7 +204,12 @@ impl SettingsDialogState {
             .filter(|v| FORMATS.iter().any(|&(code, _)| code == *v))
             .or_else(|| {
                 s.new_image_save_format.as_deref().map(|name| {
-                    match name.trim().trim_start_matches('.').to_ascii_uppercase().as_str() {
+                    match name
+                        .trim()
+                        .trim_start_matches('.')
+                        .to_ascii_uppercase()
+                        .as_str()
+                    {
                         "BMP" => 0,
                         "GIF" => 1,
                         "JPG" | "JPEG" => 2,
@@ -843,11 +848,7 @@ pub fn show(settings: &mut ProgramSettings) -> bool {
             font,
         );
         let fmt_labels: Vec<&str> = FORMATS.iter().map(|&(_, l)| l).collect();
-        add_combo_items(
-            cmb_format,
-            &fmt_labels,
-            format_index(init.output_format),
-        );
+        add_combo_items(cmb_format, &fmt_labels, format_index(init.output_format));
 
         tab_pages[1].extend([
             lbl_dest,
