@@ -689,8 +689,19 @@ impl Page {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
 
-        let tick = if self.visible { 16 } else { 80 };
-        ctx.request_repaint_after(std::time::Duration::from_millis(tick));
+        let awaiting_first_paint = self.opened_at.is_some() && !self.reported_first_paint;
+        let save_pending = self.save_then_close.armed || self.save_then_close.pending_close;
+        match decide_repaint_schedule(
+            self.visible,
+            self.is_dirty(),
+            self.board.is_pointer_held(),
+            awaiting_first_paint,
+            save_pending,
+        ) {
+            RepaintSchedule::Immediate => ctx.request_repaint(),
+            RepaintSchedule::After(d) => ctx.request_repaint_after(d),
+            RepaintSchedule::OnDemand => {}
+        }
     }
 
     /// Light Windows look + Tahoma, matching `Color = clBtnFace` and the
@@ -895,6 +906,7 @@ impl Page {
                         // a failed save keeps the window open.
                         self.save_then_close.arm();
                         self.request_save();
+                        ctx.request_repaint();
                     }
                     egui::Key::Escape => {
                         if !self.board.on_escape() {
@@ -1230,6 +1242,44 @@ impl Page {
     // ------------------------------------------------------------------
     // option pages (spec 06 §1.4/§1.5)
     // ------------------------------------------------------------------
+}
+
+/// Background poll interval while the Draw viewport is hidden so inbound
+/// `Cmd::Open` messages on the mpsc channel are still observed without
+/// high-frequency polling.
+pub(super) const HIDDEN_POLL_MS: u64 = 250;
+
+/// Event-driven repaint decision for [`Page::page_ui`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RepaintSchedule {
+    /// Active interaction, dirty texture, or pending async/save transition.
+    Immediate,
+    /// Low-frequency fallback timer while the viewport is hidden.
+    After(std::time::Duration),
+    /// Visible and idle: schedule no timer and wake purely on OS input events.
+    OnDemand,
+}
+
+/// Decide whether the Draw editor needs to schedule another repaint after the
+/// current frame.
+///
+/// When visible and idle, returns [`RepaintSchedule::OnDemand`] (0 Hz polling)
+/// so egui/winit sleeps until the next mouse, keyboard, or window event.
+pub(super) fn decide_repaint_schedule(
+    visible: bool,
+    is_dirty: bool,
+    pointer_held: bool,
+    awaiting_first_paint: bool,
+    save_pending: bool,
+) -> RepaintSchedule {
+    if !visible {
+        return RepaintSchedule::After(std::time::Duration::from_millis(HIDDEN_POLL_MS));
+    }
+    if is_dirty || pointer_held || awaiting_first_paint || save_pending {
+        RepaintSchedule::Immediate
+    } else {
+        RepaintSchedule::OnDemand
+    }
 }
 
 /// Localised context-menu label for entries not yet in `src/i18n.rs`.
