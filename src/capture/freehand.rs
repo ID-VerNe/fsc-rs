@@ -93,6 +93,7 @@ pub fn polygon_bbox(points: &[(i32, i32)], max_w: i32, max_h: i32) -> Option<(i3
 }
 
 /// Even-odd ray-casting test for whether `(px, py)` lies inside `poly`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn point_in_polygon(px: f64, py: f64, poly: &[(i32, i32)]) -> bool {
     let n = poly.len();
     if n < 3 {
@@ -114,6 +115,31 @@ pub fn point_in_polygon(px: f64, py: f64, poly: &[(i32, i32)]) -> bool {
     inside
 }
 
+/// Non-horizontal polygon edge stored in original vertex order `(i, j)` so the
+/// scanline crossing calculation matches `point_in_polygon` bit-for-bit.
+#[derive(Clone, Copy)]
+struct ScanEdge {
+    xi: f64,
+    yi: f64,
+    xj: f64,
+    yj: f64,
+    y_max: i32,
+}
+
+/// Find the smallest integer `sx` in `[x_min, x_max]` whose pixel centre
+/// `sx as f64 + 0.5` is `>= threshold`.
+#[inline]
+fn scanline_pixel_ceil(threshold: f64, x_min: i32, x_max: i32) -> i32 {
+    let mut sx = (threshold - 0.5).ceil().clamp(x_min as f64, x_max as f64) as i32;
+    while sx > x_min && ((sx - 1) as f64 + 0.5) >= threshold {
+        sx -= 1;
+    }
+    while sx < x_max && (sx as f64 + 0.5) < threshold {
+        sx += 1;
+    }
+    sx
+}
+
 /// Crop the bounding box of `poly` from a 24-bit BGR `master` image and mask
 /// every pixel whose centre lies outside `poly` to `backdrop_bgr`.
 ///
@@ -132,28 +158,79 @@ pub fn crop_polygon_bgr(
         return None;
     }
 
-    let mut out = vec![0u8; (w as usize) * (h as usize) * 3];
+    let out_len = (w as usize) * (h as usize) * 3;
+    let mut out = if backdrop_bgr[0] == backdrop_bgr[1] && backdrop_bgr[1] == backdrop_bgr[2] {
+        vec![backdrop_bgr[0]; out_len]
+    } else {
+        let mut buf = vec![0u8; out_len];
+        for px in buf.as_chunks_mut::<3>().0 {
+            *px = backdrop_bgr;
+        }
+        buf
+    };
+
+    let y_end = y0 + h;
+    let x_end = x0 + w;
+    let mut buckets: Vec<Vec<ScanEdge>> = vec![Vec::new(); h as usize];
+    let n = poly.len();
+    let mut j = n - 1;
+    for i in 0..n {
+        let (p_ix, p_iy) = poly[i];
+        let (p_jx, p_jy) = poly[j];
+        if p_iy != p_jy {
+            let y_min = p_iy.min(p_jy);
+            let y_max = p_iy.max(p_jy);
+            let start_sy = y_min.max(y0);
+            let end_sy = y_max.min(y_end);
+            if start_sy < end_sy {
+                buckets[(start_sy - y0) as usize].push(ScanEdge {
+                    xi: p_ix as f64,
+                    yi: p_iy as f64,
+                    xj: p_jx as f64,
+                    yj: p_jy as f64,
+                    y_max,
+                });
+            }
+        }
+        j = i;
+    }
+
+    let mut active: Vec<ScanEdge> = Vec::new();
+    let mut crossings: Vec<f64> = Vec::new();
+    let dst_stride = w as usize * 3;
+
     for row in 0..h {
         let sy = y0 + row;
+        active.retain(|e| sy < e.y_max);
+        let bucket = &buckets[row as usize];
+        if !bucket.is_empty() {
+            active.extend_from_slice(bucket);
+        }
+        if active.is_empty() {
+            continue;
+        }
+
         let py = sy as f64 + 0.5;
+        crossings.clear();
+        for e in &active {
+            crossings.push((e.xj - e.xi) * (py - e.yi) / (e.yj - e.yi) + e.xi);
+        }
+        crossings.sort_unstable_by(f64::total_cmp);
+
         let src_row = sy as usize * stride;
-        let dst_row = row as usize * (w as usize) * 3;
-        for col in 0..w {
-            let sx = x0 + col;
-            let px = sx as f64 + 0.5;
-            let dst = dst_row + col as usize * 3;
-            if point_in_polygon(px, py, poly) {
-                let src = src_row + sx as usize * 3;
-                out[dst] = master[src];
-                out[dst + 1] = master[src + 1];
-                out[dst + 2] = master[src + 2];
-            } else {
-                out[dst] = backdrop_bgr[0];
-                out[dst + 1] = backdrop_bgr[1];
-                out[dst + 2] = backdrop_bgr[2];
+        let dst_row = row as usize * dst_stride;
+        for &[x_left, x_right] in crossings.as_chunks::<2>().0 {
+            let sx_start = scanline_pixel_ceil(x_left, x0, x_end);
+            let sx_end = scanline_pixel_ceil(x_right, x0, x_end);
+            if sx_start < sx_end {
+                let len_bytes = (sx_end - sx_start) as usize * 3;
+                let src = src_row + sx_start as usize * 3;
+                let dst = dst_row + (sx_start - x0) as usize * 3;
+                out[dst..dst + len_bytes].copy_from_slice(&master[src..src + len_bytes]);
             }
         }
     }
+
     Some((x0, y0, w, h, out))
 }
 
@@ -562,5 +639,142 @@ mod tests {
         // Pixel (6, 6) -> local (4, 4), centre (6.5, 6.5) is outside -> backdrop white.
         let br = (4 * 5 + 4) * 3;
         assert_eq!(&px[br..br + 3], &BACKDROP_BGR);
+    }
+
+    /// Reference per-pixel ray-casting implementation for bit-exact equivalence checks.
+    fn crop_polygon_bgr_reference(
+        master: &[u8],
+        stride: usize,
+        img_w: i32,
+        img_h: i32,
+        poly: &[(i32, i32)],
+        backdrop_bgr: [u8; 3],
+    ) -> Option<(i32, i32, i32, i32, Vec<u8>)> {
+        let (x0, y0, w, h) = polygon_bbox(poly, img_w, img_h)?;
+        let required_bytes = (y0 + h - 1) as usize * stride + (x0 + w) as usize * 3;
+        if master.len() < required_bytes {
+            return None;
+        }
+        let mut out = vec![0u8; (w as usize) * (h as usize) * 3];
+        for row in 0..h {
+            let sy = y0 + row;
+            let py = sy as f64 + 0.5;
+            let src_row = sy as usize * stride;
+            let dst_row = row as usize * (w as usize) * 3;
+            for col in 0..w {
+                let sx = x0 + col;
+                let px = sx as f64 + 0.5;
+                let dst = dst_row + col as usize * 3;
+                if point_in_polygon(px, py, poly) {
+                    let src = src_row + sx as usize * 3;
+                    out[dst..dst + 3].copy_from_slice(&master[src..src + 3]);
+                } else {
+                    out[dst..dst + 3].copy_from_slice(&backdrop_bgr);
+                }
+            }
+        }
+        Some((x0, y0, w, h, out))
+    }
+
+    fn synthetic_bgr_master(w: i32, h: i32) -> (usize, Vec<u8>) {
+        let stride = ((w as usize * 3) + 3) & !3;
+        let mut master = vec![0u8; stride * h as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let i = y * stride + x * 3;
+                master[i] = ((x * 7 + y * 3) & 0xFF) as u8;
+                master[i + 1] = ((x * 5 + y * 11) & 0xFF) as u8;
+                master[i + 2] = ((x * 13 + y * 2) & 0xFF) as u8;
+            }
+        }
+        (stride, master)
+    }
+
+    #[test]
+    fn crop_polygon_bgr_matches_point_in_polygon_pixel_for_pixel() {
+        let (w, h) = (80, 60);
+        let (stride, master) = synthetic_bgr_master(w, h);
+
+        // Concave U-shape with horizontal edges.
+        let concave = [
+            (10, 10),
+            (70, 10),
+            (70, 50),
+            (55, 50),
+            (55, 25),
+            (25, 25),
+            (25, 50),
+            (10, 50),
+        ];
+        // Self-intersecting bowtie / figure-8 (even-odd parity).
+        let self_intersecting = [(5, 5), (75, 55), (75, 5), (5, 55)];
+        // Partially out-of-bounds polygon extending beyond all four edges.
+        let out_of_bounds = [(-20, -10), (40, 15), (95, -5), (60, 75), (-15, 45)];
+        // Polygon with repeated horizontal and collinear segments.
+        let horizontal_heavy = [
+            (12, 12),
+            (30, 12),
+            (50, 12),
+            (50, 20),
+            (30, 20),
+            (30, 35),
+            (60, 35),
+            (60, 48),
+            (12, 48),
+        ];
+
+        let backdrops = [BACKDROP_BGR, [12, 34, 56]];
+        for backdrop in backdrops {
+            for poly in [
+                concave.as_slice(),
+                self_intersecting.as_slice(),
+                out_of_bounds.as_slice(),
+                horizontal_heavy.as_slice(),
+            ] {
+                let actual = crop_polygon_bgr(&master, stride, w, h, poly, backdrop);
+                let expected = crop_polygon_bgr_reference(&master, stride, w, h, poly, backdrop);
+                assert_eq!(actual, expected);
+            }
+        }
+
+        // Edge cases: < 3 vertices and zero clamped area return None.
+        assert_eq!(
+            crop_polygon_bgr(&master, stride, w, h, &[(1, 1), (5, 5)], BACKDROP_BGR),
+            None
+        );
+        assert_eq!(
+            crop_polygon_bgr(
+                &master,
+                stride,
+                w,
+                h,
+                &[(-10, -10), (-5, -10), (-5, -5)],
+                BACKDROP_BGR
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn crop_polygon_bgr_handles_large_1080p_polygons_quickly() {
+        let (w, h) = (1920, 1080);
+        let stride = ((w as usize * 3) + 3) & !3;
+        let master = vec![42u8; stride * h as usize];
+
+        for vertices in [500usize, 1000, 2000] {
+            let poly: Vec<(i32, i32)> = (0..vertices)
+                .map(|i| {
+                    let theta = (i as f64 / vertices as f64) * std::f64::consts::TAU;
+                    let r_mod = 1.0 + 0.15 * (theta * 7.0).sin();
+                    let x = (960.0 + 900.0 * r_mod * theta.cos()).round() as i32;
+                    let y = (540.0 + 500.0 * r_mod * theta.sin()).round() as i32;
+                    (x, y)
+                })
+                .collect();
+            let res = crop_polygon_bgr(&master, stride, w, h, &poly, BACKDROP_BGR)
+                .expect("1080p freehand crop");
+            assert!(res.2 > 1800 && res.3 > 900);
+            assert_eq!(res.4.len(), (res.2 as usize) * (res.3 as usize) * 3);
+        }
     }
 }

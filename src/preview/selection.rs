@@ -138,6 +138,7 @@ impl SelBox {
 }
 
 /// Test whether image pixel `(x, y)` lies inside the active selection shape mask.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn point_in_selection(
     x: i32,
     y: i32,
@@ -197,6 +198,213 @@ pub(super) fn point_in_selection(
                 j = i;
             }
             inside
+        }
+    }
+}
+
+/// Non-horizontal polygon edge stored in original vertex order `(i, j)` so the
+/// scanline crossing calculation matches `point_in_selection` bit-for-bit.
+#[derive(Clone, Copy)]
+struct ScanEdgeF32 {
+    xi: f32,
+    yi: f32,
+    xj: f32,
+    yj: f32,
+    y_max: i32,
+}
+
+/// Find the smallest integer `sx` in `[x_min, x_max]` whose pixel centre
+/// `sx as f32 + 0.5` is `>= threshold`.
+#[inline]
+fn scanline_pixel_ceil_f32(threshold: f32, x_min: i32, x_max: i32) -> i32 {
+    let mut sx = (threshold - 0.5).ceil().clamp(x_min as f32, x_max as f32) as i32;
+    while sx > x_min && ((sx - 1) as f32 + 0.5) >= threshold {
+        sx -= 1;
+    }
+    while sx < x_max && (sx as f32 + 0.5) < threshold {
+        sx += 1;
+    }
+    sx
+}
+
+enum SelectionMaskKind {
+    /// Every pixel inside `bounds` is selected (`Rect`, `Pan`, or `Freehand*` with < 3 vertices).
+    All,
+    /// Analytic ellipse test matching `point_in_selection`.
+    Oval { cx: f32, cy: f32, rx: f32, ry: f32 },
+    /// Analytic rounded-rectangle test matching `point_in_selection`.
+    RoundRect {
+        cx: f32,
+        cy: f32,
+        qx: f32,
+        qy: f32,
+        rad: f32,
+    },
+    /// Pre-rasterized scanline byte mask over `bounds` (`width = bounds.r - bounds.l`).
+    Bitmap { width: usize, data: Vec<u8> },
+}
+
+/// Precomputed `O(1)`-per-pixel selection mask.
+///
+/// For `SelMode::Freehand` and `SelMode::Freehand2`, rasterizes the polygon once
+/// with a scanline edge table using the exact `f32` crossing formula from
+/// `point_in_selection`. For analytic shapes (`Rect`, `Pan`, `Oval`, `RoundRect`),
+/// evaluates the shape in `O(1)` without allocating a bitmap.
+pub(super) struct SelectionMask {
+    bounds: SelBox,
+    kind: SelectionMaskKind,
+}
+
+impl SelectionMask {
+    pub(super) fn new(
+        sel: SelBox,
+        mode: SelMode,
+        freehand: &[(i32, i32)],
+        img_w: i32,
+        img_h: i32,
+    ) -> Self {
+        let bounds = SelBox {
+            l: sel.l.max(0),
+            t: sel.t.max(0),
+            r: sel.r.min(img_w),
+            b: sel.b.min(img_h),
+        };
+        if bounds.l >= bounds.r || bounds.t >= bounds.b {
+            return Self {
+                bounds,
+                kind: SelectionMaskKind::All,
+            };
+        }
+        let kind = match mode {
+            SelMode::Rect | SelMode::Pan => SelectionMaskKind::All,
+            SelMode::Oval => SelectionMaskKind::Oval {
+                cx: (sel.l + sel.r) as f32 * 0.5,
+                cy: (sel.t + sel.b) as f32 * 0.5,
+                rx: ((sel.r - sel.l) as f32 * 0.5).max(0.5),
+                ry: ((sel.b - sel.t) as f32 * 0.5).max(0.5),
+            },
+            SelMode::RoundRect => {
+                let w = (sel.r - sel.l) as f32;
+                let h = (sel.b - sel.t) as f32;
+                let rad = 14.0_f32.min(w * 0.25).min(h * 0.25).max(1.0);
+                SelectionMaskKind::RoundRect {
+                    cx: (sel.l + sel.r) as f32 * 0.5,
+                    cy: (sel.t + sel.b) as f32 * 0.5,
+                    qx: (w * 0.5 - rad).max(0.0),
+                    qy: (h * 0.5 - rad).max(0.0),
+                    rad,
+                }
+            }
+            SelMode::Freehand | SelMode::Freehand2 => {
+                if freehand.len() < 3 {
+                    SelectionMaskKind::All
+                } else {
+                    Self::rasterize_freehand(bounds, freehand)
+                }
+            }
+        };
+        Self { bounds, kind }
+    }
+
+    fn rasterize_freehand(bounds: SelBox, freehand: &[(i32, i32)]) -> SelectionMaskKind {
+        let x0 = bounds.l;
+        let y0 = bounds.t;
+        let x1 = bounds.r;
+        let y1 = bounds.b;
+        let w = (x1 - x0) as usize;
+        let h = (y1 - y0) as usize;
+        let mut data = vec![0u8; w * h];
+
+        let mut buckets: Vec<Vec<ScanEdgeF32>> = vec![Vec::new(); h];
+        let n = freehand.len();
+        let mut j = n - 1;
+        for i in 0..n {
+            let (p_ix, p_iy) = freehand[i];
+            let (p_jx, p_jy) = freehand[j];
+            if p_iy != p_jy {
+                let y_min = p_iy.min(p_jy);
+                let y_max = p_iy.max(p_jy);
+                let start_sy = y_min.max(y0);
+                let end_sy = y_max.min(y1);
+                if start_sy < end_sy {
+                    buckets[(start_sy - y0) as usize].push(ScanEdgeF32 {
+                        xi: p_ix as f32,
+                        yi: p_iy as f32,
+                        xj: p_jx as f32,
+                        yj: p_jy as f32,
+                        y_max,
+                    });
+                }
+            }
+            j = i;
+        }
+
+        let mut active: Vec<ScanEdgeF32> = Vec::new();
+        let mut crossings: Vec<f32> = Vec::new();
+        for (row, bucket) in buckets.iter().enumerate() {
+            let sy = y0 + row as i32;
+            active.retain(|e| sy < e.y_max);
+            if !bucket.is_empty() {
+                active.extend_from_slice(bucket);
+            }
+            if active.is_empty() {
+                continue;
+            }
+
+            let py = sy as f32 + 0.5;
+            crossings.clear();
+            for e in &active {
+                crossings.push((e.xj - e.xi) * (py - e.yi) / ((e.yj - e.yi) + 1e-6_f32) + e.xi);
+            }
+            crossings.sort_unstable_by(f32::total_cmp);
+
+            let row_offset = row * w;
+            for &[x_left, x_right] in crossings.as_chunks::<2>().0 {
+                let sx_start = scanline_pixel_ceil_f32(x_left, x0, x1);
+                let sx_end = scanline_pixel_ceil_f32(x_right, x0, x1);
+                if sx_start < sx_end {
+                    let col_start = (sx_start - x0) as usize;
+                    let col_end = (sx_end - x0) as usize;
+                    data[row_offset + col_start..row_offset + col_end].fill(1);
+                }
+            }
+        }
+
+        SelectionMaskKind::Bitmap { width: w, data }
+    }
+
+    #[inline]
+    pub(super) fn contains(&self, x: i32, y: i32) -> bool {
+        if x < self.bounds.l || x >= self.bounds.r || y < self.bounds.t || y >= self.bounds.b {
+            return false;
+        }
+        match &self.kind {
+            SelectionMaskKind::All => true,
+            SelectionMaskKind::Oval { cx, cy, rx, ry } => {
+                let nx = (x as f32 + 0.5 - cx) / rx;
+                let ny = (y as f32 + 0.5 - cy) / ry;
+                nx * nx + ny * ny <= 1.0
+            }
+            SelectionMaskKind::RoundRect {
+                cx,
+                cy,
+                qx,
+                qy,
+                rad,
+            } => {
+                let dx = (x as f32 + 0.5 - cx).abs();
+                let dy = (y as f32 + 0.5 - cy).abs();
+                if dx <= *qx || dy <= *qy {
+                    return true;
+                }
+                let ux = (dx - qx) / rad;
+                let uy = (dy - qy) / rad;
+                ux * ux + uy * uy <= 1.0
+            }
+            SelectionMaskKind::Bitmap { width, data } => {
+                let idx = (y - self.bounds.t) as usize * width + (x - self.bounds.l) as usize;
+                data[idx] != 0
+            }
         }
     }
 }
@@ -490,7 +698,9 @@ impl Preview {
                 let Some((ix, iy)) = self.point_to_image_clamped(x, y) else {
                     return;
                 };
-                self.freehand.push((ix, iy));
+                if self.freehand.last() != Some(&(ix, iy)) {
+                    self.freehand.push((ix, iy));
+                }
                 self.sel = Some(SelBox::normalized(ox, oy, ix, iy, w, h));
                 self.invalidate();
             }
@@ -585,12 +795,17 @@ impl Preview {
         if x1 <= x0 || y1 <= y0 {
             return;
         }
-        let mode = self.sel_mode;
-        let fh = self.freehand.clone();
+        let mask = SelectionMask::new(
+            sel,
+            self.sel_mode,
+            &self.freehand,
+            img.width as i32,
+            img.height as i32,
+        );
         let mut out = RgbaImage::new((x1 - x0) as usize, (y1 - y0) as usize);
         for y in y0..y1 {
             for x in x0..x1 {
-                let px = if point_in_selection(x as i32, y as i32, sel, mode, &fh) {
+                let px = if mask.contains(x as i32, y as i32) {
                     img.get(x, y)
                 } else {
                     [255, 255, 255, 255]
@@ -611,12 +826,27 @@ impl Preview {
         if sel.is_empty() {
             return;
         }
-        let mode = self.sel_mode;
-        let fh = self.freehand.clone();
+        let mask = SelectionMask::new(
+            sel,
+            self.sel_mode,
+            &self.freehand,
+            img.width as i32,
+            img.height as i32,
+        );
+        self.delete_selection_with_mask(sel, &mask);
+    }
+
+    pub(super) fn delete_selection_with_mask(&mut self, sel: SelBox, mask: &SelectionMask) {
+        let Some(img) = self.image.as_ref() else {
+            return;
+        };
+        if sel.is_empty() {
+            return;
+        }
         let mut out = img.clone();
         for y in sel.t.max(0)..sel.b.min(out.height as i32) {
             for x in sel.l.max(0)..sel.r.min(out.width as i32) {
-                if point_in_selection(x, y, sel, mode, &fh) {
+                if mask.contains(x, y) {
                     out.put(x as u32, y as u32, [255, 255, 255, 255]);
                 }
             }
@@ -690,10 +920,17 @@ impl Preview {
             return;
         };
         let sel = self.sel.filter(|s| !s.is_empty());
-        let mode = self.sel_mode;
-        let fh = self.freehand.clone();
         let next = match sel {
-            Some(s) => f(img, &|x, y| point_in_selection(x, y, s, mode, &fh)),
+            Some(s) => {
+                let mask = SelectionMask::new(
+                    s,
+                    self.sel_mode,
+                    &self.freehand,
+                    img.width as i32,
+                    img.height as i32,
+                );
+                f(img, &|x, y| mask.contains(x, y))
+            }
             None => f(img, &|_, _| true),
         };
         self.apply_image_edit(next);
@@ -728,9 +965,14 @@ impl Preview {
         let Some(img) = self.image.as_ref() else {
             return;
         };
-        let mode = self.sel_mode;
-        let fh = self.freehand.clone();
-        let next = ops::spotlight(img, 0.35, |x, y| point_in_selection(x, y, sel, mode, &fh));
+        let mask = SelectionMask::new(
+            sel,
+            self.sel_mode,
+            &self.freehand,
+            img.width as i32,
+            img.height as i32,
+        );
+        let next = ops::spotlight(img, 0.35, |x, y| mask.contains(x, y));
         self.apply_image_edit(next);
     }
 

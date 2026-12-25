@@ -413,9 +413,10 @@ impl Preview {
         if x1 - x0 <= 0 || y1 - y0 <= 0 {
             return false;
         }
-        let ok = self.copy_rect_to_clipboard(x0, y0, x1, y1, Some(sel));
+        let mask = selection::SelectionMask::new(sel, self.sel_mode, &self.freehand, w, h);
+        let ok = self.copy_rect_to_clipboard(x0, y0, x1, y1, Some(&mask));
         if ok && cut {
-            self.delete_selection();
+            self.delete_selection_with_mask(sel, &mask);
         }
         ok
     }
@@ -445,7 +446,7 @@ impl Preview {
         y0: i32,
         x1: i32,
         y1: i32,
-        mask_sel: Option<SelBox>,
+        mask: Option<&selection::SelectionMask>,
     ) -> bool {
         let Some(img) = self.image.as_ref() else {
             return false;
@@ -474,18 +475,8 @@ impl Preview {
                 let dy = row * stride;
                 for col in 0..sw as usize {
                     let sx = x0 as usize + col;
-                    let p = match mask_sel {
-                        Some(sel)
-                            if !selection::point_in_selection(
-                                sx as i32,
-                                sy as i32,
-                                sel,
-                                self.sel_mode,
-                                &self.freehand,
-                            ) =>
-                        {
-                            [255, 255, 255, 255]
-                        }
+                    let p = match mask {
+                        Some(m) if !m.contains(sx as i32, sy as i32) => [255, 255, 255, 255],
                         _ => img.get(sx as u32, sy as u32),
                     };
                     let o = dy + col * 4;

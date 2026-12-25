@@ -1,6 +1,6 @@
 use super::ops;
 use super::render::dib_header;
-use super::selection::{point_in_selection, DragMode, SelBox, SelHandle, Tab};
+use super::selection::{point_in_selection, DragMode, SelBox, SelHandle, SelectionMask, Tab};
 use super::*;
 
 /// The view rect must never upscale a small image when fitted, and must
@@ -742,4 +742,246 @@ fn save_all_to_base_writes_every_tab_to_disk() {
         let _ = std::fs::remove_file(f);
     }
     let _ = std::fs::remove_dir(&dir);
+}
+
+// --- Scanline SelectionMask equivalence & performance ---------------------
+
+#[test]
+fn selection_mask_matches_point_in_selection_across_all_modes() {
+    let (img_w, img_h) = (64i32, 48i32);
+    let boxes = [
+        SelBox {
+            l: 8,
+            t: 6,
+            r: 56,
+            b: 42,
+        },
+        // Partially out-of-bounds selection box (clamped to image bounds).
+        SelBox {
+            l: -10,
+            t: -5,
+            r: 40,
+            b: 35,
+        },
+        // Zero-area selection box.
+        SelBox {
+            l: 20,
+            t: 20,
+            r: 20,
+            b: 30,
+        },
+    ];
+    let polygons: [&[(i32, i32)]; 5] = [
+        // Fewer than 3 vertices -> entire SelBox selected.
+        &[(10, 10), (30, 20)],
+        // Concave U-shape with horizontal edges.
+        &[
+            (10, 8),
+            (54, 8),
+            (54, 40),
+            (42, 40),
+            (42, 20),
+            (22, 20),
+            (22, 40),
+            (10, 40),
+        ],
+        // Self-intersecting bowtie (even-odd parity).
+        &[(8, 6), (56, 42), (56, 6), (8, 42)],
+        // Out-of-bounds polygon extending beyond image edges.
+        &[(-12, -8), (32, 12), (72, -4), (48, 56), (-6, 36)],
+        // Horizontal-heavy staircase.
+        &[
+            (12, 10),
+            (28, 10),
+            (48, 10),
+            (48, 18),
+            (28, 18),
+            (28, 28),
+            (50, 28),
+            (50, 38),
+            (12, 38),
+        ],
+    ];
+    let modes = [
+        SelMode::Pan,
+        SelMode::Rect,
+        SelMode::Oval,
+        SelMode::RoundRect,
+        SelMode::Freehand,
+        SelMode::Freehand2,
+    ];
+
+    for sel in boxes {
+        for mode in modes {
+            for poly in polygons {
+                let mask = SelectionMask::new(sel, mode, poly, img_w, img_h);
+                for y in 0..img_h {
+                    for x in 0..img_w {
+                        assert_eq!(
+                            mask.contains(x, y),
+                            point_in_selection(x, y, sel, mode, poly),
+                            "mismatch at ({x}, {y}) for mode={mode:?}, sel={sel:?}, verts={}",
+                            poly.len()
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn synthetic_rgba_image(w: usize, h: usize) -> RgbaImage {
+    let mut img = RgbaImage::new(w, h);
+    for y in 0..h {
+        for x in 0..w {
+            img.put(
+                x as u32,
+                y as u32,
+                [
+                    ((x * 7 + y * 3) & 0xFF) as u8,
+                    ((x * 5 + y * 11) & 0xFF) as u8,
+                    ((x * 13 + y * 2) & 0xFF) as u8,
+                    255,
+                ],
+            );
+        }
+    }
+    img
+}
+
+#[test]
+fn preview_freehand_crop_delete_and_effects_match_point_in_selection() {
+    let img = synthetic_rgba_image(40, 32);
+    let sel = SelBox {
+        l: 4,
+        t: 4,
+        r: 36,
+        b: 28,
+    };
+    let poly = vec![
+        (6, 6),
+        (34, 6),
+        (34, 26),
+        (24, 26),
+        (24, 14),
+        (16, 14),
+        (16, 26),
+        (6, 26),
+    ];
+
+    // 1. crop_selection
+    let mut p = preview_for_test(Some(img.clone()));
+    p.sel = Some(sel);
+    p.sel_mode = SelMode::Freehand;
+    p.freehand = poly.clone();
+    p.crop_selection();
+    let cropped = p.image.as_ref().expect("cropped image");
+    assert_eq!((cropped.width, cropped.height), (32, 24));
+    for y in sel.t..sel.b {
+        for x in sel.l..sel.r {
+            let expected = if point_in_selection(x, y, sel, SelMode::Freehand, &poly) {
+                img.get(x as u32, y as u32)
+            } else {
+                [255, 255, 255, 255]
+            };
+            assert_eq!(
+                cropped.get((x - sel.l) as u32, (y - sel.t) as u32),
+                expected
+            );
+        }
+    }
+
+    // 2. delete_selection
+    let mut p = preview_for_test(Some(img.clone()));
+    p.sel = Some(sel);
+    p.sel_mode = SelMode::Freehand2;
+    p.freehand = poly.clone();
+    p.delete_selection();
+    let deleted = p.image.as_ref().expect("deleted image");
+    for y in 0..img.height as i32 {
+        for x in 0..img.width as i32 {
+            let expected = if point_in_selection(x, y, sel, SelMode::Freehand2, &poly) {
+                [255, 255, 255, 255]
+            } else {
+                img.get(x as u32, y as u32)
+            };
+            assert_eq!(deleted.get(x as u32, y as u32), expected);
+        }
+    }
+
+    // 3. All six masked effects in preview/ops.rs
+    let ref_mask = |x: i32, y: i32| point_in_selection(x, y, sel, SelMode::Freehand, &poly);
+
+    let mut p = preview_for_test(Some(img.clone()));
+    p.sel = Some(sel);
+    p.sel_mode = SelMode::Freehand;
+    p.freehand = poly.clone();
+    p.effect_grayscale();
+    assert_eq!(p.image.as_ref().unwrap(), &ops::grayscale(&img, ref_mask));
+
+    let mut p = preview_for_test(Some(img.clone()));
+    p.sel = Some(sel);
+    p.sel_mode = SelMode::Freehand;
+    p.freehand = poly.clone();
+    p.effect_invert();
+    assert_eq!(p.image.as_ref().unwrap(), &ops::invert(&img, ref_mask));
+
+    let mut p = preview_for_test(Some(img.clone()));
+    p.sel = Some(sel);
+    p.sel_mode = SelMode::Freehand;
+    p.freehand = poly.clone();
+    p.effect_sepia();
+    assert_eq!(p.image.as_ref().unwrap(), &ops::sepia(&img, ref_mask));
+
+    let mut p = preview_for_test(Some(img.clone()));
+    p.sel = Some(sel);
+    p.sel_mode = SelMode::Freehand;
+    p.freehand = poly.clone();
+    p.effect_brightness_contrast(20, 15);
+    assert_eq!(
+        p.image.as_ref().unwrap(),
+        &ops::brightness_contrast(&img, 20, 15, ref_mask)
+    );
+
+    let mut p = preview_for_test(Some(img.clone()));
+    p.sel = Some(sel);
+    p.sel_mode = SelMode::Freehand;
+    p.freehand = poly.clone();
+    p.effect_blur(2);
+    assert_eq!(p.image.as_ref().unwrap(), &ops::blur_box(&img, 2, ref_mask));
+
+    let mut p = preview_for_test(Some(img.clone()));
+    p.sel = Some(sel);
+    p.sel_mode = SelMode::Freehand;
+    p.freehand = poly.clone();
+    p.effect_spotlight();
+    assert_eq!(
+        p.image.as_ref().unwrap(),
+        &ops::spotlight(&img, 0.35, ref_mask)
+    );
+}
+
+#[test]
+fn selection_mask_rasterizes_1080p_freehand_polygons_quickly() {
+    let (w, h) = (1920i32, 1080i32);
+    let sel = SelBox {
+        l: 0,
+        t: 0,
+        r: w,
+        b: h,
+    };
+    for vertices in [500usize, 1000, 2000] {
+        let poly: Vec<(i32, i32)> = (0..vertices)
+            .map(|i| {
+                let theta = (i as f64 / vertices as f64) * std::f64::consts::TAU;
+                let r_mod = 1.0 + 0.15 * (theta * 7.0).sin();
+                let x = (960.0 + 900.0 * r_mod * theta.cos()).round() as i32;
+                let y = (540.0 + 500.0 * r_mod * theta.sin()).round() as i32;
+                (x, y)
+            })
+            .collect();
+        let mask = SelectionMask::new(sel, SelMode::Freehand, &poly, w, h);
+        assert!(mask.contains(960, 540));
+        assert!(!mask.contains(0, 0));
+    }
 }
