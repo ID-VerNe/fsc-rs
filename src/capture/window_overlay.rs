@@ -31,15 +31,16 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExA, DefWindowProcA, DestroyWindow, GetAncestor, GetCursorPos, GetDesktopWindow,
-    KillTimer, LoadCursorA, RegisterClassExA, SetCursor, SetForegroundWindow, SetTimer,
-    TranslateMessage, WindowFromPoint, GA_PARENT, GA_ROOT, WM_CLOSE, WM_DESTROY, WM_KEYDOWN,
-    WM_KEYUP, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WM_USER,
-    WNDCLASSEXA, WS_EX_TOPMOST, WS_POPUP,
+    KillTimer, LoadCursorA, RegisterClassExA, SetCursor, SetTimer, TranslateMessage,
+    WindowFromPoint, GA_PARENT, GA_ROOT, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSEXA,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::capture::freeze::{DesktopRect, FrozenDesktop};
 use crate::capture::hit::{self, WindowItem};
 use crate::capture::overlay::CaptureResult;
+use crate::capture::overlay_win32::{clone_region_to_client, force_foreground, WindowGrid};
 use crate::capture::tips::{monitor_at, scale, screen_dpi};
 use crate::config::ProgramSettings;
 
@@ -50,11 +51,6 @@ const PANEL_W: i32 = 252;
 const PANEL_H: i32 = 103;
 /// Panel backdrop colour, DFM `Color 10184499` = $009B6733 -> RGB(51,103,155).
 const PANEL_COLOR: u32 = 0x9B6733;
-
-/// Window-grid tile size in px (spec 03 §3.4 grid index; the original's
-/// tile is DPI-scaled, we use a fixed 32 — fine enough for hover, coarse
-/// enough to build fast).
-const GRID_TILE: i32 = 32;
 
 const TIPS_LINES: [&str; 5] = [
     "- F1 key to hide / show this window",
@@ -108,11 +104,8 @@ struct Overlay {
     /// Precomputed window grid (spec 03 §3.4). Built while the overlay
     /// is still hidden, because once it is shown `WindowFromPoint`
     /// returns the overlay itself at every point and hover would never
-    /// highlight anything. Cell index = `(y - top) / GRID_TILE * cols +
-    /// (x - left) / GRID_TILE`. Stores HWNDs only; the item record is
-    /// rebuilt on lookup (cheap, and hover only repaints on change).
-    grid: Vec<Option<windows_sys::Win32::Foundation::HWND>>,
-    grid_cols: i32,
+    /// highlight anything.
+    grid: WindowGrid,
     /// Marked set for multi-select (spec 03 §5).
     marked: Vec<WindowItem>,
     multi: bool,
@@ -189,8 +182,7 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
             hovered: None,
             hover_base: None,
             hover_depth: 0,
-            grid: Vec::new(),
-            grid_cols: 0,
+            grid: WindowGrid::new(),
             marked: Vec::new(),
             multi: false,
             shift_preview: false,
@@ -300,7 +292,8 @@ fn create_and_run() -> bool {
         // Build the window grid while the overlay is still hidden
         // (spec 03 §3.4): once shown, WindowFromPoint returns us at
         // every point and hover would never highlight anything.
-        with(|o| build_grid(o)).expect("overlay missing");
+        with(|o| o.grid = WindowGrid::build(o.desktop, o.hwnd, &mut o.query_cache))
+            .expect("overlay missing");
 
         // Hand cursor over the overlay (spec 03 §12: crHandPoint).
         let hand = LoadCursorA(
@@ -318,7 +311,7 @@ fn create_and_run() -> bool {
         windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
         // Force foreground by polling (spec 03 §2.2 FormActivate: verify
         // WindowFromPoint(Left+5, Top+5) is us).
-        force_foreground(hwnd, d);
+        force_foreground(hwnd, d, false, || with(|o| o.done).unwrap_or(false));
 
         with(|o| o.activated = true).expect("overlay missing");
 
@@ -366,122 +359,7 @@ fn create_and_run() -> bool {
     }
 }
 
-/// Poll WindowFromPoint at the overlay's corner until it returns us.
-unsafe fn force_foreground(hwnd: HWND, d: DesktopRect) {
-    // SetForegroundWindow from a thread that did not receive the last
-    // input event is a no-op unless the caller is attached to the
-    // foreground thread's input queue. Attach to the shell's own thread
-    // (the overlay is created inside its WM_HOTKEY dispatch, so it is
-    // foreground by construction at this point).
-    let fg = windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
-    let fg_tid = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
-        fg,
-        std::ptr::null_mut(),
-    );
-    let my_tid = windows_sys::Win32::System::Threading::GetCurrentThreadId();
-    if fg_tid != 0 && fg_tid != my_tid {
-        windows_sys::Win32::System::Threading::AttachThreadInput(my_tid, fg_tid, 1);
-    }
-
-    let start = windows_sys::Win32::System::SystemInformation::GetTickCount();
-    let mut msg = mem::zeroed();
-    loop {
-        if with(|o| o.done).unwrap_or(false) {
-            break;
-        }
-        let pt = POINT {
-            x: d.left + 5,
-            y: d.top + 5,
-        };
-        if WindowFromPoint(pt) == hwnd {
-            break;
-        }
-        if windows_sys::Win32::System::SystemInformation::GetTickCount() - start > 1000 {
-            break;
-        }
-        if windows_sys::Win32::UI::WindowsAndMessaging::PeekMessageA(
-            &mut msg,
-            std::ptr::null_mut(),
-            0,
-            0,
-            1, /* PM_REMOVE */
-        ) != 0
-        {
-            TranslateMessage(&msg);
-            windows_sys::Win32::UI::WindowsAndMessaging::DispatchMessageA(&msg);
-        }
-    }
-    SetForegroundWindow(hwnd);
-
-    if fg_tid != 0 && fg_tid != my_tid {
-        windows_sys::Win32::System::Threading::AttachThreadInput(my_tid, fg_tid, 0);
-    }
-}
-
 // --- hover / pick ---------------------------------------------------------
-
-/// Clone `region` (screen coords) and offset it into overlay client coords
-/// (`(-desktop.left, -desktop.top)`) for negative-origin multi-monitor setups.
-unsafe fn clone_region_to_client(region: HRGN, desktop: DesktopRect) -> HRGN {
-    let tmp = windows_sys::Win32::Graphics::Gdi::CreateRectRgn(0, 0, 0, 0);
-    windows_sys::Win32::Graphics::Gdi::CombineRgn(
-        tmp,
-        region,
-        std::ptr::null_mut(),
-        windows_sys::Win32::Graphics::Gdi::RGN_COPY,
-    );
-    if desktop.left != 0 || desktop.top != 0 {
-        OffsetRgn(tmp, -desktop.left, -desktop.top);
-    }
-    tmp
-}
-
-/// Build the window grid over the whole virtual desktop. Must run while
-/// the overlay is still hidden: once shown, `WindowFromPoint` returns
-/// the overlay at every point. Cells with no window get None.
-unsafe fn build_grid(ov: &mut Overlay) {
-    let d = ov.desktop;
-    let cols = (d.width + GRID_TILE - 1) / GRID_TILE;
-    let rows = (d.height + GRID_TILE - 1) / GRID_TILE;
-    ov.grid_cols = cols;
-    ov.grid = vec![None; (cols * rows) as usize];
-    for ry in 0..rows {
-        for rx in 0..cols {
-            // Cell centre in screen coords.
-            let cx = d.left + rx * GRID_TILE + GRID_TILE / 2;
-            let cy = d.top + ry * GRID_TILE + GRID_TILE / 2;
-            let pt = POINT { x: cx, y: cy };
-            let hwnd = WindowFromPoint(pt);
-            if hwnd.is_null() || hwnd == ov.hwnd || ov.query_cache.is_own_process(hwnd) {
-                continue;
-            }
-            // Only keep windows with usable bounds (the pick gate).
-            let (rect, _) = ov.query_cache.visible_bounds(hwnd);
-            if rect.right > rect.left && rect.bottom > rect.top {
-                ov.grid[(ry * cols + rx) as usize] = Some(hwnd);
-            }
-        }
-    }
-}
-
-/// Resolve the object under a screen point via the precomputed grid
-/// (spec 03 §3.4: the original maps a point to an item via the grid +
-/// neighbour propagation; we take the cell's hwnd directly — the tile is
-/// small enough that a point near a cell edge still resolves to the
-/// window it is visually over in almost all cases). Returns None when
-/// the cell holds no window (the desktop wallpaper counts: the grid
-/// keeps the desktop window, whose rect is the whole virtual screen —
-/// the original captures it too, so we keep it).
-unsafe fn pick_object(ov: &mut Overlay, sx: i32, sy: i32) -> Option<WindowItem> {
-    let rx = (sx - ov.desktop.left) / GRID_TILE;
-    let ry = (sy - ov.desktop.top) / GRID_TILE;
-    if rx < 0 || ry < 0 || rx >= ov.grid_cols {
-        return None;
-    }
-    let idx = (ry * ov.grid_cols + rx) as usize;
-    let hwnd = ov.grid.get(idx).copied().flatten()?;
-    ov.query_cache.item_for(hwnd)
-}
 
 /// Collect the parent chain starting at `start` up to its top-level root
 /// window (`GA_ROOT`). Stops before the desktop window, our own windows, or
@@ -534,14 +412,7 @@ unsafe fn update_hover(ov: &mut Overlay, sx: i32, sy: i32) {
     if ov.shift_preview {
         return;
     }
-    let rx = (sx - ov.desktop.left) / GRID_TILE;
-    let ry = (sy - ov.desktop.top) / GRID_TILE;
-    let base_hwnd = if rx >= 0 && ry >= 0 && rx < ov.grid_cols {
-        let idx = (ry * ov.grid_cols + rx) as usize;
-        ov.grid.get(idx).copied().flatten()
-    } else {
-        None
-    };
+    let base_hwnd = ov.grid.hwnd_at(ov.desktop, sx, sy);
 
     if base_hwnd == ov.hover_base {
         ov.cursor = (sx, sy);
@@ -1140,8 +1011,7 @@ pub fn capture_at(pt: POINT, hwnd: HWND, settings: &ProgramSettings) -> Option<C
                 hovered: Some(item),
                 hover_base: None,
                 hover_depth: 0,
-                grid: Vec::new(),
-                grid_cols: 0,
+                grid: WindowGrid::new(),
                 marked: Vec::new(),
                 multi: false,
                 shift_preview: false,
@@ -1411,7 +1281,7 @@ unsafe fn handle_left_up(ov: &mut Overlay, sx: i32, sy: i32) -> bool {
     // Ctrl held: mark the hovered window (add without accepting).
     let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
     if ctrl {
-        if let Some(item) = pick_object(ov, sx, sy) {
+        if let Some(item) = ov.grid.pick_object(ov.desktop, sx, sy, &mut ov.query_cache) {
             // Skip if already marked (toggle would need the original's
             // exact semantics; the spec says mark-only, no unmark).
             if !ov.marked.iter().any(|m| m.hwnd == item.hwnd) {
@@ -1430,7 +1300,7 @@ unsafe fn handle_left_up(ov: &mut Overlay, sx: i32, sy: i32) -> bool {
     }
     // Multi-select active: a plain click adds the clicked window and
     // accepts immediately (spec 03 §12).
-    if let Some(item) = pick_object(ov, sx, sy) {
+    if let Some(item) = ov.grid.pick_object(ov.desktop, sx, sy, &mut ov.query_cache) {
         if !ov.marked.iter().any(|m| m.hwnd == item.hwnd) {
             ov.marked.push(item);
         }

@@ -14,6 +14,7 @@ pub mod freeze;
 pub mod hit;
 pub mod magnifier;
 pub mod overlay;
+mod overlay_win32;
 pub mod ruler;
 pub mod scroll;
 pub mod scroll_engine;
