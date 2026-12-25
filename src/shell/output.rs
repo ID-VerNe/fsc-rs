@@ -305,8 +305,12 @@ impl LocalDateTime {
 
 /// Expand FastStone Capture filename template tokens (`$Y`, `$y`, `$M`, `$D`,
 /// `$H`, `$N`/`$m`, `$S`/`$s`, and `#` serial runs like `#####`).
-/// Illegal Windows filename characters are replaced with `_`.
+/// The resulting stem is sanitized for Windows filename safety: ASCII control
+/// characters, path separators / `..` traversal, trailing dots/spaces, and
+/// Windows reserved device names are neutralized, falling back to a safe
+/// default stem if the result is empty.
 pub(crate) fn expand_filename_template(template: &str, dt: LocalDateTime, serial: u32) -> String {
+    let default_stem = format!("{:04}-{:02}-{:02}_{serial:05}", dt.year, dt.month, dt.day);
     let src = if template.trim().is_empty() {
         "$Y-$M-$D_#####"
     } else {
@@ -329,7 +333,7 @@ pub(crate) fn expand_filename_template(template: &str, dt: LocalDateTime, serial
                 '$' => out.push('$'),
                 other => {
                     out.push('$');
-                    out.push(sanitize_filename_char(other));
+                    out.push(other);
                 }
             }
             i += 2;
@@ -341,22 +345,80 @@ pub(crate) fn expand_filename_template(template: &str, dt: LocalDateTime, serial
             let width = i - start;
             out.push_str(&format!("{serial:0width$}"));
         } else {
-            out.push(sanitize_filename_char(chars[i]));
+            out.push(chars[i]);
             i += 1;
         }
     }
-    if out.is_empty() {
-        format!("{:04}-{:02}-{:02}_{serial:05}", dt.year, dt.month, dt.day)
+    sanitize_filename_stem(&out, &default_stem)
+}
+
+/// Sanitize a generated filename stem for safe creation on Windows:
+/// - Strips ASCII control characters (`0x00..=0x1F` and `0x7F`).
+/// - Replaces illegal Windows filename characters (`< > : " / \ | ? *`) with `_`.
+/// - Removes any `..` path traversal sequences.
+/// - Trims trailing dots (`.`) and spaces (` `) and leading spaces.
+/// - Neutralizes Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`,
+///   `COM1`–`COM9`, `LPT1`–`LPT9`, case-insensitive, with or without extension)
+///   by prefixing `_`.
+/// - Falls back to `fallback` (or `"capture"` if `fallback` is empty) when
+///   sanitization yields an empty string.
+pub(crate) fn sanitize_filename_stem(raw: &str, fallback: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        if c <= '\x1F' || c == '\x7F' {
+            continue;
+        }
+        match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => out.push('_'),
+            _ => out.push(c),
+        }
+    }
+    while out.contains("..") {
+        out = out.replace("..", "");
+    }
+    let trimmed = out.trim_end_matches(['.', ' ']).trim_start_matches(' ');
+    if trimmed.is_empty() {
+        return if fallback.is_empty() {
+            "capture".to_string()
+        } else {
+            fallback.to_string()
+        };
+    }
+    if is_windows_reserved_name(trimmed) {
+        format!("_{trimmed}")
     } else {
-        out
+        trimmed.to_string()
     }
 }
 
-fn sanitize_filename_char(c: char) -> char {
-    match c {
-        '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
-        _ => c,
-    }
+fn is_windows_reserved_name(name: &str) -> bool {
+    let base = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    let upper = base.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 /// Resolve the target directory for Auto Save / Save As.
@@ -406,32 +468,34 @@ pub(crate) fn auto_save_extension(settings: &ProgramSettings) -> &'static str {
 }
 
 /// Save an `RgbaImage` atomically using the format indicated by `path`'s
-/// extension. Encodes into a sibling temporary file and renames on success so
-/// a 0-byte or half-written target file is never left behind.
-fn save_rgba_to_path(
+/// extension. Uses [`crate::config::atomic_write_with`] (same-directory temp
+/// file + `flush` + `sync_all` + atomic replace) so the existing destination
+/// file is never deleted before replacement succeeds and no temp file is left
+/// behind on failure.
+pub(super) fn save_rgba_to_path(
     img: &crate::image::RgbaImage,
     path: &Path,
     jpeg_quality: u8,
 ) -> std::io::Result<()> {
+    if img.width == 0 || img.height == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "zero-sized image",
+        ));
+    }
     let buf: image::ImageBuffer<image::Rgba<u8>, Vec<u8>> =
         image::ImageBuffer::from_raw(img.width as u32, img.height as u32, img.data.clone())
             .ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::InvalidInput, "zero-sized image")
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid RGBA buffer")
             })?;
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_else(|| "png".to_string());
-    let mut tmp_name = path
-        .file_name()
-        .map(|n| n.to_os_string())
-        .unwrap_or_else(|| std::ffi::OsString::from("capture"));
-    tmp_name.push(format!(".tmp.{}", std::process::id()));
-    let tmp_path = path.with_file_name(tmp_name);
 
-    let encode_res = (|| -> std::io::Result<()> {
-        let file = std::fs::File::create(&tmp_path)?;
+    crate::config::atomic_write_with(path, |file| {
+        use std::io::Write as _;
         let mut writer = std::io::BufWriter::new(file);
         match ext.as_str() {
             "jpg" | "jpeg" => {
@@ -484,23 +548,9 @@ fn save_rgba_to_path(
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
             }
         }
-        use std::io::Write as _;
         writer.flush()?;
         Ok(())
-    })();
-
-    if let Err(e) = encode_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    if path.exists() {
-        let _ = std::fs::remove_file(path);
-    }
-    if let Err(e) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    Ok(())
+    })
 }
 
 fn auto_save_image(

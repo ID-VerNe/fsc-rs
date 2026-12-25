@@ -1,6 +1,7 @@
 use super::dispatch::plan_capture_outcome;
 use super::hotkeys::{mode_for_slot, mode_label, vk_label};
-use super::tray::{render_tray_bgra, tray_icon_for};
+use super::output::{sanitize_filename_stem, save_rgba_to_path};
+use super::tray::{render_tray_bgra, tray_icon_for, TrayLifecycle};
 use super::*;
 use crate::winvis::{Action, Role, WinEvent};
 
@@ -326,4 +327,235 @@ fn failure_is_distinguishable_from_cancel() {
     assert_eq!(reason.as_deref(), Some("create overlay window failed"));
     // Consumed: a later cancel must not inherit the stale reason.
     assert!(crate::capture::take_capture_failure().is_none());
+}
+
+#[test]
+fn tray_lifecycle_destroys_previous_icons_and_deletes_on_drop() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let destroyed: Rc<RefCell<Vec<usize>>> = Rc::new(RefCell::new(Vec::new()));
+    let deleted: Rc<RefCell<usize>> = Rc::new(RefCell::new(0));
+
+    {
+        let d = Rc::clone(&destroyed);
+        let r = Rc::clone(&deleted);
+        let mut tray = TrayLifecycle::new(
+            move |h| d.borrow_mut().push(h),
+            move || *r.borrow_mut() += 1,
+        );
+        // Initial NIM_ADD succeeds with handle 1.
+        tray.add(1, true);
+        assert!(destroyed.borrow().is_empty());
+        assert_eq!(*deleted.borrow(), 0);
+
+        // NIM_MODIFY succeeds with handle 2 -> handle 1 must be destroyed.
+        tray.update(2, true);
+        assert_eq!(&*destroyed.borrow(), &[1]);
+
+        // Failed NIM_MODIFY with handle 3 -> handle 3 is destroyed immediately,
+        // handle 2 remains active.
+        tray.update(3, false);
+        assert_eq!(&*destroyed.borrow(), &[1, 3]);
+
+        // Explicit teardown calls NIM_DELETE and destroys active handle 2 once.
+        tray.teardown();
+        assert_eq!(*deleted.borrow(), 1);
+        assert_eq!(&*destroyed.borrow(), &[1, 3, 2]);
+        // Drop after explicit teardown must be a no-op.
+    }
+
+    assert_eq!(*deleted.borrow(), 1);
+    assert_eq!(&*destroyed.borrow(), &[1, 3, 2]);
+
+    // Verify Drop triggers NIM_DELETE + DestroyIcon automatically without an
+    // explicit teardown call (e.g., on early return or unwind).
+    let destroyed2: Rc<RefCell<Vec<usize>>> = Rc::new(RefCell::new(Vec::new()));
+    let deleted2: Rc<RefCell<usize>> = Rc::new(RefCell::new(0));
+    {
+        let d = Rc::clone(&destroyed2);
+        let r = Rc::clone(&deleted2);
+        let mut tray = TrayLifecycle::new(
+            move |h| d.borrow_mut().push(h),
+            move || *r.borrow_mut() += 1,
+        );
+        tray.add(10, true);
+        tray.update(11, true);
+    }
+    assert_eq!(*deleted2.borrow(), 1);
+    assert_eq!(&*destroyed2.borrow(), &[10, 11]);
+
+    // Failed NIM_ADD destroys the candidate icon and never invokes NIM_DELETE.
+    let destroyed3: Rc<RefCell<Vec<usize>>> = Rc::new(RefCell::new(Vec::new()));
+    let deleted3: Rc<RefCell<usize>> = Rc::new(RefCell::new(0));
+    {
+        let d = Rc::clone(&destroyed3);
+        let r = Rc::clone(&deleted3);
+        let mut tray = TrayLifecycle::new(
+            move |h| d.borrow_mut().push(h),
+            move || *r.borrow_mut() += 1,
+        );
+        tray.add(99, false);
+    }
+    assert_eq!(*deleted3.borrow(), 0);
+    assert_eq!(&*destroyed3.borrow(), &[99]);
+}
+
+#[test]
+fn save_rgba_to_path_overwrites_atomically_and_preserves_target_on_failure() {
+    let dir = std::env::temp_dir().join(format!(
+        "fsc_rs_shell_atomic_save_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp test dir");
+    let path = dir.join("capture.png");
+
+    let img1 = crate::image::RgbaImage::from_raw(2, 2, [255, 0, 0, 255].repeat(4))
+        .expect("valid 2x2 image 1");
+    save_rgba_to_path(&img1, &path, 90).expect("initial save_rgba_to_path");
+    let first_bytes = std::fs::read(&path).expect("read initial png");
+    assert!(
+        first_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+        "output must be a valid PNG"
+    );
+
+    // Overwrite cleanly with a distinct image.
+    let img2 = crate::image::RgbaImage::from_raw(3, 2, [0, 255, 0, 255].repeat(6))
+        .expect("valid 3x2 image 2");
+    save_rgba_to_path(&img2, &path, 90).expect("overwrite save_rgba_to_path");
+    let second_bytes = std::fs::read(&path).expect("read overwritten png");
+    assert_ne!(first_bytes, second_bytes);
+
+    // Failure with a zero-sized image must preserve the existing file and leave
+    // no temporary files behind.
+    let empty_img = crate::image::RgbaImage::new(0, 0);
+    assert!(save_rgba_to_path(&empty_img, &path, 90).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), second_bytes);
+
+    // On Windows, hold an exclusive handle (share_mode = 0) so MoveFileExW
+    // fails with ERROR_SHARING_VIOLATION; verify the existing file survives
+    // untouched and no temp files remain.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .expect("open exclusive lock on target");
+        let img3 = crate::image::RgbaImage::from_raw(1, 1, vec![0, 0, 255, 255])
+            .expect("valid 1x1 image 3");
+        let err = save_rgba_to_path(&img3, &path, 90);
+        assert!(
+            err.is_err(),
+            "replacing an exclusively locked file must fail"
+        );
+        drop(lock);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            second_bytes,
+            "existing file must remain untouched after failed atomic replace"
+        );
+    }
+
+    // Attempting to replace a directory must also fail cleanly without leaving
+    // temp files behind.
+    let dir_target = dir.join("subdir.png");
+    std::fs::create_dir_all(&dir_target).expect("create blocking subdir");
+    assert!(save_rgba_to_path(&img2, &dir_target, 90).is_err());
+    std::fs::remove_dir(&dir_target).expect("remove blocking subdir");
+
+    let entries: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name())
+        .collect();
+    assert_eq!(
+        entries.len(),
+        1,
+        "no leftover temp files expected: {entries:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sanitize_filename_strips_control_chars_traversal_trailing_dots_and_reserved_names() {
+    let dt = LocalDateTime {
+        year: 2026,
+        month: 4,
+        day: 9,
+        hour: 7,
+        minute: 5,
+        second: 3,
+    };
+
+    // ASCII control characters (0x00..=0x1F and 0x7F) are stripped.
+    assert_eq!(
+        expand_filename_template("shot\x00_\x07\r\n\x1Fok\x7F_#", dt, 5),
+        "shot_ok_5"
+    );
+    assert_eq!(
+        sanitize_filename_stem("\x00\x01\x1F\x7F", "fallback"),
+        "fallback"
+    );
+
+    // Path traversal segments and separators are neutralized.
+    let trav1 = expand_filename_template("../../etc/passwd", dt, 1);
+    assert!(!trav1.contains(".."), "must not contain ..: {trav1}");
+    assert!(!trav1.contains('/'), "must not contain /: {trav1}");
+    assert!(!trav1.contains('\\'), "must not contain \\: {trav1}");
+    assert_eq!(trav1, "__etc_passwd");
+
+    let trav2 = expand_filename_template("..\\..\\secret\\file", dt, 1);
+    assert!(!trav2.contains(".."), "must not contain ..: {trav2}");
+    assert!(!trav2.contains('\\'), "must not contain \\: {trav2}");
+    assert_eq!(trav2, "__secret_file");
+
+    assert_eq!(expand_filename_template("..", dt, 1), "2026-04-09_00001");
+    assert_eq!(expand_filename_template("...", dt, 2), "2026-04-09_00002");
+    assert_eq!(expand_filename_template(".", dt, 3), "2026-04-09_00003");
+
+    // Trailing dots and spaces are trimmed.
+    assert_eq!(expand_filename_template("capture...", dt, 1), "capture");
+    assert_eq!(expand_filename_template("capture. . . ", dt, 1), "capture");
+    assert_eq!(sanitize_filename_stem("name . .  ", "fallback"), "name");
+
+    // Windows reserved device names (case-insensitive, with or without extension)
+    // are neutralized by prefixing `_`.
+    for reserved in [
+        "CON",
+        "con",
+        "Prn",
+        "AUX",
+        "NUL",
+        "nul.png",
+        "com1.txt",
+        "COM9",
+        "lpt1",
+        "LPT9",
+        "LPT9.tar.gz",
+        "CON .txt",
+    ] {
+        let sanitized = expand_filename_template(reserved, dt, 1);
+        assert!(
+            sanitized.starts_with('_'),
+            "reserved name {reserved:?} must be neutralized: {sanitized:?}"
+        );
+    }
+
+    // Non-reserved lookalikes are preserved.
+    assert_eq!(expand_filename_template("CONSOLE", dt, 1), "CONSOLE");
+    assert_eq!(expand_filename_template("COM10", dt, 1), "COM10");
+    assert_eq!(expand_filename_template("LPT0", dt, 1), "LPT0");
+
+    // Empty inputs fall back to a safe non-empty default stem.
+    assert_eq!(expand_filename_template("", dt, 1), "2026-04-09_00001");
+    assert_eq!(expand_filename_template("   ", dt, 1), "2026-04-09_00001");
+    assert_eq!(
+        expand_filename_template("\x00\x01\x1F\x7F", dt, 4),
+        "2026-04-09_00004"
+    );
+    assert_eq!(sanitize_filename_stem("", ""), "capture");
 }

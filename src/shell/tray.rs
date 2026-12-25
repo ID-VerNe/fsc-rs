@@ -1,14 +1,33 @@
 use std::mem;
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
 use windows_sys::Win32::UI::Shell::{
-    Shell_NotifyIconA, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_MODIFY, NOTIFYICONDATAA,
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINFO};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateIconIndirect, DestroyIcon, HICON, ICONINFO,
+};
 
 use crate::config::IconSize;
 use crate::editor::host::EditorHandle;
+
+const TRAY_ICON_UID: u32 = 1;
+
+/// Owned handle of the currently active tray icon so icon refreshes can
+/// destroy the previous `HICON` and shell teardown can destroy the final one.
+static ACTIVE_TRAY_ICON: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Swap in `new_icon` as the active tray `HICON`, destroying any previous
+/// owned handle.
+unsafe fn replace_active_tray_icon(new_icon: HICON) {
+    let prev = ACTIVE_TRAY_ICON.swap(new_icon, Ordering::AcqRel);
+    if !prev.is_null() && prev != new_icon {
+        DestroyIcon(prev);
+    }
+}
 
 /// Which notification icon the tray shows for a tier (issue #47 / #74).
 /// Each tier renders a dedicated `size`×`size` BGRA bitmap rather than scaling
@@ -73,36 +92,98 @@ unsafe fn load_tray_icon(spec: TrayIconSpec) -> HICON {
     }
     let mask_bytes = vec![0u8; ((spec.size as usize + 15) / 16 * 2) * spec.size as usize];
     let mask = CreateBitmap(spec.size, spec.size, 1, 1, mask_bytes.as_ptr() as *const _);
+    if mask.is_null() {
+        DeleteObject(color as _);
+        return std::ptr::null_mut();
+    }
     let mut ii: ICONINFO = mem::zeroed();
     ii.fIcon = 1;
     ii.hbmMask = mask;
     ii.hbmColor = color;
     let hicon = CreateIconIndirect(&ii);
-    if !mask.is_null() {
-        DeleteObject(mask as _);
-    }
+    DeleteObject(mask as _);
     DeleteObject(color as _);
     hicon
 }
 
-pub(super) fn add_tray(hwnd: HWND, tier: IconSize) {
+/// RAII guard for the system-tray notification icon and its owned `HICON`.
+///
+/// On drop (normal exit or unwind), removes the icon from the shell tray via
+/// `Shell_NotifyIconW(NIM_DELETE, ...)` and destroys the active `HICON` with
+/// `DestroyIcon`.
+pub(super) struct TrayGuard {
+    hwnd: HWND,
+    active: bool,
+}
+
+impl TrayGuard {
+    /// Explicitly tear down the tray icon and destroy its active `HICON`.
+    /// Safe to call more than once; subsequent calls are no-ops.
+    pub(super) fn remove(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        remove_tray(self.hwnd);
+    }
+}
+
+impl Drop for TrayGuard {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
+/// Remove the notification icon via `Shell_NotifyIconW(NIM_DELETE, ...)` and
+/// destroy the active owned `HICON`.
+pub(super) fn remove_tray(hwnd: HWND) {
+    if !hwnd.is_null() {
+        let mut nid: NOTIFYICONDATAW = unsafe { mem::zeroed() };
+        nid.cbSize = mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = TRAY_ICON_UID;
+        unsafe {
+            Shell_NotifyIconW(NIM_DELETE, &nid);
+        }
+    }
+    unsafe {
+        replace_active_tray_icon(std::ptr::null_mut());
+    }
+}
+
+#[must_use = "keep TrayGuard alive for the shell lifetime so NIM_DELETE and DestroyIcon run on exit"]
+pub(super) fn add_tray(hwnd: HWND, tier: IconSize) -> TrayGuard {
     // NIF_ICON requires a valid hIcon; without one Windows 11 silently
     // drops the notification. The icon edge follows the active tier
     // (issue #47); a placeholder stock icon is fine for the skeleton.
     let hicon = unsafe { load_tray_icon(tray_icon_for(tier)) };
-    let mut nid: NOTIFYICONDATAA = unsafe { mem::zeroed() };
-    nid.cbSize = mem::size_of::<NOTIFYICONDATAA>() as u32;
+    let mut nid: NOTIFYICONDATAW = unsafe { mem::zeroed() };
+    nid.cbSize = mem::size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = hwnd;
-    nid.uID = 1;
+    nid.uID = TRAY_ICON_UID;
     nid.uFlags = NIF_MESSAGE | NIF_TIP | NIF_ICON;
     nid.hIcon = hicon;
     nid.uCallbackMessage = WM_USER_FSC_TRAY;
-    let tip = b"FastStone Capture (Rust skeleton)\0";
-    for (i, b) in tip.iter().enumerate() {
-        nid.szTip[i] = *b as i8;
+    let tip = "FastStone Capture (Rust skeleton)";
+    for (dst, ch) in nid.szTip.iter_mut().take(127).zip(tip.encode_utf16()) {
+        *dst = ch;
     }
-    unsafe {
-        Shell_NotifyIconA(NIM_ADD, &nid);
+    let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) != 0 };
+    if added {
+        unsafe {
+            replace_active_tray_icon(hicon);
+        }
+        TrayGuard { hwnd, active: true }
+    } else {
+        if !hicon.is_null() {
+            unsafe {
+                DestroyIcon(hicon);
+            }
+        }
+        TrayGuard {
+            hwnd,
+            active: false,
+        }
     }
 }
 
@@ -132,15 +213,90 @@ impl TrayIconSink for WinTraySink {
             return;
         }
         let hicon = unsafe { load_tray_icon(tray_icon_for(tier)) };
-        let mut nid: NOTIFYICONDATAA = unsafe { mem::zeroed() };
-        nid.cbSize = mem::size_of::<NOTIFYICONDATAA>() as u32;
+        if hicon.is_null() {
+            return;
+        }
+        let mut nid: NOTIFYICONDATAW = unsafe { mem::zeroed() };
+        nid.cbSize = mem::size_of::<NOTIFYICONDATAW>() as u32;
         nid.hWnd = self.hwnd;
-        nid.uID = 1;
+        nid.uID = TRAY_ICON_UID;
         nid.uFlags = NIF_ICON;
         nid.hIcon = hicon;
-        unsafe {
-            Shell_NotifyIconA(NIM_MODIFY, &nid);
+        let updated = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) != 0 };
+        if updated {
+            unsafe {
+                replace_active_tray_icon(hicon);
+            }
+        } else {
+            unsafe {
+                DestroyIcon(hicon);
+            }
         }
+    }
+}
+
+/// Pure lifecycle state machine mirroring the tray icon ownership protocol,
+/// exposed to unit tests so replacement and teardown semantics can be verified
+/// without a live desktop notification area.
+#[cfg(test)]
+pub(super) struct TrayLifecycle<H: Copy + Eq, D: FnMut(H), R: FnMut()> {
+    active_icon: Option<H>,
+    installed: bool,
+    destroy_icon: D,
+    delete_tray: R,
+}
+
+#[cfg(test)]
+impl<H: Copy + Eq, D: FnMut(H), R: FnMut()> TrayLifecycle<H, D, R> {
+    pub(super) fn new(destroy_icon: D, delete_tray: R) -> Self {
+        Self {
+            active_icon: None,
+            installed: false,
+            destroy_icon,
+            delete_tray,
+        }
+    }
+
+    pub(super) fn add(&mut self, icon: H, notify_ok: bool) {
+        if notify_ok {
+            self.installed = true;
+            if let Some(prev) = self.active_icon.replace(icon) {
+                if prev != icon {
+                    (self.destroy_icon)(prev);
+                }
+            }
+        } else {
+            (self.destroy_icon)(icon);
+        }
+    }
+
+    pub(super) fn update(&mut self, icon: H, notify_ok: bool) {
+        if notify_ok {
+            if let Some(prev) = self.active_icon.replace(icon) {
+                if prev != icon {
+                    (self.destroy_icon)(prev);
+                }
+            }
+        } else {
+            (self.destroy_icon)(icon);
+        }
+    }
+
+    pub(super) fn teardown(&mut self) {
+        if self.installed {
+            self.installed = false;
+            (self.delete_tray)();
+        }
+        if let Some(prev) = self.active_icon.take() {
+            (self.destroy_icon)(prev);
+        }
+    }
+}
+
+#[cfg(test)]
+impl<H: Copy + Eq, D: FnMut(H), R: FnMut()> Drop for TrayLifecycle<H, D, R> {
+    fn drop(&mut self) {
+        self.teardown();
     }
 }
 
