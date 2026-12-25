@@ -364,7 +364,7 @@ impl Preview {
                 hCursor: LoadCursorA(std::ptr::null_mut(), IDC_ARROW as *const u8)
                     as windows_sys::Win32::UI::WindowsAndMessaging::HCURSOR,
                 hbrBackground: 0 as windows_sys::Win32::Graphics::Gdi::HBRUSH,
-                lpszClassName: CLASS_NAME.as_ptr() as *const u8,
+                lpszClassName: CLASS_NAME.as_ptr(),
                 style: CS_HREDRAW | CS_VREDRAW,
                 ..std::mem::zeroed()
             };
@@ -412,8 +412,8 @@ impl Preview {
             AdjustWindowRectEx(&mut rc, style, 0, exstyle);
             let hwnd = CreateWindowExA(
                 exstyle,
-                CLASS_NAME.as_ptr() as *const u8,
-                CAPTION.as_ptr() as *const u8,
+                CLASS_NAME.as_ptr(),
+                CAPTION.as_ptr(),
                 style,
                 x,
                 y,
@@ -426,7 +426,7 @@ impl Preview {
             );
             if hwnd.is_null() {
                 report_last_error("CreateWindowExA");
-                UnregisterClassA(CLASS_NAME.as_ptr() as *const u8, hinstance as _);
+                UnregisterClassA(CLASS_NAME.as_ptr(), hinstance as _);
                 return None;
             }
 
@@ -434,7 +434,7 @@ impl Preview {
             let hbmp = make_dib(mem_dc, 1, 1);
             if mem_dc.is_null() || hbmp.0.is_null() {
                 DestroyWindow(hwnd);
-                UnregisterClassA(CLASS_NAME.as_ptr() as *const u8, hinstance as _);
+                UnregisterClassA(CLASS_NAME.as_ptr(), hinstance as _);
                 return None;
             }
 
@@ -519,7 +519,7 @@ impl Preview {
         }
         let mut bmp = BITMAP::default();
         let got = GetObjectA(
-            self.hbmp as *mut std::ffi::c_void,
+            self.hbmp,
             std::mem::size_of::<BITMAP>() as i32,
             &mut bmp as *mut BITMAP as *mut std::ffi::c_void,
         );
@@ -527,7 +527,7 @@ impl Preview {
         let cur_h = if got > 0 { bmp.bmHeight.abs() } else { 0 };
         if cur_w != image.width as i32 || cur_h != image.height as i32 {
             SelectObject(self.mem_dc, std::ptr::null_mut());
-            DeleteObject(self.hbmp as *mut std::ffi::c_void);
+            DeleteObject(self.hbmp);
             let dib = make_dib(self.mem_dc, image.width as i32, image.height as i32);
             if dib.0.is_null() {
                 self.hbmp = std::ptr::null_mut();
@@ -563,8 +563,6 @@ impl Preview {
             windows_sys::Win32::Graphics::Gdi::InvalidateRect(self.hwnd, std::ptr::null(), TRUE);
         }
     }
-
-    /// The image rect inside the client area, plus the scale actually used.
 
     fn image_width(&self) -> i32 {
         self.image.as_ref().map(|i| i.width as i32).unwrap_or(0)
@@ -790,8 +788,6 @@ fn report_last_error(what: &str) {
         eprintln!("[preview] {what} failed, GetLastError={code}");
     }
 }
-
-/// Allocate a 32-bit top-down DIB section and select it into `mem_dc`.
 
 fn wnd_boundary<F>(hwnd: HWND, msg: u32, body: F) -> LRESULT
 where

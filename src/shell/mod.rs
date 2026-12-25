@@ -103,7 +103,7 @@ pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(),
         hCursor: std::ptr::null_mut(),
         hbrBackground: std::ptr::null_mut(),
         lpszMenuName: std::ptr::null(),
-        lpszClassName: class_name.as_ptr() as *const u8,
+        lpszClassName: class_name.as_ptr(),
         hIconSm: std::ptr::null_mut(),
     };
     if unsafe { RegisterClassExA(&wc) } == 0 && unsafe { GetLastError() } != 1410 {
@@ -115,8 +115,8 @@ pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(),
     let hwnd = unsafe {
         CreateWindowExA(
             WS_EX_NOACTIVATE,
-            class_name.as_ptr() as *const u8,
-            b"FSCapture Skeleton\0".as_ptr() as *const u8,
+            class_name.as_ptr(),
+            c"FSCapture Skeleton".as_ptr().cast(),
             WS_POPUP,
             0,
             0,
