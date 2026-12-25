@@ -234,6 +234,7 @@ pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(),
             break;
         }
     }
+    crate::pin::close_all();
     crate::save_worker::drain_and_shutdown();
     drain_shell_save_events();
     SHELL.with(|c| {
@@ -251,6 +252,32 @@ pub(super) const DRAW_POLL_TIMER: usize = 0x5101;
 /// Custom window message posted by the background save worker when a shell
 /// `AutoSave` or `File` save finishes.
 pub(super) const WM_APP_SAVE_DONE: u32 = 0x8003;
+/// Custom window message posted by a pinned window when the user selects
+/// "Open in Preview".
+const WM_APP_OPEN_IN_PREVIEW: u32 = 0x8004;
+
+static PENDING_PREVIEW_IMAGES: Mutex<std::collections::VecDeque<crate::image::RgbaImage>> =
+    Mutex::new(std::collections::VecDeque::new());
+
+/// Open `image` in Preview from a modeless pinned window without re-entering
+/// the pinned window's `wnd_proc`.
+pub(crate) fn request_open_in_preview(image: crate::image::RgbaImage) {
+    if crate::preview::is_open() {
+        crate::preview::add_capture(image);
+        return;
+    }
+    if let Ok(mut q) = PENDING_PREVIEW_IMAGES.lock() {
+        q.push_back(image);
+    }
+    let shell_hwnd = SHELL.with(|c| c.borrow().as_ref().map(|st| st.hwnd));
+    if let Some(hwnd) = shell_hwnd {
+        if !hwnd.is_null() {
+            unsafe {
+                PostMessageW(hwnd, WM_APP_OPEN_IN_PREVIEW, 0, 0);
+            }
+        }
+    }
+}
 
 pub(super) struct ShellSaveEvent {
     pub(super) is_auto_save: bool,
@@ -403,6 +430,7 @@ fn request_shell_exit() {
             st.exit_requested = true;
         }
     });
+    crate::pin::close_all();
     if let Some(prev_hwnd) = crate::preview::hwnd() {
         unsafe {
             DestroyWindow(prev_hwnd);
@@ -465,6 +493,47 @@ fn handle_shell_message(msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
     match msg {
         WM_APP_SAVE_DONE => {
             drain_shell_save_events();
+            true
+        }
+        WM_APP_OPEN_IN_PREVIEW => {
+            let images: Vec<crate::image::RgbaImage> = match PENDING_PREVIEW_IMAGES.lock() {
+                Ok(mut q) => q.drain(..).collect(),
+                Err(_) => Vec::new(),
+            };
+            for image in images {
+                if crate::preview::is_open() {
+                    crate::preview::add_capture(image);
+                    continue;
+                }
+                let snapshot = SHELL.with(|c| {
+                    let mut b = c.borrow_mut();
+                    let st = b.as_mut()?;
+                    if st.in_dispatch {
+                        return None;
+                    }
+                    st.in_dispatch = true;
+                    Some((
+                        st.panel,
+                        st.editor.clone(),
+                        st.settings.clone(),
+                        st.vis,
+                        st.preview_run_seq,
+                    ))
+                });
+                let Some((panel, editor, settings, mut vis, seq_before)) = snapshot else {
+                    continue;
+                };
+                let _guard = DispatchGuard;
+                output::open_preview_image(&settings, image, &editor, panel, &mut vis);
+                SHELL.with(|c| {
+                    if let Some(st) = c.borrow_mut().as_mut() {
+                        if st.preview_run_seq == seq_before {
+                            st.settings = settings;
+                        }
+                        st.vis = vis;
+                    }
+                });
+            }
             true
         }
         WM_TIMER if wp == DRAW_POLL_TIMER => {

@@ -11,8 +11,8 @@ use super::menu::{delay_menu_index, delay_secs_from_menu_index, CaptureDest};
 use super::output::{
     auto_save_extension, auto_save_image, debug_dump_path, decide_direct_draw_route,
     expand_filename_template, find_next_available_path, is_debug_dump_enabled,
-    resolve_auto_save_target, sanitize_filename_stem, save_rgba_to_path, spawn_background_save,
-    DirectDrawRoute, LocalDateTime,
+    resolve_auto_save_target, resolve_capture_route, sanitize_filename_stem, save_rgba_to_path,
+    spawn_background_save, DirectDrawRoute, LocalDateTime, ResolvedCaptureRoute,
 };
 use super::tray::{
     decode_tray_event, render_tray_bgra, tray_icon_for, tray_tooltip_text, TrayAction,
@@ -177,6 +177,7 @@ fn capture_dest_setting_and_menu_round_trip() {
         (2i8, CaptureDest::File, 3usize),
         (3i8, CaptureDest::AutoSave, 4usize),
         (4i8, CaptureDest::Printer, 5usize),
+        (10i8, CaptureDest::PinToScreen, 6usize),
     ];
     for (setting, expected, menu_idx) in cases {
         let decoded = CaptureDest::from_setting(Some(setting));
@@ -187,9 +188,27 @@ fn capture_dest_setting_and_menu_round_trip() {
     }
     assert_eq!(CaptureDest::from_setting(None), CaptureDest::Editor);
     assert_eq!(CaptureDest::from_setting(Some(99)), CaptureDest::Editor);
-    for greyed in 6..12 {
+    for greyed in 7..12 {
         assert_eq!(CaptureDest::from_menu_index(greyed), None);
     }
+}
+
+#[test]
+fn capture_output_override_pin_to_screen_takes_precedence_over_destination() {
+    use crate::capture::overlay::CaptureOutputOverride;
+
+    assert_eq!(
+        resolve_capture_route(CaptureOutputOverride::PinToScreen, CaptureDest::Editor),
+        ResolvedCaptureRoute::OverridePinToScreen
+    );
+    assert_eq!(
+        resolve_capture_route(CaptureOutputOverride::PinToScreen, CaptureDest::Clipboard),
+        ResolvedCaptureRoute::OverridePinToScreen
+    );
+    assert_eq!(
+        resolve_capture_route(CaptureOutputOverride::Default, CaptureDest::PinToScreen),
+        ResolvedCaptureRoute::Destination(CaptureDest::PinToScreen)
+    );
 }
 
 #[test]
@@ -923,7 +942,7 @@ fn collect_menu_labels(entries: &[super::menu::MenuEntry], out: &mut Vec<String>
 
 #[test]
 fn output_menu_lists_only_six_supported_destinations_without_grayed_items() {
-    use super::menu::{output_menu_entries, MenuEntry, TRAY_DEST_BASE};
+    use super::menu::{output_menu_entries, MenuEntry, DESTINATIONS, TRAY_DEST_BASE};
     use windows_sys::Win32::UI::WindowsAndMessaging::{MF_CHECKED, MF_GRAYED};
 
     let settings = ProgramSettings {
@@ -947,11 +966,11 @@ fn output_menu_lists_only_six_supported_destinations_without_grayed_items() {
             })
             .collect();
 
-        assert_eq!(dest_items.len(), 6);
+        assert_eq!(dest_items.len(), DESTINATIONS.len());
         for (i, (id, flags, label)) in dest_items.iter().enumerate() {
             assert_eq!(*id, TRAY_DEST_BASE + i);
             assert_eq!(*flags & MF_GRAYED, 0);
-            assert_eq!(*label, crate::i18n::t(&format!("tray.dest.{i}")));
+            assert_eq!(*label, crate::i18n::t(DESTINATIONS[i]));
             let expect_checked = i == CaptureDest::File.menu_index();
             assert_eq!((*flags & MF_CHECKED) != 0, expect_checked);
         }

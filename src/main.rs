@@ -10,6 +10,7 @@ mod editor;
 mod i18n;
 mod image;
 mod main_panel;
+mod pin;
 mod preview;
 mod probe;
 mod save_worker;

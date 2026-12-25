@@ -47,13 +47,26 @@ use crate::capture::tips::{
 use crate::config::ProgramSettings;
 
 /// Per-capture output override requested directly from the region capture
-/// overlay (`Ctrl+C` or `Ctrl+S`), without mutating `settings.capture_destination`.
+/// overlay (`Ctrl+C`, `Ctrl+S`, or `Ctrl+P`), without mutating
+/// `settings.capture_destination`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CaptureOutputOverride {
     #[default]
     Default,
     Clipboard,
     SavePng,
+    PinToScreen,
+}
+
+/// Map a `Ctrl+<key>` virtual key code in the region capture overlay to its
+/// per-capture output override.
+pub(crate) fn override_for_ctrl_key(vk: u16) -> Option<CaptureOutputOverride> {
+    match vk {
+        x if x == b'C' as u16 => Some(CaptureOutputOverride::Clipboard),
+        x if x == b'S' as u16 => Some(CaptureOutputOverride::SavePng),
+        x if x == b'P' as u16 => Some(CaptureOutputOverride::PinToScreen),
+        _ => None,
+    }
 }
 
 /// Result of an accepted capture: 24-bit RGB pixels, top-down, plus the
@@ -1939,20 +1952,17 @@ unsafe fn handle_key_down(ov: &mut Overlay, vk: u16) -> bool {
     let ctrl = is_key_down(VK_CONTROL);
     let shift = is_key_down(VK_SHIFT);
 
-    if ctrl && (vk == b'C' as u16 || vk == b'S' as u16) {
-        if ov.anchor.0 != NOT_SET {
-            if ov.state != State::Adjust {
-                ov.corner2 = ov.cursor;
+    if ctrl {
+        if let Some(override_mode) = override_for_ctrl_key(vk) {
+            if ov.anchor.0 != NOT_SET {
+                if ov.state != State::Adjust {
+                    ov.corner2 = ov.cursor;
+                }
+                ReleaseCapture();
+                finish_selection(ov, override_mode);
             }
-            let override_mode = if vk == b'C' as u16 {
-                CaptureOutputOverride::Clipboard
-            } else {
-                CaptureOutputOverride::SavePng
-            };
-            ReleaseCapture();
-            finish_selection(ov, override_mode);
+            return false;
         }
-        return false;
     }
 
     match vk {
@@ -2072,5 +2082,27 @@ unsafe fn handle_paint(ov: &mut Overlay) {
             t_begin.as_micros(),
             t_blt.as_micros() - t_begin.as_micros(),
         );
+    }
+}
+
+#[cfg(test)]
+mod pin_override_tests {
+    use super::*;
+
+    #[test]
+    fn ctrl_shortcut_keys_map_to_expected_output_overrides() {
+        assert_eq!(
+            override_for_ctrl_key(b'C' as u16),
+            Some(CaptureOutputOverride::Clipboard)
+        );
+        assert_eq!(
+            override_for_ctrl_key(b'S' as u16),
+            Some(CaptureOutputOverride::SavePng)
+        );
+        assert_eq!(
+            override_for_ctrl_key(b'P' as u16),
+            Some(CaptureOutputOverride::PinToScreen)
+        );
+        assert_eq!(override_for_ctrl_key(b'X' as u16), None);
     }
 }
