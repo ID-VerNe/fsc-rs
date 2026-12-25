@@ -125,6 +125,15 @@ pub(super) fn toolbar_layout(
     out
 }
 
+/// Accessible name for a preview toolbar button key.
+pub(super) fn toolbar_button_a11y_name(key: &str) -> &'static str {
+    match key {
+        "-" => crate::i18n::t("a11y.zoom_out"),
+        "+" => crate::i18n::t("a11y.zoom_in"),
+        other => crate::i18n::t(other),
+    }
+}
+
 /// Tier the visible preview follows. Reads the same process-wide shared slot
 /// the panel and Draw page update on a tier change (`main_panel::active_tier`),
 /// so an open preview picks up the new tier on its next repaint without a
@@ -331,6 +340,7 @@ impl Preview {
         let name = ops::truncate_tab_name(raw_name, 16);
         self.tabs.push(Tab::new(name, img));
         self.load_tab_state(self.tabs.len() - 1);
+        self.notify_tabs_added();
         Ok(())
     }
 
@@ -663,41 +673,47 @@ impl Preview {
         }
     }
 
+    pub(super) fn invoke_toolbar_button(&mut self, idx: usize) {
+        match idx {
+            0 => self.save_png(),
+            1 => self.print_image(),
+            2 => self.open_draw(),
+            3 => {
+                self.copy_image_or_selection(false);
+            }
+            4 => {
+                self.copy_selection(true);
+            }
+            5 => self.paste_clipboard(),
+            6 => {
+                self.closed = true;
+                unsafe { DestroyWindow(self.hwnd) };
+            }
+            7 => self.crop_selection(),
+            8 => self.delete_selection(),
+            9 => self.selection_menu(),
+            10 => self.select_all(),
+            11 => {
+                let z = self.effective_zoom_percent();
+                self.zoom_to(z / 1.25);
+            }
+            12 => {
+                let z = self.effective_zoom_percent();
+                self.zoom_to(z * 1.25);
+            }
+            13 => self.fit_to_window(),
+            14 => self.actual_size(),
+            15 => self.fit_to_width(),
+            _ => {}
+        }
+    }
+
     pub(super) fn toolbar_click(&mut self, x: i32, y: i32) {
         if self.tab_click(x, y) {
             return;
         }
-        match Self::toolbar_hit(x, y) {
-            Some(0) => self.save_png(),
-            Some(1) => self.print_image(),
-            Some(2) => self.open_draw(),
-            Some(3) => {
-                self.copy_image_or_selection(false);
-            }
-            Some(4) => {
-                self.copy_selection(true);
-            }
-            Some(5) => self.paste_clipboard(),
-            Some(6) => {
-                self.closed = true;
-                unsafe { DestroyWindow(self.hwnd) };
-            }
-            Some(7) => self.crop_selection(),
-            Some(8) => self.delete_selection(),
-            Some(9) => self.selection_menu(),
-            Some(10) => self.select_all(),
-            Some(11) => {
-                let z = self.effective_zoom_percent();
-                self.zoom_to(z / 1.25);
-            }
-            Some(12) => {
-                let z = self.effective_zoom_percent();
-                self.zoom_to(z * 1.25);
-            }
-            Some(13) => self.fit_to_window(),
-            Some(14) => self.actual_size(),
-            Some(15) => self.fit_to_width(),
-            _ => {}
+        if let Some(idx) = Self::toolbar_hit(x, y) {
+            self.invoke_toolbar_button(idx);
         }
     }
 

@@ -28,10 +28,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     PostMessageA, RegisterClassExA, SetForegroundWindow, SetTimer, SetWindowLongPtrA, SetWindowPos,
     ShowWindow, TrackPopupMenu, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCLIENT, IDC_ARROW,
     MF_GRAYED, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DESTROY, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_LBUTTONUP,
-    WM_NCHITTEST, WM_PAINT, WM_TIMER, WNDCLASSEXA, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DESTROY, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETOBJECT,
+    WM_LBUTTONUP, WM_NCHITTEST, WM_PAINT, WM_TIMER, WNDCLASSEXA, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
+use crate::a11y::{self, A11yAction, ControlRole, NodeId, NodeInfo, TreeSnapshot};
 use crate::config::state::{load_panel_state, save_panel_state, PanelState, SavedDockEdge};
 use crate::config::IconSize;
 use crate::shell::WM_USER_FSC_PANEL;
@@ -479,6 +481,8 @@ pub fn apply_tier(hwnd: HWND, tier: IconSize) {
         // fRepaint=1 queues the repaint so the new metrics show this frame.
         MoveWindow(hwnd, x, y, m.panel_w, m.panel_h, 1);
     }
+    a11y::update_snapshot(hwnd, build_a11y_snapshot(&m));
+    a11y::notify_children_invalidated(hwnd, NodeId::ROOT);
 }
 
 pub const CMD_WINDOW_OBJECT: i32 = 2;
@@ -506,6 +510,15 @@ pub const CMD_SETTINGS: i32 = 23;
 pub const CMD_EXIT: i32 = 99;
 /// Panel-local command: open the 23-command overflow menu.
 pub const CMD_MORE: i32 = 98;
+/// Panel-local command: hide the floating panel to the tray.
+const CMD_MINIMIZE: i32 = CMD_MORE + 1;
+/// Panel-local message posted by the UI Automation `Invoke` handler so
+/// commands execute on the panel's UI thread through the same path as clicks.
+const WM_APP_PANEL_A11Y_INVOKE: u32 = 0x8000 + 0x61;
+
+const NODE_BTN_MINIMIZE: NodeId = NodeId(1);
+const NODE_BTN_CLOSE: NodeId = NodeId(2);
+const NODE_TOOLBAR_BASE: i32 = 10;
 
 pub struct Item {
     /// Resource key resolved through `i18n::t` at menu-build time.
@@ -702,9 +715,124 @@ fn title_hit(x: i32, y: i32, m: &PanelMetrics) -> Option<i32> {
         Some(CMD_EXIT)
     } else if x >= m.panel_w - 44 {
         // Minimise is panel-local, not a capture command.
-        Some(CMD_MORE + 1)
+        Some(CMD_MINIMIZE)
     } else {
         None
+    }
+}
+
+fn title_button_rects(m: &PanelMetrics) -> (RECT, RECT) {
+    let minimize = RECT {
+        left: m.panel_w - 44,
+        top: 0,
+        right: m.panel_w - 22,
+        bottom: m.header_h,
+    };
+    let close = RECT {
+        left: m.panel_w - 22,
+        top: 0,
+        right: m.panel_w,
+        bottom: m.header_h,
+    };
+    (minimize, close)
+}
+
+fn command_label(cmd: i32) -> &'static str {
+    match cmd {
+        CMD_MORE => crate::i18n::t("a11y.more_menu"),
+        CMD_MINIMIZE => crate::i18n::t("tray.minimize"),
+        c => ITEMS
+            .iter()
+            .find(|i| i.cmd == c)
+            .map(|i| crate::i18n::t(i.key))
+            .unwrap_or(""),
+    }
+}
+
+fn node_id_to_command(id: NodeId) -> Option<i32> {
+    if id == NODE_BTN_MINIMIZE {
+        Some(CMD_MINIMIZE)
+    } else if id == NODE_BTN_CLOSE {
+        Some(CMD_EXIT)
+    } else if id.0 >= NODE_TOOLBAR_BASE {
+        let idx = (id.0 - NODE_TOOLBAR_BASE) as usize;
+        TOOLBAR.get(idx).copied()
+    } else {
+        None
+    }
+}
+
+fn build_a11y_snapshot(m: &PanelMetrics) -> TreeSnapshot {
+    let (min_rc, close_rc) = title_button_rects(m);
+    let tb_rects = toolbar_rects(m);
+    let mut children = Vec::with_capacity(2 + tb_rects.len());
+    children.push(NODE_BTN_MINIMIZE);
+    children.push(NODE_BTN_CLOSE);
+    for i in 0..tb_rects.len() {
+        children.push(NodeId(NODE_TOOLBAR_BASE + i as i32));
+    }
+
+    let mut snap = TreeSnapshot::new(NodeInfo {
+        id: NodeId::ROOT,
+        parent: None,
+        children,
+        role: ControlRole::Window,
+        name: crate::i18n::t("app.title").to_string(),
+        automation_id: "main_panel".to_string(),
+        rect_client: RECT {
+            left: 0,
+            top: 0,
+            right: m.panel_w,
+            bottom: m.panel_h,
+        },
+        enabled: true,
+        offscreen: false,
+        live_setting: None,
+        can_invoke: false,
+        selection_container: false,
+        selection_item: None,
+    });
+
+    snap.insert(NodeInfo::button(
+        NODE_BTN_MINIMIZE,
+        NodeId::ROOT,
+        command_label(CMD_MINIMIZE),
+        "panel.minimize",
+        min_rc,
+        true,
+    ));
+    snap.insert(NodeInfo::button(
+        NODE_BTN_CLOSE,
+        NodeId::ROOT,
+        command_label(CMD_EXIT),
+        "panel.close",
+        close_rc,
+        true,
+    ));
+
+    for (i, (rc, cmd)) in tb_rects.into_iter().enumerate() {
+        snap.insert(NodeInfo::button(
+            NodeId(NODE_TOOLBAR_BASE + i as i32),
+            NodeId::ROOT,
+            command_label(cmd),
+            format!("panel.cmd.{cmd}"),
+            rc,
+            enabled(cmd),
+        ));
+    }
+    snap
+}
+
+unsafe fn execute_panel_command(hwnd: HWND, cmd: i32) {
+    if cmd == CMD_MINIMIZE {
+        ShowWindow(hwnd, windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE);
+    } else if cmd == CMD_MORE {
+        show_more_menu(hwnd);
+    } else {
+        let parent = GetWindowLongPtrA(hwnd, GWLP_USERDATA) as HWND;
+        if !parent.is_null() {
+            PostMessageA(parent, WM_USER_FSC_PANEL, cmd as usize, hwnd as isize);
+        }
     }
 }
 
@@ -1064,6 +1192,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             EndPaint(hwnd, &ps);
             0
         }
+        WM_GETOBJECT => {
+            if let Some(lr) = a11y::handle_wm_getobject(hwnd, wp, lp) {
+                return lr;
+            }
+            DefWindowProcA(hwnd, msg, wp, lp)
+        }
+        m if m == WM_APP_PANEL_A11Y_INVOKE => {
+            execute_panel_command(hwnd, wp as i32);
+            0
+        }
         m if m == WM_USER_FSC_PANEL => {
             // Forward panel commands posted directly to the panel HWND (e.g.
             // by automation/E2E harnesses) to the shell message window so they
@@ -1079,25 +1217,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
             let m = active_metrics();
             if let Some(cmd) = title_hit(x, y, &m) {
-                if cmd == CMD_EXIT {
-                    let parent = GetWindowLongPtrA(hwnd, GWLP_USERDATA) as HWND;
-                    if !parent.is_null() {
-                        PostMessageA(parent, WM_USER_FSC_PANEL, CMD_EXIT as usize, hwnd as isize);
-                    }
-                } else {
-                    ShowWindow(hwnd, windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE);
-                }
+                execute_panel_command(hwnd, cmd);
                 return 0;
             }
             if let Some(cmd) = hit(x, y, &m) {
-                if cmd == CMD_MORE {
-                    show_more_menu(hwnd);
-                } else {
-                    let parent = GetWindowLongPtrA(hwnd, GWLP_USERDATA) as HWND;
-                    if !parent.is_null() {
-                        PostMessageA(parent, WM_USER_FSC_PANEL, cmd as usize, hwnd as isize);
-                    }
-                }
+                execute_panel_command(hwnd, cmd);
             }
             0
         }
@@ -1132,6 +1256,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             0
         }
         WM_DESTROY => {
+            a11y::disconnect_window(hwnd);
             persist_panel_state(hwnd);
             KillTimer(hwnd, TIMER_EDGE_HIDE);
             0
@@ -1195,6 +1320,18 @@ pub fn create(parent: HWND, icon: IconSize) -> HWND {
     }
     unsafe {
         SetWindowLongPtrA(hwnd, GWLP_USERDATA, parent as isize);
+        let hwnd_raw = hwnd as usize;
+        a11y::register_window(
+            hwnd,
+            build_a11y_snapshot(&m),
+            Some(std::sync::Arc::new(move |act| {
+                if let A11yAction::Invoke(node_id) = act {
+                    if let Some(cmd) = node_id_to_command(node_id) {
+                        PostMessageA(hwnd_raw as HWND, WM_APP_PANEL_A11Y_INVOKE, cmd as usize, 0);
+                    }
+                }
+            })),
+        );
         SetTimer(hwnd, TIMER_EDGE_HIDE, EDGE_POLL_MS, None);
         ShowWindow(hwnd, SW_SHOW);
     }
@@ -1390,5 +1527,26 @@ mod tests {
             collapsed_top,
             work
         ));
+    }
+
+    #[test]
+    fn a11y_snapshot_exposes_all_fourteen_buttons_with_localized_names() {
+        let m = panel_metrics(IconSize::Small);
+        let snap = build_a11y_snapshot(&m);
+        let root = snap.node(NodeId::ROOT).expect("root node");
+        assert_eq!(root.children.len(), 14, "2 titlebar + 12 toolbar buttons");
+        for &cid in &root.children {
+            let n = snap.node(cid).expect("child button");
+            assert_eq!(n.role, ControlRole::Button);
+            assert!(n.can_invoke);
+            assert!(
+                !n.name.is_empty(),
+                "button {:?} missing localized name",
+                cid
+            );
+            assert!(n.rect_client.right > n.rect_client.left);
+            assert!(n.rect_client.bottom > n.rect_client.top);
+            assert!(node_id_to_command(cid).is_some());
+        }
     }
 }

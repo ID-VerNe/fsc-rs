@@ -34,12 +34,12 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_WHEEL, VK_CONTROL, VK_ESCAPE, VK_SPACE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExA, DefWindowProcA, DestroyWindow, DispatchMessageA, GetCursorPos,
-    GetForegroundWindow, GetMessageA, GetWindowThreadProcessId, LoadCursorA, PeekMessageA,
-    RegisterClassExA, SetCursor, SetCursorPos, SetForegroundWindow, ShowWindow, TranslateMessage,
-    WindowFromPoint, HTTRANSPARENT, SW_HIDE, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN,
-    WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WNDCLASSEXA,
-    WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
+    GetForegroundWindow, GetMessageW, GetWindowTextW, GetWindowThreadProcessId, LoadCursorA,
+    PeekMessageW, RegisterClassExW, SetCursor, SetCursorPos, SetForegroundWindow, ShowWindow,
+    TranslateMessage, WindowFromPoint, HTTRANSPARENT, SW_HIDE, SW_SHOW, WM_CLOSE, WM_DESTROY,
+    WM_GETOBJECT, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_NCHITTEST, WM_PAINT, WNDCLASSEXW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::capture::freeze::{DesktopRect, FrozenDesktop};
@@ -130,6 +130,7 @@ struct Overlay {
     atom_space: u16,
     /// Tip window shown during the run.
     tip_hwnd: HWND,
+    announcer: crate::a11y::ThrottledAnnouncer,
 }
 
 thread_local! {
@@ -198,6 +199,7 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
             atom_esc: 0,
             atom_space: 0,
             tip_hwnd: std::ptr::null_mut(),
+            announcer: crate::a11y::ThrottledAnnouncer::default_overlay(),
         });
 
         SOV.with(|cell| {
@@ -239,12 +241,14 @@ unsafe fn destroy_resources(ov: &mut Overlay) {
 
 fn create_and_run() -> bool {
     unsafe {
-        let class_name = b"FSCaptureScrollOverlay\0";
+        let class_name = crate::i18n::wide_nul("FSCaptureScrollOverlay");
+        let title_str = crate::i18n::t("cmd.scrolling_window");
+        let title = crate::i18n::wide_nul(title_str);
         let hinstance =
             windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(std::ptr::null());
 
-        let wc = WNDCLASSEXA {
-            cbSize: mem::size_of::<WNDCLASSEXA>() as u32,
+        let wc = WNDCLASSEXW {
+            cbSize: mem::size_of::<WNDCLASSEXW>() as u32,
             style: 0,
             lpfnWndProc: Some(wnd_proc),
             cbClsExtra: 0,
@@ -254,19 +258,19 @@ fn create_and_run() -> bool {
             hCursor: std::ptr::null_mut(),
             hbrBackground: std::ptr::null_mut(),
             lpszMenuName: std::ptr::null(),
-            lpszClassName: class_name.as_ptr() as *const u8,
+            lpszClassName: class_name.as_ptr(),
             hIconSm: std::ptr::null_mut(),
         };
-        if RegisterClassExA(&wc) == 0 && windows_sys::Win32::Foundation::GetLastError() != 1410 {
+        if RegisterClassExW(&wc) == 0 && windows_sys::Win32::Foundation::GetLastError() != 1410 {
             crate::capture::note_capture_failure("register scroll overlay window class failed");
             return false;
         }
 
         let d = with(|o| o.desktop).expect("overlay missing");
-        let hwnd = CreateWindowExA(
+        let hwnd = CreateWindowExW(
             WS_EX_TOPMOST,
-            class_name.as_ptr() as *const u8,
-            b"FSCaptureScroll\0".as_ptr() as *const u8,
+            class_name.as_ptr(),
+            title.as_ptr(),
             WS_POPUP,
             d.left,
             d.top,
@@ -282,6 +286,12 @@ fn create_and_run() -> bool {
             return false;
         }
         with(|o| o.hwnd = hwnd).expect("overlay missing");
+        crate::a11y::register_live_window(
+            hwnd,
+            title_str,
+            "capture.scroll",
+            crate::a11y::LiveSetting::Polite,
+        );
 
         // Build the window grid while the overlay is still hidden
         // (spec 03 §3.4): once shown, WindowFromPoint returns us at
@@ -317,12 +327,12 @@ fn create_and_run() -> bool {
             if with(|o| o.done).unwrap_or(false) {
                 break;
             }
-            let r = GetMessageA(&mut msg, std::ptr::null_mut(), 0, 0);
+            let r = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
             if r <= 0 {
                 break;
             }
             TranslateMessage(&msg);
-            DispatchMessageA(&msg);
+            DispatchMessageW(&msg);
             if with(|o| o.done).unwrap_or(false) {
                 break;
             }
@@ -359,9 +369,9 @@ unsafe fn force_foreground(hwnd: HWND, d: DesktopRect) {
         if GetTickCount() - start > 1000 {
             break;
         }
-        if PeekMessageA(&mut msg, std::ptr::null_mut(), 0, 0, 1 /* PM_REMOVE */) != 0 {
+        if PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, 1 /* PM_REMOVE */) != 0 {
             TranslateMessage(&msg);
-            DispatchMessageA(&msg);
+            DispatchMessageW(&msg);
         }
     }
     SetForegroundWindow(hwnd);
@@ -455,6 +465,23 @@ unsafe fn update_hover(ov: &mut Overlay, sx: i32, sy: i32) {
                 drop(ov.hovered.take());
                 ov.hovered = next;
                 repaint(ov);
+                if let Some(item) = ov.hovered.as_ref() {
+                    let mut buf = [0u16; 128];
+                    let len = GetWindowTextW(item.hwnd, buf.as_mut_ptr(), buf.len() as i32);
+                    let name = if len > 0 {
+                        String::from_utf16_lossy(&buf[..len as usize])
+                    } else {
+                        crate::i18n::t("a11y.unnamed_window").to_string()
+                    };
+                    let w = (item.rect.right - item.rect.left).max(0);
+                    let h = (item.rect.bottom - item.rect.top).max(0);
+                    let text = crate::i18n::t("a11y.window_hover")
+                        .replace("{name}", &name)
+                        .replace("{w}", &w.to_string())
+                        .replace("{h}", &h.to_string());
+                    ov.announcer
+                        .announce_if_ready(ov.hwnd, &text, "capture.scroll.hover");
+                }
             }
         }
         Mode::Custom => {
@@ -465,6 +492,13 @@ unsafe fn update_hover(ov: &mut Overlay, sx: i32, sy: i32) {
             if ov.anchor.0 >= 0 {
                 ov.corner = (sx - ov.desktop.left, sy - ov.desktop.top);
                 repaint_band(ov);
+                let w = (ov.corner.0 - ov.anchor.0).abs() + 1;
+                let h = (ov.corner.1 - ov.anchor.1).abs() + 1;
+                let text = crate::i18n::t("draw.dimensions")
+                    .replace("{w}", &w.to_string())
+                    .replace("{h}", &h.to_string());
+                ov.announcer
+                    .announce_if_ready(ov.hwnd, &text, "capture.scroll.size");
             }
         }
         Mode::Region => {
@@ -1007,10 +1041,12 @@ unsafe fn start_loop_detached(req: StartLoopRequest) {
 }
 
 unsafe fn create_tip_window(ov: &Overlay) -> HWND {
-    let class_name = b"FSCaptureScrollTip\0";
+    let class_name = crate::i18n::wide_nul("FSCaptureScrollTip");
+    let tip_title_str = crate::i18n::t("a11y.scroll_tip_title");
+    let tip_title = crate::i18n::wide_nul(tip_title_str);
     let hinstance = windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(std::ptr::null());
-    let wc = WNDCLASSEXA {
-        cbSize: mem::size_of::<WNDCLASSEXA>() as u32,
+    let wc = WNDCLASSEXW {
+        cbSize: mem::size_of::<WNDCLASSEXW>() as u32,
         style: 0,
         lpfnWndProc: Some(tip_proc),
         cbClsExtra: 0,
@@ -1020,10 +1056,10 @@ unsafe fn create_tip_window(ov: &Overlay) -> HWND {
         hCursor: std::ptr::null_mut(),
         hbrBackground: std::ptr::null_mut(),
         lpszMenuName: std::ptr::null(),
-        lpszClassName: class_name.as_ptr() as *const u8,
+        lpszClassName: class_name.as_ptr(),
         hIconSm: std::ptr::null_mut(),
     };
-    if RegisterClassExA(&wc) == 0 && windows_sys::Win32::Foundation::GetLastError() != 1410 {
+    if RegisterClassExW(&wc) == 0 && windows_sys::Win32::Foundation::GetLastError() != 1410 {
         return std::ptr::null_mut();
     }
     // Size from the text metrics + padding (spec 02 §13).
@@ -1047,10 +1083,10 @@ unsafe fn create_tip_window(ov: &Overlay) -> HWND {
     if y + h > mon.bottom {
         y = ov.arrow.1 - h - scale(2, ov.dpi);
     }
-    let hwnd = CreateWindowExA(
+    let hwnd = CreateWindowExW(
         WS_EX_TOPMOST,
-        class_name.as_ptr() as *const u8,
-        b"FSCaptureScrollTip\0".as_ptr() as *const u8,
+        class_name.as_ptr(),
+        tip_title.as_ptr(),
         WS_POPUP,
         x,
         y,
@@ -1062,6 +1098,12 @@ unsafe fn create_tip_window(ov: &Overlay) -> HWND {
         std::ptr::null(),
     );
     if !hwnd.is_null() {
+        crate::a11y::register_live_window(
+            hwnd,
+            tip_title_str,
+            "capture.scroll.tip",
+            crate::a11y::LiveSetting::Polite,
+        );
         ShowWindow(hwnd, SW_SHOW);
     }
     hwnd
@@ -1108,9 +1150,18 @@ unsafe extern "system" fn tip_proc(
             EndPaint(hwnd, &ps);
             0
         }
+        WM_GETOBJECT => {
+            if let Some(lr) = crate::a11y::handle_wm_getobject(hwnd, wp, lp) {
+                return lr;
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
         WM_NCHITTEST => HTTRANSPARENT as _,
-        WM_DESTROY => 0,
-        _ => DefWindowProcA(hwnd, msg, wp, lp),
+        WM_DESTROY => {
+            crate::a11y::disconnect_window(hwnd);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }
 
@@ -1259,6 +1310,16 @@ unsafe fn run_loop_detached(
     let mut k_latched: u32 = 0;
     let mut tick_prev = windows_sys::Win32::System::SystemInformation::GetTickCount();
     let mut first = true;
+    let mut progress_announcer =
+        crate::a11y::ThrottledAnnouncer::new(std::time::Duration::from_millis(250));
+    if !tip_hwnd.is_null() {
+        crate::a11y::announce_on_window(
+            tip_hwnd,
+            crate::i18n::t("a11y.scroll_started"),
+            windows_sys::Win32::UI::Accessibility::NotificationProcessing_MostRecent,
+            "capture.scroll.started",
+        );
+    }
 
     loop {
         // Ping-pong swap DIB buffers (spec 02 §7.2).
@@ -1328,6 +1389,12 @@ unsafe fn run_loop_detached(
             if let Some(blk) = eng::stitch_block(h, d8, max_d) {
                 acc.copy_block(cur_slice, frame_stride, h, blk);
             }
+            if !tip_hwnd.is_null() {
+                let text = crate::i18n::t("a11y.scroll_progress")
+                    .replace("{w}", &w.to_string())
+                    .replace("{h}", &acc.height().to_string());
+                progress_announcer.announce_if_ready(tip_hwnd, &text, "capture.scroll.progress");
+            }
         }
 
         if cap_reached {
@@ -1357,9 +1424,9 @@ unsafe fn run_loop_detached(
         // Keep the message queue drained (PM_REMOVE = 1) so the global
         // hotkeys land without hanging in an infinite loop.
         let mut msg = mem::zeroed();
-        while PeekMessageA(&mut msg, std::ptr::null_mut(), 0, 0, 1 /* PM_REMOVE */) != 0 {
+        while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, 1 /* PM_REMOVE */) != 0 {
             TranslateMessage(&msg);
-            DispatchMessageA(&msg);
+            DispatchMessageW(&msg);
         }
 
         // Stop conditions (spec 02 §7.2 tail).
@@ -1416,8 +1483,14 @@ unsafe extern "system" fn wnd_proc(
     wp: WPARAM,
     lp: LPARAM,
 ) -> windows_sys::Win32::Foundation::LRESULT {
+    if msg == WM_GETOBJECT {
+        if let Some(lr) = crate::a11y::handle_wm_getobject(hwnd, wp, lp) {
+            return lr;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
     let Some(()) = with(|_| ()) else {
-        return DefWindowProcA(hwnd, msg, wp, lp);
+        return DefWindowProcW(hwnd, msg, wp, lp);
     };
     match msg {
         WM_PAINT => {
@@ -1487,6 +1560,7 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_DESTROY => {
+            crate::a11y::disconnect_window(hwnd);
             with(|ov| ov.done = true);
             0
         }
@@ -1498,7 +1572,7 @@ unsafe extern "system" fn wnd_proc(
             DestroyWindow(hwnd);
             0
         }
-        _ => DefWindowProcA(hwnd, msg, wp, lp),
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }
 

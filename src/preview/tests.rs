@@ -31,6 +31,7 @@ fn fitted_view_is_centred_and_not_upscaled() {
         last_saved: None,
         vis: VisState::new(),
         opened_at: None,
+        last_status: String::new(),
     };
     // Without a real window GetClientRect fails, so exercise the maths
     // through a fake rect by checking the pure part: zoom selection.
@@ -271,6 +272,7 @@ fn saved_result_is_consumed_and_recorded() {
         last_saved: None,
         vis: VisState::new(),
         opened_at: None,
+        last_status: String::new(),
     };
 
     assert!(p.last_saved.is_none());
@@ -310,6 +312,7 @@ fn preview_for_test(image: Option<RgbaImage>) -> Preview {
         last_saved: None,
         vis: VisState::new(),
         opened_at: None,
+        last_status: String::new(),
     }
 }
 
@@ -742,4 +745,64 @@ fn save_all_to_base_writes_every_tab_to_disk() {
         let _ = std::fs::remove_file(f);
     }
     let _ = std::fs::remove_dir(&dir);
+}
+
+#[test]
+fn a11y_snapshot_exposes_toolbar_tabs_and_live_status_bar() {
+    let mut p = preview_for_test(Some(RgbaImage::new(640, 480)));
+    p.tabs = vec![
+        Tab::new("Capture 1".into(), RgbaImage::new(640, 480)),
+        Tab::new("Capture 2".into(), RgbaImage::new(320, 240)),
+    ];
+    p.active_tab = 1;
+
+    let snap = p.build_a11y_snapshot(900, 600);
+    // All 16 toolbar buttons fit at 900 px width.
+    for idx in 0..16 {
+        let btn = snap
+            .node(crate::a11y::NodeId(A11Y_TOOLBAR_BASE + idx))
+            .expect("toolbar button node");
+        assert_eq!(btn.role, crate::a11y::ControlRole::Button);
+        assert!(btn.can_invoke);
+        assert!(!btn.name.is_empty());
+    }
+    // Zoom Out / Zoom In get descriptive names instead of "-" / "+".
+    assert_eq!(
+        snap.node(crate::a11y::NodeId(A11Y_TOOLBAR_BASE + 11))
+            .unwrap()
+            .name,
+        crate::i18n::t("a11y.zoom_out")
+    );
+    assert_eq!(
+        snap.node(crate::a11y::NodeId(A11Y_TOOLBAR_BASE + 12))
+            .unwrap()
+            .name,
+        crate::i18n::t("a11y.zoom_in")
+    );
+
+    // Tab strip exposes SelectionProvider + 2 TabItems + New Tab button.
+    let strip = snap.node(A11Y_TAB_STRIP_ID).expect("tab strip");
+    assert_eq!(strip.role, crate::a11y::ControlRole::Tab);
+    assert!(strip.selection_container);
+    assert_eq!(strip.children.len(), 3);
+
+    let tab0 = snap
+        .node(crate::a11y::NodeId(A11Y_TAB_ITEM_BASE))
+        .expect("tab 0");
+    let tab1 = snap
+        .node(crate::a11y::NodeId(A11Y_TAB_ITEM_BASE + 1))
+        .expect("tab 1");
+    assert!(!tab0.selection_item.unwrap().selected);
+    assert!(tab1.selection_item.unwrap().selected);
+    assert_eq!(
+        tab1.children,
+        vec![crate::a11y::NodeId(A11Y_TAB_CLOSE_BASE + 1)]
+    );
+    assert!(snap.node(A11Y_NEW_TAB_ID).unwrap().can_invoke);
+
+    // Status bar has polite live setting and matches the rendered status text.
+    let status = snap.node(A11Y_STATUS_BAR_ID).expect("status bar");
+    assert_eq!(status.role, crate::a11y::ControlRole::StatusBar);
+    assert_eq!(status.live_setting, Some(crate::a11y::LiveSetting::Polite));
+    assert_eq!(status.name, p.status_bar_text());
 }

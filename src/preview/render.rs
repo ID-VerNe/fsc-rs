@@ -74,6 +74,31 @@ impl Preview {
         }
     }
 
+    /// Formatted bottom status-bar text shared by GDI rendering and UIA.
+    pub(super) fn status_bar_text(&self) -> String {
+        let zoom_label = if self.fit {
+            format!(
+                "{} ({:.0}%)",
+                crate::i18n::t("tb.fit"),
+                self.effective_zoom_percent()
+            )
+        } else {
+            format!("{:.0}%", self.zoom)
+        };
+        let sel_size = self
+            .sel
+            .filter(|s| !s.is_empty())
+            .map(|s| (s.width(), s.height()));
+        ops::format_status_bar(
+            self.active_tab,
+            self.tabs.len(),
+            self.image_width(),
+            self.image_height(),
+            &zoom_label,
+            sel_size,
+        )
+    }
+
     pub(super) unsafe fn paint(&self) {
         let hdc = windows_sys::Win32::Graphics::Gdi::GetDC(self.hwnd);
         if hdc.is_null() {
@@ -364,27 +389,7 @@ impl Preview {
         FillRect(hdc, &sb_edge, brush);
         DeleteObject(brush as *mut _);
 
-        let zoom_label = if self.fit {
-            format!(
-                "{} ({:.0}%)",
-                crate::i18n::t("tb.fit"),
-                self.effective_zoom_percent()
-            )
-        } else {
-            format!("{:.0}%", self.zoom)
-        };
-        let sel_size = self
-            .sel
-            .filter(|s| !s.is_empty())
-            .map(|s| (s.width(), s.height()));
-        let status = ops::format_status_bar(
-            self.active_tab,
-            self.tabs.len(),
-            self.image_width(),
-            self.image_height(),
-            &zoom_label,
-            sel_size,
-        );
+        let status = self.status_bar_text();
         let status_w = wide(&status);
         TextOutW(
             hdc,
@@ -589,6 +594,7 @@ impl Preview {
                 img.clone(),
             ));
             self.load_tab_state(self.tabs.len() - 1);
+            self.notify_tabs_added();
         }
     }
 

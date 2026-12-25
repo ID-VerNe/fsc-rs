@@ -28,11 +28,11 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_DOWN, VK_ESCAPE, VK_F1, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExA, DefWindowProcA, DestroyWindow, DispatchMessageA, GetCursorPos,
-    GetForegroundWindow, GetMessageA, GetWindowThreadProcessId, LoadCursorA, RegisterClassExA,
-    SetCursor, SetForegroundWindow, ShowWindow, TranslateMessage, WindowFromPoint, SW_SHOW,
-    WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
-    WNDCLASSEXA, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
+    GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, LoadCursorA, PeekMessageW,
+    RegisterClassExW, SetCursor, SetForegroundWindow, ShowWindow, TranslateMessage,
+    WindowFromPoint, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_GETOBJECT, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::capture::freeze::{DesktopRect, FrozenDesktop};
@@ -109,6 +109,7 @@ pub struct Overlay {
     result: Option<CaptureResult>,
     hwnd: HWND,
     font: windows_sys::Win32::Graphics::Gdi::HFONT,
+    announcer: crate::a11y::ThrottledAnnouncer,
 }
 
 /// One tips panel: 244x359, positioned at a monitor corner (spec 01 §6.1).
@@ -251,6 +252,7 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
             result: None,
             hwnd: std::ptr::null_mut(),
             font,
+            announcer: crate::a11y::ThrottledAnnouncer::default_overlay(),
         });
 
         // Thick-line mode: >=192 dpi AND not AlwaysThinLines (spec 01 §2.5).
@@ -327,12 +329,14 @@ fn destroy_overlay_resources(ov: &mut Overlay) {
 
 fn create_and_run_overlay(t_start: std::time::Instant) -> bool {
     unsafe {
-        let class_name = b"FSCaptureRectOverlay\0";
+        let class_name = crate::i18n::wide_nul("FSCaptureRectOverlay");
+        let title_str = crate::i18n::t("cmd.rectangle_region");
+        let title = crate::i18n::wide_nul(title_str);
         let hinstance =
             windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(std::ptr::null());
 
-        let wc = WNDCLASSEXA {
-            cbSize: mem::size_of::<WNDCLASSEXA>() as u32,
+        let wc = WNDCLASSEXW {
+            cbSize: mem::size_of::<WNDCLASSEXW>() as u32,
             style: 0,
             lpfnWndProc: Some(wnd_proc),
             cbClsExtra: 0,
@@ -342,19 +346,19 @@ fn create_and_run_overlay(t_start: std::time::Instant) -> bool {
             hCursor: std::ptr::null_mut(),
             hbrBackground: std::ptr::null_mut(),
             lpszMenuName: std::ptr::null(),
-            lpszClassName: class_name.as_ptr() as *const u8,
+            lpszClassName: class_name.as_ptr(),
             hIconSm: std::ptr::null_mut(),
         };
-        if RegisterClassExA(&wc) == 0 && windows_sys::Win32::Foundation::GetLastError() != 1410 {
+        if RegisterClassExW(&wc) == 0 && windows_sys::Win32::Foundation::GetLastError() != 1410 {
             crate::capture::note_capture_failure("register rectangle overlay window class failed");
             return false;
         }
 
         let d = with_overlay(|o| o.desktop).expect("overlay missing");
-        let hwnd = CreateWindowExA(
+        let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-            class_name.as_ptr() as *const u8,
-            b"FSCaptureRect\0".as_ptr() as *const u8,
+            class_name.as_ptr(),
+            title.as_ptr(),
             WS_POPUP,
             d.left,
             d.top,
@@ -370,6 +374,12 @@ fn create_and_run_overlay(t_start: std::time::Instant) -> bool {
             return false;
         }
         with_overlay(|o| o.hwnd = hwnd).expect("overlay missing");
+        crate::a11y::register_live_window(
+            hwnd,
+            title_str,
+            "capture.rect",
+            crate::a11y::LiveSetting::Polite,
+        );
 
         // Custom cross cursor (original uses resource 1780; the system
         // cross cursor is the closest built-in equivalent).
@@ -410,12 +420,12 @@ fn create_and_run_overlay(t_start: std::time::Instant) -> bool {
             if with_overlay(|o| o.state == State::Done).unwrap_or(false) {
                 break;
             }
-            let r = GetMessageA(&mut msg, std::ptr::null_mut(), 0, 0);
+            let r = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
             if r <= 0 {
                 break;
             }
             TranslateMessage(&msg);
-            DispatchMessageA(&msg);
+            DispatchMessageW(&msg);
             if with_overlay(|o| o.state == State::Done).unwrap_or(false) {
                 break;
             }
@@ -454,16 +464,9 @@ unsafe fn force_foreground(hwnd: HWND, d: DesktopRect) {
             break;
         }
         // Pump messages to keep the UI responsive.
-        if windows_sys::Win32::UI::WindowsAndMessaging::PeekMessageA(
-            &mut msg,
-            std::ptr::null_mut(),
-            0,
-            0,
-            1, /* PM_REMOVE */
-        ) != 0
-        {
+        if PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, 1 /* PM_REMOVE */) != 0 {
             TranslateMessage(&msg);
-            DispatchMessageA(&msg);
+            DispatchMessageW(&msg);
         }
     }
     if !with_overlay(|o| o.state == State::Done).unwrap_or(false) {
@@ -477,8 +480,14 @@ unsafe fn force_foreground(hwnd: HWND, d: DesktopRect) {
 // --- window procedure ---------------------------------------------------
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_GETOBJECT {
+        if let Some(lr) = crate::a11y::handle_wm_getobject(hwnd, wp, lp) {
+            return lr;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
     let Some(()) = with_overlay(|_| ()) else {
-        return DefWindowProcA(hwnd, msg, wp, lp);
+        return DefWindowProcW(hwnd, msg, wp, lp);
     };
     match msg {
         WM_PAINT => {
@@ -511,6 +520,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             0
         }
         WM_DESTROY => {
+            crate::a11y::disconnect_window(hwnd);
             with_overlay(|ov| ov.state = State::Done);
             // Deliberately **no** `PostQuitMessage` here. The overlay runs
             // its message loop nested inside the shell's WM_HOTKEY
@@ -532,7 +542,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             DestroyWindow(hwnd);
             0
         }
-        _ => DefWindowProcA(hwnd, msg, wp, lp),
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }
 
@@ -750,6 +760,13 @@ unsafe fn update_tick(ov: &mut Overlay) {
         }
         draw_band_rect(ov, l, t, r, b);
         dirty.union(Rect::from_ltrb(l, t, r, b));
+        let w = (r - l + 1).max(0);
+        let h = (b - t + 1).max(0);
+        let text = crate::i18n::t("draw.dimensions")
+            .replace("{w}", &w.to_string())
+            .replace("{h}", &h.to_string());
+        ov.announcer
+            .announce_if_ready(ov.hwnd, &text, "capture.rect.size");
     }
 
     // Tips panels follow the cursor's monitor; their loupe tracks the
