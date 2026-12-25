@@ -335,8 +335,12 @@ pub(super) fn poll_direct_draw(
                         img.width, img.height
                     );
                 } else {
-                    eprintln!("[output] direct draw clipboard copy failed");
+                    eprintln!(
+                        "[output] direct draw clipboard copy failed; falling back to Preview"
+                    );
                     show_messagebox(crate::i18n::t("err.copy_failed"), MB_ICONERROR);
+                    open_preview_image(settings, img, editor, panel, vis);
+                    return;
                 }
                 apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
             }

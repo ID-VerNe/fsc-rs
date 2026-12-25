@@ -555,6 +555,7 @@ fn headless_page() -> Page {
         direct_preview_in_editor: false,
         close_guard: CloseGuardState::None,
         saved_undo_len: Some(0),
+        saved_pixel_version: 0,
     }
 }
 
@@ -1018,6 +1019,7 @@ fn sync_base_dimensions_tracks_crop_and_undo_redo() {
         direct_preview_in_editor: false,
         close_guard: CloseGuardState::None,
         saved_undo_len: Some(0),
+        saved_pixel_version: 0,
     };
 
     assert_eq!(page.active_size(), Some((20, 10)));
@@ -1058,6 +1060,160 @@ fn sync_base_dimensions_tracks_crop_and_undo_redo() {
         page.base.as_ref().map(|b| (b.width, b.height)),
         Some((cropped_w, cropped_h))
     );
+}
+
+fn feed_events(page: &mut Page, events: Vec<egui::Event>) -> (bool, bool) {
+    let ctx = egui::Context::default();
+    let mut action = None;
+    let input = egui::RawInput {
+        events,
+        ..Default::default()
+    };
+    let mut output = ctx.run_ui(input, |ui| {
+        page.handle_keys(ui, &ctx, &mut action);
+    });
+    output.textures_delta.clear();
+    (
+        matches!(
+            action,
+            Some(DrawAction::Accept | DrawAction::CopyAndClose | DrawAction::PreviewAndClose)
+        ),
+        matches!(action, Some(DrawAction::Cancel)),
+    )
+}
+
+#[test]
+fn ctrl_z_undoes_and_ctrl_shift_z_redoes_roundtrip() {
+    let mut page = headless_page();
+    page.board
+        .init_pixel_layer(&vec![128u8; 20 * 10 * 4], 20, 10);
+    assert!(page.board.flood_fill(0, 0));
+    assert!(page.board.can_undo());
+    assert!(!page.board.can_redo());
+
+    let _ = press_key(&mut page, egui::Key::Z, ctrl_mods());
+    assert!(!page.board.can_undo(), "Ctrl+Z must undo");
+    assert!(page.board.can_redo(), "Ctrl+Z must push onto redo stack");
+
+    let ctrl_shift = egui::Modifiers {
+        ctrl: true,
+        command: true,
+        shift: true,
+        ..Default::default()
+    };
+    let _ = press_key(&mut page, egui::Key::Z, ctrl_shift);
+    assert!(page.board.can_undo(), "Ctrl+Shift+Z must redo");
+    assert!(!page.board.can_redo(), "Ctrl+Shift+Z must pop redo stack");
+}
+
+#[test]
+fn inline_text_editing_handles_cursor_keys_delete_paste_and_utf8() {
+    let mut page = headless_page();
+    let mut text_obj = obj(Kind::Text);
+    text_obj.id = 1;
+    text_obj.text.text = "你好!".to_owned();
+    page.board.objects.push(text_obj);
+    page.board.begin_text_edit(0);
+
+    let key_ev = |key: egui::Key, modifiers: egui::Modifiers| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+    let none = egui::Modifiers::default();
+
+    // Move left over '!' and insert a middle character + emoji.
+    let (accepted, cancel) = feed_events(
+        &mut page,
+        vec![
+            key_ev(egui::Key::ArrowLeft, none),
+            egui::Event::Text("世界😀".to_owned()),
+        ],
+    );
+    assert!(!accepted && !cancel);
+    assert_eq!(page.board.text_edit.as_ref().unwrap().draft, "你好世界😀!");
+
+    // Home jumps to start of line; Delete removes '你'.
+    let _ = feed_events(
+        &mut page,
+        vec![
+            key_ev(egui::Key::Home, none),
+            key_ev(egui::Key::Delete, none),
+        ],
+    );
+    assert_eq!(page.board.text_edit.as_ref().unwrap().draft, "好世界😀!");
+
+    // End jumps to end of line; Backspace removes '!'; ArrowLeft + Paste inserts before '😀'.
+    let _ = feed_events(
+        &mut page,
+        vec![
+            key_ev(egui::Key::End, none),
+            key_ev(egui::Key::Backspace, none),
+            key_ev(egui::Key::ArrowLeft, none),
+            egui::Event::Paste("a\r\nb".to_owned()),
+        ],
+    );
+    assert_eq!(page.board.text_edit.as_ref().unwrap().draft, "好世界a\nb😀");
+
+    // ArrowRight moves past '😀', Enter inserts newline, Ctrl+Enter commits.
+    let _ = feed_events(
+        &mut page,
+        vec![
+            key_ev(egui::Key::ArrowRight, none),
+            key_ev(egui::Key::Enter, none),
+            egui::Event::Text("end".to_owned()),
+            key_ev(egui::Key::Enter, ctrl_mods()),
+        ],
+    );
+    assert!(page.board.text_edit.is_none());
+    assert_eq!(page.board.objects[0].text.text, "好世界a\nb😀\nend");
+}
+
+#[test]
+fn escape_cancels_active_operation_then_guards_dirty_close_with_modal() {
+    let ctx = egui::Context::default();
+    let mut page = headless_page();
+    page.mark_session_clean();
+
+    // Clean canvas: Esc requests cancel, and request_cancel() allows immediate close.
+    let (accepted, cancel) = press_key(&mut page, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(!accepted);
+    assert!(cancel);
+    page.request_cancel(Some(&ctx));
+    assert!(!page.visible);
+    assert_eq!(page.close_guard, CloseGuardState::None);
+    page.visible = true;
+
+    // Dirty canvas with a committed object: Esc triggers cancel -> request_cancel()
+    // opens close-guard modal instead of closing immediately.
+    page.board.add_object(model::DrawObject::new(
+        1,
+        model::Kind::Rect,
+        Geom::Box {
+            l: 10.0,
+            t: 10.0,
+            r: 50.0,
+            b: 40.0,
+            round: 0.0,
+            oval: false,
+        },
+    ));
+    let (accepted, cancel) = press_key(&mut page, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(!accepted);
+    assert!(cancel);
+    page.request_cancel(Some(&ctx));
+    assert!(page.visible);
+    assert_eq!(page.close_guard, CloseGuardState::Prompting);
+
+    // While the modal is open, pressing Esc dismisses the modal ("Keep Editing")
+    // without closing Draw or discarding the annotation.
+    let (accepted, cancel) = press_key(&mut page, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(!accepted);
+    assert!(!cancel);
+    assert_eq!(page.close_guard, CloseGuardState::None);
+    assert_eq!(page.board.objects.len(), 1);
 }
 
 #[test]

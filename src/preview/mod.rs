@@ -677,15 +677,24 @@ impl Preview {
     }
 
     /// Save the current image to `path`, inferring format from the extension
-    /// (PNG / JPEG / BMP / GIF / TIFF, defaulting to PNG).
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
+    /// (PNG / JPEG / BMP / GIF / TIFF, defaulting to PNG), and clear the
+    /// active tab's dirty flag on success.
+    pub fn save_to(&mut self, path: &std::path::Path) -> std::io::Result<()> {
         let Some(image) = self.image.as_ref() else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "nothing to save",
             ));
         };
-        image.save_auto(path)
+        image.save_auto(path)?;
+        self.mark_active_tab_saved();
+        Ok(())
+    }
+
+    /// Apply accepted pixels returned from Draw onto the active tab.
+    pub(super) fn apply_draw_accepted(&mut self, img: RgbaImage) {
+        self.push_undo();
+        self.reload_image(img);
     }
 
     // --- the Draw page ----------------------------------------------------
@@ -780,8 +789,7 @@ impl Preview {
                     {
                         Some(img) => {
                             println!("[preview] draw accepted {}x{}", img.width, img.height);
-                            self.push_undo();
-                            self.reload_image(img);
+                            self.apply_draw_accepted(img);
                         }
                         None => eprintln!("[preview] draw returned a bad buffer"),
                     }

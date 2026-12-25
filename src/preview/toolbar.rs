@@ -366,10 +366,7 @@ impl Preview {
             CMD_SAVE_ALL => self.save_all_tabs(),
             CMD_PRINT => self.print_image(),
             CMD_CLOSE_WIN => {
-                self.closed = true;
-                if !self.hwnd.is_null() {
-                    unsafe { DestroyWindow(self.hwnd) };
-                }
+                self.request_close_window();
             }
             CMD_UNDO => {
                 self.undo();

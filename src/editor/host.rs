@@ -370,8 +370,10 @@ struct Page {
     /// Three-way close-guard state (`None` / `Prompting` / `SaveThenClose`).
     pub(super) close_guard: CloseGuardState,
     /// Undo stack depth at the last clean/saved point, used together with
-    /// `board.modified` to determine whether closing should prompt.
+    /// `board.modified` and `saved_pixel_version` to determine whether closing should prompt.
     pub(super) saved_undo_len: Option<usize>,
+    /// Pixel layer version at the last clean/saved point.
+    pub(super) saved_pixel_version: u64,
 }
 
 /// The Expand Canvas panel's live state (spec 07 §12).
@@ -470,6 +472,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Result>, handle: EditorHandle, theme: Theme
                 direct_preview_in_editor: false,
                 close_guard: CloseGuardState::None,
                 saved_undo_len: Some(0),
+                saved_pixel_version: 0,
             };
             Ok(Box::new(page) as Box<dyn eframe::App>)
         }),
@@ -508,8 +511,7 @@ impl Page {
                     self.annot_dirty = true;
                     self.launch_mode = mode;
                     self.direct_preview_in_editor = preview_in_editor;
-                    self.close_guard = CloseGuardState::None;
-                    self.saved_undo_len = Some(0);
+                    self.mark_session_clean();
                     // Open at Fit: the whole image is visible and centred on
                     // the first frame. `canvas_panel` re-runs `fit` against
                     // the live canvas rect every frame while Fit mode is on,
@@ -560,20 +562,29 @@ impl Page {
 
     /// True when the current Draw session has unsaved vector or pixel edits.
     pub(super) fn has_unsaved_edits(&self) -> bool {
-        self.board.modified || self.saved_undo_len != Some(self.board.undo.len())
+        self.board.modified
+            || self.saved_undo_len != Some(self.board.undo.len())
+            || self.board.pixel_version != self.saved_pixel_version
+    }
+
+    /// Record the current board state as clean and dismiss any close-guard prompt.
+    pub(super) fn mark_session_clean(&mut self) {
+        self.board.modified = false;
+        self.saved_undo_len = Some(self.board.undo.len());
+        self.saved_pixel_version = self.board.pixel_version;
+        self.close_guard = CloseGuardState::None;
     }
 
     /// Apply the outcome of a completed background save on the UI thread.
     fn complete_save(&mut self, path: PathBuf, ok: bool, ctx: Option<&egui::Context>) {
         if ok {
+            let should_close = self.close_guard == CloseGuardState::SaveThenClose;
             self.last_save_dir = parent_dir(&path);
-            self.board.modified = false;
-            self.saved_undo_len = Some(self.board.undo.len());
+            self.mark_session_clean();
             self.status =
                 crate::i18n::t("status.saved_to").replace("{path}", &path.display().to_string());
             let _ = self.tx.send(Result::Saved(path));
-            if self.close_guard == CloseGuardState::SaveThenClose {
-                self.close_guard = CloseGuardState::None;
+            if should_close {
                 self.hide_viewport(ctx);
             }
         } else {
@@ -1199,22 +1210,33 @@ impl Page {
                 } else {
                     font_px * 1.2
                 };
-                let lines: Vec<&str> = edit.draft.split('\n').collect();
-                let line_idx = lines.len().saturating_sub(1);
-                let last_line = lines.last().copied().unwrap_or("");
-                let last_w = ui.fonts_mut(|f| {
+                let (line_idx, before_cursor, full_line) = edit.caret_line_context();
+                let before_w = ui.fonts_mut(|f| {
                     f.layout_no_wrap(
-                        last_line.to_owned(),
+                        before_cursor.to_owned(),
                         egui::FontId::proportional(font_px),
                         Color32::WHITE,
                     )
                     .size()
                     .x
                 });
+                let full_w = if before_cursor.len() == full_line.len() {
+                    before_w
+                } else {
+                    ui.fonts_mut(|f| {
+                        f.layout_no_wrap(
+                            full_line.to_owned(),
+                            egui::FontId::proportional(font_px),
+                            Color32::WHITE,
+                        )
+                        .size()
+                        .x
+                    })
+                };
                 let caret_x = match obj.text.align {
-                    model::Align::Left => sr.min.x + pad + last_w,
-                    model::Align::Center => sr.center().x + last_w * 0.5,
-                    model::Align::Right => sr.max.x - pad,
+                    model::Align::Left => sr.min.x + pad + before_w,
+                    model::Align::Center => sr.center().x - full_w * 0.5 + before_w,
+                    model::Align::Right => sr.max.x - pad - full_w + before_w,
                 }
                 .clamp(sr.min.x + 2.0, (sr.max.x - 2.0).max(sr.min.x + 2.0));
                 let caret_y = sr.min.y + pad + (line_idx as f32) * line_h;
@@ -1853,6 +1875,7 @@ mod tests {
             direct_preview_in_editor: false,
             close_guard: CloseGuardState::None,
             saved_undo_len: Some(0),
+            saved_pixel_version: 0,
         }
     }
 
@@ -1919,6 +1942,83 @@ mod tests {
             base_id_1,
             "pixel edit must trigger a fresh base texture upload"
         );
+    }
+
+    #[test]
+    fn draw_session_dirty_tracks_objects_undo_pixels_and_resets_on_clean_events() {
+        let ctx = egui::Context::default();
+        let mut page = test_page_with_base(32, 24);
+        page.mark_session_clean();
+        assert!(!page.has_unsaved_edits(), "fresh session must be clean");
+        page.request_cancel(Some(&ctx));
+        assert!(
+            !page.visible,
+            "clean session must close immediately on Esc/Cancel"
+        );
+        assert_eq!(page.close_guard, CloseGuardState::None);
+        let _ = page.handle.poll();
+        page.visible = true;
+
+        // Adding an annotation marks the session dirty and arms confirmation.
+        page.board.add_object(model::DrawObject::new(
+            1,
+            model::Kind::Rect,
+            Geom::Box {
+                l: 2.0,
+                t: 2.0,
+                r: 20.0,
+                b: 16.0,
+                round: 0.0,
+                oval: false,
+            },
+        ));
+        assert!(page.has_unsaved_edits());
+        page.request_cancel(Some(&ctx));
+        assert!(
+            page.visible,
+            "dirty session must require confirmation before closing"
+        );
+        assert_eq!(page.close_guard, CloseGuardState::Prompting);
+
+        // Saving clears the dirty flag and dismisses confirmation without
+        // removing existing objects from the board.
+        let path =
+            std::env::temp_dir().join(format!("fsc-rs-draw-dirty-test-{}.png", std::process::id()));
+        if page.font.is_some() {
+            if let Some(worker) = page.service_save_async(path.clone(), Some(ctx.clone())) {
+                worker.join().expect("background save thread panicked");
+                page.drain(&ctx);
+            }
+            let replies = page.handle.poll();
+            assert!(
+                matches!(&replies[..], [Result::Saved(p)] if *p == path),
+                "expected Result::Saved({path:?})"
+            );
+            let _ = std::fs::remove_file(&path);
+        } else {
+            page.mark_session_clean();
+        }
+        assert!(!page.has_unsaved_edits(), "Saved must clear dirty state");
+        assert_eq!(page.close_guard, CloseGuardState::None);
+        page.request_cancel(Some(&ctx));
+        assert!(!page.visible);
+        let _ = page.handle.poll();
+        page.visible = true;
+
+        // A subsequent pixel edit (pixel_version increase) marks dirty again.
+        page.board.blur_rect(0, 0, 10, 10, &model::Style::default());
+        assert!(page.has_unsaved_edits());
+        page.request_cancel(Some(&ctx));
+        assert!(page.visible);
+        assert_eq!(page.close_guard, CloseGuardState::Prompting);
+
+        // Accepting / reopening resets board and clears dirty state.
+        page.board = Board::new();
+        page.mark_session_clean();
+        assert!(!page.has_unsaved_edits());
+        assert_eq!(page.close_guard, CloseGuardState::None);
+        page.request_cancel(Some(&ctx));
+        assert!(!page.visible);
     }
 
     #[test]
