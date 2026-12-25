@@ -19,8 +19,8 @@ use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, HRGN};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetWindowLongA, GetWindowRect, GetWindowThreadProcessId, WindowFromPoint, GWL_EXSTYLE,
-    GWL_STYLE, WS_DLGFRAME, WS_EX_TOOLWINDOW,
+    GetWindowLongA, GetWindowRect, WindowFromPoint, GWL_EXSTYLE, GWL_STYLE, WS_DLGFRAME,
+    WS_EX_TOOLWINDOW,
 };
 
 /// DWMWA_EXTENDED_FRAME_BOUNDS, loaded dynamically (dwmapi is always
@@ -41,7 +41,10 @@ fn dwm_get_window_attribute_fn() -> Option<DwumGetAttrFn> {
             lib,
             c"DwmGetWindowAttribute".as_ptr().cast(),
         )?;
-        Some(std::mem::transmute::<_, DwumGetAttrFn>(p))
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            DwumGetAttrFn,
+        >(p))
     })
 }
 
@@ -155,9 +158,7 @@ impl WindowQueryCache {
     /// Cached check for whether `hwnd` belongs to the current process.
     pub fn is_own_process(&mut self, hwnd: HWND) -> bool {
         self.is_own_process_with(hwnd as usize, || unsafe {
-            let mut pid: u32 = 0;
-            GetWindowThreadProcessId(hwnd, &mut pid);
-            pid != 0 && pid == std::process::id()
+            crate::capture::overlay_win32::is_own_process_window(hwnd)
         })
     }
 

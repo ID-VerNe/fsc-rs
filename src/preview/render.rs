@@ -795,14 +795,21 @@ impl Preview {
                 });
                 return;
             };
-            self.sync_active_tab();
-            let n = self.tabs.len() + 1;
-            self.tabs.push(Tab::new(
-                crate::i18n::t("prev.tab_clipboard").replace("{n}", &n.to_string()),
-                img,
-            ));
-            self.load_tab_state(self.tabs.len() - 1);
+            self.add_pasted_tab(img);
         }
+    }
+
+    /// Add a clipboard-pasted image as a new dirty tab and switch to it.
+    pub(super) fn add_pasted_tab(&mut self, img: RgbaImage) {
+        self.sync_active_tab();
+        let n = self.tabs.len() + 1;
+        let mut tab = Tab::new(
+            crate::i18n::t("prev.tab_clipboard").replace("{n}", &n.to_string()),
+            img,
+        );
+        tab.dirty = true;
+        self.tabs.push(tab);
+        self.load_tab_state(self.tabs.len() - 1);
     }
 
     /// Print through the registered PNG print verb (the OS print dialog owns
@@ -874,9 +881,10 @@ impl Preview {
     }
 
     /// Pure-disk helper for Save All: writes tab 0 to `base_path` and tab `i`
-    /// (`i >= 1`) to `<stem>_<i+1>.<ext>` in the same directory.
+    /// (`i >= 1`) to `<stem>_<i+1>.<ext>` in the same directory, clearing each
+    /// saved tab's dirty flag.
     pub(super) fn save_all_to_base(
-        &self,
+        &mut self,
         base_path: &std::path::Path,
     ) -> std::io::Result<Vec<std::path::PathBuf>> {
         let parent = base_path
@@ -892,13 +900,14 @@ impl Preview {
             .and_then(|s| s.to_str())
             .unwrap_or("png");
         let mut written = Vec::with_capacity(self.tabs.len());
-        for (i, tab) in self.tabs.iter().enumerate() {
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
             let p = if i == 0 {
                 base_path.to_path_buf()
             } else {
                 parent.join(format!("{stem}_{}.{ext}", i + 1))
             };
             tab.image.save_auto(&p)?;
+            tab.dirty = false;
             written.push(p);
         }
         Ok(written)
