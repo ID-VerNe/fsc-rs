@@ -234,6 +234,110 @@ fn import_from_clipboard(
     }
 }
 
+/// Validate that `dir` is an absolute local Windows directory without
+/// traversal components or NUL bytes, and return `<dir>\explorer.exe`.
+fn validate_windows_root(dir: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+
+    let raw = dir.as_os_str();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(s) = raw.to_str() {
+        if s.trim().is_empty() || s.contains('\0') {
+            return None;
+        }
+    }
+    if !dir.is_absolute() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        let has_local_disk_prefix = dir.components().next().is_some_and(|c| {
+            matches!(
+                c,
+                Component::Prefix(p)
+                    if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+            )
+        });
+        if !has_local_disk_prefix {
+            return None;
+        }
+    }
+    if dir
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return None;
+    }
+    Some(dir.join("explorer.exe"))
+}
+
+/// Resolve the controlled absolute path to `explorer.exe`, preferring the
+/// Win32 `GetWindowsDirectoryW` result and falling back to `%SystemRoot%`.
+pub(super) fn resolve_explorer_path_from(
+    windows_dir: Option<&Path>,
+    system_root_env: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(dir) = windows_dir {
+        if let Some(path) = validate_windows_root(dir) {
+            return Some(path);
+        }
+    }
+    if let Some(root) = system_root_env {
+        let trimmed = root.trim();
+        if !trimmed.is_empty() {
+            if let Some(path) = validate_windows_root(Path::new(trimmed)) {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+/// Query the OS Windows directory via `GetWindowsDirectoryW`.
+fn query_windows_directory() -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW;
+
+    let mut buf = vec![0u16; 260];
+    let len = unsafe { GetWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len == 0 {
+        return None;
+    }
+    if len > buf.len() {
+        buf.resize(len, 0);
+        let len2 = unsafe { GetWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if len2 == 0 || len2 >= buf.len() {
+            return None;
+        }
+        buf.truncate(len2);
+    } else {
+        buf.truncate(len);
+    }
+    Some(PathBuf::from(OsString::from_wide(&buf)))
+}
+
+/// Resolve `explorer.exe` to an absolute system path on this machine.
+pub(super) fn explorer_exe_path() -> Option<PathBuf> {
+    let win_dir = query_windows_directory();
+    let env_root = std::env::var("SystemRoot").ok();
+    resolve_explorer_path_from(win_dir.as_deref(), env_root.as_deref())
+}
+
+/// Spawn Windows Explorer using its controlled absolute system path.
+fn spawn_explorer(arg: impl AsRef<std::ffi::OsStr>) {
+    let Some(exe) = explorer_exe_path() else {
+        eprintln!(
+            "[shell] failed to resolve system path for explorer.exe; refusing unqualified launch"
+        );
+        return;
+    };
+    let _ = std::process::Command::new(exe).arg(arg).spawn();
+}
+
 /// `TRAY` Open Last File Location: reveal the most recently saved file in
 /// Explorer, or open the configured auto-save folder.
 pub(super) fn open_last_saved_location(settings: &ProgramSettings) {
@@ -251,13 +355,11 @@ pub(super) fn open_last_saved_location(settings: &ProgramSettings) {
     if let Some(path) = saved_file {
         if path.is_file() {
             let arg = format!("/select,{}", path.display());
-            let _ = std::process::Command::new("explorer.exe").arg(arg).spawn();
+            spawn_explorer(arg);
             return;
         }
         if path.is_dir() {
-            let _ = std::process::Command::new("explorer.exe")
-                .arg(&path)
-                .spawn();
+            spawn_explorer(&path);
             return;
         }
     }
@@ -268,7 +370,7 @@ pub(super) fn open_last_saved_location(settings: &ProgramSettings) {
         .map(PathBuf::from)
     {
         if dir.is_dir() {
-            let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+            spawn_explorer(&dir);
             return;
         }
     }
