@@ -43,26 +43,52 @@ pub(super) enum SelHandle {
     Se,
 }
 
-/// Active pointer drag state on the canvas.
+/// Active pointer drag or non-drag click-click state on the canvas.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(super) enum DragMode {
     #[default]
     None,
     NewSelection {
         origin: (i32, i32),
+        press_client: (i32, i32),
+        moved: bool,
+    },
+    ClickSelect {
+        origin: (i32, i32),
     },
     ResizeHandle {
+        handle: SelHandle,
+        orig: SelBox,
+        press_client: (i32, i32),
+        moved: bool,
+    },
+    ClickResize {
         handle: SelHandle,
         orig: SelBox,
     },
     MoveSelection {
         start: (i32, i32),
         orig: SelBox,
+        press_client: (i32, i32),
+        moved: bool,
+    },
+    ClickMove {
+        start: (i32, i32),
+        orig: SelBox,
     },
     Pan {
         last_client: (i32, i32),
+        press_client: (i32, i32),
+        moved: bool,
+    },
+    ClickPan {
+        last_client: (i32, i32),
     },
 }
+
+/// Minimum pointer movement in client pixels to treat a press-release as a
+/// continuous drag rather than a single click.
+const CLICK_DRAG_TOL: i32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct SelBox {
@@ -402,6 +428,29 @@ impl Preview {
     }
 
     pub(super) fn start_selection(&mut self, x: i32, y: i32) {
+        // Second click of a non-drag two-click gesture commits immediately.
+        if matches!(
+            self.drag_mode,
+            DragMode::ClickSelect { .. }
+                | DragMode::ClickResize { .. }
+                | DragMode::ClickMove { .. }
+                | DragMode::ClickPan { .. }
+        ) {
+            self.update_selection(x, y);
+            let was_pan = matches!(self.drag_mode, DragMode::ClickPan { .. });
+            self.drag_mode = DragMode::None;
+            if !was_pan {
+                if let Some((w, h)) = self.image_bounds() {
+                    self.sel = self.sel.map(|s| s.clamp(w, h));
+                    if self.sel.map(|s| s.is_empty()).unwrap_or(true) {
+                        self.sel = None;
+                    }
+                }
+                self.invalidate();
+            }
+            return;
+        }
+
         if self.sel_mode == SelMode::Pan {
             // Switch out of fit mode at current effective scale if needed so pan scrolls smoothly.
             if self.fit {
@@ -412,14 +461,21 @@ impl Preview {
             }
             self.drag_mode = DragMode::Pan {
                 last_client: (x, y),
+                press_client: (x, y),
+                moved: false,
             };
             return;
         }
 
-        // First check if dragging an existing selection's resize handle.
+        // First check if dragging or clicking an existing selection's resize handle.
         if let Some(sel) = self.sel {
             if let Some(handle) = self.hit_test_handle(x, y) {
-                self.drag_mode = DragMode::ResizeHandle { handle, orig: sel };
+                self.drag_mode = DragMode::ResizeHandle {
+                    handle,
+                    orig: sel,
+                    press_client: (x, y),
+                    moved: false,
+                };
                 return;
             }
             if let Some((ix, iy)) = self.point_to_image(x, y) {
@@ -427,6 +483,8 @@ impl Preview {
                     self.drag_mode = DragMode::MoveSelection {
                         start: (ix, iy),
                         orig: sel,
+                        press_client: (x, y),
+                        moved: false,
                     };
                     return;
                 }
@@ -434,7 +492,11 @@ impl Preview {
         }
 
         if let Some((ix, iy)) = self.point_to_image(x, y) {
-            self.drag_mode = DragMode::NewSelection { origin: (ix, iy) };
+            self.drag_mode = DragMode::NewSelection {
+                origin: (ix, iy),
+                press_client: (x, y),
+                moved: false,
+            };
             self.freehand.clear();
             self.freehand.push((ix, iy));
             self.sel = Some(SelBox {
@@ -450,7 +512,17 @@ impl Preview {
     pub(super) fn update_selection(&mut self, x: i32, y: i32) {
         match self.drag_mode {
             DragMode::None => {}
-            DragMode::Pan { last_client } => {
+            DragMode::Pan {
+                last_client,
+                press_client,
+                mut moved,
+            } => {
+                if !moved
+                    && ((x - press_client.0).abs() >= CLICK_DRAG_TOL
+                        || (y - press_client.1).abs() >= CLICK_DRAG_TOL)
+                {
+                    moved = true;
+                }
                 let dx_client = x - last_client.0;
                 let dy_client = y - last_client.1;
                 let z = self.view_rect().map(|(_, z)| z).unwrap_or(1.0).max(0.01);
@@ -460,10 +532,47 @@ impl Preview {
                     self.pan_by(-dx_img, -dy_img);
                     self.drag_mode = DragMode::Pan {
                         last_client: (x, y),
+                        press_client,
+                        moved: true,
+                    };
+                } else if moved {
+                    self.drag_mode = DragMode::Pan {
+                        last_client,
+                        press_client,
+                        moved: true,
                     };
                 }
             }
-            DragMode::ResizeHandle { handle, orig } => {
+            DragMode::ClickPan { last_client } => {
+                let dx_client = x - last_client.0;
+                let dy_client = y - last_client.1;
+                let z = self.view_rect().map(|(_, z)| z).unwrap_or(1.0).max(0.01);
+                let dx_img = (dx_client as f32 / z).round() as i32;
+                let dy_img = (dy_client as f32 / z).round() as i32;
+                if dx_img != 0 || dy_img != 0 {
+                    self.pan_by(-dx_img, -dy_img);
+                    self.drag_mode = DragMode::ClickPan {
+                        last_client: (x, y),
+                    };
+                }
+            }
+            DragMode::ResizeHandle {
+                handle,
+                orig,
+                press_client,
+                moved,
+            } => {
+                let now_moved = moved
+                    || (x - press_client.0).abs() >= CLICK_DRAG_TOL
+                    || (y - press_client.1).abs() >= CLICK_DRAG_TOL;
+                if now_moved {
+                    self.drag_mode = DragMode::ResizeHandle {
+                        handle,
+                        orig,
+                        press_client,
+                        moved: true,
+                    };
+                }
                 let Some((w, h)) = self.image_bounds() else {
                     return;
                 };
@@ -473,7 +582,33 @@ impl Preview {
                 self.sel = Some(orig.resized(handle, ix, iy, w, h));
                 self.invalidate();
             }
-            DragMode::MoveSelection { start, orig } => {
+            DragMode::ClickResize { handle, orig } => {
+                let Some((w, h)) = self.image_bounds() else {
+                    return;
+                };
+                let Some((ix, iy)) = self.point_to_image_clamped(x, y) else {
+                    return;
+                };
+                self.sel = Some(orig.resized(handle, ix, iy, w, h));
+                self.invalidate();
+            }
+            DragMode::MoveSelection {
+                start,
+                orig,
+                press_client,
+                moved,
+            } => {
+                let now_moved = moved
+                    || (x - press_client.0).abs() >= CLICK_DRAG_TOL
+                    || (y - press_client.1).abs() >= CLICK_DRAG_TOL;
+                if now_moved {
+                    self.drag_mode = DragMode::MoveSelection {
+                        start,
+                        orig,
+                        press_client,
+                        moved: true,
+                    };
+                }
                 let Some((w, h)) = self.image_bounds() else {
                     return;
                 };
@@ -483,7 +618,31 @@ impl Preview {
                 self.sel = Some(orig.translated(ix - start.0, iy - start.1, w, h));
                 self.invalidate();
             }
-            DragMode::NewSelection { origin: (ox, oy) } => {
+            DragMode::ClickMove { start, orig } => {
+                let Some((w, h)) = self.image_bounds() else {
+                    return;
+                };
+                let Some((ix, iy)) = self.point_to_image_clamped(x, y) else {
+                    return;
+                };
+                self.sel = Some(orig.translated(ix - start.0, iy - start.1, w, h));
+                self.invalidate();
+            }
+            DragMode::NewSelection {
+                origin: (ox, oy),
+                press_client,
+                moved,
+            } => {
+                let now_moved = moved
+                    || (x - press_client.0).abs() >= CLICK_DRAG_TOL
+                    || (y - press_client.1).abs() >= CLICK_DRAG_TOL;
+                if now_moved {
+                    self.drag_mode = DragMode::NewSelection {
+                        origin: (ox, oy),
+                        press_client,
+                        moved: true,
+                    };
+                }
                 let Some((w, h)) = self.image_bounds() else {
                     return;
                 };
@@ -494,10 +653,68 @@ impl Preview {
                 self.sel = Some(SelBox::normalized(ox, oy, ix, iy, w, h));
                 self.invalidate();
             }
+            DragMode::ClickSelect { origin: (ox, oy) } => {
+                let Some((w, h)) = self.image_bounds() else {
+                    return;
+                };
+                let Some((ix, iy)) = self.point_to_image_clamped(x, y) else {
+                    return;
+                };
+                self.sel = Some(SelBox::normalized(ox, oy, ix, iy, w, h));
+                self.invalidate();
+            }
         }
     }
 
     pub(super) fn finish_selection(&mut self) {
+        // A plain click (press+release without moving) transitions into the
+        // non-drag two-click equivalent so single-pointer users can select,
+        // resize, move, or pan without holding the mouse button down
+        // (WCAG 2.2 SC 2.5.7).
+        match self.drag_mode {
+            DragMode::NewSelection {
+                origin,
+                moved: false,
+                ..
+            } => {
+                self.drag_mode = DragMode::ClickSelect { origin };
+                return;
+            }
+            DragMode::ResizeHandle {
+                handle,
+                orig,
+                moved: false,
+                ..
+            } => {
+                self.drag_mode = DragMode::ClickResize { handle, orig };
+                return;
+            }
+            DragMode::MoveSelection {
+                start,
+                orig,
+                moved: false,
+                ..
+            } => {
+                self.drag_mode = DragMode::ClickMove { start, orig };
+                return;
+            }
+            DragMode::Pan {
+                last_client,
+                moved: false,
+                ..
+            } => {
+                self.drag_mode = DragMode::ClickPan { last_client };
+                return;
+            }
+            DragMode::ClickSelect { .. }
+            | DragMode::ClickResize { .. }
+            | DragMode::ClickMove { .. }
+            | DragMode::ClickPan { .. } => {
+                return;
+            }
+            _ => {}
+        }
+
         let was_pan = matches!(self.drag_mode, DragMode::Pan { .. });
         self.drag_mode = DragMode::None;
         if was_pan {
@@ -510,6 +727,70 @@ impl Preview {
             }
         }
         self.invalidate();
+    }
+
+    /// Cancel an active drag or two-click interaction (Esc). Returns `true`
+    /// when an in-flight interaction was cancelled so the caller does not
+    /// close the Preview window.
+    pub(super) fn cancel_active_interaction(&mut self) -> bool {
+        match self.drag_mode {
+            DragMode::None => false,
+            DragMode::ResizeHandle { orig, .. }
+            | DragMode::ClickResize { orig, .. }
+            | DragMode::MoveSelection { orig, .. }
+            | DragMode::ClickMove { orig, .. } => {
+                self.sel = Some(orig);
+                self.drag_mode = DragMode::None;
+                self.invalidate();
+                true
+            }
+            DragMode::NewSelection { .. } | DragMode::ClickSelect { .. } => {
+                self.sel = None;
+                self.freehand.clear();
+                self.drag_mode = DragMode::None;
+                self.invalidate();
+                true
+            }
+            DragMode::Pan { .. } | DragMode::ClickPan { .. } => {
+                self.drag_mode = DragMode::None;
+                true
+            }
+        }
+    }
+
+    /// Translate the current selection by `(dx, dy)` image pixels, clamped to
+    /// the image bounds. Returns `true` when a selection was moved.
+    pub(super) fn nudge_selection(&mut self, dx: i32, dy: i32) -> bool {
+        let Some((w, h)) = self.image_bounds() else {
+            return false;
+        };
+        let Some(sel) = self.sel.filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        self.sel = Some(sel.translated(dx, dy, w, h));
+        self.invalidate();
+        true
+    }
+
+    /// Resize the current selection's bottom-right corner by `(dw, dh)` image
+    /// pixels, clamped to `[2, image_bounds]`. Returns `true` when resized.
+    pub(super) fn resize_selection_by(&mut self, dw: i32, dh: i32) -> bool {
+        let Some((w, h)) = self.image_bounds() else {
+            return false;
+        };
+        let Some(sel) = self.sel.filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let nr = (sel.r + dw).clamp((sel.l + 2).min(w), w);
+        let nb = (sel.b + dh).clamp((sel.t + 2).min(h), h);
+        self.sel = Some(SelBox {
+            l: sel.l,
+            t: sel.t,
+            r: nr,
+            b: nb,
+        });
+        self.invalidate();
+        true
     }
 
     /// Pan scroll offset by `(dx, dy)` in image pixels, clamped so the image

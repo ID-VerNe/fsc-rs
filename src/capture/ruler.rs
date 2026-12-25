@@ -19,8 +19,8 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, ReleaseCapture, SetCapture, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RIGHT, VK_SHIFT,
-    VK_UP,
+    GetAsyncKeyState, ReleaseCapture, SetCapture, VK_ADD, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE,
+    VK_HOME, VK_LEFT, VK_OEM_MINUS, VK_OEM_PLUS, VK_RIGHT, VK_SHIFT, VK_SUBTRACT, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
@@ -537,7 +537,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_KEYDOWN => {
             let vk = wp as u16;
             let shift = GetAsyncKeyState(VK_SHIFT as i32) < 0;
+            let ctrl = GetAsyncKeyState(VK_CONTROL as i32) < 0;
             let step = if shift { 10 } else { 1 };
+            let resize_step = if shift { 50 } else { 10 };
             match vk {
                 VK_ESCAPE => {
                     with_state(close_ruler);
@@ -545,6 +547,76 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 0x52 => {
                     // 'R' toggles horizontal/vertical
                     with_state(flip_ruler);
+                }
+                VK_OEM_PLUS | VK_ADD => {
+                    with_state(|st| {
+                        if st.horizontal {
+                            st.w = (st.w + resize_step).clamp(MIN_RULER_LEN, MAX_RULER_LEN);
+                            st.hover_pos = st.hover_pos.clamp(0, st.w);
+                        } else {
+                            st.h = (st.h + resize_step).clamp(MIN_RULER_LEN, MAX_RULER_LEN);
+                            st.hover_pos = st.hover_pos.clamp(0, st.h);
+                        }
+                        MoveWindow(st.hwnd, st.x, st.y, st.w, st.h, 1);
+                        InvalidateRect(st.hwnd, ptr::null(), 0);
+                    });
+                }
+                VK_OEM_MINUS | VK_SUBTRACT => {
+                    with_state(|st| {
+                        if st.horizontal {
+                            st.w = (st.w - resize_step).clamp(MIN_RULER_LEN, MAX_RULER_LEN);
+                            st.hover_pos = st.hover_pos.clamp(0, st.w);
+                        } else {
+                            st.h = (st.h - resize_step).clamp(MIN_RULER_LEN, MAX_RULER_LEN);
+                            st.hover_pos = st.hover_pos.clamp(0, st.h);
+                        }
+                        MoveWindow(st.hwnd, st.x, st.y, st.w, st.h, 1);
+                        InvalidateRect(st.hwnd, ptr::null(), 0);
+                    });
+                }
+                VK_HOME => {
+                    with_state(|st| {
+                        st.hover_pos = 0;
+                        InvalidateRect(st.hwnd, ptr::null(), 0);
+                    });
+                }
+                VK_END => {
+                    with_state(|st| {
+                        st.hover_pos = if st.horizontal { st.w } else { st.h };
+                        InvalidateRect(st.hwnd, ptr::null(), 0);
+                    });
+                }
+                VK_LEFT if ctrl => {
+                    with_state(|st| {
+                        if st.horizontal {
+                            st.hover_pos = (st.hover_pos - step).clamp(0, st.w);
+                            InvalidateRect(st.hwnd, ptr::null(), 0);
+                        }
+                    });
+                }
+                VK_RIGHT if ctrl => {
+                    with_state(|st| {
+                        if st.horizontal {
+                            st.hover_pos = (st.hover_pos + step).clamp(0, st.w);
+                            InvalidateRect(st.hwnd, ptr::null(), 0);
+                        }
+                    });
+                }
+                VK_UP if ctrl => {
+                    with_state(|st| {
+                        if !st.horizontal {
+                            st.hover_pos = (st.hover_pos - step).clamp(0, st.h);
+                            InvalidateRect(st.hwnd, ptr::null(), 0);
+                        }
+                    });
+                }
+                VK_DOWN if ctrl => {
+                    with_state(|st| {
+                        if !st.horizontal {
+                            st.hover_pos = (st.hover_pos + step).clamp(0, st.h);
+                            InvalidateRect(st.hwnd, ptr::null(), 0);
+                        }
+                    });
                 }
                 VK_LEFT => {
                     with_state(|st| {

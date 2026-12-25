@@ -678,6 +678,15 @@ impl Board {
         if self.multipoint_active && self.tool != t {
             self.finish_multipoint();
         }
+        if self.tool != t {
+            self.two_click_origin = None;
+            if self.handle_grab_active {
+                self.handle_grab_active = false;
+                self.handle_grab_undo_pushed = false;
+                self.resize_start_bbox = None;
+                self.state = State::Idle;
+            }
+        }
         if t == Tool::Number {
             self.number_seed = (self.objects.len() as u32 + 1).min(99);
         }

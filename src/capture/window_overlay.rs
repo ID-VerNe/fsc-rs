@@ -27,16 +27,18 @@ use windows_sys::Win32::Graphics::Gdi::{
     PS_SOLID, SRCCOPY,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_CONTROL, VK_ESCAPE, VK_F1, VK_RETURN, VK_SHIFT, VK_SPACE,
+    GetKeyState, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_HOME, VK_LEFT, VK_NEXT,
+    VK_OEM_4, VK_OEM_6, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExA, DefWindowProcA, DestroyWindow, GetAncestor, GetCursorPos, GetDesktopWindow,
-    KillTimer, LoadCursorA, RegisterClassExA, SetCursor, SetForegroundWindow, SetTimer,
-    TranslateMessage, WindowFromPoint, GA_PARENT, GA_ROOT, WM_CLOSE, WM_DESTROY, WM_KEYDOWN,
-    WM_KEYUP, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WM_USER,
-    WNDCLASSEXA, WS_EX_TOPMOST, WS_POPUP,
+    KillTimer, LoadCursorA, RegisterClassExA, SetCursor, SetCursorPos, SetForegroundWindow,
+    SetTimer, TranslateMessage, WindowFromPoint, GA_PARENT, GA_ROOT, WM_CLOSE, WM_DESTROY,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP,
+    WM_TIMER, WM_USER, WNDCLASSEXA, WS_EX_TOPMOST, WS_POPUP,
 };
 
+use crate::capture::a11y::{self, StatusAnnouncer};
 use crate::capture::freeze::{DesktopRect, FrozenDesktop};
 use crate::capture::hit::{self, WindowItem};
 use crate::capture::overlay::CaptureResult;
@@ -45,9 +47,9 @@ use crate::config::ProgramSettings;
 
 const WM_FSC_REFRESH: u32 = WM_USER + 1;
 
-/// Tips panel geometry (spec 03 §2.1: 252x103, steel blue RGB(51,103,155)).
-const PANEL_W: i32 = 252;
-const PANEL_H: i32 = 103;
+/// Tips panel geometry (expanded slightly to list keyboard bindings).
+const PANEL_W: i32 = 290;
+const PANEL_H: i32 = 132;
 /// Panel backdrop colour, DFM `Color 10184499` = $009B6733 -> RGB(51,103,155).
 const PANEL_COLOR: u32 = 0x9B6733;
 
@@ -56,12 +58,15 @@ const PANEL_COLOR: u32 = 0x9B6733;
 /// enough to build fast).
 const GRID_TILE: i32 = 32;
 
-const TIPS_LINES: [&str; 5] = [
+const TIPS_LINES: [&str; 8] = [
     "- F1 key to hide / show this window",
-    "- Click with left mouse button to select",
-    "- [CTRL + Click] to make multiple selections",
+    "- Click or Enter/Space to select",
+    "- Arrows / Tab / Shift+Tab to move target",
+    "- Wheel / PgUp / PgDn / [ / ] for parent",
+    "- Ctrl+Click / Ctrl+Space / M: multi-select",
     "- SHIFT key to see captured region",
     "- ENTER key to accept, ESC key to cancel",
+    "- Shift/Ctrl+Arrows: 10px / 50px step",
 ];
 
 /// Info panel placeholder (spec 03 §2.1 PaintPanel1 / appendix 2: the
@@ -131,6 +136,8 @@ struct Overlay {
     cursor: (i32, i32),
     /// Backdrop colour resolved once from settings (spec 03 §8.1).
     backdrop: u32,
+    /// Hidden live-status child for screen-reader announcements (WCAG 4.1.3).
+    announcer: StatusAnnouncer,
 }
 
 thread_local! {
@@ -201,6 +208,7 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
             refresh_pending: false,
             cursor: (-1, -1),
             backdrop: backdrop_color(settings),
+            announcer: StatusAnnouncer::empty(),
         });
 
         // Tips master switch: TipsOnWindows (fsc.db default true). F1
@@ -234,6 +242,7 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
 }
 
 unsafe fn destroy_resources(ov: &mut Overlay) {
+    ov.announcer.detach();
     if !ov.tips_font.is_null() {
         DeleteObject(ov.tips_font as _);
     }
@@ -292,7 +301,11 @@ fn create_and_run() -> bool {
             crate::capture::note_capture_failure("create overlay window failed");
             return false;
         }
-        with(|o| o.hwnd = hwnd).expect("overlay missing");
+        with(|o| {
+            o.hwnd = hwnd;
+            o.announcer.attach(hwnd);
+        })
+        .expect("overlay missing");
 
         // Build the window grid while the overlay is still hidden
         // (spec 03 §3.4): once shown, WindowFromPoint returns us at
@@ -529,6 +542,42 @@ fn clamp_depth_step(current: usize, max_depth: usize, delta: i32) -> usize {
     }
 }
 
+/// Map parent-escalation keys (`PageUp`/`[` -> +1, `PageDown`/`]` -> -1) to the
+/// same signed delta used by `WM_MOUSEWHEEL`.
+fn depth_delta_for_key(vk: u16) -> Option<i32> {
+    if vk == VK_PRIOR || vk == VK_OEM_4 {
+        Some(1)
+    } else if vk == VK_NEXT || vk == VK_OEM_6 {
+        Some(-1)
+    } else {
+        None
+    }
+}
+
+/// Deduplicate non-empty window handles in grid scan order for Tab cycling.
+fn unique_grid_targets<T: Copy + PartialEq>(grid: &[Option<T>]) -> Vec<T> {
+    let mut out = Vec::new();
+    for item in grid.iter().flatten() {
+        if !out.contains(item) {
+            out.push(*item);
+        }
+    }
+    out
+}
+
+/// Compute the next index when cycling through `len` targets with Tab / Shift+Tab.
+fn next_cycle_index(len: usize, current: Option<usize>, backward: bool) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    Some(match (current, backward) {
+        (None, false) => 0,
+        (None, true) => len - 1,
+        (Some(idx), false) => (idx + 1) % len,
+        (Some(idx), true) => (idx + len - 1) % len,
+    })
+}
+
 /// Update the hovered item at a screen position (spec 03 §4
 /// PaintBox1MouseMove). Resets the wheel-escalated parent depth only when the
 /// underlying grid hit changes.
@@ -560,37 +609,110 @@ unsafe fn update_hover(ov: &mut Overlay, sx: i32, sy: i32) {
     ov.hover_depth = 0;
     ov.hovered = next;
     ov.cursor = (sx, sy);
+    if let Some(item) = ov.hovered.as_ref() {
+        let title = a11y::window_title(item.hwnd);
+        ov.announcer.announce(&title);
+    }
     // Panel follows the cursor's monitor, on the side opposite the
     // cursor (spec 03 §4 FUN_006b21c8).
     place_panel(ov, sx, sy);
     repaint(ov);
 }
 
-/// Step up/down the parent window chain on mouse wheel so users can expand a
-/// child-control pick (e.g. Explorer's file list) up to the full window.
-unsafe fn handle_wheel(ov: &mut Overlay, delta: i32) {
+/// Step up/down the parent window chain so users can expand a child-control
+/// pick (e.g. Explorer's file list) up to the full window via mouse wheel or
+/// keyboard (`PageUp`/`PageDown` or `[`/`]`).
+unsafe fn step_hover_depth(ov: &mut Overlay, delta: i32, immediate_announce: bool) -> bool {
     if !ov.activated || ov.done || ov.shift_preview {
-        return;
+        return false;
     }
     let Some(base) = ov.hover_base else {
-        return;
+        return false;
     };
     let chain = ancestor_chain(base);
     if chain.len() <= 1 {
-        return;
+        return false;
     }
     let max_depth = chain.len() - 1;
     let next_depth = clamp_depth_step(ov.hover_depth, max_depth, delta);
     if next_depth == ov.hover_depth {
-        return;
+        return false;
     }
     let target = chain[next_depth];
     let Some(item) = hit::item_for(target) else {
-        return;
+        return false;
     };
+    let title = a11y::window_title(target);
+    let msg = a11y::format_window_depth_status(next_depth, chain.len(), &title);
     drop(ov.hovered.take());
     ov.hover_depth = next_depth;
     ov.hovered = Some(item);
+    if immediate_announce {
+        ov.announcer.announce_immediate(&msg);
+    } else {
+        ov.announcer.announce(&msg);
+    }
+    repaint(ov);
+    true
+}
+
+/// Step up/down the parent window chain on mouse wheel.
+unsafe fn handle_wheel(ov: &mut Overlay, delta: i32) {
+    step_hover_depth(ov, delta, false);
+}
+
+/// Cycle hovered window target across unique entries in `ov.grid` (Tab / Shift+Tab).
+unsafe fn cycle_hover_target(ov: &mut Overlay, backward: bool) {
+    if !ov.activated || ov.done {
+        return;
+    }
+    let targets = unique_grid_targets(&ov.grid);
+    let cur = ov
+        .hover_base
+        .and_then(|h| targets.iter().position(|t| *t == h));
+    let Some(next_idx) = next_cycle_index(targets.len(), cur, backward) else {
+        return;
+    };
+    let target = targets[next_idx];
+    let Some(item) = hit::item_for(target) else {
+        return;
+    };
+    let cx = (item.rect.left + item.rect.right) / 2;
+    let cy = (item.rect.top + item.rect.bottom) / 2;
+    let (nx, ny) = a11y::clamp_point_to_desktop(cx, cy, ov.desktop);
+    let title = a11y::window_title(target);
+    drop(ov.hovered.take());
+    ov.hover_base = Some(target);
+    ov.hover_depth = 0;
+    ov.hovered = Some(item);
+    ov.cursor = (nx, ny);
+    SetCursorPos(nx, ny);
+    ov.announcer.announce_immediate(&format!(
+        "Target {} of {}: {title}",
+        next_idx + 1,
+        targets.len()
+    ));
+    place_panel(ov, nx, ny);
+    repaint(ov);
+}
+
+/// Mark the currently hovered (possibly parent-escalated) window for multi-select.
+unsafe fn mark_hovered_target(ov: &mut Overlay) {
+    if !ov.activated || ov.done || ov.shift_preview {
+        return;
+    }
+    let Some(hwnd) = ov.hovered.as_ref().map(|h| h.hwnd) else {
+        return;
+    };
+    if !ov.marked.iter().any(|m| m.hwnd == hwnd) {
+        if let Some(item) = hit::item_for(hwnd) {
+            ov.marked.push(item);
+            ov.multi = true;
+            let title = a11y::window_title(hwnd);
+            ov.announcer
+                .announce_immediate(&format!("Marked {title} ({} selected)", ov.marked.len()));
+        }
+    }
     repaint(ov);
 }
 
@@ -759,7 +881,7 @@ unsafe fn draw_panel(ov: &Overlay, dc: HDC, px: i32, py: i32) {
     DeleteObject(light as _);
     DeleteObject(brush as _);
 
-    let lines = match ov.panel {
+    let lines: &[&str] = match ov.panel {
         Panel::Tips => &TIPS_LINES,
         Panel::Info => &INFO_LINES,
         Panel::None => return,
@@ -1007,6 +1129,7 @@ pub fn capture_at(pt: POINT, hwnd: HWND, settings: &ProgramSettings) -> Option<C
                 refresh_pending: false,
                 cursor: (-1, -1),
                 backdrop,
+                announcer: StatusAnnouncer::empty(),
             };
             accept_single(&mut stub, backdrop);
             result = stub.result.take();
@@ -1276,7 +1399,42 @@ unsafe fn handle_key_down(ov: &mut Overlay, vk: u16) -> bool {
     if ov.done {
         return false;
     }
+    let (shift, ctrl) = a11y::current_modifiers();
+
+    // Parent window escalation via PageUp/PageDown or '['/']'.
+    if let Some(delta) = depth_delta_for_key(vk) {
+        step_hover_depth(ov, delta, true);
+        return false;
+    }
+
+    // Cancel Shift-hold preview if Shift is being used as a modifier for
+    // Shift+Tab or Shift+Arrow cursor stepping.
+    let is_nav = matches!(
+        vk,
+        VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END | VK_TAB
+    );
+    if is_nav && ov.shift_preview {
+        ov.shift_preview = false;
+        ov.panel = ov.panel_before_shift;
+    }
+
     match vk {
+        VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END => {
+            if let Some((nx, ny)) = a11y::move_cursor_by_key(vk, shift, ctrl, ov.desktop) {
+                update_hover(ov, nx, ny);
+            }
+        }
+        VK_TAB => {
+            cycle_hover_target(ov, shift);
+        }
+        0x4D => {
+            // 'M': mark hovered target for multi-select.
+            mark_hovered_target(ov);
+        }
+        VK_SPACE if ctrl => {
+            // Ctrl+Space: mark hovered target for multi-select.
+            mark_hovered_target(ov);
+        }
         VK_RETURN | VK_SPACE => {
             if ov.shift_preview {
                 return false;
@@ -1329,5 +1487,41 @@ unsafe fn handle_key_up(ov: &mut Overlay, vk: u16) {
         repaint(ov);
         // Re-highlight at the current cursor (spec 03 §6).
         update_hover(ov, sx, sy);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_depth_step_matches_wheel_and_keyboard_bounds() {
+        assert_eq!(clamp_depth_step(0, 3, 120), 1);
+        assert_eq!(clamp_depth_step(2, 3, 1), 3);
+        assert_eq!(clamp_depth_step(3, 3, 1), 3);
+        assert_eq!(clamp_depth_step(3, 3, -120), 2);
+        assert_eq!(clamp_depth_step(0, 3, -1), 0);
+        assert_eq!(clamp_depth_step(5, 2, 0), 2);
+    }
+
+    #[test]
+    fn depth_delta_for_key_maps_page_and_bracket_keys() {
+        assert_eq!(depth_delta_for_key(VK_PRIOR), Some(1));
+        assert_eq!(depth_delta_for_key(VK_OEM_4), Some(1));
+        assert_eq!(depth_delta_for_key(VK_NEXT), Some(-1));
+        assert_eq!(depth_delta_for_key(VK_OEM_6), Some(-1));
+        assert_eq!(depth_delta_for_key(VK_RETURN), None);
+    }
+
+    #[test]
+    fn unique_grid_targets_preserves_order_and_cycles_both_directions() {
+        let grid = [None, Some(10), Some(20), Some(10), None, Some(30)];
+        let targets = unique_grid_targets(&grid);
+        assert_eq!(targets, vec![10, 20, 30]);
+        assert_eq!(next_cycle_index(targets.len(), None, false), Some(0));
+        assert_eq!(next_cycle_index(targets.len(), None, true), Some(2));
+        assert_eq!(next_cycle_index(targets.len(), Some(2), false), Some(0));
+        assert_eq!(next_cycle_index(targets.len(), Some(0), true), Some(2));
+        assert_eq!(next_cycle_index(0, None, false), None);
     }
 }

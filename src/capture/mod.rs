@@ -4,6 +4,7 @@
 //! overlay covering the whole desktop -> run the mouse/keyboard state
 //! machine -> on accept crop the selection out of the frozen bitmap.
 
+pub mod a11y;
 pub mod color_picker;
 pub mod crosshair;
 pub mod fixed_region;
