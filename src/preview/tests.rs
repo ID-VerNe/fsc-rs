@@ -31,6 +31,7 @@ fn fitted_view_is_centred_and_not_upscaled() {
         last_saved: None,
         vis: VisState::new(),
         opened_at: None,
+        status_message: None,
     };
     // Without a real window GetClientRect fails, so exercise the maths
     // through a fake rect by checking the pure part: zoom selection.
@@ -271,6 +272,7 @@ fn saved_result_is_consumed_and_recorded() {
         last_saved: None,
         vis: VisState::new(),
         opened_at: None,
+        status_message: None,
     };
 
     assert!(p.last_saved.is_none());
@@ -310,22 +312,35 @@ fn preview_for_test(image: Option<RgbaImage>) -> Preview {
         last_saved: None,
         vis: VisState::new(),
         opened_at: None,
+        status_message: None,
     }
 }
 
-/// After a successful Ctrl+C copy, close the current tab; when it is the
-/// last tab (or there are no tabs), close the preview window. A failed copy
-/// must leave the tab and window open.
+/// After a successful Copy-and-Close (`Ctrl+Shift+C`), close the current tab;
+/// when it is the last tab (or there are no tabs), close the preview window. A
+/// failed copy must leave the tab and window open.
 #[test]
 fn ctrl_closes_the_preview_only_on_a_successful_copy() {
     let mut p = preview_for_test(Some(RgbaImage::new(8, 4)));
 
-    p.request_close_after_copy(true);
-    assert!(p.closed, "a successful copy must close the preview");
+    p.finish_copy_with_feedback(true, true);
+    assert!(
+        p.closed,
+        "a successful Copy and Close must close the preview"
+    );
+    assert!(
+        p.status_message.is_none(),
+        "closing the last tab skips setting a transient status message"
+    );
 
     let mut failed = preview_for_test(None);
-    failed.request_close_after_copy(false);
-    assert!(!failed.closed, "a failed copy must not close the preview");
+    failed.finish_copy_with_feedback(false, true);
+    assert!(
+        !failed.closed,
+        "a failed Copy and Close must not close the preview"
+    );
+    assert!(failed.status_message.is_none());
+    PENDING_ACTIONS.with(|q| q.borrow_mut().clear());
 
     let mut multi = preview_for_test(Some(RgbaImage::new(8, 4)));
     multi.tabs = vec![
@@ -333,13 +348,56 @@ fn ctrl_closes_the_preview_only_on_a_successful_copy() {
         Tab::new("t2".into(), RgbaImage::new(4, 4)),
     ];
     multi.active_tab = 1;
-    multi.request_close_after_copy(true);
+    multi.finish_copy_with_feedback(true, true);
     assert!(!multi.closed, "closing one of two tabs keeps preview open");
     assert_eq!(multi.tabs.len(), 1);
     assert_eq!(multi.active_tab, 0);
+    assert_eq!(
+        multi.status_message.as_deref(),
+        Some(crate::i18n::t("prev.status_copied"))
+    );
 
-    multi.request_close_after_copy(true);
+    multi.finish_copy_with_feedback(true, true);
     assert!(multi.closed, "closing the last tab closes the preview");
+    assert!(multi.status_message.is_none());
+}
+
+#[test]
+fn copy_with_feedback_keeps_tab_open_and_sets_status_message() {
+    let mut p = preview_for_test(Some(RgbaImage::new(8, 4)));
+    p.tabs = vec![Tab::new("t1".into(), RgbaImage::new(8, 4))];
+    p.active_tab = 0;
+
+    p.finish_copy_with_feedback(true, false);
+    assert!(!p.closed, "Ctrl+C copy must keep the preview window open");
+    assert_eq!(p.tabs.len(), 1, "Ctrl+C copy must keep the active tab open");
+    assert_eq!(
+        p.status_message.as_deref(),
+        Some(crate::i18n::t("prev.status_copied"))
+    );
+
+    p.clear_status_message();
+    assert!(
+        p.status_message.is_none(),
+        "STATUS_CLEAR_TIMER handler clears the transient status message"
+    );
+
+    // A failed copy (no image loaded) must not close or set a success status.
+    PENDING_ACTIONS.with(|q| q.borrow_mut().clear());
+    let mut no_img = preview_for_test(None);
+    assert!(!no_img.copy_with_feedback(false));
+    assert!(!no_img.closed);
+    assert!(no_img.status_message.is_none());
+    PENDING_ACTIONS.with(|q| {
+        let mut actions = q.borrow_mut();
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, DeferredAction::MessageBoxError { .. })),
+            "failed copy must queue a MessageBoxError notification"
+        );
+        actions.clear();
+    });
 }
 
 /// Issue #52: `copy_selection` reports failure before touching the
@@ -709,16 +767,57 @@ fn cjk_tab_name_truncation_counts_chars_not_bytes() {
 
 #[test]
 fn status_bar_shows_tab_counter_dims_zoom_and_selection() {
-    let s1 = ops::format_status_bar(0, 3, 1920, 1080, "Fit (50%)", None);
+    let s1 = ops::format_status_bar(0, 3, 1920, 1080, "Fit (50%)", None, None);
     assert!(s1.contains("[1/3]"));
     assert!(s1.contains("1920×1080"));
     assert!(s1.contains("Fit (50%)"));
     assert!(!s1.contains("Sel:"));
     assert!(!s1.contains("对象"));
 
-    let s2 = ops::format_status_bar(1, 3, 1920, 1080, "200%", Some((320, 240)));
+    let s2 = ops::format_status_bar(1, 3, 1920, 1080, "200%", Some((320, 240)), None);
     assert!(s2.contains("[2/3]"));
     assert!(s2.contains("Sel: 320×240"));
+}
+
+#[test]
+fn status_bar_renders_transient_status_message() {
+    let baseline = ops::format_status_bar(0, 1, 800, 600, "100%", None, None);
+    let empty = ops::format_status_bar(0, 1, 800, 600, "100%", None, Some(""));
+    assert_eq!(baseline, empty);
+
+    let with_msg =
+        ops::format_status_bar(0, 1, 800, 600, "100%", None, Some("Copied to clipboard"));
+    assert!(with_msg.contains("Copied to clipboard"));
+    assert!(with_msg.contains("[1/1]"));
+    assert!(with_msg.contains("800×600"));
+}
+
+#[test]
+fn copy_i18n_keys_match_between_en_and_zh() {
+    use crate::i18n::{tr, Lang};
+
+    for key in [
+        "menu.copy",
+        "menu.copy_and_close",
+        "prev.status_copied",
+        "err.copy_failed",
+    ] {
+        for lang in Lang::ALL {
+            let val = tr(lang, key);
+            assert!(!val.is_empty(), "{key} must be non-empty in {lang:?}");
+            assert_ne!(val, key, "{key} must not leak key in {lang:?}");
+        }
+    }
+    for lang in Lang::ALL {
+        assert!(
+            tr(lang, "menu.copy").contains("Ctrl+C"),
+            "menu.copy must advertise Ctrl+C in {lang:?}"
+        );
+        assert!(
+            tr(lang, "menu.copy_and_close").contains("Ctrl+Shift+C"),
+            "menu.copy_and_close must advertise Ctrl+Shift+C in {lang:?}"
+        );
+    }
 }
 
 #[test]
