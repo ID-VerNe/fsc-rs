@@ -16,9 +16,10 @@ use crate::winvis::{force_foreground, Action, Role, VisState, WinEvent};
 
 use super::countdown::wait_capture_delay;
 use super::hotkeys::{
-    mode_key, mode_label, reload_hotkeys, MODE_ACTIVE_WINDOW, MODE_CROSSHAIR, MODE_FIXED_REGION,
-    MODE_FOCUS, MODE_FREEHAND, MODE_FULL_SCREEN, MODE_MAGNIFIER, MODE_PASTE_CLIPBOARD, MODE_PICKER,
-    MODE_RECTANGLE, MODE_REPEAT, MODE_RULER, MODE_SCROLLING, MODE_SETTINGS, MODE_WINDOW_OBJECT,
+    build_conflict_report, hotkey_status_snapshot, mode_key, mode_label, reload_hotkeys,
+    MODE_ACTIVE_WINDOW, MODE_CROSSHAIR, MODE_FIXED_REGION, MODE_FOCUS, MODE_FREEHAND,
+    MODE_FULL_SCREEN, MODE_MAGNIFIER, MODE_PASTE_CLIPBOARD, MODE_PICKER, MODE_RECTANGLE,
+    MODE_REPEAT, MODE_RULER, MODE_SCROLLING, MODE_SETTINGS, MODE_WINDOW_OBJECT,
 };
 use super::menu::{
     show_delay_popup, show_output_popup, TRAY_OPEN_FILE_CLIPBOARD, TRAY_OPEN_FILE_OPEN,
@@ -546,13 +547,17 @@ fn run_settings_dialog(
     shell_hwnd: HWND,
     panel: HWND,
 ) {
-    if crate::settings_dialog::show(settings) {
+    let hotkey_statuses = hotkey_status_snapshot();
+    if crate::settings_dialog::show(settings, &hotkey_statuses) {
         persist_settings(db_path, settings, "settings dialog");
         sync_atomics_from_settings(settings);
         crate::i18n::set_current(settings.language());
         let sink = WinTraySink { hwnd: shell_hwnd };
         apply_icon_size_change(panel, editor, &sink, settings.icon_size());
-        reload_hotkeys(shell_hwnd, settings);
+        let failed = reload_hotkeys(shell_hwnd, settings);
+        if !failed.is_empty() {
+            show_messagebox(&build_conflict_report(&failed), MB_ICONWARNING);
+        }
     }
 }
 

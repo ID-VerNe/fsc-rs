@@ -43,7 +43,7 @@ pub use hotkeys::{MODE_RECTANGLE, MODE_SCROLLING, MODE_WINDOW_OBJECT};
 pub use tray::WM_USER_FSC_PANEL;
 
 pub(crate) use dispatch::dispatch_mode;
-pub(crate) use hotkeys::{combo_label, decode_slots, resolve_hotkey, Slot};
+pub(crate) use hotkeys::{combo_label, decode_slots, resolve_hotkey, HotkeyRegStatus, Slot};
 #[cfg(test)]
 pub(crate) use output::auto_save_extension;
 
