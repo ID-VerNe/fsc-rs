@@ -650,6 +650,10 @@ impl Page {
         if self.show_shadow {
             self.shadow_window(&ctx);
         }
+        let mut confirmed_discard = false;
+        if self.confirm_discard {
+            confirmed_discard = self.confirm_discard_modal(&ctx);
+        }
 
         // --- D-to-first-paint measurement -----------------------------
         if let Some(t) = self.opened_at {
@@ -679,13 +683,15 @@ impl Page {
                     self.board = Board::new();
                     self.uploaded_pixel_version = self.board.pixel_version;
                 }
+                self.mark_session_clean();
                 self.base_dirty = false;
                 self.annot_dirty = false;
             }
             self.visible = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
-        if cancel {
+        if confirmed_discard || (cancel && self.request_cancel()) {
+            self.confirm_discard = false;
             let _ = self.tx.send(Result::Cancelled);
             self.visible = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -754,6 +760,34 @@ impl Page {
         ctx.set_fonts(fonts);
     }
 
+    /// In-page confirmation modal shown when `Esc` or `Cancel` is triggered
+    /// with unsaved Draw edits. Returns `true` if the user chose `Discard`.
+    fn confirm_discard_modal(&mut self, ctx: &egui::Context) -> bool {
+        let mut discard = false;
+        let mut keep = false;
+        egui::Window::new(crate::i18n::t("draw.confirm_discard_title"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_min_width(280.0);
+                ui.label(crate::i18n::t("draw.confirm_discard_msg"));
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button(crate::i18n::t("draw.discard")).clicked() {
+                        discard = true;
+                    }
+                    if ui.button(crate::i18n::t("draw.keep_editing")).clicked() {
+                        keep = true;
+                    }
+                });
+            });
+        if keep {
+            self.confirm_discard = false;
+        }
+        discard
+    }
+
     // ------------------------------------------------------------------
     // keyboard (spec 05 §3.1 DFM Hint table / §4.1 text edit)
     // ------------------------------------------------------------------
@@ -766,6 +800,26 @@ impl Page {
         cancel: &mut bool,
     ) {
         let events: Vec<egui::Event> = ctx.input(|i| i.events.clone());
+
+        // While the discard-confirmation modal is open, suppress canvas
+        // shortcuts and let `Esc` dismiss the modal ("Keep Editing").
+        if self.confirm_discard {
+            for ev in &events {
+                if matches!(
+                    ev,
+                    egui::Event::Key {
+                        key: egui::Key::Escape,
+                        pressed: true,
+                        ..
+                    }
+                ) {
+                    self.confirm_discard = false;
+                }
+            }
+            let _ = ui;
+            return;
+        }
+
         let editing = self.board.text_edit.is_some();
 
         // Character / IME / multi-line input into the in-progress text edit
@@ -780,8 +834,9 @@ impl Page {
                         let filtered: String = s.chars().filter(|&c| !c.is_control()).collect();
                         if !filtered.is_empty() {
                             if let Some(edit) = self.board.text_edit.as_mut() {
-                                edit.draft.push_str(&filtered);
-                                typed = true;
+                                if edit.insert_str(&filtered) {
+                                    typed = true;
+                                }
                             }
                         }
                     }
@@ -789,8 +844,9 @@ impl Page {
                         let normalized = s.replace("\r\n", "\n").replace('\r', "\n");
                         if !normalized.is_empty() {
                             if let Some(edit) = self.board.text_edit.as_mut() {
-                                edit.draft.push_str(&normalized);
-                                typed = true;
+                                if edit.insert_str(&normalized) {
+                                    typed = true;
+                                }
                             }
                         }
                     }
@@ -804,8 +860,36 @@ impl Page {
                         match key {
                             egui::Key::Backspace => {
                                 if let Some(edit) = self.board.text_edit.as_mut() {
-                                    edit.draft.pop();
-                                    typed = true;
+                                    if edit.backspace() {
+                                        typed = true;
+                                    }
+                                }
+                            }
+                            egui::Key::Delete => {
+                                if let Some(edit) = self.board.text_edit.as_mut() {
+                                    if edit.delete_forward() {
+                                        typed = true;
+                                    }
+                                }
+                            }
+                            egui::Key::ArrowLeft => {
+                                if let Some(edit) = self.board.text_edit.as_mut() {
+                                    edit.move_left();
+                                }
+                            }
+                            egui::Key::ArrowRight => {
+                                if let Some(edit) = self.board.text_edit.as_mut() {
+                                    edit.move_right();
+                                }
+                            }
+                            egui::Key::Home => {
+                                if let Some(edit) = self.board.text_edit.as_mut() {
+                                    edit.move_home();
+                                }
+                            }
+                            egui::Key::End => {
+                                if let Some(edit) = self.board.text_edit.as_mut() {
+                                    edit.move_end();
                                 }
                             }
                             egui::Key::Enter => {
@@ -813,7 +897,7 @@ impl Page {
                                     self.board.commit_text_edit();
                                     typed = true;
                                 } else if let Some(edit) = self.board.text_edit.as_mut() {
-                                    edit.draft.push('\n');
+                                    edit.insert_char('\n');
                                     typed = true;
                                 }
                             }
@@ -1307,7 +1391,10 @@ impl Page {
                 .or_else(|| c_resp.interact_pointer_pos())
             {
                 let local = (p - canvas_rect.min).to_pos2();
-                if self.board.on_pointer_drag(local) {
+                if self
+                    .board
+                    .on_pointer_drag_with_modifiers(local, shift || ctrl)
+                {
                     self.mark_annot_dirty();
                 }
             }

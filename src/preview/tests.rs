@@ -747,6 +747,72 @@ fn save_all_to_base_writes_every_tab_to_disk() {
     let _ = std::fs::remove_dir(&dir);
 }
 
+#[test]
+fn per_tab_dirty_tracks_preview_edits_draw_accept_paste_and_save_clearing() {
+    let img1 = RgbaImage::new(8, 6);
+    let img2 = RgbaImage::new(6, 4);
+    let mut p = preview_for_test(Some(img1.clone()));
+    p.tabs = vec![
+        Tab::new("T1".into(), img1.clone()),
+        Tab::new("T2".into(), img2.clone()),
+    ];
+    p.active_tab = 0;
+
+    // Clean tabs close immediately without confirmation.
+    assert!(!p.has_dirty_tabs());
+    assert_eq!(p.request_close_window(), CloseDecision::CloseImmediately);
+    assert!(p.closed);
+    p.closed = false;
+
+    // A Preview pixel edit marks only the active tab dirty and requires confirmation.
+    p.rotate_cw();
+    assert!(p.tabs[0].dirty);
+    assert!(!p.tabs[1].dirty);
+    assert!(p.has_dirty_tabs());
+    assert_eq!(p.request_close_window(), CloseDecision::NeedsConfirmation);
+    assert!(!p.closed, "dirty close request must not close immediately");
+
+    // Switching to a clean tab still detects the dirty inactive tab.
+    p.switch_tab(1);
+    assert!(p.has_dirty_tabs());
+    assert_eq!(p.request_close_window(), CloseDecision::NeedsConfirmation);
+
+    // Accepting Draw pixels on tab 1 marks tab 1 dirty too.
+    p.apply_draw_accepted(RgbaImage::new(6, 4));
+    assert!(p.tabs[1].dirty);
+
+    // Saving tab 1 to disk clears tab 1's dirty flag while tab 0 stays dirty.
+    let dir = std::env::temp_dir().join(format!("fsc-rs-dirty-tab-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let path1 = dir.join("tab1.png");
+    p.save_to(&path1).expect("save tab 1");
+    assert!(!p.tabs[1].dirty, "save_to must clear active tab dirty flag");
+    assert!(p.tabs[0].dirty, "inactive dirty tab must stay dirty");
+    assert!(p.has_dirty_tabs());
+
+    // Saving all tabs clears every tab's dirty flag.
+    let base = dir.join("all.png");
+    let written = p.save_all_to_base(&base).expect("save all tabs");
+    assert!(!p.has_dirty_tabs(), "save_all_to_base must clear all tabs");
+    assert_eq!(p.request_close_window(), CloseDecision::CloseImmediately);
+    assert!(p.closed);
+    p.closed = false;
+
+    // Pasting creates a dirty tab.
+    p.add_pasted_tab(RgbaImage::new(4, 4));
+    assert!(p.tabs.last().unwrap().dirty);
+    assert!(p.has_dirty_tabs());
+    assert_eq!(p.request_close_window(), CloseDecision::NeedsConfirmation);
+
+    // Drain any queued deferred actions from thread-local queue (no-op in headless test).
+    PENDING_ACTIONS.with(|q| q.borrow_mut().clear());
+    let _ = std::fs::remove_file(&path1);
+    for f in written {
+        let _ = std::fs::remove_file(f);
+    }
+    let _ = std::fs::remove_dir(&dir);
+}
+
 // --- Batch A Performance & Correctness Tests (Issue #120) -----------------
 
 #[test]
