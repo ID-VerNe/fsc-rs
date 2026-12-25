@@ -26,6 +26,40 @@ use super::{
     DRAW_POLL_TIMER, LAST_SAVED_PATH,
 };
 
+/// Effective capture output route resolved from an overlay override and the
+/// persisted `CaptureDest` setting.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ResolvedCaptureRoute {
+    OverrideClipboard,
+    OverrideSavePng,
+    OverridePinToScreen,
+    Destination(CaptureDest),
+}
+
+/// Resolve the effective output route for an accepted capture without touching
+/// Win32 APIs so routing precedence stays unit-testable.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn resolve_capture_route(
+    output_override: crate::capture::overlay::CaptureOutputOverride,
+    dest: CaptureDest,
+) -> ResolvedCaptureRoute {
+    match output_override {
+        crate::capture::overlay::CaptureOutputOverride::Clipboard => {
+            ResolvedCaptureRoute::OverrideClipboard
+        }
+        crate::capture::overlay::CaptureOutputOverride::SavePng => {
+            ResolvedCaptureRoute::OverrideSavePng
+        }
+        crate::capture::overlay::CaptureOutputOverride::PinToScreen => {
+            ResolvedCaptureRoute::OverridePinToScreen
+        }
+        crate::capture::overlay::CaptureOutputOverride::Default => {
+            ResolvedCaptureRoute::Destination(dest)
+        }
+    }
+}
+
 /// Route an accepted capture according to `settings.capture_destination`,
 /// `settings.auto_copy_to_clipboard`, and `settings.preview_in_editor`
 /// (spec 04 §4.1).
@@ -87,6 +121,18 @@ pub(super) fn route_capture_output(
                         );
                     }
                 }
+            }
+            apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
+            return;
+        }
+        crate::capture::overlay::CaptureOutputOverride::PinToScreen => {
+            if crate::pin::spawn_pinned(std::sync::Arc::new(image), Some((r.left, r.top))) {
+                println!(
+                    "[output] pinned {}x{} at ({}, {}) (overlay Ctrl+P)",
+                    r.width, r.height, r.left, r.top
+                );
+            } else {
+                eprintln!("[output] failed to create pinned window (overlay Ctrl+P)");
             }
             apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
             return;
@@ -258,6 +304,26 @@ pub(super) fn route_capture_output(
             }
             if preview_after {
                 open_preview_image(settings, image, editor, panel, vis);
+            } else {
+                apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
+            }
+        }
+        CaptureDest::PinToScreen => {
+            let (pin_img, preview_img) = if preview_after {
+                (std::sync::Arc::new(image.clone()), Some(image))
+            } else {
+                (std::sync::Arc::new(image), None)
+            };
+            if crate::pin::spawn_pinned(pin_img, Some((r.left, r.top))) {
+                println!(
+                    "[output] pinned {}x{} at ({}, {})",
+                    r.width, r.height, r.left, r.top
+                );
+            } else {
+                eprintln!("[output] failed to create pinned window");
+            }
+            if let Some(preview_img) = preview_img {
+                open_preview_image(settings, preview_img, editor, panel, vis);
             } else {
                 apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
             }

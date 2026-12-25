@@ -68,6 +68,7 @@ pub const EN: &[(&str, &str)] = &[
     ("tray.dest.9", "To Excel"),
     ("tray.dest.10", "To PowerPoint"),
     ("tray.dest.11", "To Web (FTP)"),
+    ("tray.dest.pin", "Pin to Screen"),
     ("tray.delay.0", "No Delay"),
     ("tray.delay.1", "—"),
     ("tray.delay.2", "1 second"),
@@ -96,6 +97,7 @@ pub const EN: &[(&str, &str)] = &[
     ("tb.fit", "Fit"),
     ("tb.actual", "1:1"),
     ("tb.width", "Width"),
+    ("tb.pin", "Pin"),
     ("tb.save_tip", "Save As (Ctrl+S)"),
     ("tb.print_tip", "Print (Ctrl+P)"),
     ("tb.draw_tip", "Draw Annotations (D)"),
@@ -112,6 +114,7 @@ pub const EN: &[(&str, &str)] = &[
     ("tb.fit_tip", "Fit to Window (F)"),
     ("tb.actual_tip", "Actual Size 100% (A)"),
     ("tb.width_tip", "Fit to Width (W)"),
+    ("tb.pin_tip", "Pin to Screen"),
     // --- Preview context menu ---
     ("menu.open", "Open..."),
     ("menu.save_as", "Save As..."),
@@ -121,6 +124,7 @@ pub const EN: &[(&str, &str)] = &[
     ("menu.copy_and_close", "Copy and Close\tCtrl+Shift+C"),
     ("menu.delete", "Delete"),
     ("menu.draw_text", "Draw Text, Line ..."),
+    ("menu.pin_to_screen", "Pin to Screen"),
     ("menu.actual_size", "Actual Size"),
     ("menu.fit_window", "Fit to Window"),
     ("menu.fit_width", "Fit Width"),
@@ -647,6 +651,7 @@ pub const EN: &[(&str, &str)] = &[
     ("settings.dest.editor", "To Editor"),
     ("settings.dest.file", "To File (Save As)"),
     ("settings.dest.printer", "To Printer"),
+    ("settings.dest.pin", "Pin to Screen"),
     (
         "settings.err.empty_template",
         "Filename template cannot be empty.",
@@ -723,4 +728,13 @@ pub const EN: &[(&str, &str)] = &[
     ),
     ("update.failed_manual", "Update check failed:\n{error}"),
     ("update.install_failed", "Failed to launch the installer:\n{error}"),
+    // --- Pinned screenshot windows ---
+    ("pin.title", "Pinned Screenshot"),
+    ("pin.copy", "Copy\tCtrl+C"),
+    ("pin.save_png", "Save PNG...\tCtrl+S"),
+    ("pin.reset_size", "Reset Size (100%)"),
+    ("pin.opacity", "Opacity"),
+    ("pin.open_preview", "Open in Preview"),
+    ("pin.close", "Close\tEsc"),
+    ("pin.close_all", "Close All Pinned"),
 ];

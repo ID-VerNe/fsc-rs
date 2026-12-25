@@ -1671,11 +1671,18 @@ impl Preview {
         self.notify_status_changed();
     }
 
+    pub(super) fn pin_active_image(&self) {
+        if let Some(img) = self.image.as_ref() {
+            crate::pin::spawn_pinned(Arc::clone(img), None);
+        }
+    }
+
     fn handle_a11y_action(&mut self, kind: usize, node_id: crate::a11y::NodeId) {
         let id = node_id.0;
         match kind {
             A11Y_ACTION_INVOKE => {
-                if (A11Y_TOOLBAR_BASE..A11Y_TOOLBAR_BASE + 16).contains(&id) {
+                let toolbar_count = Self::toolbar_buttons().len() as i32;
+                if (A11Y_TOOLBAR_BASE..A11Y_TOOLBAR_BASE + toolbar_count).contains(&id) {
                     self.invoke_toolbar_button((id - A11Y_TOOLBAR_BASE) as usize);
                 } else if node_id == A11Y_NEW_TAB_ID {
                     self.open_file_tab();

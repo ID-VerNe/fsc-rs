@@ -13,6 +13,7 @@ pub const DESTINATIONS: &[(i8, &str)] = &[
     (3, "settings.dest.auto_save"),
     (4, "settings.dest.printer"),
     (9, "settings.dest.draw"),
+    (10, "settings.dest.pin"),
 ];
 
 /// Output image formats matching `AutoOutputFormat` in `fsc.db`

@@ -53,6 +53,7 @@ pub(super) const CMD_ZOOM_IN: usize = 1063;
 pub(super) const CMD_ZOOM_OUT: usize = 1064;
 pub(super) const CMD_ZOOM_SEL: usize = 1065;
 pub(super) const CMD_ZOOM_900: usize = 1066;
+pub(super) const CMD_PIN_TO_SCREEN: usize = 1067;
 
 pub(super) const CMD_NEW_TAB: usize = 1070;
 pub(super) const CMD_CLOSE_TAB: usize = 1071;
@@ -471,6 +472,12 @@ pub(super) unsafe fn install_menu_bar(hwnd: HWND) {
     );
     add_item(view, CMD_ZOOM_SEL, crate::i18n::t("menu.zoom_sel"));
     AppendMenuW(view, MF_SEPARATOR, 0, std::ptr::null());
+    add_item(
+        view,
+        CMD_PIN_TO_SCREEN,
+        crate::i18n::t("menu.pin_to_screen"),
+    );
+    AppendMenuW(view, MF_SEPARATOR, 0, std::ptr::null());
     let sc_sub = CreatePopupMenu();
     add_item(
         sc_sub,
@@ -504,7 +511,7 @@ pub(super) unsafe fn install_menu_bar(hwnd: HWND) {
 }
 
 impl Preview {
-    pub(super) fn toolbar_buttons() -> [(&'static str, i32, i32); 16] {
+    pub(super) fn toolbar_buttons() -> [(&'static str, i32, i32); 17] {
         [
             ("tb.save", 48, TOOLBAR_ROW0_TOP),
             ("tb.print", 48, TOOLBAR_ROW0_TOP),
@@ -522,10 +529,11 @@ impl Preview {
             ("tb.fit", 38, TOOLBAR_ROW1_TOP),
             ("tb.actual", 38, TOOLBAR_ROW1_TOP),
             ("tb.width", 50, TOOLBAR_ROW1_TOP),
+            ("tb.pin", 40, TOOLBAR_ROW1_TOP),
         ]
     }
 
-    pub(super) fn toolbar_tooltip_keys() -> [&'static str; 16] {
+    pub(super) fn toolbar_tooltip_keys() -> [&'static str; 17] {
         [
             "tb.save_tip",
             "tb.print_tip",
@@ -543,6 +551,7 @@ impl Preview {
             "tb.fit_tip",
             "tb.actual_tip",
             "tb.width_tip",
+            "tb.pin_tip",
         ]
     }
 
@@ -733,6 +742,7 @@ impl Preview {
             }
             CMD_ZOOM_SEL => self.zoom_selection(),
             CMD_ZOOM_900 => self.zoom_to(900.0),
+            CMD_PIN_TO_SCREEN => self.pin_active_image(),
             CMD_CLOSE_TAB => self.close_tab(self.active_tab),
             CMD_CLOSE_OTHER => self.close_other_tabs(),
             CMD_CLOSE_ALL => self.close_all_tabs(),
@@ -934,6 +944,12 @@ impl Preview {
             item(menu, CMD_DRAW, crate::i18n::t("menu.draw_text"), has_image);
             item(
                 menu,
+                CMD_PIN_TO_SCREEN,
+                crate::i18n::t("menu.pin_to_screen"),
+                has_image,
+            );
+            item(
+                menu,
                 CMD_ACTUAL_SIZE,
                 crate::i18n::t("menu.actual_size"),
                 has_image,
@@ -1070,6 +1086,7 @@ impl Preview {
             13 => self.fit_to_window(),
             14 => self.actual_size(),
             15 => self.fit_to_width(),
+            16 => self.pin_active_image(),
             _ => {}
         }
     }
