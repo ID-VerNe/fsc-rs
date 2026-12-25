@@ -408,6 +408,7 @@ impl Preview {
         unsafe { self.reload_dib(&img) };
         self.sel = None;
         self.drag_mode = DragMode::None;
+        self.sync_tooltips();
         self.invalidate();
     }
 
@@ -441,6 +442,7 @@ impl Preview {
         let keep = self.tabs.remove(self.active_tab);
         self.tabs = vec![keep];
         self.active_tab = 0;
+        self.sync_tooltips();
         self.invalidate();
     }
 

@@ -152,3 +152,24 @@ fn resolve_prefers_explicit_choice_over_system() {
     assert_eq!(resolve_with(Some(0), system), system);
     assert_eq!(resolve_with(Some(99), system), system);
 }
+
+#[test]
+fn zoom_labels_and_tooltip_keys_resolve_in_both_languages() {
+    for lang in Lang::ALL {
+        assert_eq!(tr(lang, "tb.zoom_out"), "-");
+        assert_eq!(tr(lang, "tb.zoom_in"), "+");
+        for key in [
+            "tb.zoom_out_tip",
+            "tb.zoom_in_tip",
+            "prev.tab_close_tip",
+            "prev.tab_new_tip",
+            "panel.more_tip",
+            "panel.close_tip",
+            "tray.minimize",
+        ] {
+            let val = tr(lang, key);
+            assert!(!val.is_empty(), "{key} empty in {lang:?}");
+            assert_ne!(val, key, "{key} leaks in {lang:?}");
+        }
+    }
+}

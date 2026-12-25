@@ -31,6 +31,8 @@ fn fitted_view_is_centred_and_not_upscaled() {
         last_saved: None,
         vis: VisState::new(),
         opened_at: None,
+        tooltip: crate::win32_tooltip::TooltipHost::empty(),
+        tooltip_state: None,
         status_message: None,
     };
     // Without a real window GetClientRect fails, so exercise the maths
@@ -272,6 +274,8 @@ fn saved_result_is_consumed_and_recorded() {
         last_saved: None,
         vis: VisState::new(),
         opened_at: None,
+        tooltip: crate::win32_tooltip::TooltipHost::empty(),
+        tooltip_state: None,
         status_message: None,
     };
 
@@ -312,6 +316,8 @@ fn preview_for_test(image: Option<RgbaImage>) -> Preview {
         last_saved: None,
         vis: VisState::new(),
         opened_at: None,
+        tooltip: crate::win32_tooltip::TooltipHost::empty(),
+        tooltip_state: None,
         status_message: None,
     }
 }
@@ -841,6 +847,94 @@ fn save_all_to_base_writes_every_tab_to_disk() {
         let _ = std::fs::remove_file(f);
     }
     let _ = std::fs::remove_dir(&dir);
+}
+
+#[test]
+fn toolbar_button_keys_and_tooltips_resolve_in_both_languages() {
+    let buttons = Preview::toolbar_buttons();
+    let tip_keys = Preview::toolbar_tooltip_keys();
+    assert_eq!(buttons.len(), tip_keys.len());
+    assert_eq!(buttons[11].0, "tb.zoom_out");
+    assert_eq!(buttons[12].0, "tb.zoom_in");
+
+    for lang in crate::i18n::Lang::ALL {
+        assert_eq!(crate::i18n::tr(lang, buttons[11].0), "-");
+        assert_eq!(crate::i18n::tr(lang, buttons[12].0), "+");
+        for &(key, _, _) in &buttons {
+            let text = crate::i18n::tr(lang, key);
+            assert!(
+                !text.is_empty(),
+                "toolbar button key {key} empty in {lang:?}"
+            );
+            assert_ne!(text, key, "toolbar button key {key} leaked in {lang:?}");
+        }
+        for &tip_key in &tip_keys {
+            let text = crate::i18n::tr(lang, tip_key);
+            assert!(
+                !text.is_empty(),
+                "toolbar tooltip key {tip_key} empty in {lang:?}"
+            );
+            assert_ne!(
+                text, tip_key,
+                "toolbar tooltip key {tip_key} leaked in {lang:?}"
+            );
+        }
+        for key in ["prev.tab_close_tip", "prev.tab_new_tip"] {
+            let text = crate::i18n::tr(lang, key);
+            assert!(!text.is_empty(), "tab tooltip key {key} empty in {lang:?}");
+            assert_ne!(text, key, "tab tooltip key {key} leaked in {lang:?}");
+        }
+    }
+}
+
+#[test]
+fn preview_tooltip_specs_match_toolbar_layout_and_handle_narrow_truncation() {
+    let slots = Preview::toolbar_buttons();
+    for tier in IconSize::ALL {
+        let client_w = 1000;
+        let tabs = 3;
+        let specs = preview_tooltip_specs(tier, client_w, tabs);
+        let laid = toolbar_layout(tier, client_w, &slots);
+        // 16 toolbar buttons + 3 tab close X + 1 plus button.
+        assert_eq!(specs.len(), laid.len() + tabs + 1);
+        for (spec, btn) in specs.iter().zip(laid.iter()) {
+            assert_eq!(spec.0, btn.idx as u32);
+            assert_eq!(spec.1.left, btn.left);
+            assert_eq!(spec.1.top, btn.top);
+            assert_eq!(spec.1.right, btn.left + btn.w);
+            assert_eq!(spec.1.bottom, btn.top + btn.h);
+        }
+        // Every rect must stay within client bounds and not overlap another.
+        for (i, (_, a, _)) in specs.iter().enumerate() {
+            assert!(a.left >= 0 && a.top >= 0);
+            assert!(a.right > a.left && a.bottom > a.top);
+            assert!(
+                a.right <= client_w,
+                "tier {tier:?} rect {i} overflows width"
+            );
+            assert!(
+                a.bottom <= TOOLBAR_H + TAB_H,
+                "tier {tier:?} rect {i} overflows chrome band"
+            );
+            for (j, (_, b, _)) in specs.iter().enumerate().skip(i + 1) {
+                let overlap =
+                    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+                assert!(!overlap, "tier {tier:?} tooltip rects {i} and {j} overlap");
+            }
+        }
+    }
+
+    // Narrow window: truncated toolbar buttons and overflowing tabs are omitted.
+    let narrow_w = 180;
+    let narrow_specs = preview_tooltip_specs(IconSize::Small, narrow_w, 5);
+    let narrow_laid = toolbar_layout(IconSize::Small, narrow_w, &slots);
+    assert!(narrow_laid.len() < slots.len());
+    // With 180 px width, 1 tab (6 + 128 = 134 <= 150) fits, second (136 + 128 > 150) does not,
+    // and plus button (136..158 <= 180) fits.
+    assert_eq!(narrow_specs.len(), narrow_laid.len() + 1 + 1);
+    for (_, rc, _) in &narrow_specs {
+        assert!(rc.right <= narrow_w);
+    }
 }
 
 #[test]
