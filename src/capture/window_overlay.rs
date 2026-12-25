@@ -971,6 +971,7 @@ unsafe fn accept_single(ov: &mut Overlay, backdrop: u32) {
             width: crop.width,
             height: crop.height,
             pixels,
+            output_override: Default::default(),
         });
         return;
     }
@@ -1070,6 +1071,7 @@ unsafe fn accept_single(ov: &mut Overlay, backdrop: u32) {
         width: layout.width,
         height: layout.height,
         pixels,
+        output_override: Default::default(),
     });
 }
 
@@ -1299,6 +1301,7 @@ unsafe fn accept_multi(ov: &mut Overlay) {
         width: layout.width,
         height: layout.height,
         pixels,
+        output_override: Default::default(),
     });
 }
 

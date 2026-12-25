@@ -317,6 +317,7 @@ fn finish_accept(st: &mut FreehandState) {
             width: w,
             height: h,
             pixels,
+            output_override: Default::default(),
         });
     } else {
         st.result = None;

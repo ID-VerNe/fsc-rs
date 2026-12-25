@@ -308,6 +308,7 @@ fn finish_accept(st: &mut FixedState) {
         width: st.rect_w,
         height: st.rect_h,
         pixels,
+        output_override: Default::default(),
     });
     st.done = true;
     unsafe {

@@ -114,6 +114,65 @@ fn apply_filter_extension(mut path: PathBuf, filter_index: u32) -> PathBuf {
     path
 }
 
+/// PNG-only Save-As filter for direct overlay `Ctrl+S` (locked PNG decision).
+const SAVE_PNG_FILTER: &str = "PNG image (*.png)\0*.png\0\0";
+
+/// Guarantee that a direct Save-As PNG path ends with `.png` (case-insensitive).
+fn ensure_png_extension(mut path: PathBuf) -> PathBuf {
+    let is_png = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+    if !is_png {
+        let mut s = path.into_os_string();
+        s.push(".png");
+        path = PathBuf::from(s);
+    }
+    path
+}
+
+/// Show a PNG-only Save-As dialog. Returns `None` on cancel.
+pub fn save_png(default_name: &str, initial_dir: Option<&Path>, owner: HWND) -> Option<PathBuf> {
+    let filter: Vec<u16> = OsStr::new(SAVE_PNG_FILTER).encode_wide().collect();
+    let def_ext: Vec<u16> = OsStr::new("png\0").encode_wide().collect();
+    let initial: Vec<u16> = initial_dir
+        .and_then(|d| d.to_str())
+        .map(|s| {
+            OsStr::new(s)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut file_buf = init_file_buf(default_name);
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: filter.as_ptr(),
+        nFilterIndex: 1,
+        lpstrFile: file_buf.as_mut_ptr(),
+        nMaxFile: file_buf.len() as u32,
+        lpstrInitialDir: null_if_empty(&initial),
+        lpstrDefExt: def_ext.as_ptr(),
+        Flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST,
+        ..Default::default()
+    };
+    let ok = unsafe { GetSaveFileNameW(&mut ofn) };
+    if ok == 0 {
+        return None;
+    }
+    let end = file_buf
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(file_buf.len());
+    let path = PathBuf::from(OsString::from_wide(&file_buf[..end]));
+    if path.as_os_str().is_empty() {
+        None
+    } else {
+        Some(ensure_png_extension(path))
+    }
+}
+
 /// Show a multi-format Save-As dialog (PNG, JPEG, BMP, GIF, TIFF). Returns
 /// `None` on cancel.
 pub fn save_image(default_name: &str, initial_dir: Option<&Path>, owner: HWND) -> Option<PathBuf> {
@@ -223,5 +282,28 @@ mod tests {
         assert_eq!(*long_buf.last().unwrap(), 0);
         let long_end = long_buf.iter().position(|&c| c == 0).unwrap();
         assert_eq!(long_end, FILE_BUF_LEN - 1);
+    }
+
+    #[test]
+    fn save_png_filter_is_png_only_and_enforces_extension() {
+        assert!(SAVE_PNG_FILTER.contains("*.png"));
+        assert!(!SAVE_PNG_FILTER.contains("*.jpg"));
+        assert!(!SAVE_PNG_FILTER.contains("*.*"));
+        assert_eq!(
+            ensure_png_extension(PathBuf::from("shot")),
+            PathBuf::from("shot.png")
+        );
+        assert_eq!(
+            ensure_png_extension(PathBuf::from("shot.png")),
+            PathBuf::from("shot.png")
+        );
+        assert_eq!(
+            ensure_png_extension(PathBuf::from("shot.PNG")),
+            PathBuf::from("shot.PNG")
+        );
+        assert_eq!(
+            ensure_png_extension(PathBuf::from("shot.jpg")),
+            PathBuf::from("shot.jpg.png")
+        );
     }
 }
