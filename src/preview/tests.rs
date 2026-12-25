@@ -9,7 +9,7 @@ use super::*;
 fn fitted_view_is_centred_and_not_upscaled() {
     let mut p = Preview {
         hwnd: std::ptr::null_mut(),
-        image: Some(RgbaImage::new(100, 50)),
+        image: Some(Arc::new(RgbaImage::new(100, 50))),
         tabs: Vec::new(),
         active_tab: 0,
         sel: None,
@@ -288,7 +288,7 @@ fn saved_result_is_consumed_and_recorded() {
 fn preview_for_test(image: Option<RgbaImage>) -> Preview {
     Preview {
         hwnd: std::ptr::null_mut(),
-        image,
+        image: image.map(Arc::new),
         tabs: Vec::new(),
         active_tab: 0,
         sel: None,

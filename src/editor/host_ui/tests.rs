@@ -648,6 +648,7 @@ fn sync_base_dimensions_tracks_crop_and_undo_redo() {
 
     let (tx, rx) = mpsc::channel();
     let (out_tx, out_rx) = mpsc::channel();
+    let (save_tx, save_rx) = mpsc::channel();
     let handle = EditorHandle {
         tx,
         out: Arc::new(Mutex::new(out_rx)),
@@ -687,6 +688,8 @@ fn sync_base_dimensions_tracks_crop_and_undo_redo() {
         save_then_close: SaveThenClose::default(),
         last_lang: crate::i18n::Lang::EnUs,
         object_clipboard: Vec::new(),
+        save_tx,
+        save_rx,
     };
 
     assert_eq!(page.active_size(), Some((20, 10)));

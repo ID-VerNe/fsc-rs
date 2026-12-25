@@ -203,16 +203,16 @@ pub(super) fn point_in_selection(
 
 pub(super) struct Tab {
     pub(super) name: String,
-    pub(super) image: RgbaImage,
-    pub(super) undo: Vec<RgbaImage>,
-    pub(super) redo: Vec<RgbaImage>,
+    pub(super) image: Arc<RgbaImage>,
+    pub(super) undo: Vec<Arc<RgbaImage>>,
+    pub(super) redo: Vec<Arc<RgbaImage>>,
 }
 
 impl Tab {
-    pub(super) fn new(name: String, image: RgbaImage) -> Self {
+    pub(super) fn new(name: String, image: impl Into<Arc<RgbaImage>>) -> Self {
         Self {
             name,
-            image,
+            image: image.into(),
             undo: Vec::new(),
             redo: Vec::new(),
         }
@@ -613,7 +613,7 @@ impl Preview {
         }
         let mode = self.sel_mode;
         let fh = self.freehand.clone();
-        let mut out = img.clone();
+        let mut out = (**img).clone();
         for y in sel.t.max(0)..sel.b.min(out.height as i32) {
             for x in sel.l.max(0)..sel.r.min(out.width as i32) {
                 if point_in_selection(x, y, sel, mode, &fh) {
@@ -631,8 +631,9 @@ impl Preview {
     }
 
     pub(super) fn replace_image(&mut self, image: RgbaImage) {
-        self.image = Some(image.clone());
+        let image = Arc::new(image);
         unsafe { self.reload_dib(&image) };
+        self.image = Some(image);
         self.sync_active_tab();
         self.sel = None;
         self.invalidate();

@@ -19,8 +19,9 @@ use crate::winvis::{VisState, WinEvent};
 use super::dispatch::apply_actions;
 use super::menu::CaptureDest;
 use super::{
-    reacquire_dispatch_after_preview, record_last_saved_path, release_dispatch_for_preview,
-    set_direct_draw_active, show_messagebox, DRAW_POLL_TIMER, LAST_SAVED_PATH,
+    post_shell_save_event, reacquire_dispatch_after_preview, record_last_saved_path,
+    release_dispatch_for_preview, set_direct_draw_active, show_messagebox, ShellSaveEvent,
+    DRAW_POLL_TIMER, LAST_SAVED_PATH,
 };
 
 /// Route an accepted capture according to `settings.capture_destination`,
@@ -28,7 +29,7 @@ use super::{
 /// (spec 04 §4.1).
 pub(super) fn route_capture_output(
     settings: &mut ProgramSettings,
-    db_path: Option<&Path>,
+    _db_path: Option<&Path>,
     r: &crate::capture::overlay::CaptureResult,
     editor: &Option<EditorHandle>,
     shell_hwnd: HWND,
@@ -106,7 +107,7 @@ pub(super) fn route_capture_output(
         }
         CaptureDest::File => {
             let initial_dir = auto_save_dir(settings);
-            let serial = (settings.auto_serial.unwrap_or(0).max(0) as u32) + 1;
+            let serial = settings.auto_serial.unwrap_or(0).saturating_add(1);
             let tpl = settings
                 .filename_template_w
                 .as_deref()
@@ -118,41 +119,77 @@ pub(super) fn route_capture_output(
                 crate::editor::filedialog::save_image(&default_name, Some(&initial_dir), panel)
             {
                 let quality = settings.jpeg_quality.unwrap_or(90).clamp(1, 100) as u8;
-                match save_rgba_to_path(&image, &path, quality) {
-                    Ok(()) => {
-                        println!("[output] saved to {}", path.display());
-                        record_last_saved_path(&path, settings, db_path);
-                    }
-                    Err(e) => {
-                        eprintln!("[output] save failed: {e}");
-                        show_messagebox(
-                            &format!("{}\n{e}", crate::i18n::t("err.save")),
-                            MB_ICONERROR,
-                        );
-                    }
+                let hwnd_raw = shell_hwnd as usize;
+                let (save_img, preview_img) = if preview_after {
+                    (std::sync::Arc::new(image.clone()), Some(image))
+                } else {
+                    (std::sync::Arc::new(image), None)
+                };
+                crate::save_worker::submit_single(save_img, path, Some(quality), move |result| {
+                    post_shell_save_event(
+                        hwnd_raw,
+                        ShellSaveEvent {
+                            is_auto_save: false,
+                            chosen_serial: None,
+                            result,
+                        },
+                    );
+                });
+                if let Some(preview_img) = preview_img {
+                    open_preview_image(settings, preview_img, editor, panel, vis);
+                } else {
+                    apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
                 }
-            }
-            if preview_after {
+            } else if preview_after {
                 open_preview_image(settings, image, editor, panel, vis);
             } else {
                 apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
             }
         }
         CaptureDest::AutoSave => {
-            match auto_save_image(&image, settings, db_path) {
-                Ok(path) => {
-                    println!("[output] auto-saved to {}", path.display());
-                }
-                Err(e) => {
-                    eprintln!("[output] auto-save failed: {e}");
-                    show_messagebox(
-                        &format!("{}\n{e}", crate::i18n::t("err.save")),
-                        MB_ICONERROR,
-                    );
-                }
-            }
-            if preview_after {
-                open_preview_image(settings, image, editor, panel, vis);
+            let dir = auto_save_dir(settings);
+            let tpl = settings
+                .filename_template_w
+                .as_deref()
+                .unwrap_or("$Y-$M-$D_#####")
+                .to_string();
+            let ext = auto_save_extension(settings);
+            let dt = LocalDateTime::now();
+            let start_serial = settings.auto_serial.unwrap_or(0).saturating_add(1);
+            let quality = settings
+                .auto_jpeg_quality
+                .or(settings.jpeg_quality)
+                .unwrap_or(90)
+                .clamp(1, 100) as u8;
+            let hwnd_raw = shell_hwnd as usize;
+            let (save_img, preview_img) = if preview_after {
+                (std::sync::Arc::new(image.clone()), Some(image))
+            } else {
+                (std::sync::Arc::new(image), None)
+            };
+            crate::save_worker::submit_custom(move || {
+                let res = std::fs::create_dir_all(&dir).and_then(|()| {
+                    let (target, chosen_serial, _probes) =
+                        resolve_auto_save_target(&dir, &tpl, ext, dt, start_serial);
+                    crate::image::save_arc_rgba_to_path(save_img, &target, Some(quality))
+                        .map(|()| (target, chosen_serial))
+                });
+                let event = match res {
+                    Ok((path, chosen_serial)) => ShellSaveEvent {
+                        is_auto_save: true,
+                        chosen_serial: Some(chosen_serial),
+                        result: Ok(path),
+                    },
+                    Err(e) => ShellSaveEvent {
+                        is_auto_save: true,
+                        chosen_serial: None,
+                        result: Err(e),
+                    },
+                };
+                post_shell_save_event(hwnd_raw, event);
+            });
+            if let Some(preview_img) = preview_img {
+                open_preview_image(settings, preview_img, editor, panel, vis);
             } else {
                 apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
             }
@@ -468,92 +505,52 @@ pub(crate) fn auto_save_extension(settings: &ProgramSettings) -> &'static str {
 }
 
 /// Save an `RgbaImage` atomically using the format indicated by `path`'s
-/// extension. Uses [`crate::config::atomic_write_with`] (same-directory temp
-/// file + `flush` + `sync_all` + atomic replace) so the existing destination
-/// file is never deleted before replacement succeeds and no temp file is left
-/// behind on failure.
+/// extension. Delegates to [`crate::image::save_rgba_borrowed`] (borrowed
+/// zero-copy encoding + `atomic_write_with`).
 pub(super) fn save_rgba_to_path(
     img: &crate::image::RgbaImage,
     path: &Path,
     jpeg_quality: u8,
 ) -> std::io::Result<()> {
-    if img.width == 0 || img.height == 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "zero-sized image",
-        ));
-    }
-    let buf: image::ImageBuffer<image::Rgba<u8>, Vec<u8>> =
-        image::ImageBuffer::from_raw(img.width as u32, img.height as u32, img.data.clone())
-            .ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid RGBA buffer")
-            })?;
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_else(|| "png".to_string());
-
-    crate::config::atomic_write_with(path, |file| {
-        use std::io::Write as _;
-        let mut writer = std::io::BufWriter::new(file);
-        match ext.as_str() {
-            "jpg" | "jpeg" => {
-                let rgb = image::DynamicImage::ImageRgba8(buf).to_rgb8();
-                let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(
-                    &mut writer,
-                    jpeg_quality.clamp(1, 100),
-                );
-                enc.encode_image(&rgb)
-                    .map_err(|e| std::io::Error::other(e.to_string()))?;
-            }
-            "bmp" => {
-                let mut enc = image::codecs::bmp::BmpEncoder::new(&mut writer);
-                enc.encode(
-                    buf.as_raw(),
-                    img.width as u32,
-                    img.height as u32,
-                    image::ExtendedColorType::Rgba8,
-                )
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
-            }
-            "gif" => {
-                // speed=30 keeps NeuQuant quantization fast even on ultra-wide
-                // multi-monitor screenshots (e.g. 7680x1600) instead of stalling
-                // the UI thread at default speed=1.
-                let mut enc = image::codecs::gif::GifEncoder::new_with_speed(&mut writer, 30);
-                enc.encode_frame(image::Frame::new(buf))
-                    .map_err(|e| std::io::Error::other(e.to_string()))?;
-            }
-            "tif" | "tiff" => {
-                use image::ImageEncoder as _;
-                let enc = image::codecs::tiff::TiffEncoder::new(&mut writer);
-                enc.write_image(
-                    buf.as_raw(),
-                    img.width as u32,
-                    img.height as u32,
-                    image::ExtendedColorType::Rgba8,
-                )
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
-            }
-            _ => {
-                use image::ImageEncoder as _;
-                let enc = image::codecs::png::PngEncoder::new(&mut writer);
-                enc.write_image(
-                    buf.as_raw(),
-                    img.width as u32,
-                    img.height as u32,
-                    image::ExtendedColorType::Rgba8,
-                )
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
-            }
-        }
-        writer.flush()?;
-        Ok(())
-    })
+    crate::image::save_rgba_borrowed(img, path, Some(jpeg_quality))
 }
 
-fn auto_save_image(
+/// Resolve the next available auto-save path starting from `start_serial`,
+/// returning `(target_path, chosen_serial, exists_probe_count)`.
+pub(super) fn resolve_auto_save_target(
+    dir: &Path,
+    tpl: &str,
+    ext: &str,
+    dt: LocalDateTime,
+    start_serial: u32,
+) -> (PathBuf, u32, usize) {
+    let mut chosen_serial = start_serial;
+    let mut target = dir.join(format!(
+        "{}.{ext}",
+        expand_filename_template(tpl, dt, chosen_serial)
+    ));
+    let has_serial = tpl.contains('#');
+    let mut probes = 0usize;
+    for bump in 0..10_000u32 {
+        let candidate_serial = start_serial.saturating_add(bump);
+        let stem = expand_filename_template(tpl, dt, candidate_serial);
+        let candidate = if bump == 0 || has_serial {
+            dir.join(format!("{stem}.{ext}"))
+        } else {
+            dir.join(format!("{stem}_{}.{ext}", bump + 1))
+        };
+        probes += 1;
+        if !candidate.exists() {
+            chosen_serial = candidate_serial;
+            target = candidate;
+            break;
+        }
+    }
+    (target, chosen_serial, probes)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn auto_save_image(
     img: &crate::image::RgbaImage,
     settings: &mut ProgramSettings,
     db_path: Option<&Path>,
@@ -567,34 +564,16 @@ fn auto_save_image(
         .to_string();
     let ext = auto_save_extension(settings);
     let dt = LocalDateTime::now();
-    let start_serial = (settings.auto_serial.unwrap_or(0).max(0) as u32) + 1;
-    let mut chosen_serial = start_serial;
-    let mut target = dir.join(format!(
-        "{}.{ext}",
-        expand_filename_template(&tpl, dt, chosen_serial)
-    ));
-    let has_serial = tpl.contains('#');
-    for bump in 0..10_000u32 {
-        let candidate_serial = start_serial + bump;
-        let stem = expand_filename_template(&tpl, dt, candidate_serial);
-        let candidate = if bump == 0 || has_serial {
-            dir.join(format!("{stem}.{ext}"))
-        } else {
-            dir.join(format!("{stem}_{}.{ext}", bump + 1))
-        };
-        if !candidate.exists() {
-            chosen_serial = candidate_serial;
-            target = candidate;
-            break;
-        }
-    }
+    let start_serial = settings.auto_serial.unwrap_or(0).saturating_add(1);
+    let (target, chosen_serial, _probes) =
+        resolve_auto_save_target(&dir, &tpl, ext, dt, start_serial);
     let quality = settings
         .auto_jpeg_quality
         .or(settings.jpeg_quality)
         .unwrap_or(90)
         .clamp(1, 100) as u8;
     save_rgba_to_path(img, &target, quality)?;
-    settings.auto_serial = Some((chosen_serial % 127) as i8);
+    settings.auto_serial = Some(chosen_serial);
     record_last_saved_path(&target, settings, db_path);
     Ok(target)
 }

@@ -13,6 +13,7 @@
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::Arc;
 
 use crate::config::{IconSize, ProgramSettings};
 use crate::image::RgbaImage;
@@ -153,6 +154,9 @@ thread_local! {
 /// thread ever dereferences `Preview` memory.
 static OPEN_PREVIEW: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
 const WM_APP_ADD_TAB: u32 = 0x8000 + 0x51;
+/// Posted by the background save worker when a Preview save or Save All fails,
+/// so the preview UI thread displays `show_error_box(hwnd, t("err.save"))`.
+const WM_APP_SAVE_ERR: u32 = 0x8000 + 0x52;
 
 /// Win32 operations that can synchronously re-enter `wnd_proc` (or block in a
 /// nested modal loop). Queued while `&mut Preview` is borrowed inside
@@ -254,15 +258,40 @@ fn drain_deferred_actions() {
                     if let Some(path) =
                         crate::editor::filedialog::save_image("Screenshot.png", None, hwnd)
                     {
-                        let save_res = with_live(|p| {
-                            if all_tabs {
-                                p.save_all_to_base(&path).map(|_| ())
-                            } else {
-                                p.save_to(&path)
+                        let hwnd_raw = hwnd as usize;
+                        if all_tabs {
+                            let items = with_live(|p| p.snapshot_all_tab_saves(&path));
+                            match items {
+                                Some(items) if !items.is_empty() => {
+                                    crate::save_worker::submit_batch(items, None, move |res| {
+                                        if res.is_err() && hwnd_raw != 0 {
+                                            unsafe {
+                                                PostMessageW(
+                                                    hwnd_raw as HWND,
+                                                    WM_APP_SAVE_ERR,
+                                                    0,
+                                                    0,
+                                                );
+                                            }
+                                        }
+                                    });
+                                }
+                                Some(_) => show_error_box(hwnd, crate::i18n::t("err.save")),
+                                None => {}
                             }
-                        });
-                        if matches!(save_res, Some(Err(_))) {
-                            show_error_box(hwnd, crate::i18n::t("err.save"));
+                        } else {
+                            let image = with_live(|p| p.image.clone()).flatten();
+                            if let Some(image) = image {
+                                crate::save_worker::submit_single(image, path, None, move |res| {
+                                    if res.is_err() && hwnd_raw != 0 {
+                                        unsafe {
+                                            PostMessageW(hwnd_raw as HWND, WM_APP_SAVE_ERR, 0, 0);
+                                        }
+                                    }
+                                });
+                            } else {
+                                show_error_box(hwnd, crate::i18n::t("err.save"));
+                            }
                         }
                     }
                 }
@@ -306,9 +335,9 @@ impl Drop for LiveSessionGuard {
 
 pub struct Preview {
     hwnd: HWND,
-    image: Option<RgbaImage>,
+    image: Option<Arc<RgbaImage>>,
     /// Multiple captures in one editor window (spec 04 §11 Tabs). `image`
-    /// is the active tab's pixels; the inactive tabs keep their own copy.
+    /// is the active tab's pixels; inactive tabs share immutable `Arc`s.
     tabs: Vec<Tab>,
     active_tab: usize,
     /// Current selection in image pixels, and the mode that created it.
@@ -317,8 +346,8 @@ pub struct Preview {
     drag_mode: DragMode,
     freehand: Vec<(i32, i32)>,
     /// Per-tab undo/redo stacks (synced into `Tab` on tab switch).
-    undo: Vec<RgbaImage>,
-    redo: Vec<RgbaImage>,
+    undo: Vec<Arc<RgbaImage>>,
+    redo: Vec<Arc<RgbaImage>>,
     /// DIB section + memory DC wrapping `image`, so painting is one blit.
     hbmp: HBITMAP,
     mem_dc: HDC,
@@ -472,6 +501,7 @@ impl Preview {
     /// invoking synchronous window-activation calls.
     fn load_open_image(&mut self, image: RgbaImage) -> HWND {
         unsafe {
+            let image = Arc::new(image);
             // A second capture into a live editor adds a tab rather than
             // replacing the first (spec 04 §11 Tabs).
             if self.image.is_some() && !self.tabs.is_empty() {
@@ -479,13 +509,13 @@ impl Preview {
                 let n = self.tabs.len() + 1;
                 self.tabs.push(Tab::new(
                     crate::i18n::t("prev.tab_capture").replace("{n}", &n.to_string()),
-                    image.clone(),
+                    Arc::clone(&image),
                 ));
                 self.active_tab = self.tabs.len() - 1;
             } else {
                 self.tabs = vec![Tab::new(
                     crate::i18n::t("prev.tab_capture").replace("{n}", "1"),
-                    image.clone(),
+                    Arc::clone(&image),
                 )];
                 self.active_tab = 0;
             }
@@ -493,8 +523,8 @@ impl Preview {
             self.redo.clear();
             self.drag_mode = DragMode::None;
             self.sel = None;
-            self.image = Some(image.clone());
             self.reload_dib(&image);
+            self.image = Some(image);
             // Spec 04 §7: a freshly loaded image is shown fitted.
             self.fit = true;
             self.zoom = 100.0;
@@ -639,7 +669,7 @@ impl Preview {
             eprintln!("[preview] D pressed but no Draw page was spawned");
             return;
         };
-        let Some(image) = self.image.clone() else {
+        let Some(image) = self.image.as_deref().cloned() else {
             eprintln!("[preview] D pressed with no image loaded");
             return;
         };
@@ -737,8 +767,9 @@ impl Preview {
     /// draw-accepted path so both reset fit/zoom identically.
     fn reload_image(&mut self, image: RgbaImage) {
         unsafe {
-            self.image = Some(image.clone());
+            let image = Arc::new(image);
             self.reload_dib(&image);
+            self.image = Some(image);
             self.sync_active_tab();
             self.fit = true;
             self.zoom = 100.0;
@@ -859,6 +890,12 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     defer_action(DeferredAction::ShowAndForeground(hwnd));
                 });
             }
+            0
+        }
+        // A background save or Save All failed on the save worker: report it
+        // on the preview UI thread.
+        WM_APP_SAVE_ERR => {
+            show_error_box(hwnd, crate::i18n::t("err.save"));
             0
         }
         WM_COMMAND => {

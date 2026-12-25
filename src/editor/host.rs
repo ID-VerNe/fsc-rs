@@ -351,6 +351,9 @@ struct Page {
     last_lang: crate::i18n::Lang,
     /// In-page object clipboard for Ctrl+C / Ctrl+X / Ctrl+V.
     object_clipboard: Vec<model::DrawObject>,
+    /// Completion channel for background save worker jobs.
+    save_tx: Sender<std::result::Result<PathBuf, ()>>,
+    save_rx: Receiver<std::result::Result<PathBuf, ()>>,
 }
 
 /// The Expand Canvas panel's live state (spec 07 §12).
@@ -410,6 +413,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Result>, handle: EditorHandle, theme: Theme
         crate::i18n::t("tb.draw"),
         options,
         Box::new(move |_cc| {
+            let (save_tx, save_rx) = mpsc::channel();
             let page = Page {
                 rx,
                 tx,
@@ -445,6 +449,8 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Result>, handle: EditorHandle, theme: Theme
                 save_then_close: SaveThenClose::default(),
                 last_lang: crate::i18n::current(),
                 object_clipboard: Vec::new(),
+                save_tx,
+                save_rx,
             };
             Ok(Box::new(page) as Box<dyn eframe::App>)
         }),
@@ -459,6 +465,7 @@ impl Page {
     // --- shell channel ---------------------------------------------------
 
     fn drain(&mut self, ctx: &egui::Context) {
+        self.poll_save_results();
         while let Ok(cmd) = self.rx.try_recv() {
             match cmd {
                 Cmd::Open { image, t } => {
@@ -509,8 +516,7 @@ impl Page {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 Cmd::Save { path } => {
-                    let saved = self.service_save(path).is_some();
-                    self.save_then_close.finish(saved);
+                    self.service_save(path, ctx);
                 }
                 Cmd::SetIconSize { tier } => {
                     self.icon_size = tier;
@@ -519,32 +525,66 @@ impl Page {
         }
     }
 
-    /// Flatten the current board and write it to `path`. Reports `Result::Saved`
-    /// back through the out channel on success; returns the written path.
-    fn service_save(&mut self, path: PathBuf) -> Option<PathBuf> {
+    /// Apply a completed background (or synchronous `FSC_RS_OUT`) save result
+    /// on the egui UI thread.
+    fn apply_save_outcome(&mut self, outcome: std::result::Result<PathBuf, ()>) {
+        match outcome {
+            Ok(path) => {
+                self.last_save_dir = parent_dir(&path);
+                self.status = crate::i18n::t("status.saved_to")
+                    .replace("{path}", &path.display().to_string());
+                let _ = self.tx.send(Result::Saved(path));
+                self.save_then_close.finish(true);
+            }
+            Err(()) => {
+                self.status = crate::i18n::t("err.save").into();
+                self.save_then_close.finish(false);
+            }
+        }
+    }
+
+    /// Poll completed background save results without blocking the egui frame.
+    fn poll_save_results(&mut self) {
+        while let Ok(outcome) = self.save_rx.try_recv() {
+            self.apply_save_outcome(outcome);
+        }
+    }
+
+    /// Flatten the current board on the UI thread and offload encoding and
+    /// disk I/O to the background save worker. When `FSC_RS_OUT` is set
+    /// (harness / e2e override), waits for the worker job synchronously so
+    /// automated tests observe the written file immediately.
+    fn service_save(&mut self, path: PathBuf, ctx: &egui::Context) {
         let Some((pixels, w, h)) = self.flatten_current() else {
             self.status = "nothing to save".into();
-            return None;
+            self.save_then_close.finish(false);
+            return;
         };
         let img = match RgbaImage::from_raw(w as usize, h as usize, pixels) {
             Some(img) => img,
             None => {
                 self.status = "flatten produced a bad buffer".into();
-                return None;
+                self.save_then_close.finish(false);
+                return;
             }
         };
-        match img.save_auto(&path) {
-            Ok(_) => {
-                self.last_save_dir = parent_dir(&path);
-                self.status = crate::i18n::t("status.saved_to")
-                    .replace("{path}", &path.display().to_string());
-                let _ = self.tx.send(Result::Saved(path.clone()));
-                Some(path)
-            }
-            Err(_) => {
-                self.status = crate::i18n::t("err.save").into();
-                None
-            }
+        let sync_harness = env_override(
+            std::env::var_os("FSC_RS_OUT")
+                .and_then(|s| s.into_string().ok())
+                .as_deref(),
+        )
+        .is_some();
+        let img_arc = std::sync::Arc::new(img);
+        if sync_harness {
+            let res = crate::save_worker::submit_single_and_wait(img_arc, path, None);
+            self.apply_save_outcome(res.map_err(|_| ()));
+        } else {
+            let save_tx = self.save_tx.clone();
+            let repaint_ctx = ctx.clone();
+            crate::save_worker::submit_single(img_arc, path, None, move |res| {
+                let _ = save_tx.send(res.map_err(|_| ()));
+                repaint_ctx.request_repaint();
+            });
         }
     }
 
@@ -1704,6 +1744,7 @@ mod tests {
     fn test_page_with_base(w: usize, h: usize) -> Page {
         let (tx, rx) = std::sync::mpsc::channel();
         let (out_tx, out_rx) = std::sync::mpsc::channel();
+        let (save_tx, save_rx) = std::sync::mpsc::channel();
         let handle = EditorHandle {
             tx,
             out: std::sync::Arc::new(std::sync::Mutex::new(out_rx)),
@@ -1755,6 +1796,8 @@ mod tests {
             save_then_close: SaveThenClose::default(),
             last_lang: crate::i18n::current(),
             object_clipboard: Vec::new(),
+            save_tx,
+            save_rx,
         }
     }
 

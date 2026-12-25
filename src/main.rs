@@ -11,6 +11,7 @@ mod image;
 mod main_panel;
 mod preview;
 mod probe;
+mod save_worker;
 pub mod settings_dialog;
 mod shell;
 mod win32_gdi;
