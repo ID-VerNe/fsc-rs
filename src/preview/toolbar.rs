@@ -11,6 +11,7 @@ pub(super) const CMD_CLOSE_WIN: usize = 1005;
 pub(super) const CMD_UNDO: usize = 1010;
 pub(super) const CMD_REDO: usize = 1011;
 pub(super) const CMD_COPY: usize = 1012;
+pub(super) const CMD_COPY_AND_CLOSE: usize = 1019;
 pub(super) const CMD_CUT: usize = 1013;
 pub(super) const CMD_PASTE: usize = 1014;
 pub(super) const CMD_DELETE: usize = 1015;
@@ -226,7 +227,12 @@ pub(super) unsafe fn install_menu_bar(hwnd: HWND) {
     add_item(edit, CMD_UNDO, "Undo\tCtrl+Z");
     add_item(edit, CMD_REDO, "Redo\tCtrl+Y");
     AppendMenuW(edit, MF_SEPARATOR, 0, std::ptr::null());
-    add_item(edit, CMD_COPY, crate::i18n::t("tb.copy"));
+    add_item(edit, CMD_COPY, crate::i18n::t("menu.copy"));
+    add_item(
+        edit,
+        CMD_COPY_AND_CLOSE,
+        crate::i18n::t("menu.copy_and_close"),
+    );
     add_item(edit, CMD_CUT, crate::i18n::t("tb.cut"));
     add_item(edit, CMD_PASTE, crate::i18n::t("tb.paste"));
     add_item(edit, CMD_SELECT_ALL, "Select All\tCtrl+A");
@@ -458,7 +464,10 @@ impl Preview {
                 self.redo();
             }
             CMD_COPY => {
-                self.copy_image_or_selection(false);
+                self.copy_with_feedback(false);
+            }
+            CMD_COPY_AND_CLOSE => {
+                self.copy_with_feedback(true);
             }
             CMD_CUT => {
                 self.copy_selection(true);
@@ -607,7 +616,13 @@ impl Preview {
             item(menu, CMD_UNDO, "Undo\tCtrl+Z", self.can_undo());
             item(menu, CMD_REDO, "Redo\tCtrl+Y", self.can_redo());
             AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-            item(menu, CMD_COPY, crate::i18n::t("tb.copy"), has_image);
+            item(menu, CMD_COPY, crate::i18n::t("menu.copy"), has_image);
+            item(
+                menu,
+                CMD_COPY_AND_CLOSE,
+                crate::i18n::t("menu.copy_and_close"),
+                has_image,
+            );
             item(menu, CMD_CUT, crate::i18n::t("tb.cut"), has_sel);
             item(menu, CMD_PASTE, crate::i18n::t("tb.paste"), clip);
             item(menu, CMD_DELETE, crate::i18n::t("menu.delete"), has_sel);
@@ -752,7 +767,7 @@ impl Preview {
             Some(1) => self.print_image(),
             Some(2) => self.open_draw(),
             Some(3) => {
-                self.copy_image_or_selection(false);
+                self.copy_with_feedback(false);
             }
             Some(4) => {
                 self.copy_selection(true);

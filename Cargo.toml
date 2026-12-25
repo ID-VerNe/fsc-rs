@@ -20,6 +20,7 @@ windows-sys = { version = "0.101", features = [
     "Win32_UI_Shell",
     "Win32_UI_Controls",
     "Win32_UI_Controls_Dialogs",
+    "Win32_UI_Accessibility",
 ] }
 
 # PNG encode/decode plus the read-only formats offered by the Open dialog.

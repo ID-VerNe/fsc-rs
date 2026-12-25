@@ -89,6 +89,7 @@ pub fn run_full_screen(settings: &ProgramSettings) -> Option<overlay::CaptureRes
         width: d.width,
         height: d.height,
         pixels,
+        output_override: overlay::CaptureOutputOverride::Default,
     })
 }
 

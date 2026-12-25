@@ -1502,6 +1502,29 @@ fn paint(hwnd: HWND, m: &PanelMetrics) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MoreMenuEntry {
+    Command { key: &'static str, cmd: i32 },
+    Separator,
+}
+
+fn more_menu_entries() -> Vec<MoreMenuEntry> {
+    let mut entries = Vec::with_capacity(ITEMS.len() + 2);
+    for item in ITEMS {
+        if !item.enabled {
+            continue;
+        }
+        entries.push(MoreMenuEntry::Command {
+            key: item.key,
+            cmd: item.cmd,
+        });
+        if item.cmd == CMD_FIXED_REGION || item.cmd == CMD_REPEAT {
+            entries.push(MoreMenuEntry::Separator);
+        }
+    }
+    entries
+}
+
 fn show_more_menu(hwnd: HWND, keyboard_anchor: bool) {
     unsafe {
         let menu = CreatePopupMenu();
@@ -1513,59 +1536,58 @@ fn show_more_menu(hwnd: HWND, keyboard_anchor: bool) {
             .map(|st| (st.edge, st.pinned))
             .unwrap_or((None, false));
 
-        for item in ITEMS {
-            if item.cmd == CMD_EXIT {
-                // Insert dock / undock / pin controls above Exit so keyboard
-                // users can manage edge-docking without pointer dragging.
-                AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-                for (edge, cmd_id, key) in [
-                    (DockEdge::Top, CMD_PANEL_DOCK_TOP, "panel.dock_top"),
-                    (DockEdge::Left, CMD_PANEL_DOCK_LEFT, "panel.dock_left"),
-                    (DockEdge::Right, CMD_PANEL_DOCK_RIGHT, "panel.dock_right"),
-                ] {
-                    let mut flags = MF_STRING;
-                    if cur_edge == Some(edge) {
-                        flags |= MF_CHECKED;
+        for entry in more_menu_entries() {
+            match entry {
+                MoreMenuEntry::Command { key, cmd } => {
+                    if cmd == CMD_EXIT {
+                        // Insert dock / undock / pin controls above Exit so
+                        // keyboard users can manage edge-docking without
+                        // pointer dragging.
+                        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+                        for (edge, cmd_id, dock_key) in [
+                            (DockEdge::Top, CMD_PANEL_DOCK_TOP, "panel.dock_top"),
+                            (DockEdge::Left, CMD_PANEL_DOCK_LEFT, "panel.dock_left"),
+                            (DockEdge::Right, CMD_PANEL_DOCK_RIGHT, "panel.dock_right"),
+                        ] {
+                            let mut flags = MF_STRING;
+                            if cur_edge == Some(edge) {
+                                flags |= MF_CHECKED;
+                            }
+                            let label = crate::i18n::wide_nul(crate::i18n::t(dock_key));
+                            AppendMenuW(menu, flags, cmd_id as usize, label.as_ptr());
+                        }
+                        let undock_flags = if cur_edge.is_some() {
+                            MF_STRING
+                        } else {
+                            MF_STRING | MF_GRAYED
+                        };
+                        let undock_label = crate::i18n::wide_nul(crate::i18n::t("panel.undock"));
+                        AppendMenuW(
+                            menu,
+                            undock_flags,
+                            CMD_PANEL_UNDOCK as usize,
+                            undock_label.as_ptr(),
+                        );
+                        let pin_flags = if cur_pinned {
+                            MF_STRING | MF_CHECKED
+                        } else {
+                            MF_STRING
+                        };
+                        let pin_label = crate::i18n::wide_nul(crate::i18n::t("panel.pin"));
+                        AppendMenuW(
+                            menu,
+                            pin_flags,
+                            CMD_PANEL_TOGGLE_PIN as usize,
+                            pin_label.as_ptr(),
+                        );
+                        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
                     }
                     let label = crate::i18n::wide_nul(crate::i18n::t(key));
-                    AppendMenuW(menu, flags, cmd_id as usize, label.as_ptr());
+                    AppendMenuW(menu, MF_STRING, cmd as usize, label.as_ptr());
                 }
-                let undock_flags = if cur_edge.is_some() {
-                    MF_STRING
-                } else {
-                    MF_STRING | MF_GRAYED
-                };
-                let undock_label = crate::i18n::wide_nul(crate::i18n::t("panel.undock"));
-                AppendMenuW(
-                    menu,
-                    undock_flags,
-                    CMD_PANEL_UNDOCK as usize,
-                    undock_label.as_ptr(),
-                );
-                let pin_flags = if cur_pinned {
-                    MF_STRING | MF_CHECKED
-                } else {
-                    MF_STRING
-                };
-                let pin_label = crate::i18n::wide_nul(crate::i18n::t("panel.pin"));
-                AppendMenuW(
-                    menu,
-                    pin_flags,
-                    CMD_PANEL_TOGGLE_PIN as usize,
-                    pin_label.as_ptr(),
-                );
-                AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-            }
-
-            let flags = if item.enabled {
-                MF_STRING
-            } else {
-                MF_STRING | MF_GRAYED
-            };
-            let label = crate::i18n::wide_nul(crate::i18n::t(item.key));
-            AppendMenuW(menu, flags, item.cmd as usize, label.as_ptr());
-            if item.cmd == CMD_FIXED_REGION || item.cmd == CMD_JOIN {
-                AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+                MoreMenuEntry::Separator => {
+                    AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+                }
             }
         }
         let mut pt = POINT { x: 0, y: 0 };
@@ -2103,6 +2125,49 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn more_menu_shows_only_enabled_items_with_clean_separators() {
+        let entries = more_menu_entries();
+        let expected_enabled: Vec<i32> =
+            ITEMS.iter().filter(|i| i.enabled).map(|i| i.cmd).collect();
+        let actual_cmds: Vec<i32> = entries
+            .iter()
+            .filter_map(|e| match *e {
+                MoreMenuEntry::Command { cmd, .. } => Some(cmd),
+                MoreMenuEntry::Separator => None,
+            })
+            .collect();
+        assert_eq!(actual_cmds, expected_enabled);
+        assert_eq!(actual_cmds.len(), 18);
+
+        for disabled_cmd in [CMD_INTERVAL, CMD_RECORDER, CMD_SCAN, CMD_PDF, CMD_JOIN] {
+            assert!(
+                !actual_cmds.contains(&disabled_cmd),
+                "disabled command {disabled_cmd} must not appear in More menu"
+            );
+        }
+
+        // No leading, trailing, or adjacent separators.
+        assert_ne!(entries.first(), Some(&MoreMenuEntry::Separator));
+        assert_ne!(entries.last(), Some(&MoreMenuEntry::Separator));
+        for pair in entries.windows(2) {
+            assert!(
+                !(pair[0] == MoreMenuEntry::Separator && pair[1] == MoreMenuEntry::Separator),
+                "adjacent separators in More menu"
+            );
+        }
+
+        // Separators appear immediately after CMD_FIXED_REGION and CMD_REPEAT.
+        let sep_preceding_cmds: Vec<i32> = entries
+            .windows(2)
+            .filter_map(|pair| match (pair[0], pair[1]) {
+                (MoreMenuEntry::Command { cmd, .. }, MoreMenuEntry::Separator) => Some(cmd),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sep_preceding_cmds, vec![CMD_FIXED_REGION, CMD_REPEAT]);
     }
 
     #[test]

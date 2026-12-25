@@ -1267,6 +1267,7 @@ unsafe fn run_loop_detached(
         width: w,
         height: acc_h,
         pixels,
+        output_override: Default::default(),
     })
 }
 

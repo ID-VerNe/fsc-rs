@@ -608,7 +608,8 @@ pub(super) fn truncate_tab_name(name: &str, max_chars: usize) -> String {
 }
 
 /// Format the preview bottom status bar with `1/N` tab counter, dimensions,
-/// zoom percentage, and optional selection `W×H` (no hardcoded object count).
+/// zoom percentage, optional selection `W×H`, and optional transient status
+/// text (no hardcoded object count).
 pub(super) fn format_status_bar(
     tab_idx: usize,
     tab_count: usize,
@@ -616,6 +617,7 @@ pub(super) fn format_status_bar(
     img_h: i32,
     zoom_label: &str,
     sel_size: Option<(i32, i32)>,
+    status_message: Option<&str>,
 ) -> String {
     let tab_part = if tab_count > 0 {
         format!("{}/{}", (tab_idx + 1).min(tab_count), tab_count)
@@ -626,8 +628,12 @@ pub(super) fn format_status_bar(
         Some((sw, sh)) if sw > 0 && sh > 0 => format!("  |  Sel: {sw}×{sh}"),
         _ => String::new(),
     };
+    let msg_part = match status_message {
+        Some(msg) if !msg.is_empty() => format!("  |  {msg}"),
+        _ => String::new(),
+    };
     format!(
-        "  [{tab_part}]  |  {img_w}×{img_h}  |  {zoom_label}{sel_part}  |  Ctrl+Z/Y  D  Ctrl+S  Esc"
+        "  [{tab_part}]  |  {img_w}×{img_h}  |  {zoom_label}{sel_part}{msg_part}  |  Ctrl+Z/Y  D  Ctrl+S  Esc"
     )
 }
 
