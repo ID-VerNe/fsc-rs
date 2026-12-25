@@ -25,7 +25,14 @@ pub const EN: &[(&str, &str)] = &[
     ("cmd.settings", "Settings"),
     ("cmd.exit", "Exit"),
     // --- Tray menu ---
+    ("tray.show_panel", "Show / Focus Capture Panel"),
     ("tray.minimize", "Minimize"),
+    // --- Main panel dock / pin menu ---
+    ("panel.dock_top", "Dock to Top Edge"),
+    ("panel.dock_left", "Dock to Left Edge"),
+    ("panel.dock_right", "Dock to Right Edge"),
+    ("panel.undock", "Undock Panel"),
+    ("panel.pin", "Keep Expanded (Pin)"),
     ("tray.options", "Options"),
     ("tray.dest_caption", "Destination:"),
     ("tray.delay_auto_reset", "Auto-Reset to 0"),

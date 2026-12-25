@@ -473,9 +473,7 @@ fn handle_shell_message(msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
                 // old placeholder did).
                 let panel = SHELL.with(|c| c.borrow().as_ref().map(|s| s.panel));
                 if let Some(panel) = panel {
-                    if !panel.is_null() {
-                        unsafe { ShowWindow(panel, SW_SHOW) };
-                    }
+                    crate::main_panel::reveal_and_focus(panel);
                 }
             } else if event == 0x0205 {
                 let snapshot = SHELL.with(|c| {
