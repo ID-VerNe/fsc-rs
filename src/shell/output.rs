@@ -36,7 +36,8 @@ pub(super) fn route_capture_output(
     vis: &mut VisState,
 ) {
     let image = bgr_to_rgba(r);
-    // Leave a debug PNG behind for the harness only when FSC_RS_OUT is explicitly set.
+    // Leave a debug PNG behind for the harness only when FSC_RS_DEBUG_DUMP is enabled
+    // (uses FSC_RS_OUT when set).
     save_debug_png(r);
 
     let dest = CaptureDest::from_setting(settings.capture_destination);
@@ -741,42 +742,65 @@ fn bgr_to_rgba(r: &crate::capture::overlay::CaptureResult) -> crate::image::Rgba
     out
 }
 
-/// Resolve the optional debug PNG output path from `FSC_RS_OUT`.
+/// Resolve an explicit debug PNG output path from `FSC_RS_OUT`.
 ///
-/// Returns `None` when unset, empty, or whitespace-only so normal captures
-/// never silently write screenshots to the temporary directory.
+/// Returns `None` when unset, empty, or whitespace-only.
 fn debug_png_path(env: Option<&str>) -> Option<PathBuf> {
     env.map(str::trim)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
 }
 
+/// Return true only when `FSC_RS_DEBUG_DUMP` is explicitly set to a truthy
+/// value (`1`, `true`, `yes`, `on`, case-insensitive). Defaults to disabled.
+pub(super) fn is_debug_dump_enabled(val: Option<&str>) -> bool {
+    let Some(raw) = val else {
+        return false;
+    };
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// Resolve the debug PNG dump path when `FSC_RS_DEBUG_DUMP` is enabled.
+/// Returns `None` when debug dumping is disabled (the default).
+pub(super) fn debug_dump_path(
+    debug_dump_env: Option<&str>,
+    out_env: Option<&str>,
+) -> Option<PathBuf> {
+    if !is_debug_dump_enabled(debug_dump_env) {
+        return None;
+    }
+    Some(debug_png_path(out_env).unwrap_or_else(|| std::env::temp_dir().join("fsc-rs-capture.png")))
+}
+
 fn save_debug_png(r: &crate::capture::overlay::CaptureResult) {
-    use image::ColorType;
-    // FSC_RS_OUT lets the test harness opt into a debug PNG per run.
-    let env = std::env::var_os("FSC_RS_OUT").and_then(|s| s.into_string().ok());
-    let Some(path) = debug_png_path(env.as_deref()) else {
+    let dump_env = std::env::var("FSC_RS_DEBUG_DUMP").ok();
+    let out_env = std::env::var("FSC_RS_OUT").ok();
+    let Some(path) = debug_dump_path(dump_env.as_deref(), out_env.as_deref()) else {
         return;
     };
-    // Pixels are BGR (DIB order); image crate expects RGB.
-    let mut rgb = r.pixels.clone();
-    for px in rgb.chunks_exact_mut(3) {
-        px.swap(0, 2);
+    if r.width <= 0 || r.height <= 0 {
+        return;
     }
-    let img = image::RgbaImage::from_raw(r.width as u32, r.height as u32, {
-        let mut out = Vec::with_capacity((r.width * r.height * 4) as usize);
-        for p in rgb.chunks_exact(3) {
-            out.extend_from_slice(&[p[0], p[1], p[2], 255]);
-        }
-        out
-    });
-    if let Some(img) = img {
+    // Pixels are BGR (DIB order); image crate expects RGBA.
+    let Some(cap) = (r.width as usize)
+        .checked_mul(r.height as usize)
+        .and_then(|n| n.checked_mul(4))
+    else {
+        return;
+    };
+    let mut out = Vec::with_capacity(cap);
+    for &[b, g, r_ch] in r.pixels.as_chunks::<3>().0 {
+        out.extend_from_slice(&[r_ch, g, b, 255]);
+    }
+    if let Some(img) = image::RgbaImage::from_raw(r.width as u32, r.height as u32, out) {
         match img.save_with_format(&path, image::ImageFormat::Png) {
             Ok(_) => println!("[capture] saved debug PNG: {}", path.display()),
             Err(e) => eprintln!("[capture] PNG save failed: {e}"),
         }
     }
-    let _ = ColorType::Rgb8;
 }
 
 #[cfg(test)]
