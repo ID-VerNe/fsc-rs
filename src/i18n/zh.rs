@@ -226,7 +226,7 @@ pub const ZH: &[(&str, &str)] = &[
     ("rail.expand_canvas", "扩展画布 — 增加或移除画布边框"),
     ("rail.delete", "删除对象  [Del]"),
     ("rail.undo", "撤销  [Ctrl+Z]"),
-    ("rail.redo", "重做  [Ctrl+Y]"),
+    ("rail.redo", "重做  [Ctrl+Shift+Z]"),
     ("rail.zoom_in", "放大  [+]"),
     ("rail.actual_size", "实际大小  [1]"),
     ("rail.fit", "图像适应窗口"),

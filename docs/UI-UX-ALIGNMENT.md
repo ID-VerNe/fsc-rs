@@ -21,7 +21,7 @@
 1. **不再遮挡**：旧实现 17 个工具在 1268×922 下折成 4 行、超出 120 px 顶栏，第 4 行被选项面板压住；新实现用绝对矩形分区，工具轨、画布、页面板、动作列互不重叠。
 2. **选项按工具/对象分页**：`current_page()` 先看单选对象（spec 06 §1.5），否则看当前工具（§1.4）。矩形/椭圆按填充态切 `Rectangle`/`Filled Rectangle`、`Oval`/`Filled Oval`，文本按矩形/椭圆框切页。
 3. **工具全部可用**：`Tool::Bracket`、`Magnifier`、`LMarker`、`Marker` 的 `implemented()` 为 true；Bracket 画八种臂布局，Magnifier 按 2–4x 采样镜头，Marker 画半透明块（Rect/Round/Oval + Border/Indent/Pixel），LMarker 画 1–60 px 半透明线（Flat/Round）。不再有占位按钮。
-4. **快捷键**：从 DFM `Hint` 表恢复 F1 Select、F2 Select Canvas、F3/Ctrl+F3 文本框、F4 Text、F5 Step、F6/Ctrl+F6 线、F7/Ctrl+F7 铅笔/橡皮、F8/Ctrl+F8 折线/多边形、F9/Ctrl+F9 矩形、F10/Ctrl+F10 椭圆、F11/F12 荧光笔；tooltip 同步显示。
+4. **快捷键**：工具快捷键改为左手单手可达的字母区/数字区键位（V Select、C 选择画布、T/W/Ctrl+W 文本框、S 序号、A/Ctrl+A 线、X/2 线/箭头、R/Ctrl+R 矩形、Q/Ctrl+Q 椭圆、D/Ctrl+D 多边形、G/Ctrl+G 荧光笔、F/B/E/3/Z 其余工具），tooltip 由 `SHORTCUT_BINDINGS` 同表派生；撤销/重做 `Ctrl+Z`/`Ctrl+Shift+Z`；`Ctrl+S` 与 Enter 同义：应用并关闭回到 preview，另存为文件走「另存为…」按钮。
 5. **打开即 100% 居中**：不再自动 Fit，图像按 1:1 放在画布中心；`Fit`/`1:1`/`±25%` 与 Ctrl+滚轮仍可用。
 6. **画布底色**：`EditorBackgroundColor` 按 COLORREF `0x00BBGGRR` 解出，`EditorChessBoard` 打开时画 8 px 棋盘格；未设置时用 spec 04 §5.2 的 `C8C8C8`。
 7. **状态与提示**：页签标题、页内提示（Select 页的说明文字）、右列对象/选区计数、缩放读数都在固定位置，不随窗口高度漂移。
