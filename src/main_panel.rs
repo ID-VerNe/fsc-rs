@@ -17,9 +17,9 @@ use std::sync::Mutex;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreatePen, CreateSolidBrush, DeleteObject, Ellipse as GdiEllipse, EndPaint,
-    FillRect, GetDC, GetMonitorInfoW, LineTo, MonitorFromWindow, MoveToEx, Polygon, ReleaseDC,
-    SelectObject, SetBkMode, SetTextColor, TextOutA, MONITORINFO, MONITOR_DEFAULTTONEAREST, PS_DOT,
-    PS_SOLID, TRANSPARENT,
+    FillRect, FrameRect, GetDC, GetMonitorInfoW, InvalidateRect, LineTo, MonitorFromWindow,
+    MoveToEx, Polygon, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TextOutA, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, PS_DOT, PS_SOLID, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -29,7 +29,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     ShowWindow, TrackPopupMenu, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCLIENT, IDC_ARROW,
     MF_GRAYED, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DESTROY, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_LBUTTONUP,
-    WM_NCHITTEST, WM_PAINT, WM_TIMER, WNDCLASSEXA, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_NCHITTEST, WM_PAINT, WM_SYSCOLORCHANGE, WM_TIMER, WNDCLASSEXA, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::config::state::{load_panel_state, save_panel_state, PanelState, SavedDockEdge};
@@ -716,7 +717,14 @@ unsafe fn line(hdc: *mut core::ffi::c_void, x0: i32, y0: i32, x1: i32, y1: i32) 
 /// Vector approximations of the DFM `ImageList1` glyphs, drawn at 16×16.
 /// This keeps the panel crisp at 100/125/150 % without shipping a bitmap
 /// that would have to be resampled.
-unsafe fn icon(hdc: *mut core::ffi::c_void, cmd: i32, x: i32, y: i32, ink: u32) {
+unsafe fn icon(
+    hdc: *mut core::ffi::c_void,
+    cmd: i32,
+    x: i32,
+    y: i32,
+    ink: u32,
+    pal: &crate::theme::ThemePalette,
+) {
     let pen = CreatePen(PS_SOLID, 1, ink);
     let old = SelectObject(hdc, pen as *mut _);
     let hollow = windows_sys::Win32::Graphics::Gdi::GetStockObject(
@@ -840,17 +848,27 @@ unsafe fn icon(hdc: *mut core::ffi::c_void, cmd: i32, x: i32, y: i32, ink: u32) 
         }
         CMD_OUTPUT => {
             GdiEllipse(hdc, x + 1, y + 2, x + 14, y + 13);
-            let w = CreateSolidBrush(rgb(255, 255, 255));
+            let w = CreateSolidBrush(pal.surface_bg.to_colorref());
             let b = SelectObject(hdc, w as *mut _);
             GdiEllipse(hdc, x + 5, y + 7, x + 10, y + 11);
             SelectObject(hdc, b);
             DeleteObject(w as *mut _);
-            for (dx, dy, c) in [
-                (4, 5, rgb(220, 0, 0)),
-                (8, 4, rgb(0, 140, 0)),
-                (11, 7, rgb(0, 80, 200)),
-                (9, 9, rgb(230, 180, 0)),
-            ] {
+            let dots = if pal.high_contrast {
+                [
+                    (4, 5, ink),
+                    (8, 4, ink),
+                    (11, 7, ink),
+                    (9, 9, pal.output_dot_yellow.to_colorref()),
+                ]
+            } else {
+                [
+                    (4, 5, rgb(220, 0, 0)),
+                    (8, 4, rgb(0, 140, 0)),
+                    (11, 7, rgb(0, 80, 200)),
+                    (9, 9, pal.output_dot_yellow.to_colorref()),
+                ]
+            };
+            for (dx, dy, c) in dots {
                 let br = CreateSolidBrush(c);
                 let b = SelectObject(hdc, br as *mut _);
                 GdiEllipse(hdc, x + dx - 1, y + dy - 1, x + dx + 1, y + dy + 1);
@@ -885,23 +903,25 @@ fn paint(hwnd: HWND, m: &PanelMetrics) {
         if hdc.is_null() {
             return;
         }
-        let bg = CreateSolidBrush(rgb(0xE8, 0xE8, 0xE8));
+        let pal = crate::theme::current();
+        let bg = CreateSolidBrush(pal.main_panel_bg.to_colorref());
         FillRect(hdc, &rc, bg);
         DeleteObject(bg as *mut _);
 
-        // Title row: silver gradient approximated with three bands.
-        for (i, c) in [0x00F4F4F4u32, 0x00E9E9E9, 0x00DCDCDC].iter().enumerate() {
+        // Title row: silver gradient approximated with three bands in light mode,
+        // or flat system button face in Windows High Contrast mode.
+        for (i, c) in pal.title_bands.iter().enumerate() {
             let band = RECT {
                 left: 0,
                 top: i as i32 * 8,
                 right: rc.right,
                 bottom: (i as i32 + 1) * 8,
             };
-            let br = CreateSolidBrush(*c);
+            let br = CreateSolidBrush(c.to_colorref());
             FillRect(hdc, &band, br);
             DeleteObject(br as *mut _);
         }
-        let edge = CreateSolidBrush(rgb(0xA0, 0xA0, 0xA0));
+        let edge = CreateSolidBrush(pal.border.to_colorref());
         let line_rc = RECT {
             left: 0,
             top: m.header_h - 1,
@@ -934,12 +954,12 @@ fn paint(hwnd: HWND, m: &PanelMetrics) {
         DeleteObject(green as *mut _);
 
         SetBkMode(hdc, TRANSPARENT as i32);
-        SetTextColor(hdc, rgb(0x20, 0x20, 0x20));
+        SetTextColor(hdc, pal.ink.to_colorref());
         let title = b"FastStone Capture";
         TextOutA(hdc, 22, 5, title.as_ptr(), title.len() as i32);
 
         // Minimise and close glyphs.
-        let ink = CreatePen(PS_SOLID, 1, rgb(0x30, 0x30, 0x30));
+        let ink = CreatePen(PS_SOLID, 1, pal.icon_fg.to_colorref());
         let oldp = SelectObject(hdc, ink as *mut _);
         line(hdc, m.panel_w - 36, 12, m.panel_w - 28, 12);
         line(hdc, m.panel_w - 17, 9, m.panel_w - 10, 16);
@@ -950,23 +970,17 @@ fn paint(hwnd: HWND, m: &PanelMetrics) {
         for (i, (r, cmd)) in toolbar_rects(m).into_iter().enumerate() {
             let on = enabled(cmd);
             if on {
-                let white = CreateSolidBrush(rgb(0xFF, 0xFF, 0xFF));
-                FillRect(hdc, &r, white);
-                DeleteObject(white as *mut _);
-                let b = CreateSolidBrush(rgb(0xE0, 0xE0, 0xE0));
-                let edge = RECT {
-                    left: r.left,
-                    top: r.bottom - 1,
-                    right: r.right,
-                    bottom: r.bottom,
-                };
-                FillRect(hdc, &edge, b);
-                DeleteObject(b as *mut _);
+                let surface = CreateSolidBrush(pal.surface_bg.to_colorref());
+                FillRect(hdc, &r, surface);
+                DeleteObject(surface as *mut _);
+                let border_br = CreateSolidBrush(pal.border.to_colorref());
+                FrameRect(hdc, &r, border_br);
+                DeleteObject(border_br as *mut _);
             }
             let color = if on {
-                rgb(0x20, 0x20, 0x20)
+                pal.btn_text.to_colorref()
             } else {
-                rgb(0xB0, 0xB0, 0xB0)
+                pal.disabled.to_colorref()
             };
             icon(
                 hdc,
@@ -974,11 +988,12 @@ fn paint(hwnd: HWND, m: &PanelMetrics) {
                 r.left + (m.btn - m.icon) / 2,
                 r.top + (m.btn - m.icon) / 2,
                 color,
+                &pal,
             );
 
             // Group separators after Open, Fixed and Picker.
             if matches!(i, 0 | 7 | 9) {
-                let sep = CreateSolidBrush(rgb(0xC0, 0xC0, 0xC0));
+                let sep = CreateSolidBrush(pal.separator.to_colorref());
                 let x = r.right + (m.gap / 2);
                 let sr = RECT {
                     left: x,
@@ -990,9 +1005,9 @@ fn paint(hwnd: HWND, m: &PanelMetrics) {
                 DeleteObject(sep as *mut _);
             }
         }
-        // Subtle outer border so the collapsed 3px peek strip stays visible
-        // against light desktop/window backgrounds.
-        let border_pen = CreatePen(PS_SOLID, 1, rgb(0x98, 0x98, 0x98));
+        // Outer border so the collapsed 3px peek strip stays visible against
+        // light or dark desktop/window backgrounds.
+        let border_pen = CreatePen(PS_SOLID, 1, pal.border.to_colorref());
         let old_bpen = SelectObject(hdc, border_pen as *mut _);
         let hollow = windows_sys::Win32::Graphics::Gdi::GetStockObject(
             windows_sys::Win32::Graphics::Gdi::NULL_BRUSH,
@@ -1129,6 +1144,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_TIMER if wp == TIMER_EDGE_HIDE => {
             poll_edge_hide(hwnd);
+            0
+        }
+        WM_SYSCOLORCHANGE => {
+            crate::theme::refresh();
+            InvalidateRect(hwnd, std::ptr::null(), 1);
             0
         }
         WM_DESTROY => {

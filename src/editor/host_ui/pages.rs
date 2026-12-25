@@ -16,41 +16,42 @@ impl Page {
 
     pub(super) fn option_panel(&mut self, ui: &mut Ui, rect: Rect, canvas_size: Vec2) {
         let page = self.current_page();
+        let pal = self.ui_palette;
         let p = ui.painter();
-        p.rect_filled(rect, 0.0, PAGE_BG);
+        p.rect_filled(rect, 0.0, pal.page_bg.to_color32());
         p.line_segment(
             [
                 egui::pos2(rect.min.x, rect.min.y),
                 egui::pos2(rect.max.x, rect.min.y),
             ],
-            Stroke::new(1.0, BORDER),
+            Stroke::new(1.0, pal.border.to_color32()),
         );
 
         // One visible tab, like `TTntPageControl` with TabVisible=false:
         // the active page's caption, then a 24-px content strip.
         let tab_w = (page.title().len() as f32 * 6.2 + 26.0).max(90.0);
         let tab = Rect::from_min_max(rect.min, egui::pos2(rect.min.x + tab_w, rect.min.y + 22.0));
-        p.rect_filled(tab, 0.0, Color32::WHITE);
+        p.rect_filled(tab, 0.0, pal.surface_bg.to_color32());
         p.line_segment(
             [
                 egui::pos2(tab.min.x, tab.max.y - 1.0),
                 egui::pos2(tab.max.x, tab.max.y - 1.0),
             ],
-            Stroke::new(1.0, ACCENT),
+            Stroke::new(1.0, pal.accent.to_color32()),
         );
         p.text(
             egui::pos2(tab.min.x + 10.0, tab.center().y),
             Align2::LEFT_CENTER,
             page.title(),
             FontId::proportional(10.5),
-            INK,
+            pal.ink.to_color32(),
         );
         p.line_segment(
             [
                 egui::pos2(rect.min.x, rect.min.y + 22.0),
                 egui::pos2(rect.max.x, rect.min.y + 22.0),
             ],
-            Stroke::new(1.0, BORDER),
+            Stroke::new(1.0, pal.border.to_color32()),
         );
 
         let body = Rect::from_min_max(
@@ -70,7 +71,11 @@ impl Page {
         match page {
             PageId::Ready => {
                 let txt = crate::i18n::t("draw.ready_hint");
-                ui.label(RichText::new(txt).size(10.5).color(MUTED));
+                ui.label(
+                    RichText::new(txt)
+                        .size(10.5)
+                        .color(self.ui_palette.muted_text.to_color32()),
+                );
             }
             PageId::TextBox | PageId::TextOval | PageId::TextPlain => self.text_page(ui, page),
             PageId::Step | PageId::StepABC => self.step_page(ui),
@@ -1145,7 +1150,7 @@ impl Page {
                 ui.label(
                     RichText::new(crate::i18n::t("dlg.emoji_hint"))
                         .size(10.0)
-                        .color(MUTED),
+                        .color(self.ui_palette.muted_text.to_color32()),
                 );
                 egui::Grid::new("emoji_grid")
                     .spacing([4.0, 4.0])
@@ -1188,7 +1193,7 @@ impl Page {
                 ui.label(
                     RichText::new(crate::i18n::t("dlg.cursor_hint"))
                         .size(10.0)
-                        .color(MUTED),
+                        .color(self.ui_palette.muted_text.to_color32()),
                 );
                 egui::Grid::new("cursor_grid")
                     .spacing([4.0, 4.0])
@@ -1256,7 +1261,8 @@ pub(super) const CURSOR_KEYS: [&str; 19] = [
 ];
 
 fn field(ui: &mut Ui, text: &str) {
-    ui.label(RichText::new(text).size(10.0).color(MUTED));
+    let muted = crate::theme::current().muted_text.to_color32();
+    ui.label(RichText::new(text).size(10.0).color(muted));
 }
 
 /// Map a Step ABC badge letter (`'A'..='Z'`, case-insensitive) to `0..=25`.

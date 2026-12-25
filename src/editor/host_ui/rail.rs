@@ -3,14 +3,15 @@ use super::*;
 
 impl Page {
     pub(super) fn tool_rail(&mut self, ui: &mut Ui, rect: Rect) {
+        let pal = self.ui_palette;
         let p = ui.painter();
-        p.rect_filled(rect, 0.0, RAIL_BG);
+        p.rect_filled(rect, 0.0, pal.rail_bg.to_color32());
         p.line_segment(
             [
                 egui::pos2(rect.max.x - 1.0, rect.min.y),
                 egui::pos2(rect.max.x - 1.0, rect.max.y),
             ],
-            Stroke::new(1.0, BORDER),
+            Stroke::new(1.0, pal.border.to_color32()),
         );
 
         let btn = rail_button(self.icon_size);
@@ -44,7 +45,7 @@ impl Page {
                         egui::pos2(rect.min.x + 4.0, sep_y),
                         egui::pos2(rect.max.x - 5.0, sep_y),
                     ],
-                    Stroke::new(1.0, Color32::from_rgb(0xD0, 0xD0, 0xD0)),
+                    Stroke::new(1.0, pal.separator.to_color32()),
                 );
             }
             y += 5.0;
@@ -69,21 +70,36 @@ impl Page {
         let hovered = resp.hovered() && enabled;
         let pressed = resp.is_pointer_button_down_on() && enabled;
 
+        let pal = self.ui_palette;
         let p = ui.painter();
         if active {
             p.rect_filled(rect, 2.0, ui.visuals().selection.bg_fill);
         } else if pressed {
-            p.rect_filled(rect, 2.0, PRESSED);
+            p.rect_filled(rect, 2.0, pal.pressed_bg.to_color32());
+            p.rect_stroke(
+                rect,
+                2.0,
+                Stroke::new(1.0, pal.accent.to_color32()),
+                StrokeKind::Inside,
+            );
         } else if hovered {
-            p.rect_filled(rect, 2.0, HOVER);
+            p.rect_filled(rect, 2.0, pal.hover_bg.to_color32());
+            p.rect_stroke(
+                rect,
+                2.0,
+                Stroke::new(1.0, pal.accent.to_color32()),
+                StrokeKind::Inside,
+            );
         }
 
         let color = if !enabled {
-            DISABLED
+            pal.disabled.to_color32()
         } else if active {
-            Color32::WHITE
+            pal.accent_fg.to_color32()
+        } else if pressed {
+            pal.pressed_fg.to_color32()
         } else {
-            Color32::from_rgb(0x30, 0x30, 0x30)
+            pal.icon_fg.to_color32()
         };
         paint_icon(ui.painter(), rect, item, color);
 
@@ -194,14 +210,16 @@ impl Page {
     // ------------------------------------------------------------------
 
     pub(super) fn action_column(&mut self, ui: &mut Ui, rect: Rect) -> Option<bool> {
+        let pal = self.ui_palette;
+        let muted = pal.muted_text.to_color32();
         let p = ui.painter();
-        p.rect_filled(rect, 0.0, PANEL_BG);
+        p.rect_filled(rect, 0.0, pal.panel_bg.to_color32());
         p.line_segment(
             [
                 egui::pos2(rect.min.x, rect.min.y),
                 egui::pos2(rect.min.x, rect.max.y),
             ],
-            Stroke::new(1.0, BORDER),
+            Stroke::new(1.0, pal.border.to_color32()),
         );
 
         let mut request = None;
@@ -218,9 +236,9 @@ impl Page {
         let ok = egui::Button::new(
             RichText::new(crate::i18n::t("draw.ok"))
                 .strong()
-                .color(Color32::WHITE),
+                .color(pal.accent_fg.to_color32()),
         )
-        .fill(ACCENT)
+        .fill(pal.accent.to_color32())
         .corner_radius(2.0);
         let ok_resp = col.add_sized([ACTION_BTN_W, OK_H], ok);
         widget_tooltip(&col, &ok_resp, crate::i18n::t("draw.ok_tip"), ok_resp.rect);
@@ -277,7 +295,7 @@ impl Page {
         col.label(
             RichText::new(crate::i18n::t("draw.col_image"))
                 .size(10.0)
-                .color(MUTED),
+                .color(muted),
         );
         let (iw, ih) = self.active_size().unwrap_or((0, 0));
         col.label(
@@ -292,13 +310,13 @@ impl Page {
         col.label(
             RichText::new(crate::i18n::t("draw.col_objects"))
                 .size(10.0)
-                .color(MUTED),
+                .color(muted),
         );
         col.label(RichText::new(format!("{}", self.board.objects.len())).size(11.0));
         col.label(
             RichText::new(crate::i18n::t("draw.col_selection"))
                 .size(10.0)
-                .color(MUTED),
+                .color(muted),
         );
         col.label(
             RichText::new(if self.board.selected.is_empty() {
@@ -315,7 +333,7 @@ impl Page {
         col.label(
             RichText::new(crate::i18n::t("draw.col_insert"))
                 .size(10.0)
-                .color(MUTED),
+                .color(muted),
         );
         let emoji_resp = col.add_sized(
             [120.0, 22.0],
@@ -351,7 +369,7 @@ impl Page {
         if !self.status.is_empty() {
             col.add_space(8.0);
             col.separator();
-            col.label(RichText::new(&self.status).size(10.0).color(MUTED));
+            col.label(RichText::new(&self.status).size(10.0).color(muted));
         }
 
         // DFM keeps zoom controls in the left rail (`BntZoomIn` at 3,457,

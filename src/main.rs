@@ -13,6 +13,7 @@ mod preview;
 mod probe;
 pub mod settings_dialog;
 mod shell;
+pub mod theme;
 mod win32_gdi;
 mod winvis;
 

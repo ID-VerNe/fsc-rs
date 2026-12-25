@@ -15,11 +15,13 @@ use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExA, DefWindowProcA, DestroyWindow, DispatchMessageA, GetMessageA, MessageBoxW,
     RegisterClassExA, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, MB_ICONWARNING, MB_OK,
-    SW_HIDE, SW_SHOW, WM_DESTROY, WM_HOTKEY, WM_TIMER, WNDCLASSEXA, WS_EX_NOACTIVATE, WS_POPUP,
+    SW_HIDE, SW_SHOW, WM_DESTROY, WM_HOTKEY, WM_SYSCOLORCHANGE, WM_TIMER, WNDCLASSEXA,
+    WS_EX_NOACTIVATE, WS_POPUP,
 };
 
 use crate::config::{IconSize, ProgramSettings};
@@ -609,6 +611,20 @@ fn handle_shell_message(msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
                     st.vis = vis;
                 }
             });
+            true
+        }
+        WM_SYSCOLORCHANGE => {
+            crate::theme::refresh();
+            let targets =
+                SHELL.with(|c| c.borrow().as_ref().map(|st| (st.panel, st.editor.clone())));
+            if let Some((panel, editor)) = targets {
+                if !panel.is_null() {
+                    unsafe { InvalidateRect(panel, std::ptr::null(), 1) };
+                }
+                if let Some(ed) = editor {
+                    ed.refresh_theme();
+                }
+            }
             true
         }
         _ => false,

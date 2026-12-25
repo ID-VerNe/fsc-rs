@@ -65,6 +65,9 @@ pub enum Cmd {
     /// Refresh the toolbar/rail icon tier on the already-spawned page
     /// (issue #22): tier changes apply at runtime, no restart required.
     SetIconSize { tier: IconSize },
+    /// Re-query Windows High Contrast / system colors and refresh egui Visuals
+    /// live without restarting the Draw page.
+    RefreshTheme,
 }
 
 /// What the page reports back.
@@ -111,6 +114,10 @@ impl EditorHandle {
     /// Push a new icon tier to the page; it takes effect on the next frame.
     pub fn set_icon_size(&self, tier: IconSize) {
         let _ = self.tx.send(Cmd::SetIconSize { tier });
+    }
+    /// Notify the Draw thread that Windows theme/High Contrast settings changed.
+    pub fn refresh_theme(&self) {
+        let _ = self.tx.send(Cmd::RefreshTheme);
     }
     /// Drain whatever the page has reported. Non-blocking.
     pub fn poll(&self) -> Vec<Result> {
@@ -336,6 +343,10 @@ struct Page {
     icon_size: IconSize,
     /// Set once the light Windows visuals + Tahoma font have been installed.
     themed: bool,
+    /// Shared accessible palette (default WCAG AA light or live Windows High Contrast).
+    ui_palette: crate::theme::ThemePalette,
+    /// Last observed `crate::theme::generation()` applied to `egui::Visuals`.
+    last_theme_gen: u64,
     /// Canvas rect size from the last frame, used by the rail's Fit button.
     canvas_size: Vec2,
     /// Emoji picker visibility (DFM `BntEmoji`).
@@ -438,6 +449,8 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Result>, handle: EditorHandle, theme: Theme
                 theme,
                 icon_size: icon,
                 themed: false,
+                ui_palette: crate::theme::current(),
+                last_theme_gen: 0,
                 canvas_size: Vec2::new(900.0, 480.0),
                 emoji_picker: false,
                 cursor_picker: false,
@@ -514,6 +527,11 @@ impl Page {
                 }
                 Cmd::SetIconSize { tier } => {
                     self.icon_size = tier;
+                }
+                Cmd::RefreshTheme => {
+                    self.ui_palette = crate::theme::refresh();
+                    self.last_theme_gen = crate::theme::generation();
+                    self.apply_visuals(ctx);
                 }
             }
         }
@@ -1199,6 +1217,28 @@ const PALETTE_NAMES: [&str; 19] = [
     "teal",
 ];
 
+const PALETTE_I18N_KEYS: [&str; 19] = [
+    "pal.black",
+    "pal.white",
+    "pal.red",
+    "pal.green",
+    "pal.blue",
+    "pal.yellow",
+    "pal.cyan",
+    "pal.magenta",
+    "pal.gray",
+    "pal.dark_gray",
+    "pal.light_red",
+    "pal.light_green",
+    "pal.light_blue",
+    "pal.orange",
+    "pal.purple",
+    "pal.brown",
+    "pal.gold",
+    "pal.silver",
+    "pal.teal",
+];
+
 /// A colour swatch. `name` labels the swatch in the `FSC_RS_TRACE` log
 /// ("" = unlabelled, as before); palette entries are always traced with
 /// their colour name, so a harness can click e.g. `pal red` after opening
@@ -1207,13 +1247,14 @@ fn color_swatch(ui: &mut egui::Ui, color: &mut Color32, name: &str) -> egui::Res
     // 32x24 (issue #2 2-level: 24x18 was too small to hit reliably) with
     // the RGB value as a hover tooltip, so the swatch carries its own
     // colour identity instead of relying on memory.
+    let swatch_border = crate::theme::current().swatch_border.to_color32();
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(32.0, 24.0), egui::Sense::click());
     let painter = ui.painter();
     painter.rect_filled(rect, 2.0, *color);
     painter.rect_stroke(
         rect,
         2.0,
-        egui::Stroke::new(1.0, Color32::GRAY),
+        egui::Stroke::new(1.0, swatch_border),
         egui::StrokeKind::Middle,
     );
     // The RGB value as a hover tooltip, so the swatch carries its own
@@ -1245,14 +1286,52 @@ fn color_swatch(ui: &mut egui::Ui, color: &mut Color32, name: &str) -> egui::Res
     popup.show(|ui| {
         ui.horizontal_wrapped(|ui| {
             for (i, c) in PALETTE.iter().enumerate() {
-                let (r, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
-                ui.painter().rect_filled(r, 2.0, *c);
-                ui.painter().rect_stroke(
+                let (r, pal_resp) =
+                    ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
+                let p = ui.painter();
+                p.rect_filled(r, 2.0, *c);
+                p.rect_stroke(
                     r,
                     2.0,
-                    egui::Stroke::new(1.0, Color32::GRAY),
+                    egui::Stroke::new(1.0, swatch_border),
                     egui::StrokeKind::Middle,
                 );
+                // Non-color selection cue (WCAG 1.4.1): inner contrast ring
+                // plus checkmark in a contrasting ink against the swatch fill.
+                if *color == *c {
+                    let mark_ink = crate::theme::contrast_ink(crate::theme::Rgb::from_color32(*c))
+                        .to_color32();
+                    p.rect_stroke(
+                        r.shrink(2.0),
+                        1.0,
+                        egui::Stroke::new(1.5, mark_ink),
+                        egui::StrokeKind::Inside,
+                    );
+                    let stroke = egui::Stroke::new(2.0, mark_ink);
+                    p.line_segment(
+                        [
+                            egui::pos2(r.min.x + 5.0, r.center().y),
+                            egui::pos2(r.min.x + 8.5, r.max.y - 5.5),
+                        ],
+                        stroke,
+                    );
+                    p.line_segment(
+                        [
+                            egui::pos2(r.min.x + 8.5, r.max.y - 5.5),
+                            egui::pos2(r.max.x - 4.5, r.min.y + 5.5),
+                        ],
+                        stroke,
+                    );
+                }
+                let pal_tip = format!(
+                    "{} — {}({}, {}, {})",
+                    crate::i18n::t(PALETTE_I18N_KEYS[i]),
+                    crate::i18n::t("fld.rgb"),
+                    c.r(),
+                    c.g(),
+                    c.b()
+                );
+                host_ui::widget_tooltip(ui, &pal_resp, &pal_tip, r);
                 if trace {
                     eprintln!(
                         "[draw] pal {} {:.2} {:.2} {:.2} {:.2}",
@@ -1748,6 +1827,8 @@ mod tests {
             theme: Theme::default(),
             icon_size: IconSize::Medium,
             themed: false,
+            ui_palette: crate::theme::ThemePalette::light_default(),
+            last_theme_gen: 0,
             canvas_size: Vec2::new(900.0, 480.0),
             emoji_picker: false,
             cursor_picker: false,

@@ -81,8 +81,14 @@ impl Preview {
         }
         let mut rc = RECT::default();
         GetClientRect(self.hwnd, &mut rc);
+        let pal = crate::theme::current();
         // Mat behind the image.
-        let brush = CreateSolidBrush(MAT_COLOR);
+        let mat_color = if pal.high_contrast {
+            pal.mat_bg.to_colorref()
+        } else {
+            MAT_COLOR
+        };
+        let brush = CreateSolidBrush(mat_color);
         FillRect(hdc, &rc, brush);
         DeleteObject(brush as *mut _);
 
@@ -133,11 +139,8 @@ impl Preview {
         };
         let (l, t) = map(sel.l, sel.t);
         let (r, b) = map(sel.r, sel.b);
-        let pen = CreatePen(PS_DOT, 1, 0x0000FFFF); // yellow, BGR
-        let old = SelectObject(hdc, pen as *mut _);
-        let hollow = GetStockObject(NULL_BRUSH);
-        let old_b = SelectObject(hdc, hollow as *mut _);
-        match self.sel_mode {
+        let pal = crate::theme::current();
+        let draw_shape = |hdc: HDC| match self.sel_mode {
             SelMode::Oval => {
                 Ellipse(hdc, l, t, r, b);
             }
@@ -158,10 +161,24 @@ impl Preview {
             _ => {
                 Rectangle(hdc, l, t, r, b);
             }
-        }
+        };
+        // Dual-tone selection outline (WCAG 1.4.11): solid #000000 base stroke
+        // followed by a dotted #FFFF00 overlay with transparent gaps so the
+        // selection remains visible on both bright white and dark backgrounds.
+        let hollow = GetStockObject(NULL_BRUSH);
+        let old_b = SelectObject(hdc, hollow as *mut _);
+        let old_bk = SetBkMode(hdc, TRANSPARENT as i32);
+        let base_pen = CreatePen(PS_SOLID, 1, pal.dual_stroke_base.to_colorref());
+        let old_p = SelectObject(hdc, base_pen as *mut _);
+        draw_shape(hdc);
+        let accent_pen = CreatePen(PS_DOT, 1, pal.dual_stroke_accent.to_colorref());
+        SelectObject(hdc, accent_pen as *mut _);
+        draw_shape(hdc);
+        SelectObject(hdc, old_p);
         SelectObject(hdc, old_b);
-        SelectObject(hdc, old);
-        DeleteObject(pen as *mut _);
+        SetBkMode(hdc, old_bk);
+        DeleteObject(accent_pen as *mut _);
+        DeleteObject(base_pen as *mut _);
 
         // 8 handles: corners, edge midpoints.
         let hx = [l, (l + r) / 2, r];
@@ -194,13 +211,21 @@ impl Preview {
     /// Top action band, top tab strip (directly below toolbar), and bottom
     /// status strip.
     pub(super) unsafe fn paint_chrome(&self, hdc: HDC, rc: &RECT) {
+        let pal = crate::theme::current();
+        let toolbar_bg = pal.panel_bg.to_colorref();
+        let toolbar_edge = pal.border.to_colorref();
+        let surface_bg = pal.surface_bg.to_colorref();
+        let inactive_tab_bg = pal.inactive_tab_bg.to_colorref();
+        let ink = pal.ink.to_colorref();
+        let accent = pal.accent.to_colorref();
+
         let tb = RECT {
             left: 0,
             top: 0,
             right: rc.right,
             bottom: TOOLBAR_H,
         };
-        let brush = CreateSolidBrush(TOOLBAR_BG);
+        let brush = CreateSolidBrush(toolbar_bg);
         FillRect(hdc, &tb, brush);
         DeleteObject(brush as *mut _);
         let edge = RECT {
@@ -209,13 +234,13 @@ impl Preview {
             right: rc.right,
             bottom: TOOLBAR_H,
         };
-        let brush = CreateSolidBrush(TOOLBAR_EDGE);
+        let brush = CreateSolidBrush(toolbar_edge);
         FillRect(hdc, &edge, brush);
         DeleteObject(brush as *mut _);
 
         let old = SelectObject(hdc, GetStockObject(DEFAULT_GUI_FONT));
         SetBkMode(hdc, TRANSPARENT as i32);
-        SetTextColor(hdc, 0x0000_0000);
+        SetTextColor(hdc, ink);
         let tier = active_tier();
         let slots = Self::toolbar_buttons();
         let (_, _, inset) = toolbar_metrics(tier);
@@ -227,10 +252,10 @@ impl Preview {
                 right: r.left + r.w,
                 bottom: r.top + r.h,
             };
-            let brush = CreateSolidBrush(0x00FF_FFFF);
+            let brush = CreateSolidBrush(surface_bg);
             FillRect(hdc, &rect, brush);
             DeleteObject(brush as *mut _);
-            let brush = CreateSolidBrush(TOOLBAR_EDGE);
+            let brush = CreateSolidBrush(toolbar_edge);
             windows_sys::Win32::Graphics::Gdi::FrameRect(hdc, &rect, brush);
             DeleteObject(brush as *mut _);
             let text = wide(crate::i18n::t(label));
@@ -265,7 +290,7 @@ impl Preview {
             right: rc.right,
             bottom: tab_top + TAB_H,
         };
-        let brush = CreateSolidBrush(TOOLBAR_BG);
+        let brush = CreateSolidBrush(toolbar_bg);
         FillRect(hdc, &tabs, brush);
         DeleteObject(brush as *mut _);
         let tab_edge = RECT {
@@ -274,10 +299,11 @@ impl Preview {
             right: rc.right,
             bottom: tab_top + TAB_H,
         };
-        let brush = CreateSolidBrush(TOOLBAR_EDGE);
+        let brush = CreateSolidBrush(toolbar_edge);
         FillRect(hdc, &tab_edge, brush);
         DeleteObject(brush as *mut _);
 
+        let close_pen = CreatePen(PS_SOLID, 1, ink);
         let mut left = 6;
         for (i, tab) in self.tabs.iter().enumerate() {
             let w = 128;
@@ -291,26 +317,26 @@ impl Preview {
                 bottom: tab_top + TAB_H - 1,
             };
             let bg = if i == self.active_tab {
-                0x00FFFFFF
+                surface_bg
             } else {
-                0x00E4E4E4
+                inactive_tab_bg
             };
             let brush = CreateSolidBrush(bg);
             FillRect(hdc, &tr, brush);
             DeleteObject(brush as *mut _);
-            let brush = CreateSolidBrush(TOOLBAR_EDGE);
+            let brush = CreateSolidBrush(toolbar_edge);
             windows_sys::Win32::Graphics::Gdi::FrameRect(hdc, &tr, brush);
             DeleteObject(brush as *mut _);
             if i == self.active_tab {
-                let accent = CreateSolidBrush(0x00D77800);
+                let accent_br = CreateSolidBrush(accent);
                 let ar = RECT {
                     left: tr.left,
                     top: tr.top,
                     right: tr.right,
                     bottom: tr.top + 2,
                 };
-                FillRect(hdc, &ar, accent);
-                DeleteObject(accent as *mut _);
+                FillRect(hdc, &ar, accent_br);
+                DeleteObject(accent_br as *mut _);
             }
             let display_name = ops::truncate_tab_name(&tab.name, 14);
             let name = wide(&display_name);
@@ -322,12 +348,15 @@ impl Preview {
                 (name.len() - 1) as i32,
             );
             // Close box.
+            let old_pen = SelectObject(hdc, close_pen as *mut _);
             MoveToEx(hdc, tr.right - 13, tab_top + 6, std::ptr::null_mut());
             LineTo(hdc, tr.right - 7, tab_top + 12);
             MoveToEx(hdc, tr.right - 7, tab_top + 6, std::ptr::null_mut());
             LineTo(hdc, tr.right - 13, tab_top + 12);
+            SelectObject(hdc, old_pen);
             left += w + 2;
         }
+        DeleteObject(close_pen as *mut _);
         // Plus button.
         let plus = RECT {
             left: left.max(6),
@@ -335,10 +364,10 @@ impl Preview {
             right: left.max(6) + 22,
             bottom: tab_top + TAB_H - 1,
         };
-        let brush = CreateSolidBrush(0x00FFFFFF);
+        let brush = CreateSolidBrush(surface_bg);
         FillRect(hdc, &plus, brush);
         DeleteObject(brush as *mut _);
-        let brush = CreateSolidBrush(TOOLBAR_EDGE);
+        let brush = CreateSolidBrush(toolbar_edge);
         windows_sys::Win32::Graphics::Gdi::FrameRect(hdc, &plus, brush);
         DeleteObject(brush as *mut _);
         let plus_w = wide("+");
@@ -351,7 +380,7 @@ impl Preview {
             right: rc.right,
             bottom: rc.bottom,
         };
-        let brush = CreateSolidBrush(TOOLBAR_BG);
+        let brush = CreateSolidBrush(toolbar_bg);
         FillRect(hdc, &sb, brush);
         DeleteObject(brush as *mut _);
         let sb_edge = RECT {
@@ -360,7 +389,7 @@ impl Preview {
             right: rc.right,
             bottom: rc.bottom - STATUS_H + 1,
         };
-        let brush = CreateSolidBrush(TOOLBAR_EDGE);
+        let brush = CreateSolidBrush(toolbar_edge);
         FillRect(hdc, &sb_edge, brush);
         DeleteObject(brush as *mut _);
 
