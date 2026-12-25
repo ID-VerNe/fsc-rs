@@ -1122,12 +1122,14 @@ fn draw_controls_and_hover_cursor_enforce_24px_minimum_targets() {
     );
 
     let mut rects = Vec::new();
-    let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+    let output = ctx.run_ui(egui::RawInput::default(), |ui| {
         rects.push(pages::min_target_button(ui, "…").rect);
         for label in ["L", "C", "R"] {
             rects.push(pages::min_target_toggle(ui, false, label).rect);
         }
     });
+    // Headless test: no backend to apply texture deltas to.
+    output.drop_without_applying_deltas();
     assert_eq!(rects.len(), 4);
     for (i, r) in rects.iter().enumerate() {
         assert!(
