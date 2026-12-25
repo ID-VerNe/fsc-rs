@@ -3355,9 +3355,9 @@ fn make_gradient_base(w: usize, h: usize) -> Vec<u8> {
 fn paint_underlay_objects(w: usize, h: usize) -> Canvas {
     let mut c = Canvas::new(w, h);
     // Opaque red rectangle.
-    c.fill_rect(8, 8, 40, 40, [220, 30, 40, 255], 1.0, 0.0, false);
+    c.fill_rect((8, 8, 40, 40), [220, 30, 40, 255], 1.0, 0.0, false);
     // Semi-transparent green rectangle overlapping it.
-    c.fill_rect(24, 20, 64, 56, [20, 200, 60, 140], 1.0, 0.0, false);
+    c.fill_rect((24, 20, 64, 56), [20, 200, 60, 140], 1.0, 0.0, false);
     c
 }
 
@@ -3440,7 +3440,14 @@ fn roi_magnifier_matches_full_canvas_reference() {
             8.0,
             oval,
         );
-        expected.stroke_rect(li, ti, ri, bi, [30, 40, 50, 255], 1.0, 2.0, &[], 8.0, oval);
+        expected.stroke_rect(
+            (li, ti, ri, bi),
+            [30, 40, 50, 255],
+            1.0,
+            (2.0, &[]),
+            8.0,
+            oval,
+        );
 
         assert_eq!(
             actual.data, expected.data,
@@ -3520,7 +3527,7 @@ fn roi_pixelated_highlighter_matches_full_canvas_reference() {
         if cr >= cl && cb >= ct {
             let comp = reference_composite_over_base(&expected, &base);
             let mut tmp = Canvas::from_rgba(w, h, comp);
-            tmp.blur_region(cl, ct, cr, cb, 8, false, shape, None);
+            tmp.blur_region((cl, ct, cr, cb), 8, false, shape, None);
             expected.blit_region_shaped(
                 cl,
                 ct,
@@ -3538,7 +3545,7 @@ fn roi_pixelated_highlighter_matches_full_canvas_reference() {
                 oval,
             );
         }
-        expected.fill_rect(li, ti, ri, bi, [255, 240, 0, 255], 0.5, round, oval);
+        expected.fill_rect((li, ti, ri, bi), [255, 240, 0, 255], 0.5, round, oval);
 
         assert_eq!(
             actual.data, expected.data,
@@ -3628,7 +3635,7 @@ fn roi_pixelated_line_marker_matches_full_canvas_reference() {
         if cr >= cl && cb >= ct {
             let comp = reference_composite_over_base(&expected, &base);
             let mut tmp = Canvas::from_rgba(w, h, comp);
-            tmp.blur_region(cl, ct, cr, cb, 8, false, 0, None);
+            tmp.blur_region((cl, ct, cr, cb), 8, false, 0, None);
             expected.blit_region(
                 cl,
                 ct,
