@@ -1,6 +1,7 @@
 use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::{GetLastError, HWND};
+use windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONWARNING;
 
 use crate::config::ProgramSettings;
 
@@ -309,6 +310,26 @@ pub(super) fn build_conflict_report(failed: &[Slot]) -> String {
 
 pub(super) static HOTKEY_SLOTS: Mutex<Vec<Slot>> = Mutex::new(Vec::new());
 
+/// Compute a 15-element array where entry `i` (0-based, slot `i + 1`) is `true`
+/// when that slot is present in `slots` and failed to register.
+pub(super) fn hotkey_conflict_flags_from_slots(slots: &[Slot]) -> [bool; 15] {
+    let mut conflicts = [false; 15];
+    for s in slots {
+        if !s.registered && (1..=15).contains(&s.id) {
+            conflicts[(s.id - 1) as usize] = true;
+        }
+    }
+    conflicts
+}
+
+/// Snapshot the live per-slot conflict flags from `HOTKEY_SLOTS`.
+pub(super) fn current_hotkey_conflicts() -> [bool; 15] {
+    HOTKEY_SLOTS
+        .lock()
+        .map(|slots| hotkey_conflict_flags_from_slots(&slots))
+        .unwrap_or([false; 15])
+}
+
 pub(super) fn register_hotkey_slots(hwnd: HWND, settings: &ProgramSettings) -> Vec<Slot> {
     let mut slots = decode_slots(settings);
     if hwnd.is_null() {
@@ -345,10 +366,12 @@ pub(super) fn reload_hotkeys(hwnd: HWND, settings: &ProgramSettings) {
     }
     let slots = register_hotkey_slots(hwnd, settings);
     let failed: Vec<Slot> = slots.iter().filter(|s| !s.registered).cloned().collect();
-    if !failed.is_empty() {
-        eprintln!("{}", build_conflict_report(&failed));
-    }
     if let Ok(mut guard) = HOTKEY_SLOTS.lock() {
         *guard = slots;
+    }
+    if !failed.is_empty() {
+        let report = build_conflict_report(&failed);
+        eprintln!("{report}");
+        super::show_messagebox(&report, MB_ICONWARNING);
     }
 }

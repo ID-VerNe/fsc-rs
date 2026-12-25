@@ -29,6 +29,8 @@ pub(super) const LB_INSERTSTRING: u32 = 0x0181;
 pub(super) const LB_SETCURSEL: u32 = 0x0186;
 pub(super) const LB_GETCURSEL: u32 = 0x0188;
 pub(super) const LBN_SELCHANGE: u16 = 1;
+pub(super) const BN_CLICKED: u16 = 0;
+pub(super) const CBN_SELCHANGE: u16 = 1;
 
 // Control IDs
 pub(super) const ID_TAB_CTRL: usize = 1000;
@@ -36,9 +38,17 @@ pub(super) const ID_OK: usize = 1010;
 pub(super) const ID_CANCEL: usize = 1011;
 pub(super) const ID_ERROR_LABEL: usize = 1012;
 
+pub(super) const ID_OUT_BROWSE: usize = 1020;
+
 pub(super) const ID_HK_LIST: usize = 2001;
 pub(super) const ID_HK_APPLY: usize = 2002;
 pub(super) const ID_HK_CLEAR: usize = 2003;
+pub(super) const ID_HK_CTRL: usize = 2004;
+pub(super) const ID_HK_ALT: usize = 2005;
+pub(super) const ID_HK_SHIFT: usize = 2006;
+pub(super) const ID_HK_WIN: usize = 2007;
+pub(super) const ID_HK_KEY: usize = 2008;
+pub(super) const ID_HK_WARN_CONFLICT: usize = 2009;
 
 /// Unscaled 96-DPI geometry for a child control so `WM_DPICHANGED` can
 /// re-layout every control cleanly without rounding drift.

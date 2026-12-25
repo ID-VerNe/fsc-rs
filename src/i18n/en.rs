@@ -648,12 +648,20 @@ pub const EN: &[(&str, &str)] = &[
     ("settings.dest.file", "To File (Save As)"),
     ("settings.dest.printer", "To Printer"),
     (
+        "settings.err.duplicate_hotkey",
+        "Duplicate hotkey: {combo}. Each shortcut must be unique.",
+    ),
+    (
         "settings.err.empty_template",
         "Filename template cannot be empty.",
     ),
     (
         "settings.err.invalid_delay",
         "Delay must be a whole number between 0 and 9 seconds.",
+    ),
+    (
+        "settings.general.single_key_shortcuts",
+        "Single-key shortcuts:",
     ),
     ("settings.hk.slot.1", "1. Active Window"),
     ("settings.hk.slot.10", "10. Fixed-Size Region"),
@@ -671,10 +679,15 @@ pub const EN: &[(&str, &str)] = &[
     ("settings.hk.slot.8", "8. Screen Color Picker"),
     ("settings.hk.slot.9", "9. Screen Ruler"),
     ("settings.hotkeys.clear", "Clear"),
+    ("settings.hotkeys.conflict_badge", "[Conflict]"),
     ("settings.hotkeys.key_label", "Key:"),
     ("settings.hotkeys.list_label", "Hotkey actions:"),
     ("settings.hotkeys.modifiers_group", "Modifiers"),
     ("settings.hotkeys.none", "(None)"),
+    (
+        "settings.hotkeys.warn_conflict",
+        "Show warning on startup if a hotkey conflicts",
+    ),
     ("settings.icon.large", "Large (24px)"),
     ("settings.icon.medium", "Medium (20px)"),
     ("settings.icon.small", "Small (16px)"),
@@ -682,10 +695,15 @@ pub const EN: &[(&str, &str)] = &[
     ("settings.lang.en", "English"),
     ("settings.lang.system", "System Default"),
     ("settings.lang.zh", "中文 (Simplified)"),
+    ("settings.output.browse", "Browse..."),
+    ("settings.output.browse_title", "Select auto-save folder"),
     (
         "settings.output.template_hint",
         "Tokens: $Y/$y (year), $M (month), $D (day), $H (hour), $N (min), $S (sec), # (seq)",
     ),
+    ("settings.shortcuts.disabled", "Disabled"),
+    ("settings.shortcuts.enabled", "Enabled (Canvas Focus)"),
+    ("settings.shortcuts.require_alt", "Require Alt Modifier"),
     // --- Accessibility (UI Automation names & live announcements) ---
     ("a11y.more_menu", "More"),
     ("a11y.zoom_in", "Zoom In"),

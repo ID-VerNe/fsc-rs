@@ -9,7 +9,7 @@
 //!   tier (`Small`, `Medium`, `Large`, `XL`).
 //! - Hotkeys: all 15 hotkey slots (Alt/Ctrl/Shift/Win modifiers + virtual key).
 //!
-//! Entry point: `pub fn show(settings: &mut ProgramSettings) -> bool`.
+//! Entry point: `pub fn show(settings: &mut ProgramSettings, hotkey_conflicts: &[bool; 15]) -> bool`.
 //! Returns `true` if the user clicked OK (having mutated `settings`), or
 //! `false` on Cancel / close.
 
@@ -49,13 +49,14 @@ mod tests;
 pub use model::*;
 
 use controls::{
-    scaled_control_rect, ControlLayout, ID_CANCEL, ID_HK_APPLY, ID_HK_CLEAR, ID_HK_LIST, ID_OK,
-    ID_TAB_CTRL, LBN_SELCHANGE,
+    get_window_string, scaled_control_rect, ControlLayout, BN_CLICKED, CBN_SELCHANGE, ID_CANCEL,
+    ID_HK_ALT, ID_HK_APPLY, ID_HK_CLEAR, ID_HK_CTRL, ID_HK_KEY, ID_HK_LIST, ID_HK_SHIFT, ID_HK_WIN,
+    ID_OK, ID_OUT_BROWSE, ID_TAB_CTRL, LBN_SELCHANGE,
 };
 use tabs::{
-    apply_controls_snapshot, apply_show_ops, build_action_buttons, build_capture_tab,
-    build_error_label, build_general_tab, build_hotkeys_tab, build_output_tab, build_tab_bar,
-    collect_tab_show_ops, read_controls_snapshot, read_hotkey_slot_edit,
+    apply_controls_snapshot, apply_show_ops, browse_for_folder, build_action_buttons,
+    build_capture_tab, build_error_label, build_general_tab, build_hotkeys_tab, build_output_tab,
+    build_tab_bar, collect_tab_show_ops, read_controls_snapshot, read_hotkey_slot_edit,
     sync_hotkey_editor_controls, update_hotkey_listbox_row, CaptureControls, GeneralControls,
     HotkeyControls, OutputControls,
 };
@@ -75,6 +76,9 @@ struct DialogRuntime {
     error_label: HWND,
     bg_brush: HBRUSH,
     state: SettingsDialogState,
+    initial_hotkeys: [(u8, u8); 15],
+    initial_conflicts: [bool; 15],
+    hotkey_editor_dirty: bool,
     active_tab: usize,
     tab_pages: [Vec<HWND>; 4],
     capture: CaptureControls,
@@ -110,6 +114,10 @@ enum DeferredAction {
         controls: HotkeyControls,
         clear: bool,
     },
+    BrowseAutoSaveDir {
+        owner: HWND,
+        edit_dir: HWND,
+    },
     AcceptAndClose {
         hwnd: HWND,
         tab_ctrl: HWND,
@@ -117,6 +125,7 @@ enum DeferredAction {
         capture: CaptureControls,
         output: OutputControls,
         general: GeneralControls,
+        hotkeys: HotkeyControls,
     },
     DpiChanged {
         hwnd: HWND,
@@ -176,13 +185,31 @@ fn drain_deferred_actions() {
                     if let Some((idx, new_val)) = read_hotkey_slot_edit(controls, clear) {
                         let updated = with_dlg(|d| {
                             d.state.hotkeys[idx] = new_val;
-                            d.state.hotkeys
+                            d.hotkey_editor_dirty = false;
+                            let conflicted =
+                                d.initial_conflicts[idx] && new_val == d.initial_hotkeys[idx];
+                            (d.state.hotkeys, conflicted)
                         });
-                        if let Some(hotkeys) = updated {
+                        if let Some((hotkeys, conflicted)) = updated {
                             if clear {
                                 sync_hotkey_editor_controls(controls, &hotkeys);
                             }
-                            update_hotkey_listbox_row(controls, idx, hotkeys[idx]);
+                            update_hotkey_listbox_row(controls, idx, hotkeys[idx], conflicted);
+                        }
+                    }
+                }
+                DeferredAction::BrowseAutoSaveDir { owner, edit_dir } => {
+                    let initial = if edit_dir.is_null() {
+                        String::new()
+                    } else {
+                        unsafe { get_window_string(edit_dir) }
+                    };
+                    if let Some(chosen) = browse_for_folder(owner, initial.trim()) {
+                        if !edit_dir.is_null() {
+                            let wide = crate::i18n::wide_nul(&chosen);
+                            unsafe {
+                                SetWindowTextW(edit_dir, wide.as_ptr());
+                            }
                         }
                     }
                 }
@@ -193,48 +220,71 @@ fn drain_deferred_actions() {
                     capture,
                     output,
                     general,
-                } => match read_controls_snapshot(capture, output, general) {
-                    Ok(snap) => {
-                        if !error_label.is_null() {
-                            let empty = crate::i18n::wide_nul("");
-                            unsafe {
-                                SetWindowTextW(error_label, empty.as_ptr());
-                            }
-                        }
+                    hotkeys,
+                } => {
+                    if let Some((idx, pending_val)) = read_hotkey_slot_edit(hotkeys, false) {
                         let _ = with_dlg(|d| {
-                            apply_controls_snapshot(&mut d.state, snap);
-                            d.accepted = true;
-                            d.done = true;
+                            if d.hotkey_editor_dirty
+                                || VK_CHOICES
+                                    .iter()
+                                    .any(|&(code, _)| code == d.state.hotkeys[idx].1)
+                            {
+                                d.state.hotkeys[idx] = pending_val;
+                                d.hotkey_editor_dirty = false;
+                            }
                         });
-                        if !hwnd.is_null() {
-                            unsafe {
-                                PostMessageW(hwnd, WM_NULL, 0, 0);
-                            }
-                        }
                     }
-                    Err(err) => {
-                        let target_tab = err.tab_index();
-                        if let Some(ops) = with_dlg(|d| collect_tab_show_ops(d, target_tab)) {
-                            apply_show_ops(&ops);
-                        }
-                        unsafe {
-                            if !tab_ctrl.is_null() {
-                                SendMessageW(tab_ctrl, TCM_SETCURSEL, target_tab, 0);
-                            }
+                    let current_hotkeys = with_dlg(|d| d.state.hotkeys).unwrap_or([(0u8, 0u8); 15]);
+                    match read_controls_snapshot(
+                        capture,
+                        output,
+                        general,
+                        hotkeys,
+                        &current_hotkeys,
+                    ) {
+                        Ok(snap) => {
                             if !error_label.is_null() {
-                                let msg = crate::i18n::wide_nul(crate::i18n::t(err.message_key()));
-                                SetWindowTextW(error_label, msg.as_ptr());
+                                let empty = crate::i18n::wide_nul("");
+                                unsafe {
+                                    SetWindowTextW(error_label, empty.as_ptr());
+                                }
                             }
-                            let focus_hwnd = match err {
-                                ValidationError::InvalidDelay => capture.edit_delay,
-                                ValidationError::EmptyFilenameTemplate => output.edit_template,
-                            };
-                            if !focus_hwnd.is_null() {
-                                SetFocus(focus_hwnd);
+                            let _ = with_dlg(|d| {
+                                apply_controls_snapshot(&mut d.state, snap);
+                                d.accepted = true;
+                                d.done = true;
+                            });
+                            if !hwnd.is_null() {
+                                unsafe {
+                                    PostMessageW(hwnd, WM_NULL, 0, 0);
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            let target_tab = err.tab_index();
+                            if let Some(ops) = with_dlg(|d| collect_tab_show_ops(d, target_tab)) {
+                                apply_show_ops(&ops);
+                            }
+                            unsafe {
+                                if !tab_ctrl.is_null() {
+                                    SendMessageW(tab_ctrl, TCM_SETCURSEL, target_tab, 0);
+                                }
+                                if !error_label.is_null() {
+                                    let msg = crate::i18n::wide_nul(&err.format_message());
+                                    SetWindowTextW(error_label, msg.as_ptr());
+                                }
+                                let focus_hwnd = match err {
+                                    ValidationError::InvalidDelay => capture.edit_delay,
+                                    ValidationError::EmptyFilenameTemplate => output.edit_template,
+                                    ValidationError::DuplicateHotkey { .. } => hotkeys.lb_hotkeys,
+                                };
+                                if !focus_hwnd.is_null() {
+                                    SetFocus(focus_hwnd);
+                                }
                             }
                         }
                     }
-                },
+                }
                 DeferredAction::DpiChanged {
                     hwnd,
                     new_dpi,
@@ -362,7 +412,7 @@ impl Drop for DialogSessionGuard {
 
 /// Open the modal Settings dialog. Returns `true` if the user clicked OK
 /// (mutating `settings`), or `false` on Cancel / close.
-pub fn show(settings: &mut ProgramSettings) -> bool {
+pub fn show(settings: &mut ProgramSettings, hotkey_conflicts: &[bool; 15]) -> bool {
     let icc = INITCOMMONCONTROLSEX {
         dwSize: mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
         dwICC: ICC_TAB_CLASSES,
@@ -436,7 +486,8 @@ pub fn show(settings: &mut ProgramSettings) -> bool {
         let (capture, tab0) = build_capture_tab(hwnd, &mut layouts, font, dpi, &init);
         let (output, tab1) = build_output_tab(hwnd, &mut layouts, font, dpi, &init);
         let (general, tab2) = build_general_tab(hwnd, &mut layouts, font, dpi, &init);
-        let (hotkeys, tab3) = build_hotkeys_tab(hwnd, &mut layouts, font, dpi, &init);
+        let (hotkeys, tab3) =
+            build_hotkeys_tab(hwnd, &mut layouts, font, dpi, &init, hotkey_conflicts);
         let error_label = build_error_label(hwnd, &mut layouts, font, dpi);
         build_action_buttons(hwnd, &mut layouts, font, dpi);
         (
@@ -450,6 +501,7 @@ pub fn show(settings: &mut ProgramSettings) -> bool {
         )
     };
 
+    let initial_hotkeys = init.hotkeys;
     let mut rt = Box::new(DialogRuntime {
         hwnd,
         dpi,
@@ -459,6 +511,9 @@ pub fn show(settings: &mut ProgramSettings) -> bool {
         error_label,
         bg_brush,
         state: init,
+        initial_hotkeys,
+        initial_conflicts: *hotkey_conflicts,
+        hotkey_editor_dirty: false,
         active_tab: 0,
         tab_pages,
         capture,
@@ -587,14 +642,34 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             match id {
                 ID_HK_LIST if notify == LBN_SELCHANGE => {
                     with_dlg_dispatch(|d| {
+                        d.hotkey_editor_dirty = false;
                         defer_action(DeferredAction::SyncHotkeyEditor {
                             controls: d.hotkeys,
                             hotkeys: d.state.hotkeys,
                         });
                     });
                 }
+                ID_HK_CTRL | ID_HK_ALT | ID_HK_SHIFT | ID_HK_WIN if notify == BN_CLICKED => {
+                    with_dlg_dispatch(|d| {
+                        d.hotkey_editor_dirty = true;
+                        defer_action(DeferredAction::ApplyHotkeySlotEdit {
+                            controls: d.hotkeys,
+                            clear: false,
+                        });
+                    });
+                }
+                ID_HK_KEY if notify == CBN_SELCHANGE => {
+                    with_dlg_dispatch(|d| {
+                        d.hotkey_editor_dirty = true;
+                        defer_action(DeferredAction::ApplyHotkeySlotEdit {
+                            controls: d.hotkeys,
+                            clear: false,
+                        });
+                    });
+                }
                 ID_HK_APPLY => {
                     with_dlg_dispatch(|d| {
+                        d.hotkey_editor_dirty = true;
                         defer_action(DeferredAction::ApplyHotkeySlotEdit {
                             controls: d.hotkeys,
                             clear: false,
@@ -603,9 +678,18 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 }
                 ID_HK_CLEAR => {
                     with_dlg_dispatch(|d| {
+                        d.hotkey_editor_dirty = false;
                         defer_action(DeferredAction::ApplyHotkeySlotEdit {
                             controls: d.hotkeys,
                             clear: true,
+                        });
+                    });
+                }
+                ID_OUT_BROWSE if notify == BN_CLICKED => {
+                    with_dlg_dispatch(|d| {
+                        defer_action(DeferredAction::BrowseAutoSaveDir {
+                            owner: d.hwnd,
+                            edit_dir: d.output.edit_dir,
                         });
                     });
                 }
@@ -618,6 +702,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                             capture: d.capture,
                             output: d.output,
                             general: d.general,
+                            hotkeys: d.hotkeys,
                         });
                     });
                 }

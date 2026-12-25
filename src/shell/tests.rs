@@ -1105,3 +1105,28 @@ fn spawn_background_save_writes_valid_png_atomically_off_thread() {
     assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn startup_conflict_warning_shows_by_default_unless_suppressed() {
+    assert!(should_show_startup_conflict_warning(None));
+    assert!(should_show_startup_conflict_warning(Some(false)));
+    assert!(!should_show_startup_conflict_warning(Some(true)));
+}
+
+#[test]
+fn hotkey_conflict_flags_from_slots_marks_only_failed_valid_slots() {
+    use super::hotkeys::hotkey_conflict_flags_from_slots;
+
+    let slots = vec![
+        slot(1, 1, 0x41, MODE_ACTIVE_WINDOW, true, 0),
+        slot(2, 5, 0x41, MODE_WINDOW_OBJECT, false, 1409),
+        slot(6, 7, 0x41, MODE_SCROLLING, false, 1409),
+        slot(0, 1, 0x42, 0, false, 1409),
+        slot(16, 1, 0x43, 0, false, 1409),
+    ];
+    let flags = hotkey_conflict_flags_from_slots(&slots);
+    for (idx, &flag) in flags.iter().enumerate() {
+        let expected = matches!(idx, 1 | 5);
+        assert_eq!(flag, expected, "unexpected conflict flag at index {idx}");
+    }
+}

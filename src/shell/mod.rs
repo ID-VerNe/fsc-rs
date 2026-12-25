@@ -58,6 +58,13 @@ use tray::{
     resolve_tray_menu_anchor, tray_v4_active, TrayAction, WinTraySink, WM_USER_FSC_TRAY,
 };
 
+/// Whether the startup hotkey conflict dialog should be shown.
+/// Defaults to `true` unless the user explicitly enabled suppression
+/// (`not_show_hotkey_conflict == Some(true)`).
+pub(super) fn should_show_startup_conflict_warning(not_show_hotkey_conflict: Option<bool>) -> bool {
+    !not_show_hotkey_conflict.unwrap_or(false)
+}
+
 /// Visible non-blocking message box for a capture failure.
 pub(super) fn show_messagebox(text: &str, icon: u32) {
     let caption = crate::i18n::wide_nul(crate::i18n::t("app.title"));
@@ -136,16 +143,15 @@ pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(),
     }
 
     // Conflict visibility: build the report, always log it to stderr.
-    // `not_show_hotkey_conflict` defaults to True (suppress the dialog);
-    // when it is False, show a non-blocking warning once at startup. The
+    // `not_show_hotkey_conflict` defaults to False (show the warning dialog);
+    // when it is True, startup alerts are suppressed per user preference. The
     // toolbar affordance for the slot survives later, so the action is not
     // lost.
     let failed: Vec<Slot> = slots.iter().filter(|s| !s.registered).cloned().collect();
     if !failed.is_empty() {
         let report = build_conflict_report(&failed);
         eprintln!("{report}");
-        let suppress = settings.not_show_hotkey_conflict.unwrap_or(true);
-        if !suppress {
+        if should_show_startup_conflict_warning(settings.not_show_hotkey_conflict) {
             show_messagebox(&report, MB_ICONWARNING);
         }
     }
