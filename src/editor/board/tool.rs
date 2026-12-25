@@ -287,30 +287,4 @@ impl Tool {
     pub fn short_name(self) -> &'static str {
         crate::i18n::t(self.short_name_key())
     }
-
-    /// Keyboard shortcut from the DFM `Hint` suffixes (F1…F12, Ctrl+F3/6/
-    /// 7/8/9/10). `""` = the original declares none.
-    pub fn shortcut(self) -> &'static str {
-        match self {
-            Tool::Select => "F1",
-            Tool::SelectImage => "F2",
-            Tool::TextRectBox => "F3",
-            Tool::Text => "F4",
-            Tool::Number => "F5",
-            Tool::Line => "F6",
-            Tool::Polyline => "F7",
-            Tool::PLine => "F8",
-            Tool::Rectangle1 => "F9",
-            Tool::Rectangle2 => "Ctrl+F9",
-            Tool::Ellipse1 => "F10",
-            Tool::Ellipse2 => "Ctrl+F10",
-            Tool::LMarker => "F11",
-            Tool::Marker => "F12",
-            Tool::Line2 => "Ctrl+F6",
-            Tool::Eraser => "Ctrl+F7",
-            Tool::Polygon => "Ctrl+F8",
-            Tool::TextOvalBox => "Ctrl+F3",
-            Tool::LLine | Tool::FloodFill | Tool::Blur | Tool::Bracket | Tool::Magnifier => "",
-        }
-    }
 }
