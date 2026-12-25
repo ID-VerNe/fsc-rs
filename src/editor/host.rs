@@ -92,28 +92,36 @@ pub enum Result {
 pub struct EditorHandle {
     tx: Sender<Cmd>,
     out: std::sync::Arc<std::sync::Mutex<Receiver<Result>>>,
+    ctx: std::sync::Arc<std::sync::OnceLock<egui::Context>>,
 }
 
 impl EditorHandle {
+    fn send(&self, cmd: Cmd) {
+        if self.tx.send(cmd).is_ok() {
+            if let Some(ctx) = self.ctx.get() {
+                ctx.request_repaint();
+            }
+        }
+    }
     pub fn open(&self, image: RgbaImage) {
-        let _ = self.tx.send(Cmd::Open {
+        self.send(Cmd::Open {
             image,
             t: Instant::now(),
         });
     }
     pub fn close(&self) {
-        let _ = self.tx.send(Cmd::Close);
+        self.send(Cmd::Close);
     }
     /// Show + focus the page without swapping its image.
     pub fn raise(&self) {
-        let _ = self.tx.send(Cmd::Raise);
+        self.send(Cmd::Raise);
     }
     pub fn save(&self, path: PathBuf) {
-        let _ = self.tx.send(Cmd::Save { path });
+        self.send(Cmd::Save { path });
     }
     /// Push a new icon tier to the page; it takes effect on the next frame.
     pub fn set_icon_size(&self, tier: IconSize) {
-        let _ = self.tx.send(Cmd::SetIconSize { tier });
+        self.send(Cmd::SetIconSize { tier });
     }
     /// Drain whatever the page has reported. Non-blocking.
     pub fn poll(&self) -> Vec<Result> {
@@ -139,6 +147,7 @@ pub fn spawn(theme: Theme, icon: IconSize) -> Option<EditorHandle> {
     let handle = EditorHandle {
         tx,
         out: std::sync::Arc::new(std::sync::Mutex::new(out_rx)),
+        ctx: std::sync::Arc::new(std::sync::OnceLock::new()),
     };
     // A clone goes to the page thread so the in-page 另存为… button can issue
     // the same `Save` command the shell side sends through `EditorHandle::save`.
@@ -228,6 +237,7 @@ struct Page {
     base: Option<RgbaImage>,
     base_tex: Option<egui::TextureHandle>,
     annot_tex: Option<egui::TextureHandle>,
+    chess_tex: Option<egui::TextureHandle>,
     font: Option<ab_glyph::FontArc>,
     /// Wall clock of the frame that serviced `Open`, for the D-to-first-paint
     /// measurement.
@@ -394,7 +404,8 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Result>, handle: EditorHandle, theme: Theme
     let result = eframe::run_native(
         crate::i18n::t("tb.draw"),
         options,
-        Box::new(move |_cc| {
+        Box::new(move |cc| {
+            let _ = handle.ctx.set(cc.egui_ctx.clone());
             let (save_tx, save_rx) = mpsc::channel();
             let page = Page {
                 rx,
@@ -404,6 +415,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Result>, handle: EditorHandle, theme: Theme
                 base: None,
                 base_tex: None,
                 annot_tex: None,
+                chess_tex: None,
                 font: raster::default_font(),
                 opened_at: None,
                 reported_first_paint: false,
@@ -957,28 +969,17 @@ impl Page {
         // (`EditorChessBoard`). A black mat made the image boundary and
         // empty space indistinguishable.
         if self.theme.chess {
-            let cell = 8.0;
-            let light = Color32::from_rgb(0xE8, 0xE8, 0xE8);
-            let dark = Color32::from_rgb(0xB4, 0xB4, 0xB4);
-            painter.rect_filled(rect, 0.0, light);
-            let mut y = rect.min.y;
-            let mut row = 0;
-            while y < rect.max.y {
-                let mut x = rect.min.x + if row % 2 == 0 { 0.0 } else { cell };
-                while x < rect.max.x {
-                    painter.rect_filled(
-                        Rect::from_min_size(
-                            egui::pos2(x, y),
-                            egui::vec2(cell.min(rect.max.x - x), cell.min(rect.max.y - y)),
-                        ),
-                        0.0,
-                        dark,
-                    );
-                    x += cell * 2.0;
-                }
-                y += cell;
-                row += 1;
-            }
+            let tex = self.chess_tex.get_or_insert_with(|| {
+                let dark = Color32::from_rgb(0xB4, 0xB4, 0xB4);
+                let light = Color32::from_rgb(0xE8, 0xE8, 0xE8);
+                let img = ColorImage::new([2, 2], vec![dark, light, light, dark]);
+                ctx.load_texture("chessboard", img, TextureOptions::NEAREST_REPEAT)
+            });
+            let uv = Rect::from_min_max(
+                egui::pos2(0.0, 0.0),
+                egui::pos2(rect.width() / 16.0, rect.height() / 16.0),
+            );
+            painter.image(tex.id(), rect, uv, Color32::WHITE);
         } else {
             painter.rect_filled(rect, 0.0, self.theme.mat);
         }
@@ -1134,22 +1135,33 @@ impl Page {
                 } else {
                     font_px * 1.2
                 };
-                let lines: Vec<&str> = edit.draft.split('\n').collect();
-                let line_idx = lines.len().saturating_sub(1);
-                let last_line = lines.last().copied().unwrap_or("");
-                let last_w = ui.fonts_mut(|f| {
+                let (line_idx, before_cursor, full_line) = edit.caret_line_context();
+                let before_w = ui.fonts_mut(|f| {
                     f.layout_no_wrap(
-                        last_line.to_owned(),
+                        before_cursor.to_owned(),
                         egui::FontId::proportional(font_px),
                         Color32::WHITE,
                     )
                     .size()
                     .x
                 });
+                let full_w = if before_cursor.len() == full_line.len() {
+                    before_w
+                } else {
+                    ui.fonts_mut(|f| {
+                        f.layout_no_wrap(
+                            full_line.to_owned(),
+                            egui::FontId::proportional(font_px),
+                            Color32::WHITE,
+                        )
+                        .size()
+                        .x
+                    })
+                };
                 let caret_x = match obj.text.align {
-                    model::Align::Left => sr.min.x + pad + last_w,
-                    model::Align::Center => sr.center().x + last_w * 0.5,
-                    model::Align::Right => sr.max.x - pad,
+                    model::Align::Left => sr.min.x + pad + before_w,
+                    model::Align::Center => sr.center().x - full_w * 0.5 + before_w,
+                    model::Align::Right => sr.max.x - pad - full_w + before_w,
                 }
                 .clamp(sr.min.x + 2.0, (sr.max.x - 2.0).max(sr.min.x + 2.0));
                 let caret_y = sr.min.y + pad + (line_idx as f32) * line_h;
@@ -1316,19 +1328,22 @@ fn color_swatch(ui: &mut egui::Ui, color: &mut Color32, name: &str) -> egui::Res
     // colour identity instead of relying on memory. Placement goes through
     // the shared `widget_tooltip` strategy (above, edge-flip, horizontal
     // clamp), same as every other widget (issue #49, follow-up to #26).
-    let tip = format!(
-        "{}({}, {}, {})",
-        crate::i18n::t("fld.rgb"),
-        color.r(),
-        color.g(),
-        color.b()
-    );
-    host_ui::widget_tooltip(ui, &resp, &tip, rect);
+    if resp.hovered() {
+        let tip = format!(
+            "{}({}, {}, {})",
+            crate::i18n::t("fld.rgb"),
+            color.r(),
+            color.g(),
+            color.b()
+        );
+        host_ui::widget_tooltip(ui, &resp, &tip, rect);
+    }
     // Palette popup anchored to the swatch; clicking a swatch in the
     // palette closes it (PopupCloseBehavior::Selection closes on any
     // interaction outside, and we also close explicitly on pick).
     let popup = egui::Popup::from_toggle_button_response(&resp);
-    let trace = std::env::var_os("FSC_RS_TRACE").is_some();
+    static TRACE_SWATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let trace = *TRACE_SWATCH.get_or_init(|| std::env::var_os("FSC_RS_TRACE").is_some());
     // Only the swatch itself is traced under `FSC_RS_TRACE`; palette
     // entries are traced when their popup opens (see below), so a harness
     // can address `pal red` after clicking the named swatch.
@@ -1573,6 +1588,7 @@ mod tests {
         let handle = EditorHandle {
             tx,
             out: Arc::new(Mutex::new(out_rx)),
+            ctx: Arc::new(std::sync::OnceLock::new()),
         };
 
         // `save` issues the `Cmd::Save` command on the inbound channel.
@@ -1671,6 +1687,7 @@ mod tests {
         let handle = EditorHandle {
             tx,
             out: Arc::new(Mutex::new(out_rx)),
+            ctx: Arc::new(std::sync::OnceLock::new()),
         };
 
         // `set_icon_size` pushes the tier over the inbound channel; the page
@@ -1694,7 +1711,23 @@ mod tests {
         let _ = super::host_ui::take_tooltip_calls();
         let ctx = egui::Context::default();
         let mut color = egui::Color32::from_rgb(12, 34, 56);
+        let mut swatch_rect = egui::Rect::NOTHING;
+        // Pass 1: lay out the swatch without hovering; tooltip must be skipped.
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            swatch_rect = super::color_swatch(ui, &mut color, "test").rect;
+        });
+        out.textures_delta.clear();
+        assert!(
+            super::host_ui::take_tooltip_calls().is_empty(),
+            "unhovered color_swatch must not run widget_tooltip"
+        );
+
+        // Pass 2: hover the swatch centre; tooltip must route through widget_tooltip.
+        let hover_input = egui::RawInput {
+            events: vec![egui::Event::PointerMoved(swatch_rect.center())],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(hover_input, |ui| {
             super::color_swatch(ui, &mut color, "test");
         });
         out.textures_delta.clear();
@@ -1717,6 +1750,7 @@ mod tests {
         let handle = EditorHandle {
             tx,
             out: std::sync::Arc::new(std::sync::Mutex::new(rrx)),
+            ctx: std::sync::Arc::new(std::sync::OnceLock::new()),
         };
         let mut status = String::new();
 
@@ -1737,6 +1771,7 @@ mod tests {
         let handle = EditorHandle {
             tx,
             out: std::sync::Arc::new(std::sync::Mutex::new(out_rx)),
+            ctx: std::sync::Arc::new(std::sync::OnceLock::new()),
         };
         let mut img = RgbaImage::new(w, h);
         img.data.fill(200);
@@ -1758,6 +1793,7 @@ mod tests {
             base: Some(img),
             base_tex: None,
             annot_tex: None,
+            chess_tex: None,
             font,
             opened_at: None,
             reported_first_paint: false,
@@ -1854,6 +1890,87 @@ mod tests {
             page.base_tex.as_ref().map(|t| t.id()),
             base_id_1,
             "pixel edit must trigger a fresh base texture upload"
+        );
+    }
+
+    #[test]
+    fn editor_handle_send_wakes_bound_context() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (_out_tx, out_rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        // Warm up 3 passes so a fresh egui::Context settles to idle.
+        for t in [1.0, 2.0, 3.0] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(t),
+                    ..Default::default()
+                },
+                |_ui| {},
+            );
+            out.textures_delta.clear();
+        }
+        assert!(!ctx.has_requested_repaint());
+
+        let ctx_lock = std::sync::Arc::new(std::sync::OnceLock::new());
+        let _ = ctx_lock.set(ctx.clone());
+        let handle = EditorHandle {
+            tx,
+            out: std::sync::Arc::new(std::sync::Mutex::new(out_rx)),
+            ctx: ctx_lock,
+        };
+
+        handle.raise();
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Raise)));
+        assert!(
+            ctx.has_requested_repaint(),
+            "sending a command must wake the bound egui::Context"
+        );
+    }
+
+    #[test]
+    fn draw_canvas_chessboard_emits_single_textured_mesh() {
+        let ctx = egui::Context::default();
+        let mut page = test_page_with_base(32, 24);
+        page.theme.chess = true;
+        // Drop base so draw_canvas paints only the chessboard background and
+        // returns before drawing the image/border.
+        page.base = None;
+        page.board.pixels = None;
+
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1600.0, 960.0));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            page.draw_canvas(ui, &ctx, rect);
+        });
+        out.textures_delta.clear();
+
+        let chess_id = page
+            .chess_tex
+            .as_ref()
+            .expect("chess_tex must be lazily initialized")
+            .id();
+        let mut chess_meshes = 0usize;
+        let mut total_shapes = 0usize;
+        for clipped in &out.shapes {
+            total_shapes += 1;
+            if let egui::Shape::Mesh(mesh) = &clipped.shape {
+                if mesh.texture_id == chess_id {
+                    chess_meshes += 1;
+                    assert_eq!(mesh.vertices.len(), 4, "single tiled quad has 4 vertices");
+                    assert_eq!(mesh.indices.len(), 6, "single tiled quad has 2 triangles");
+                    let max_u = mesh.vertices.iter().map(|v| v.uv.x).fold(0.0f32, f32::max);
+                    let max_v = mesh.vertices.iter().map(|v| v.uv.y).fold(0.0f32, f32::max);
+                    assert!((max_u - rect.width() / 16.0).abs() < 1e-3);
+                    assert!((max_v - rect.height() / 16.0).abs() < 1e-3);
+                }
+            }
+        }
+        assert_eq!(
+            chess_meshes, 1,
+            "chessboard must emit exactly one textured mesh"
+        );
+        assert!(
+            total_shapes <= 2,
+            "chessboard must not emit O(W * H) quads, got {total_shapes} shapes"
         );
     }
 

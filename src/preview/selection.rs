@@ -288,11 +288,11 @@ impl SelectionMask {
         let mut active: Vec<Edge> = Vec::new();
         let mut xs: Vec<f64> = Vec::new();
 
-        for row in 0..h {
+        for (row, bucket) in buckets.iter().enumerate() {
             let sy = sel.t + row as i32;
             active.retain(|e| sy < e.y_end);
-            if !buckets[row].is_empty() {
-                active.extend_from_slice(&buckets[row]);
+            if !bucket.is_empty() {
+                active.extend_from_slice(bucket);
             }
             if active.len() < 2 {
                 continue;
@@ -305,7 +305,7 @@ impl SelectionMask {
             xs.sort_unstable_by(|a, b| a.total_cmp(b));
 
             let row_base = row * w;
-            for span in xs.chunks_exact(2) {
+            for span in xs.as_chunks::<2>().0 {
                 let s = col_bound(span[0], sel.l, sel.r);
                 let e = col_bound(span[1], sel.l, sel.r);
                 if e <= s {

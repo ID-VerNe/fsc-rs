@@ -28,6 +28,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::capture::freeze::{DesktopRect, FrozenDesktop};
 use crate::capture::overlay::CaptureResult;
+use crate::capture::overlay_win32::{hiword_i16, loword_i16};
 use crate::config::ProgramSettings;
 use crate::win32_gdi::DibSection;
 
@@ -200,11 +201,11 @@ pub fn crop_polygon_bgr(
     let mut xs: Vec<f64> = Vec::new();
     let row_bytes = w_usize * 3;
 
-    for row in 0..h_usize {
+    for (row, bucket) in buckets.iter().enumerate() {
         let sy = y0 + row as i32;
         active.retain(|e| sy < e.y_end);
-        if !buckets[row].is_empty() {
-            active.extend_from_slice(&buckets[row]);
+        if !bucket.is_empty() {
+            active.extend_from_slice(bucket);
         }
 
         let dst_row = row * row_bytes;
@@ -228,8 +229,7 @@ pub fn crop_polygon_bgr(
 
         let src_row = sy as usize * stride;
         let mut cursor = x0;
-        let mut pair = xs.chunks_exact(2);
-        for span in &mut pair {
+        for span in xs.as_chunks::<2>().0 {
             let s = scanline_col_bound(span[0], x0, x1);
             let e = scanline_col_bound(span[1], x0, x1);
             if s > cursor {
@@ -264,14 +264,6 @@ pub fn crop_polygon_bgr(
         }
     }
     Some((x0, y0, w, h, out))
-}
-
-fn loword_i16(lp: LPARAM) -> i32 {
-    (lp as usize & 0xFFFF) as u16 as i16 as i32
-}
-
-fn hiword_i16(lp: LPARAM) -> i32 {
-    ((lp as usize >> 16) & 0xFFFF) as u16 as i16 as i32
 }
 
 /// Entry point for Freehand Region capture.
@@ -426,6 +418,7 @@ fn finish_accept(st: &mut FreehandState) {
             width: w,
             height: h,
             pixels,
+            output_override: Default::default(),
         });
     } else {
         st.result = None;

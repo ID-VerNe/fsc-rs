@@ -34,17 +34,19 @@ use windows_sys::Win32::System::DataExchange::{
 use windows_sys::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
+use windows_sys::Win32::UI::Accessibility::NotifyWinEvent;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
 use windows_sys::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, AppendMenuW, CreatePopupMenu, CreateWindowExA, DestroyMenu, DestroyWindow,
     DispatchMessageA, GetClientRect, GetCursorPos, GetMessageA, GetSystemMetrics, IsWindowVisible,
-    LoadCursorA, MessageBoxW, PostMessageW, RegisterClassExA, SetForegroundWindow, SetTimer,
-    ShowWindow, TrackPopupMenu, TranslateMessage, UnregisterClassA, CS_HREDRAW, CS_VREDRAW,
-    IDC_ARROW, IDYES, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_YESNO, MF_CHECKED,
-    MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOW, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    WS_EX_ACCEPTFILES, WS_OVERLAPPEDWINDOW,
+    KillTimer, LoadCursorA, MessageBoxW, PostMessageW, RegisterClassExA, SetForegroundWindow,
+    SetTimer, ShowWindow, TrackPopupMenu, TranslateMessage, UnregisterClassA, CHILDID_SELF,
+    CS_HREDRAW, CS_VREDRAW, EVENT_OBJECT_LIVEREGIONCHANGED, IDC_ARROW, IDYES, MB_DEFBUTTON2,
+    MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_YESNO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
+    MSG, OBJID_CLIENT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOW, TPM_RETURNCMD, TPM_RIGHTBUTTON, WS_EX_ACCEPTFILES,
+    WS_OVERLAPPEDWINDOW,
 };
 
 use crate::editor::host::{EditorHandle, Result as DrawResult};
@@ -55,6 +57,9 @@ use crate::winvis::{force_foreground, Action, Role, VisState, WinEvent};
 /// something has to drain it; a timer is the cheapest thing that does.
 const POLL_MS: u32 = 30;
 const POLL_TIMER: usize = 1;
+/// Auto-clear interval for transient status bar feedback (e.g. copy status).
+const STATUS_CLEAR_MS: u32 = 3000;
+const STATUS_CLEAR_TIMER: usize = 2;
 
 /// Mat colour behind the image (`EditorBackgroundColor`, `0xC8C8C8` in
 /// `fsc.db`; spec 04 §5.2).
@@ -105,14 +110,8 @@ fn info_line(dims: &str) -> String {
 /// clamped by the *window size*, not by a fixed 100 px, so a saved
 /// `lastX` near the right edge cannot push most of the frame off-screen.
 fn clamp_geometry(
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    vx: i32,
-    vy: i32,
-    vw: i32,
-    vh: i32,
+    (x, y, w, h): (i32, i32, i32, i32),
+    (vx, vy, vw, vh): (i32, i32, i32, i32),
 ) -> (i32, i32, i32, i32) {
     let w = w.clamp(320, vw - 40);
     let h = h.clamp(240, vh - 80);
@@ -394,8 +393,6 @@ pub struct Preview {
     fit: bool,
     /// Top-left of the visible region in image px, when not fitted.
     scroll: (i32, i32),
-    #[allow(dead_code)]
-    settings: ProgramSettings,
     /// Set when the user pressed `D`; the shell drains it after `run`.
     pub draw_requested: bool,
     pub closed: bool,
@@ -412,6 +409,9 @@ pub struct Preview {
     /// First-frame latency probe (issue #73): armed in `open()`, consumed on
     /// the first `WM_PAINT` under `FSC_RS_TRACE`.
     opened_at: Option<std::time::Instant>,
+    /// Transient status message displayed in the bottom status bar and
+    /// announced to assistive technologies on copy success.
+    status_message: Option<String>,
 }
 
 impl Preview {
@@ -457,14 +457,13 @@ impl Preview {
             let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
             let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
             let (x, y, w, h) = clamp_geometry(
-                settings.last_x.unwrap_or(327) as i32,
-                settings.last_y.unwrap_or(191) as i32,
-                settings.last_width.unwrap_or(698) as i32,
-                settings.last_height.unwrap_or(478) as i32,
-                va,
-                vt,
-                vw.max(800),
-                vh.max(600),
+                (
+                    settings.last_x.unwrap_or(327) as i32,
+                    settings.last_y.unwrap_or(191) as i32,
+                    settings.last_width.unwrap_or(698) as i32,
+                    settings.last_height.unwrap_or(478) as i32,
+                ),
+                (va, vt, vw.max(800), vh.max(600)),
             );
 
             let style = WS_OVERLAPPEDWINDOW;
@@ -524,13 +523,13 @@ impl Preview {
                 zoom: 100.0,
                 fit: true,
                 scroll: (0, 0),
-                settings,
                 draw_requested: false,
                 closed: false,
                 editor,
                 last_saved: None,
                 vis: VisState::new(),
                 opened_at: None,
+                status_message: None,
             })
         }
     }
@@ -1070,14 +1069,12 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     p.resize_menu();
                     true
                 }
+                b'C' | b'c' if ctrl && shift => {
+                    p.copy_with_feedback(true);
+                    true
+                }
                 b'C' | b'c' if ctrl => {
-                    let copied = p.copy_image_or_selection(false);
-                    if !copied {
-                        p.notify_copy_failed();
-                    }
-                    // Close the current tab (or the preview window if it is
-                    // the last tab) after copying its image to the clipboard.
-                    p.request_close_after_copy(copied);
+                    p.copy_with_feedback(false);
                     true
                 }
                 b'X' | b'x' if ctrl => {
@@ -1193,6 +1190,8 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         WM_TIMER => {
             if wp == POLL_TIMER {
                 let _ = with_live_dispatch(|p| p.poll_draw());
+            } else if wp == STATUS_CLEAR_TIMER {
+                let _ = with_live_dispatch(|p| p.clear_status_message());
             }
             0
         }
@@ -1211,8 +1210,12 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 trace(true, format_args!("WM_DESTROY hwnd={hwnd:?}"));
             }
             OPEN_PREVIEW.store(std::ptr::null_mut(), Ordering::Release);
+            if !hwnd.is_null() {
+                KillTimer(hwnd, STATUS_CLEAR_TIMER);
+            }
             let _ = with_live(|p| unsafe {
                 p.closed = true;
+                p.status_message = None;
                 if !p.mem_dc.is_null() {
                     DeleteDC(p.mem_dc);
                     p.mem_dc = std::ptr::null_mut();
@@ -1392,13 +1395,13 @@ mod safety_tests {
             zoom: 100.0,
             fit: true,
             scroll: (0, 0),
-            settings: crate::config::ProgramSettings::default(),
             draw_requested: false,
             closed: false,
             editor: None,
             last_saved: None,
             vis: VisState::new(),
             opened_at: None,
+            status_message: None,
         };
         let _guard = LiveSessionGuard::enter(&mut p as *mut Preview, std::ptr::null_mut());
         let nested = with_live(|_outer| with_live(|_inner| 123usize));

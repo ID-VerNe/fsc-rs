@@ -31,7 +31,7 @@ use super::{
 /// (spec 04 §4.1).
 pub(super) fn route_capture_output(
     settings: &mut ProgramSettings,
-    _db_path: Option<&Path>,
+    db_path: Option<&Path>,
     r: &crate::capture::overlay::CaptureResult,
     editor: &Option<EditorHandle>,
     shell_hwnd: HWND,
@@ -42,6 +42,57 @@ pub(super) fn route_capture_output(
     // Leave a debug PNG behind for the harness only when FSC_RS_DEBUG_DUMP is enabled
     // (uses FSC_RS_OUT when set).
     save_debug_png(&image);
+
+    match r.output_override {
+        crate::capture::overlay::CaptureOutputOverride::Clipboard => {
+            if crate::editor::clipboard::set_image_with_owner(
+                shell_hwnd,
+                &image.data,
+                image.width,
+                image.height,
+            ) {
+                println!(
+                    "[output] copied {}x{} to clipboard (overlay Ctrl+C)",
+                    image.width, image.height
+                );
+            } else {
+                eprintln!("[output] clipboard copy failed (overlay Ctrl+C)");
+                show_messagebox(crate::i18n::t("err.copy_failed"), MB_ICONERROR);
+            }
+            apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
+            return;
+        }
+        crate::capture::overlay::CaptureOutputOverride::SavePng => {
+            let initial_dir = auto_save_dir(settings);
+            let serial = (settings.auto_serial.unwrap_or(0).max(0) as u32) + 1;
+            let tpl = settings
+                .filename_template_w
+                .as_deref()
+                .unwrap_or("$Y-$M-$D_#####");
+            let stem = expand_filename_template(tpl, LocalDateTime::now(), serial);
+            let default_name = format!("{stem}.png");
+            if let Some(path) =
+                crate::editor::filedialog::save_png(&default_name, Some(&initial_dir), panel)
+            {
+                match image.save_png(&path) {
+                    Ok(()) => {
+                        println!("[output] saved PNG to {} (overlay Ctrl+S)", path.display());
+                        record_last_saved_path(&path, settings, db_path);
+                    }
+                    Err(e) => {
+                        eprintln!("[output] PNG save failed (overlay Ctrl+S): {e}");
+                        show_messagebox(
+                            &format!("{}\n{e}", crate::i18n::t("err.save")),
+                            MB_ICONERROR,
+                        );
+                    }
+                }
+            }
+            apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
+            return;
+        }
+        crate::capture::overlay::CaptureOutputOverride::Default => {}
+    }
 
     let dest = CaptureDest::from_setting(settings.capture_destination);
     let auto_copy = settings.auto_copy_to_clipboard.unwrap_or(false);
@@ -848,7 +899,13 @@ fn print_image(img: &crate::image::RgbaImage, owner: HWND) -> Result<(), String>
 
         // Top-down 32-bit BGRA for StretchDIBits.
         let mut bgra = vec![0u8; img.width * img.height * 4];
-        for (src, dst) in img.data.chunks_exact(4).zip(bgra.chunks_exact_mut(4)) {
+        for (src, dst) in img
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(bgra.as_chunks_mut::<4>().0.iter_mut())
+        {
             dst[0] = src[2];
             dst[1] = src[1];
             dst[2] = src[0];
@@ -871,7 +928,7 @@ fn print_image(img: &crate::image::RgbaImage, owner: HWND) -> Result<(), String>
             bmiColors: [mem::zeroed()],
         };
 
-        SetStretchBltMode(hdc, HALFTONE as i32);
+        SetStretchBltMode(hdc, HALFTONE);
         let lines = StretchDIBits(
             hdc,
             dst_x,
@@ -900,7 +957,7 @@ fn print_image(img: &crate::image::RgbaImage, owner: HWND) -> Result<(), String>
 /// DIB BGR -> RGBA.
 fn bgr_to_rgba(r: &crate::capture::overlay::CaptureResult) -> crate::image::RgbaImage {
     let mut out = crate::image::RgbaImage::new(r.width as usize, r.height as usize);
-    for (i, px) in r.pixels.chunks_exact(3).enumerate() {
+    for (i, px) in r.pixels.as_chunks::<3>().0.iter().enumerate() {
         let o = i * 4;
         out.data[o] = px[2];
         out.data[o + 1] = px[1];

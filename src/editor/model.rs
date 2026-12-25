@@ -85,6 +85,7 @@ pub enum Kind {
 
 impl Kind {
     /// The ImageEn kind number this maps to (spec 05 §2.1).
+    #[cfg(test)]
     pub fn image_en_kind(self) -> u32 {
         match self {
             Kind::Line | Kind::Arrow => 1,
@@ -376,6 +377,8 @@ pub fn handle_at(rect: Rect, p: Pos2, tol: f32) -> Option<usize> {
     None
 }
 
+// Variant names mirror Delphi TPenStyle dash patterns (Dash, DashDot, DashDotDot).
+#[allow(clippy::enum_variant_names)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dash {
     Solid,
@@ -399,6 +402,7 @@ impl Dash {
 
     /// The original's object record stores a dash *code* 0..4 (`+0x38`,
     /// spec 06 §1.1). The display order is `0,1,3,4,2` (spec 06 §3.2 [C]).
+    #[cfg(test)]
     pub fn code(self) -> u8 {
         match self {
             Dash::Solid => 0,
@@ -410,6 +414,7 @@ impl Dash {
     }
 
     /// Inverse of `code`.
+    #[cfg(test)]
     pub fn from_code(code: u8) -> Dash {
         match code {
             0 => Dash::Solid,
@@ -606,11 +611,13 @@ impl Default for Style {
 
 impl Style {
     /// Transparency 0..255 for the object record (`+0x14`), spec 06 §10.2.
+    #[cfg(test)]
     pub fn transparency255(&self) -> u8 {
         (self.transparency as f32 / 100.0 * 255.0).round() as u8
     }
 
     /// Transparency percent from an object record value.
+    #[cfg(test)]
     pub fn from_transparency255(v: u8) -> u8 {
         (v as f32 / 255.0 * 100.0).round() as u8
     }
@@ -967,8 +974,10 @@ mod tests {
     #[test]
     fn transparency_round_trips_through_255() {
         // Spec 06 §10.2: Round(pos / 100 * 255).
-        let mut s = Style::default();
-        s.transparency = 50;
+        let mut s = Style {
+            transparency: 50,
+            ..Default::default()
+        };
         assert_eq!(s.transparency255(), 128); // 127.5 rounds to 128
         assert_eq!(Style::from_transparency255(128), 50);
         s.transparency = 0;

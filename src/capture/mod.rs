@@ -14,6 +14,7 @@ pub mod freeze;
 pub mod hit;
 pub mod magnifier;
 pub mod overlay;
+mod overlay_win32;
 pub mod ruler;
 pub mod scroll;
 pub mod scroll_engine;
@@ -88,6 +89,7 @@ pub fn run_full_screen(settings: &ProgramSettings) -> Option<overlay::CaptureRes
         width: d.width,
         height: d.height,
         pixels,
+        output_override: overlay::CaptureOutputOverride::Default,
     })
 }
 

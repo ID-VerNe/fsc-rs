@@ -2,13 +2,19 @@ use super::dispatch::{
     explorer_exe_path, explorer_path_from_windows_dir, plan_capture_outcome, resolve_explorer_path,
     resolve_explorer_path_from, windows_directory_with,
 };
-use super::hotkeys::{mode_for_slot, mode_label, vk_label};
-use super::output::{
-    auto_save_image, debug_dump_path, decide_direct_draw_route, find_next_available_path,
-    is_debug_dump_enabled, resolve_auto_save_target, sanitize_filename_stem, save_rgba_to_path,
-    spawn_background_save, DirectDrawRoute,
+use super::hotkeys::{
+    mode_for_slot, mode_label, vk_label, MODE_ACTIVE_WINDOW, MODE_CROSSHAIR, MODE_FIXED_REGION,
+    MODE_FOCUS, MODE_FREEHAND, MODE_FULL_SCREEN, MODE_MAGNIFIER, MODE_PASTE_CLIPBOARD, MODE_PICKER,
+    MODE_REPEAT, MODE_RULER, MODE_SETTINGS,
 };
-use super::tray::{render_tray_bgra, tray_icon_for, TrayLifecycle};
+use super::menu::{delay_menu_index, delay_secs_from_menu_index, CaptureDest};
+use super::output::{
+    auto_save_extension, auto_save_image, debug_dump_path, decide_direct_draw_route,
+    expand_filename_template, find_next_available_path, is_debug_dump_enabled,
+    resolve_auto_save_target, sanitize_filename_stem, save_rgba_to_path, spawn_background_save,
+    DirectDrawRoute, LocalDateTime,
+};
+use super::tray::{render_tray_bgra, tray_icon_for, TrayIconSink, TrayLifecycle};
 use super::*;
 use crate::winvis::{Action, Role, WinEvent};
 
@@ -800,6 +806,130 @@ fn debug_dump_is_disabled_by_default_and_requires_explicit_opt_in() {
         let blank_out = debug_dump_path(Some(val), Some("   "))
             .expect("blank FSC_RS_OUT should fall back to temp dir");
         assert_eq!(blank_out, std::env::temp_dir().join("fsc-rs-capture.png"));
+    }
+}
+
+fn assert_clean_menu_tree(entries: &[super::menu::MenuEntry], path: &str) {
+    use super::menu::MenuEntry;
+    use windows_sys::Win32::UI::WindowsAndMessaging::MF_GRAYED;
+
+    assert!(!entries.is_empty(), "menu {path} must not be empty");
+    assert!(
+        !matches!(entries.first(), Some(MenuEntry::Separator)),
+        "menu {path} must not start with a separator"
+    );
+    assert!(
+        !matches!(entries.last(), Some(MenuEntry::Separator)),
+        "menu {path} must not end with a separator"
+    );
+    for pair in entries.windows(2) {
+        assert!(
+            !(matches!(pair[0], MenuEntry::Separator) && matches!(pair[1], MenuEntry::Separator)),
+            "menu {path} must not contain adjacent separators"
+        );
+    }
+    for entry in entries {
+        match entry {
+            MenuEntry::Item { flags, label, .. } => {
+                assert_eq!(
+                    flags & MF_GRAYED,
+                    0,
+                    "menu {path} item {label:?} must not have MF_GRAYED"
+                );
+            }
+            MenuEntry::Separator => {}
+            MenuEntry::Submenu { label, items } => {
+                assert_clean_menu_tree(items, &format!("{path} > {label}"));
+            }
+        }
+    }
+}
+
+fn collect_menu_labels(entries: &[super::menu::MenuEntry], out: &mut Vec<String>) {
+    use super::menu::MenuEntry;
+
+    for entry in entries {
+        match entry {
+            MenuEntry::Item { label, .. } => out.push(label.clone()),
+            MenuEntry::Separator => {}
+            MenuEntry::Submenu { label, items } => {
+                out.push(label.clone());
+                collect_menu_labels(items, out);
+            }
+        }
+    }
+}
+
+#[test]
+fn output_menu_lists_only_six_supported_destinations_without_grayed_items() {
+    use super::menu::{output_menu_entries, MenuEntry, TRAY_DEST_BASE};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MF_CHECKED, MF_GRAYED};
+
+    let settings = ProgramSettings {
+        capture_destination: Some(CaptureDest::File.as_setting()),
+        ..ProgramSettings::default()
+    };
+
+    for include_options in [false, true] {
+        let entries = output_menu_entries(&settings, include_options);
+        assert_clean_menu_tree(&entries, "output");
+
+        let dest_items: Vec<(usize, u32, &str)> = entries
+            .iter()
+            .filter_map(|e| match e {
+                MenuEntry::Item { flags, id, label }
+                    if (TRAY_DEST_BASE..TRAY_DEST_BASE + 12).contains(id) =>
+                {
+                    Some((*id, *flags, label.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(dest_items.len(), 6);
+        for (i, (id, flags, label)) in dest_items.iter().enumerate() {
+            assert_eq!(*id, TRAY_DEST_BASE + i);
+            assert_eq!(*flags & MF_GRAYED, 0);
+            assert_eq!(*label, crate::i18n::t(&format!("tray.dest.{i}")));
+            let expect_checked = i == CaptureDest::File.menu_index();
+            assert_eq!((*flags & MF_CHECKED) != 0, expect_checked);
+        }
+    }
+}
+
+#[test]
+fn tray_menu_omits_unimplemented_commands_and_empty_separators() {
+    use super::menu::tray_menu_entries;
+
+    let settings = ProgramSettings::default();
+    let entries = tray_menu_entries(&settings);
+    assert_clean_menu_tree(&entries, "tray");
+
+    let mut labels = Vec::new();
+    collect_menu_labels(&entries, &mut labels);
+
+    let omitted_keys = [
+        "tray.auto_caption",
+        "tray.auto_watermark",
+        "tray.open_file_new",
+        "cmd.interval_capture",
+        "cmd.recorder",
+        "cmd.acquire_scanner",
+        "cmd.to_pdf",
+        "cmd.join_images",
+        "tray.dest.6",
+        "tray.dest.7",
+        "tray.dest.8",
+        "tray.dest.9",
+        "tray.dest.10",
+        "tray.dest.11",
+    ];
+    for key in omitted_keys {
+        let text = crate::i18n::t(key);
+        assert!(
+            !labels.iter().any(|l| l == text),
+            "unimplemented menu item {key} ({text:?}) must be omitted from tray menu"
+        );
     }
 }
 

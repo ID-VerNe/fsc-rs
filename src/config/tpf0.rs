@@ -492,9 +492,9 @@ pub fn as_set(v: &Value) -> Option<Vec<String>> {
 
 /// Picks the narrowest `vaString`/`vaLString`/`vaUTF8String` encoding that can
 /// hold `s`, which is what Delphi's writer does.
-pub fn encode_string(s: &String) -> Value {
+pub fn encode_string(s: &str) -> Value {
     if s.chars().any(|c| c as u32 > 0xFF) {
-        return Value::Utf8(s.clone());
+        return Value::Utf8(s.to_owned());
     }
     let bytes: Vec<u8> = s.chars().map(|c| c as u8).collect();
     if bytes.len() <= 255 {
@@ -521,10 +521,7 @@ mod tests {
                     b"CaptionFontStyle".to_vec(),
                     Value::Set(vec![b"fsBold".to_vec()]),
                 ),
-                (
-                    b"TemplateListW".to_vec(),
-                    encode_string(&"a\r\nb".to_string()),
-                ),
+                (b"TemplateListW".to_vec(), encode_string("a\r\nb")),
             ],
         };
         let bytes = encode(&root);
