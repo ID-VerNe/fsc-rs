@@ -218,9 +218,27 @@ pub(super) fn paint_object(
                         let cr = ri.min(canvas.width as i64 - 1);
                         let cb = bi.min(canvas.height as i64 - 1);
                         if cr >= cl && cb >= ct {
-                            let comp = composite_over_base(canvas, b);
-                            let mut tmp = Canvas::from_rgba(canvas.width, canvas.height, comp);
-                            tmp.blur_region(cl, ct, cr, cb, 8, false, shape, None);
+                            let roi_w = (cr - cl + 1) as usize;
+                            let roi_h = (cb - ct + 1) as usize;
+                            let comp = composite_region_over_base(
+                                canvas,
+                                b,
+                                cl as usize,
+                                ct as usize,
+                                roi_w,
+                                roi_h,
+                            );
+                            let mut tmp = Canvas::from_rgba(roi_w, roi_h, comp);
+                            tmp.blur_region(
+                                0,
+                                0,
+                                roi_w as i64 - 1,
+                                roi_h as i64 - 1,
+                                8,
+                                false,
+                                shape,
+                                None,
+                            );
                             canvas.blit_region_shaped(
                                 cl,
                                 ct,
@@ -229,10 +247,10 @@ pub(super) fn paint_object(
                                 &tmp.data,
                                 tmp.width,
                                 tmp.height,
-                                cl as f32,
-                                ct as f32,
-                                (cr + 1) as f32,
-                                (cb + 1) as f32,
+                                0.5,
+                                0.5,
+                                roi_w as f32 + 0.5,
+                                roi_h as f32 + 0.5,
                                 1.0,
                                 *round,
                                 *oval,
@@ -471,9 +489,27 @@ pub(super) fn paint_object(
                     let cb = (r.max.y.ceil() as i64).min(canvas.height as i64 - 1);
                     if cr >= cl && cb >= ct {
                         if let Some(b) = base.filter(|b| b.len() == canvas.data.len()) {
-                            let comp = composite_over_base(canvas, b);
-                            let mut tmp = Canvas::from_rgba(canvas.width, canvas.height, comp);
-                            tmp.blur_region(cl, ct, cr, cb, 8, false, 0, None);
+                            let roi_w = (cr - cl + 1) as usize;
+                            let roi_h = (cb - ct + 1) as usize;
+                            let comp = composite_region_over_base(
+                                canvas,
+                                b,
+                                cl as usize,
+                                ct as usize,
+                                roi_w,
+                                roi_h,
+                            );
+                            let mut tmp = Canvas::from_rgba(roi_w, roi_h, comp);
+                            tmp.blur_region(
+                                0,
+                                0,
+                                roi_w as i64 - 1,
+                                roi_h as i64 - 1,
+                                8,
+                                false,
+                                0,
+                                None,
+                            );
                             canvas.blit_region(
                                 cl,
                                 ct,
@@ -482,10 +518,10 @@ pub(super) fn paint_object(
                                 &tmp.data,
                                 tmp.width,
                                 tmp.height,
-                                cl as f32,
-                                ct as f32,
-                                (cr + 1) as f32,
-                                (cb + 1) as f32,
+                                0.5,
+                                0.5,
+                                roi_w as f32 + 0.5,
+                                roi_h as f32 + 0.5,
                                 1.0,
                             );
                         } else {
@@ -1228,28 +1264,71 @@ fn paint_cursor(
     }
 }
 
-/// Composite the annotation `canvas` over `base` RGBA pixels so objects that
-/// sample underlying pixels (Magnifier, pixelated Highlighter) see both the
-/// screenshot and any objects painted beneath them (E-P0-3).
-fn composite_over_base(canvas: &Canvas, base: &[u8]) -> Vec<u8> {
-    let mut comp = base.to_vec();
-    for (dst, src_px) in comp.chunks_exact_mut(4).zip(canvas.data.chunks_exact(4)) {
-        let sa = src_px[3] as f32 / 255.0;
-        if sa >= 0.999 {
-            dst.copy_from_slice(src_px);
-        } else if sa > 0.0 {
-            let inv = 1.0 - sa;
-            for k in 0..3 {
-                dst[k] = (src_px[k] as f32 * sa + dst[k] as f32 * inv)
+/// Composite the `[rx..rx + rw, ry..ry + rh]` sub-rectangle of the annotation
+/// `canvas` over `base` RGBA pixels so objects that sample underlying pixels
+/// (Magnifier, pixelated Highlighter, pixelated LineMarker) see both the
+/// screenshot and any objects painted beneath them without allocating or
+/// blending the full canvas (E-P0-3).
+fn composite_region_over_base(
+    canvas: &Canvas,
+    base: &[u8],
+    rx: usize,
+    ry: usize,
+    rw: usize,
+    rh: usize,
+) -> Vec<u8> {
+    if rw == 0 || rh == 0 {
+        return Vec::new();
+    }
+    debug_assert_eq!(base.len(), canvas.data.len());
+    debug_assert!(rx + rw <= canvas.width && ry + rh <= canvas.height);
+    let row_bytes = rw * 4;
+    let mut comp = Vec::with_capacity(row_bytes * rh);
+    let stride_bytes = canvas.width * 4;
+    let x_off = rx * 4;
+    for dy in 0..rh {
+        let src_start = (ry + dy) * stride_bytes + x_off;
+        let src_end = src_start + row_bytes;
+        let dst_start = comp.len();
+        comp.extend_from_slice(&base[src_start..src_end]);
+        let dst_row = &mut comp[dst_start..];
+        let canvas_row = &canvas.data[src_start..src_end];
+        for (dst, src_px) in dst_row.chunks_exact_mut(4).zip(canvas_row.chunks_exact(4)) {
+            let sa = src_px[3] as f32 / 255.0;
+            if sa >= 0.999 {
+                dst.copy_from_slice(src_px);
+            } else if sa > 0.0 {
+                let inv = 1.0 - sa;
+                for k in 0..3 {
+                    dst[k] = (src_px[k] as f32 * sa + dst[k] as f32 * inv)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                }
+                dst[3] = (src_px[3] as f32 + dst[3] as f32 * inv)
                     .round()
                     .clamp(0.0, 255.0) as u8;
             }
-            dst[3] = (src_px[3] as f32 + dst[3] as f32 * inv)
-                .round()
-                .clamp(0.0, 255.0) as u8;
         }
     }
     comp
+}
+
+/// Copy the `[rx..rx + rw, ry..ry + rh]` sub-rectangle from `canvas.data` so
+/// `paint_magnifier` avoids cloning the full canvas when `base` is absent.
+fn copy_canvas_region(canvas: &Canvas, rx: usize, ry: usize, rw: usize, rh: usize) -> Vec<u8> {
+    if rw == 0 || rh == 0 {
+        return Vec::new();
+    }
+    debug_assert!(rx + rw <= canvas.width && ry + rh <= canvas.height);
+    let row_bytes = rw * 4;
+    let mut out = Vec::with_capacity(row_bytes * rh);
+    let stride_bytes = canvas.width * 4;
+    let x_off = rx * 4;
+    for dy in 0..rh {
+        let src_start = (ry + dy) * stride_bytes + x_off;
+        out.extend_from_slice(&canvas.data[src_start..src_start + row_bytes]);
+    }
+    out
 }
 
 /// Render a magnifier lens. `style_index` low nibble selects the zoom
@@ -1273,28 +1352,44 @@ fn paint_magnifier(canvas: &mut Canvas, o: &DrawObject, alpha: f32, base: Option
     let cy = (ti + bi) as f32 / 2.0;
     let sw = (ri - li) as f32 / zoom;
     let sh = (bi - ti) as f32 / zoom;
-    let src = if let Some(b) = base.filter(|b| b.len() == canvas.data.len()) {
-        composite_over_base(canvas, b)
-    } else {
-        canvas.data.clone()
-    };
     let (cw, ch) = (canvas.width, canvas.height);
-    canvas.blit_region_shaped(
-        li,
-        ti,
-        ri,
-        bi,
-        &src,
-        cw,
-        ch,
-        cx - sw / 2.0,
-        cy - sh / 2.0,
-        cx + sw / 2.0,
-        cy + sh / 2.0,
-        alpha,
-        8.0,
-        *oval,
-    );
+    if cw > 0 && ch > 0 && alpha > 0.0 {
+        let sx0 = cx - sw / 2.0;
+        let sy0 = cy - sh / 2.0;
+        let sx1 = cx + sw / 2.0;
+        let sy1 = cy + sh / 2.0;
+        let sw_eff = (sx1 - sx0).max(1.0);
+        let sh_eff = (sy1 - sy0).max(1.0);
+        let max_x = (cw - 1) as f32;
+        let max_y = (ch - 1) as f32;
+        let rx0 = sx0.clamp(0.0, max_x).floor() as usize;
+        let ry0 = sy0.clamp(0.0, max_y).floor() as usize;
+        let rx1 = (sx0 + sw_eff).clamp(0.0, max_x).floor() as usize;
+        let ry1 = (sy0 + sh_eff).clamp(0.0, max_y).floor() as usize;
+        let rw = rx1 - rx0 + 1;
+        let rh = ry1 - ry0 + 1;
+        let src = if let Some(b) = base.filter(|b| b.len() == canvas.data.len()) {
+            composite_region_over_base(canvas, b, rx0, ry0, rw, rh)
+        } else {
+            copy_canvas_region(canvas, rx0, ry0, rw, rh)
+        };
+        canvas.blit_region_shaped(
+            li,
+            ti,
+            ri,
+            bi,
+            &src,
+            rw,
+            rh,
+            sx0 - rx0 as f32,
+            sy0 - ry0 as f32,
+            sx1 - rx0 as f32,
+            sy1 - ry0 as f32,
+            alpha,
+            8.0,
+            *oval,
+        );
+    }
     let ring = [
         o.style.pen_color.r(),
         o.style.pen_color.g(),
