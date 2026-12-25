@@ -109,14 +109,14 @@ pub const READOUT_H: i32 = 18;
 pub const LOUPE_SRC_W: i32 = 48;
 pub const LOUPE_SRC_H: i32 = 40;
 
-/// The six hint lines (English resource, labels 5-8,10,12).
+/// The six hint lines displayed in the region overlay tips panels.
 pub const HINTS: [&str; 6] = [
-    "- F1 key to hide / show this window",
-    "- Click and drag with left mouse button",
-    "- OR: Click on one corner, move mouse to opposite corner and click",
-    "- ENTER or SPACE key to accept corners",
-    "- Arrow keys to move. Tab key to switch corners",
-    "- ESC key to cancel",
+    "- F1 to hide/show this window",
+    "- Drag or click two corners; drag handles or inside to adjust",
+    "- Arrows move 1px; Shift+Arrows resize; Tab swaps corners",
+    "- Enter, Space, or double-click inside to accept",
+    "- Ctrl+C to copy; Ctrl+S to save as PNG",
+    "- Right-click clears selection or cancels; Esc cancels",
 ];
 
 /// Compute client-relative top-left origins for both tips panels on `mon`.
@@ -518,6 +518,15 @@ mod tests {
     fn hints_are_six_lines() {
         assert_eq!(HINTS.len(), 6);
         assert!(HINTS.iter().all(|h| h.starts_with("- ")));
+    }
+
+    #[test]
+    fn hints_document_adjust_right_click_and_direct_shortcuts() {
+        let joined = HINTS.join("\n");
+        assert!(joined.contains("adjust"), "missing adjust hint");
+        assert!(joined.contains("Right-click"), "missing right-click hint");
+        assert!(joined.contains("Ctrl+C"), "missing Ctrl+C hint");
+        assert!(joined.contains("Ctrl+S"), "missing Ctrl+S hint");
     }
 
     #[test]
