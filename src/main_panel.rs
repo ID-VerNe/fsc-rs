@@ -18,19 +18,18 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM}
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreatePen, CreateSolidBrush, DeleteObject, Ellipse as GdiEllipse, EndPaint,
     FillRect, GetDC, GetMonitorInfoW, LineTo, MonitorFromWindow, MoveToEx, Polygon, ReleaseDC,
-    SelectObject, SetBkMode, SetTextColor, TextOutA, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    PS_DOT, PS_SOLID, TRANSPARENT,
+    SelectObject, SetBkMode, SetTextColor, TextOutA, MONITORINFO, MONITOR_DEFAULTTONEAREST, PS_DOT,
+    PS_SOLID, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExA, DefWindowProcA, DestroyMenu, GetClientRect,
     GetCursorPos, GetWindowLongPtrA, GetWindowRect, KillTimer, LoadCursorA, MoveWindow,
-    PostMessageA, RegisterClassExA, SetForegroundWindow, SetTimer, SetWindowLongPtrA,
-    SetWindowPos, ShowWindow, TrackPopupMenu, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCLIENT,
-    IDC_ARROW, MF_GRAYED, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_SHOW, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DESTROY, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE,
-    WM_LBUTTONUP, WM_NCHITTEST, WM_PAINT, WM_TIMER, WNDCLASSEXA, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    PostMessageA, RegisterClassExA, SetForegroundWindow, SetTimer, SetWindowLongPtrA, SetWindowPos,
+    ShowWindow, TrackPopupMenu, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCLIENT, IDC_ARROW,
+    MF_GRAYED, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DESTROY, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_LBUTTONUP,
+    WM_NCHITTEST, WM_PAINT, WM_TIMER, WNDCLASSEXA, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::config::state::{load_panel_state, save_panel_state, PanelState, SavedDockEdge};
@@ -1332,7 +1331,10 @@ mod tests {
             bottom: 8 + ph,
         };
         assert_eq!(detect_dock_edge(top_rc, work), Some(DockEdge::Top));
-        assert_eq!(dock_origin(DockEdge::Top, false, top_rc, work, pw, ph), (500, 0));
+        assert_eq!(
+            dock_origin(DockEdge::Top, false, top_rc, work, pw, ph),
+            (500, 0)
+        );
         assert_eq!(
             dock_origin(DockEdge::Top, true, top_rc, work, pw, ph),
             (500, -(ph - DOCK_PEEK_PX))

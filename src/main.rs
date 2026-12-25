@@ -90,7 +90,11 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let verify = args.iter().any(|a| a == "--verify");
 
-    let explicit_db = args.iter().rev().find(|a| a.ends_with(".db")).map(PathBuf::from);
+    let explicit_db = args
+        .iter()
+        .rev()
+        .find(|a| a.ends_with(".db"))
+        .map(PathBuf::from);
     let path: PathBuf = match explicit_db.clone() {
         Some(p) => p,
         None => {
