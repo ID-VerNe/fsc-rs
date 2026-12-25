@@ -484,6 +484,7 @@ impl Preview {
         }
         self.sync_active_tab();
         self.load_tab_state(i);
+        self.notify_tab_selected();
     }
 
     pub(super) fn close_tab(&mut self, i: usize) {
@@ -501,6 +502,7 @@ impl Preview {
         }
         let next = self.active_tab.min(self.tabs.len() - 1);
         self.load_tab_state(next);
+        self.notify_tabs_removed();
     }
 
     pub(super) fn close_other_tabs(&mut self) {
@@ -510,6 +512,7 @@ impl Preview {
         self.active_tab = 0;
         self.sync_tooltips();
         self.invalidate();
+        self.notify_tabs_removed();
     }
 
     pub(super) fn close_all_tabs(&mut self) {
@@ -922,6 +925,7 @@ impl Preview {
             }
         }
         self.invalidate();
+        self.notify_status_changed();
     }
 
     /// Cancel an active drag or two-click interaction (Esc). Returns `true`

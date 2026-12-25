@@ -271,6 +271,15 @@ pub(super) fn tab_hit_in(
     Some(TabHit::StripBackground)
 }
 
+/// Accessible name for a preview toolbar button key.
+pub(super) fn toolbar_button_a11y_name(key: &str) -> &'static str {
+    match key {
+        "-" | "tb.zoom_out" => crate::i18n::t("a11y.zoom_out"),
+        "+" | "tb.zoom_in" => crate::i18n::t("a11y.zoom_in"),
+        other => crate::i18n::t(other),
+    }
+}
+
 /// Tier the visible preview follows. Reads the same process-wide shared slot
 /// the panel and Draw page update on a tier change (`main_panel::active_tier`),
 /// so an open preview picks up the new tier on its next repaint without a
@@ -624,6 +633,7 @@ impl Preview {
         let name = ops::truncate_tab_name(raw_name, 16);
         self.tabs.push(Tab::new(name, img));
         self.load_tab_state(self.tabs.len() - 1);
+        self.notify_tabs_added();
         Ok(())
     }
 
@@ -1015,6 +1025,10 @@ impl Preview {
                 self.execute_command(cmd as usize);
             }
         }
+    }
+
+    pub(super) fn invoke_toolbar_button(&mut self, idx: usize) {
+        self.activate_toolbar_button(idx, None);
     }
 
     pub(super) fn toolbar_click(&mut self, x: i32, y: i32) {

@@ -161,6 +161,17 @@ const WM_APP_ADD_TAB: u32 = 0x8000 + 0x51;
 /// Posted by the background save worker when a Preview save or Save All fails,
 /// so the preview UI thread displays `show_error_box(hwnd, t("err.save"))`.
 const WM_APP_SAVE_ERR: u32 = 0x8000 + 0x52;
+const WM_APP_A11Y_ACTION: u32 = 0x8000 + 0x53;
+
+const A11Y_ACTION_INVOKE: usize = 1;
+const A11Y_ACTION_SELECT: usize = 2;
+
+const A11Y_TOOLBAR_BASE: i32 = 100;
+const A11Y_TAB_STRIP_ID: crate::a11y::NodeId = crate::a11y::NodeId(200);
+const A11Y_NEW_TAB_ID: crate::a11y::NodeId = crate::a11y::NodeId(201);
+const A11Y_TAB_ITEM_BASE: i32 = 300;
+const A11Y_TAB_CLOSE_BASE: i32 = 400;
+const A11Y_STATUS_BAR_ID: crate::a11y::NodeId = crate::a11y::NodeId(500);
 
 /// Result of evaluating a Preview window-close request (`Esc`, `WM_CLOSE`,
 /// menu/toolbar `Close`).
@@ -517,6 +528,8 @@ pub struct Preview {
     /// Transient status message displayed in the bottom status bar and
     /// announced to assistive technologies on copy success.
     status_message: Option<String>,
+    /// Last status-bar string announced via UI Automation.
+    last_status: String,
 }
 
 impl Preview {
@@ -656,8 +669,27 @@ impl Preview {
                 tooltip,
                 tooltip_state: None,
                 status_message: None,
+                last_status: String::new(),
             };
             p.sync_menu_checks();
+            let initial_snapshot = p.build_a11y_snapshot(w, h);
+            let target_raw = hwnd as usize;
+            crate::a11y::register_window(
+                hwnd,
+                initial_snapshot,
+                Some(std::sync::Arc::new(move |req| {
+                    let (kind, node_id) = match req {
+                        crate::a11y::A11yAction::Invoke(id) => (A11Y_ACTION_INVOKE, id),
+                        crate::a11y::A11yAction::Select(id) => (A11Y_ACTION_SELECT, id),
+                    };
+                    PostMessageW(
+                        target_raw as HWND,
+                        WM_APP_A11Y_ACTION,
+                        kind,
+                        node_id.0 as LPARAM,
+                    );
+                })),
+            );
             Some(p)
         }
     }
@@ -697,6 +729,7 @@ impl Preview {
             self.opened_at = Some(std::time::Instant::now());
             self.sync_tooltips();
             self.invalidate();
+            self.notify_tabs_added();
             self.hwnd
         }
     }
@@ -817,6 +850,7 @@ impl Preview {
         self.fit = false;
         self.zoom = percent.clamp(1.0, 1600.0);
         self.invalidate();
+        self.notify_status_changed();
     }
 
     pub fn actual_size(&mut self) {
@@ -826,6 +860,7 @@ impl Preview {
     pub fn fit_to_window(&mut self) {
         self.fit = true;
         self.invalidate();
+        self.notify_status_changed();
     }
 
     pub fn fit_to_width(&mut self) {
@@ -842,6 +877,7 @@ impl Preview {
         self.zoom = z.clamp(1.0, 1600.0);
         self.scroll.1 = 0;
         self.invalidate();
+        self.notify_status_changed();
     }
 
     fn scroll_by(&mut self, dx: i32, dy: i32) {
@@ -1390,6 +1426,273 @@ impl Preview {
     pub fn hwnd(&self) -> HWND {
         self.hwnd
     }
+
+    /// Build the UI Automation tree snapshot for the custom GDI preview
+    /// surface: toolbar buttons, tab strip + tab items + close buttons + `+`,
+    /// and the polite-live bottom status bar.
+    pub(super) fn build_a11y_snapshot(
+        &self,
+        client_w: i32,
+        client_h: i32,
+    ) -> crate::a11y::TreeSnapshot {
+        let mut root_children = Vec::new();
+        let slots = Self::toolbar_buttons();
+        let dpi = crate::dpi::window_dpi(self.hwnd);
+        let laid = toolbar_layout_for_dpi(active_tier(), client_w.max(1), &slots, dpi);
+        let has_image = self.image.is_some();
+        let has_sel = self.sel.filter(|s| !s.is_empty()).is_some();
+
+        let mut toolbar_nodes = Vec::with_capacity(laid.len());
+        for r in laid {
+            let id = crate::a11y::NodeId(A11Y_TOOLBAR_BASE + r.idx as i32);
+            root_children.push(id);
+            let enabled = match r.idx {
+                5 | 6 => true,        // Paste, Close
+                4 | 7 | 8 => has_sel, // Cut, Crop, Delete
+                _ => has_image,
+            };
+            toolbar_nodes.push(crate::a11y::NodeInfo::button(
+                id,
+                crate::a11y::NodeId::ROOT,
+                toolbar::toolbar_button_a11y_name(slots[r.idx].0),
+                format!("preview.tb.{}", r.idx),
+                RECT {
+                    left: r.left,
+                    top: r.top,
+                    right: r.left + r.w,
+                    bottom: r.top + r.h,
+                },
+                enabled,
+            ));
+        }
+
+        let tab_top = TOOLBAR_H;
+        let mut tab_strip_children = Vec::new();
+        let mut tab_nodes = Vec::new();
+        let mut left = 6;
+        for (i, tab) in self.tabs.iter().enumerate() {
+            let w = 128;
+            if left + w > client_w - 30 {
+                break;
+            }
+            let tab_id = crate::a11y::NodeId(A11Y_TAB_ITEM_BASE + i as i32);
+            let close_id = crate::a11y::NodeId(A11Y_TAB_CLOSE_BASE + i as i32);
+            tab_strip_children.push(tab_id);
+            tab_nodes.push(crate::a11y::NodeInfo {
+                id: tab_id,
+                parent: Some(A11Y_TAB_STRIP_ID),
+                children: vec![close_id],
+                role: crate::a11y::ControlRole::TabItem,
+                name: tab.name.clone(),
+                automation_id: format!("preview.tab.{i}"),
+                rect_client: RECT {
+                    left,
+                    top: tab_top + 2,
+                    right: left + w,
+                    bottom: tab_top + TAB_H - 1,
+                },
+                enabled: true,
+                offscreen: false,
+                live_setting: None,
+                can_invoke: false,
+                selection_container: false,
+                selection_item: Some(crate::a11y::SelectionItemState {
+                    container: A11Y_TAB_STRIP_ID,
+                    selected: i == self.active_tab,
+                }),
+            });
+            tab_nodes.push(crate::a11y::NodeInfo::button(
+                close_id,
+                tab_id,
+                crate::i18n::t("a11y.close_tab_named").replace("{name}", &tab.name),
+                format!("preview.tab.{i}.close"),
+                RECT {
+                    left: left + w - 18,
+                    top: tab_top + 2,
+                    right: left + w,
+                    bottom: tab_top + TAB_H - 1,
+                },
+                true,
+            ));
+            left += w + 2;
+        }
+        tab_strip_children.push(A11Y_NEW_TAB_ID);
+        let new_tab_node = crate::a11y::NodeInfo::button(
+            A11Y_NEW_TAB_ID,
+            A11Y_TAB_STRIP_ID,
+            crate::i18n::t("menu.new_tab"),
+            "preview.tabs.new",
+            RECT {
+                left: left.max(6),
+                top: tab_top + 2,
+                right: left.max(6) + 22,
+                bottom: tab_top + TAB_H - 1,
+            },
+            true,
+        );
+
+        root_children.push(A11Y_TAB_STRIP_ID);
+        root_children.push(A11Y_STATUS_BAR_ID);
+
+        let root = crate::a11y::NodeInfo {
+            id: crate::a11y::NodeId::ROOT,
+            parent: None,
+            children: root_children,
+            role: crate::a11y::ControlRole::Window,
+            name: "FastStone Editor".to_string(),
+            automation_id: "preview.window".to_string(),
+            rect_client: RECT::default(),
+            enabled: true,
+            offscreen: false,
+            live_setting: None,
+            can_invoke: false,
+            selection_container: false,
+            selection_item: None,
+        };
+        let mut snap = crate::a11y::TreeSnapshot::new(root);
+        for node in toolbar_nodes {
+            snap.insert(node);
+        }
+        snap.insert(crate::a11y::NodeInfo {
+            id: A11Y_TAB_STRIP_ID,
+            parent: Some(crate::a11y::NodeId::ROOT),
+            children: tab_strip_children,
+            role: crate::a11y::ControlRole::Tab,
+            name: crate::i18n::t("a11y.tab_strip").to_string(),
+            automation_id: "preview.tabs".to_string(),
+            rect_client: RECT {
+                left: 0,
+                top: tab_top,
+                right: client_w.max(0),
+                bottom: tab_top + TAB_H,
+            },
+            enabled: true,
+            offscreen: false,
+            live_setting: None,
+            can_invoke: false,
+            selection_container: true,
+            selection_item: None,
+        });
+        for node in tab_nodes {
+            snap.insert(node);
+        }
+        snap.insert(new_tab_node);
+        snap.insert(crate::a11y::NodeInfo {
+            id: A11Y_STATUS_BAR_ID,
+            parent: Some(crate::a11y::NodeId::ROOT),
+            children: Vec::new(),
+            role: crate::a11y::ControlRole::StatusBar,
+            name: self.status_bar_text(),
+            automation_id: "preview.status".to_string(),
+            rect_client: RECT {
+                left: 0,
+                top: (client_h - STATUS_H).max(0),
+                right: client_w.max(0),
+                bottom: client_h.max(0),
+            },
+            enabled: true,
+            offscreen: false,
+            live_setting: Some(crate::a11y::LiveSetting::Polite),
+            can_invoke: false,
+            selection_container: false,
+            selection_item: None,
+        });
+        snap
+    }
+
+    pub(super) fn sync_a11y(&self) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        let mut rc = RECT::default();
+        unsafe {
+            GetClientRect(self.hwnd, &mut rc);
+        }
+        let snap = self.build_a11y_snapshot(rc.right - rc.left, rc.bottom - rc.top);
+        crate::a11y::update_snapshot(self.hwnd, snap);
+    }
+
+    pub(super) fn notify_status_changed(&mut self) {
+        let new_status = self.status_bar_text();
+        self.sync_a11y();
+        if !self.hwnd.is_null() && new_status != self.last_status {
+            crate::a11y::raise_name_changed(
+                self.hwnd,
+                A11Y_STATUS_BAR_ID,
+                &self.last_status,
+                &new_status,
+            );
+            crate::a11y::announce_on_window(
+                self.hwnd,
+                &new_status,
+                windows_sys::Win32::UI::Accessibility::NotificationProcessing_MostRecent,
+                "preview.status",
+            );
+            self.last_status = new_status;
+        }
+    }
+
+    pub(super) fn notify_tabs_added(&mut self) {
+        self.sync_a11y();
+        if !self.hwnd.is_null() {
+            crate::a11y::notify_children_added(self.hwnd, A11Y_TAB_STRIP_ID);
+            if !self.tabs.is_empty() {
+                crate::a11y::raise_selection_event(
+                    self.hwnd,
+                    crate::a11y::NodeId(A11Y_TAB_ITEM_BASE + self.active_tab as i32),
+                );
+            }
+        }
+        self.notify_status_changed();
+    }
+
+    pub(super) fn notify_tabs_removed(&mut self) {
+        self.sync_a11y();
+        if !self.hwnd.is_null() {
+            crate::a11y::notify_children_removed(self.hwnd, A11Y_TAB_STRIP_ID);
+            if !self.tabs.is_empty() {
+                crate::a11y::raise_selection_event(
+                    self.hwnd,
+                    crate::a11y::NodeId(A11Y_TAB_ITEM_BASE + self.active_tab as i32),
+                );
+            }
+        }
+        self.notify_status_changed();
+    }
+
+    pub(super) fn notify_tab_selected(&mut self) {
+        self.sync_a11y();
+        if !self.hwnd.is_null() && !self.tabs.is_empty() {
+            crate::a11y::raise_selection_event(
+                self.hwnd,
+                crate::a11y::NodeId(A11Y_TAB_ITEM_BASE + self.active_tab as i32),
+            );
+        }
+        self.notify_status_changed();
+    }
+
+    fn handle_a11y_action(&mut self, kind: usize, node_id: crate::a11y::NodeId) {
+        let id = node_id.0;
+        match kind {
+            A11Y_ACTION_INVOKE => {
+                if (A11Y_TOOLBAR_BASE..A11Y_TOOLBAR_BASE + 16).contains(&id) {
+                    self.invoke_toolbar_button((id - A11Y_TOOLBAR_BASE) as usize);
+                } else if node_id == A11Y_NEW_TAB_ID {
+                    self.open_file_tab();
+                } else if (A11Y_TAB_CLOSE_BASE..A11Y_STATUS_BAR_ID.0).contains(&id) {
+                    let idx = (id - A11Y_TAB_CLOSE_BASE) as usize;
+                    self.close_tab(idx);
+                }
+            }
+            A11Y_ACTION_SELECT => {
+                if (A11Y_TAB_ITEM_BASE..A11Y_TAB_CLOSE_BASE).contains(&id) {
+                    let idx = (id - A11Y_TAB_ITEM_BASE) as usize;
+                    self.switch_tab(idx);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn report_last_error(what: &str) {
@@ -1645,11 +1948,26 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             }
             0
         }
+        WM_GETOBJECT => {
+            let _ = with_live(|p| p.sync_a11y());
+            if let Some(lr) = crate::a11y::handle_wm_getobject(hwnd, wp, lp) {
+                return lr;
+            }
+            DefWindowProcA(hwnd, msg, wp, lp)
+        }
+        WM_APP_A11Y_ACTION => {
+            let _ = with_live_dispatch(|p| {
+                p.handle_a11y_action(wp, crate::a11y::NodeId(lp as i32));
+            });
+            0
+        }
         WM_SIZE => {
             let _ = with_live_dispatch(|p| {
                 p.sync_tooltips();
                 p.invalidate();
+                p.sync_a11y();
             });
+            crate::a11y::notify_children_invalidated(hwnd, crate::a11y::NodeId::ROOT);
             DefWindowProcA(hwnd, msg, wp, lp)
         }
         WM_SYSCOLORCHANGE => {
@@ -1673,6 +1991,7 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             if tracing() {
                 trace(true, format_args!("WM_DESTROY hwnd={hwnd:?}"));
             }
+            crate::a11y::disconnect_window(hwnd);
             OPEN_PREVIEW.store(std::ptr::null_mut(), Ordering::Release);
             if !hwnd.is_null() {
                 KillTimer(hwnd, STATUS_CLEAR_TIMER);
@@ -1872,6 +2191,7 @@ mod safety_tests {
             tooltip: crate::win32_tooltip::TooltipHost::empty(),
             tooltip_state: None,
             status_message: None,
+            last_status: String::new(),
         };
         let _guard = LiveSessionGuard::enter(&mut p as *mut Preview, std::ptr::null_mut());
         let nested = with_live(|_outer| with_live(|_inner| 123usize));

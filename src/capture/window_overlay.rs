@@ -31,14 +31,14 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_OEM_4, VK_OEM_6, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExA, DefWindowProcA, DestroyWindow, GetAncestor, GetCursorPos, GetDesktopWindow,
-    KillTimer, LoadCursorA, RegisterClassExA, SetCursor, SetCursorPos, SetForegroundWindow,
-    SetTimer, TranslateMessage, WindowFromPoint, GA_PARENT, GA_ROOT, WM_CLOSE, WM_DESTROY,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP,
-    WM_TIMER, WM_USER, WNDCLASSEXA, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetAncestor, GetCursorPos,
+    GetDesktopWindow, GetMessageW, GetWindowTextW, KillTimer, LoadCursorA, RegisterClassExW,
+    SetCursor, SetCursorPos, SetTimer, TranslateMessage, WindowFromPoint, GA_PARENT, GA_ROOT,
+    WM_CLOSE, WM_DESTROY, WM_GETOBJECT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSEXW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::capture::a11y::{self, StatusAnnouncer};
+use crate::capture::a11y;
 use crate::capture::freeze::{DesktopRect, FrozenDesktop};
 use crate::capture::hit::{self, WindowItem};
 use crate::capture::overlay::CaptureResult;
@@ -129,8 +129,8 @@ struct Overlay {
     cursor: (i32, i32),
     /// Backdrop colour resolved once from settings (spec 03 §8.1).
     backdrop: u32,
-    /// Hidden live-status child for screen-reader announcements (WCAG 4.1.3).
-    announcer: StatusAnnouncer,
+    /// Live status announcer for screen-reader announcements (WCAG 4.1.3).
+    announcer: crate::a11y::ThrottledAnnouncer,
     /// Per-session cache of DWM/Win32 window bounds and process-ID queries.
     query_cache: hit::WindowQueryCache,
 }
@@ -202,7 +202,7 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
             refresh_pending: false,
             cursor: (-1, -1),
             backdrop: backdrop_color(settings),
-            announcer: StatusAnnouncer::empty(),
+            announcer: crate::a11y::ThrottledAnnouncer::default_overlay(),
             query_cache: hit::WindowQueryCache::new(),
         });
 
@@ -254,12 +254,14 @@ unsafe fn destroy_resources(ov: &mut Overlay) {
 
 fn create_and_run() -> bool {
     unsafe {
-        let class_name = b"FSCaptureWindowOverlay\0";
+        let class_name = crate::i18n::wide_nul("FSCaptureWindowOverlay");
+        let title_str = crate::i18n::t("cmd.window_object");
+        let title = crate::i18n::wide_nul(title_str);
         let hinstance =
             windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(std::ptr::null());
 
-        let wc = WNDCLASSEXA {
-            cbSize: mem::size_of::<WNDCLASSEXA>() as u32,
+        let wc = WNDCLASSEXW {
+            cbSize: mem::size_of::<WNDCLASSEXW>() as u32,
             style: 0,
             lpfnWndProc: Some(wnd_proc),
             cbClsExtra: 0,
@@ -272,16 +274,16 @@ fn create_and_run() -> bool {
             lpszClassName: class_name.as_ptr(),
             hIconSm: std::ptr::null_mut(),
         };
-        if RegisterClassExA(&wc) == 0 && windows_sys::Win32::Foundation::GetLastError() != 1410 {
+        if RegisterClassExW(&wc) == 0 && windows_sys::Win32::Foundation::GetLastError() != 1410 {
             crate::capture::note_capture_failure("register overlay window class failed");
             return false;
         }
 
         let d = with(|o| o.desktop).expect("overlay missing");
-        let hwnd = CreateWindowExA(
+        let hwnd = CreateWindowExW(
             WS_EX_TOPMOST,
             class_name.as_ptr(),
-            c"FSCaptureWindow".as_ptr().cast(),
+            title.as_ptr(),
             WS_POPUP,
             d.left,
             d.top,
@@ -301,6 +303,12 @@ fn create_and_run() -> bool {
             o.announcer.attach(hwnd);
         })
         .expect("overlay missing");
+        crate::a11y::register_live_window(
+            hwnd,
+            title_str,
+            "capture.window",
+            crate::a11y::LiveSetting::Polite,
+        );
 
         // Build the window grid while the overlay is still hidden
         // (spec 03 §3.4): once shown, WindowFromPoint returns us at
@@ -352,17 +360,12 @@ fn create_and_run() -> bool {
             if with(|o| o.done).unwrap_or(false) {
                 break;
             }
-            let r = windows_sys::Win32::UI::WindowsAndMessaging::GetMessageA(
-                &mut msg,
-                std::ptr::null_mut(),
-                0,
-                0,
-            );
+            let r = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
             if r <= 0 {
                 break;
             }
             TranslateMessage(&msg);
-            windows_sys::Win32::UI::WindowsAndMessaging::DispatchMessageA(&msg);
+            DispatchMessageW(&msg);
             if with(|o| o.done).unwrap_or(false) {
                 break;
             }
@@ -482,6 +485,28 @@ unsafe fn update_hover(ov: &mut Overlay, sx: i32, sy: i32) {
     // cursor (spec 03 §4 FUN_006b21c8).
     place_panel(ov, sx, sy);
     repaint(ov);
+    announce_hovered(ov);
+}
+
+unsafe fn announce_hovered(ov: &mut Overlay) {
+    let Some(item) = ov.hovered.as_ref() else {
+        return;
+    };
+    let mut buf = [0u16; 128];
+    let len = GetWindowTextW(item.hwnd, buf.as_mut_ptr(), buf.len() as i32);
+    let name = if len > 0 {
+        String::from_utf16_lossy(&buf[..len as usize])
+    } else {
+        crate::i18n::t("a11y.unnamed_window").to_string()
+    };
+    let w = (item.rect.right - item.rect.left).max(0);
+    let h = (item.rect.bottom - item.rect.top).max(0);
+    let text = crate::i18n::t("a11y.window_hover")
+        .replace("{name}", &name)
+        .replace("{w}", &w.to_string())
+        .replace("{h}", &h.to_string());
+    ov.announcer
+        .announce_if_ready(ov.hwnd, &text, "capture.window.hover");
 }
 
 /// Step up/down the parent window chain so users can expand a child-control
@@ -579,6 +604,7 @@ unsafe fn mark_hovered_target(ov: &mut Overlay) {
         }
     }
     repaint(ov);
+    announce_hovered(ov);
 }
 
 /// Place the panel near the cursor, on the opposite side of the screen
@@ -1155,7 +1181,7 @@ pub fn capture_at(pt: POINT, hwnd: HWND, settings: &ProgramSettings) -> Option<C
                 refresh_pending: false,
                 cursor: (-1, -1),
                 backdrop,
-                announcer: StatusAnnouncer::empty(),
+                announcer: crate::a11y::ThrottledAnnouncer::default_overlay(),
                 query_cache: hit::WindowQueryCache::new(),
             };
             accept_single(&mut stub, backdrop);
@@ -1311,8 +1337,14 @@ unsafe extern "system" fn wnd_proc(
     wp: WPARAM,
     lp: LPARAM,
 ) -> windows_sys::Win32::Foundation::LRESULT {
+    if msg == WM_GETOBJECT {
+        if let Some(lr) = crate::a11y::handle_wm_getobject(hwnd, wp, lp) {
+            return lr;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
     let Some(()) = with(|_| ()) else {
-        return DefWindowProcA(hwnd, msg, wp, lp);
+        return DefWindowProcW(hwnd, msg, wp, lp);
     };
     if std::env::var_os("FSC_RS_TRACE").is_some() && msg != WM_PAINT {
         println!("[wov] msg {msg:#x} wp={wp} lp={lp}");
@@ -1388,6 +1420,7 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_DESTROY => {
+            crate::a11y::disconnect_window(hwnd);
             with(|ov| ov.done = true);
             0
         }
@@ -1399,7 +1432,7 @@ unsafe extern "system" fn wnd_proc(
             DestroyWindow(hwnd);
             0
         }
-        _ => DefWindowProcA(hwnd, msg, wp, lp),
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }
 
