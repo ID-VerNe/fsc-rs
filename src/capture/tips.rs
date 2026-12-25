@@ -384,12 +384,7 @@ unsafe fn draw_panel(ov: &mut Overlay, p: TipsPanel, dirty: &mut Rect) {
     // 5. Six white hint lines, word-wrapped, in the remaining strip area.
     let text_top = strip_top + m + rh + scale(4, dpi);
     let mut sz = SIZE { cx: 0, cy: 0 };
-    windows_sys::Win32::Graphics::Gdi::GetTextExtentPoint32A(
-        dc,
-        b"M\0".as_ptr() as *const u8,
-        1,
-        &mut sz,
-    );
+    windows_sys::Win32::Graphics::Gdi::GetTextExtentPoint32A(dc, c"M".as_ptr().cast(), 1, &mut sz);
     let line_h = sz.cy.max(1) + scale(2, dpi);
     let old_text = SetTextColor(dc, 0x00FFFFFF);
     let old_bk = SetBkMode(dc, 1 /* TRANSPARENT */);
@@ -459,20 +454,14 @@ unsafe fn draw_wrapped(
         let sub = &text[line_start..pos + 1];
         windows_sys::Win32::Graphics::Gdi::GetTextExtentPoint32A(
             dc,
-            sub.as_ptr() as *const u8,
+            sub.as_ptr(),
             (pos + 1 - line_start) as i32,
             &mut sz,
         );
         if sz.cx > max_w {
             let brk = last_space.unwrap_or(pos);
             let line = &text[line_start..brk];
-            TextOutA(
-                dc,
-                x,
-                y,
-                line.as_ptr() as *const u8,
-                (brk - line_start) as i32,
-            );
+            TextOutA(dc, x, y, line.as_ptr(), (brk - line_start) as i32);
             y += line_h;
             line_start = if brk < bytes.len() {
                 brk + 1
@@ -485,7 +474,7 @@ unsafe fn draw_wrapped(
     }
     if line_start < bytes.len() {
         let line = &text[line_start..];
-        TextOutA(dc, x, y, line.as_ptr() as *const u8, line.len() as i32);
+        TextOutA(dc, x, y, line.as_ptr(), line.len() as i32);
         y += line_h;
     }
     y

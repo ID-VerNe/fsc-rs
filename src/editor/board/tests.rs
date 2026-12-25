@@ -822,8 +822,10 @@ fn number_badge_flattens_visible_pixels() {
     };
     let flat = b.flatten(&base, 40, 40, &font);
     let changed = flat
-        .chunks_exact(4)
-        .zip(base.chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(base.as_chunks::<4>().0.iter())
         .filter(|(a, c)| a != c)
         .count();
     assert!(changed > 20, "number badge painted only {changed} px");
@@ -2443,7 +2445,7 @@ fn paint_with_base_magnifier_samples_base_and_below_objects() {
     let (w, h) = (40usize, 40usize);
     // Base screenshot: solid blue.
     let mut base = vec![0u8; w * h * 4];
-    for px in base.chunks_exact_mut(4) {
+    for px in base.as_chunks_mut::<4>().0 {
         px.copy_from_slice(&[0, 0, 220, 255]);
     }
     // Put a green filled rect right at the center (18..22, 18..22) below the
@@ -2655,7 +2657,14 @@ fn text_bold_italic_underline_render_distinctly() {
     let Some(font) = raster::default_font() else {
         return;
     };
-    let count_lit = |c: &Canvas| c.data.chunks_exact(4).filter(|p| p[3] > 0).count();
+    let count_lit = |c: &Canvas| {
+        c.data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[3] > 0)
+            .count()
+    };
 
     let mut plain = Canvas::new(80, 40);
     plain.draw_text_styled(
@@ -2993,7 +3002,7 @@ fn spotlight_partial_blur_keeps_selection_sharp_and_blurs_background() {
 fn pixel_patch_undo_redo_roundtrips_and_saves_memory() {
     let (w, h) = (128usize, 128usize);
     let mut data = vec![0u8; w * h * 4];
-    for (idx, chunk) in data.chunks_exact_mut(4).enumerate() {
+    for (idx, chunk) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         chunk[0] = (idx % 251) as u8;
         chunk[1] = ((idx * 3) % 251) as u8;
         chunk[2] = ((idx * 7) % 251) as u8;

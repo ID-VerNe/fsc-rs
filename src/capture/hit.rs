@@ -26,15 +26,14 @@ type DwumGetAttrFn = unsafe extern "system" fn(HWND, i32, *mut std::ffi::c_void,
 
 fn dwm_extended_frame_bounds(hwnd: HWND, out: *mut RECT) -> bool {
     unsafe {
-        let lib = windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(
-            b"dwmapi\0".as_ptr() as *const u8
-        );
+        let lib =
+            windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(c"dwmapi".as_ptr().cast());
         if lib.is_null() {
             return false;
         }
         let p = match windows_sys::Win32::System::LibraryLoader::GetProcAddress(
             lib,
-            b"DwmGetWindowAttribute\0".as_ptr() as *const u8,
+            c"DwmGetWindowAttribute".as_ptr().cast(),
         ) {
             Some(p) => p,
             None => return false,

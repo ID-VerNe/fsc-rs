@@ -60,7 +60,7 @@ fn tray_icon_for_maps_each_tier_to_its_logical_edge() {
         assert_eq!(spec.size, tier.pixels());
         let bgra = render_tray_bgra(spec.size);
         assert_eq!(bgra.len(), (spec.size * spec.size * 4) as usize);
-        assert!(bgra.chunks_exact(4).any(|px| px[3] == 0xFF));
+        assert!(bgra.as_chunks::<4>().0.iter().any(|px| px[3] == 0xFF));
     }
 }
 
