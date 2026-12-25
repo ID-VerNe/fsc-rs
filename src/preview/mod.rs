@@ -13,6 +13,7 @@
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::Arc;
 
 use crate::config::{IconSize, ProgramSettings};
 use crate::image::RgbaImage;
@@ -132,7 +133,7 @@ mod selection;
 mod tests;
 mod toolbar;
 
-use render::{make_dib, BackBuffer, PaintResources, ScaledViewportCache};
+use render::{make_dib, BackBuffer, GdiCache, ScaledViewportCache};
 use selection::{DragMode, SelBox, SelMode, Tab};
 pub use toolbar::toolbar_metrics;
 use toolbar::{active_tier, toolbar_layout};
@@ -307,9 +308,10 @@ impl Drop for LiveSessionGuard {
 
 pub struct Preview {
     hwnd: HWND,
-    image: Option<RgbaImage>,
+    image: Option<Arc<RgbaImage>>,
     /// Multiple captures in one editor window (spec 04 §11 Tabs). `image`
-    /// is the active tab's pixels; the inactive tabs keep their own copy.
+    /// is the active tab's pixels; the inactive tabs share immutable frames
+    /// via `Arc<RgbaImage>`.
     tabs: Vec<Tab>,
     active_tab: usize,
     /// Current selection in image pixels, and the mode that created it.
@@ -317,13 +319,15 @@ pub struct Preview {
     sel_mode: SelMode,
     drag_mode: DragMode,
     freehand: Vec<(i32, i32)>,
-    /// Per-tab undo/redo stacks (synced into `Tab` on tab switch).
-    undo: Vec<RgbaImage>,
-    redo: Vec<RgbaImage>,
+    /// Per-tab undo/redo stacks (synced into `Tab` via cheap `Arc` clones).
+    undo: Vec<Arc<RgbaImage>>,
+    redo: Vec<Arc<RgbaImage>>,
     /// DIB section + memory DC wrapping `image`, so painting is one blit.
     hbmp: HBITMAP,
     mem_dc: HDC,
     bits: *mut u8,
+    /// Cached GDI brushes/pens reused across `WM_PAINT` frames.
+    gdi: GdiCache,
     zoom: f32,
     /// True while the view is fit-to-window.
     fit: bool,
@@ -355,8 +359,6 @@ pub struct Preview {
     viewport_cache: ScaledViewportCache,
     /// Persistent client-sized back-buffer for flicker-free `WM_PAINT`.
     back_buffer: BackBuffer,
-    /// Static GDI brushes and pens reused across all preview repaints.
-    paint_res: PaintResources,
 }
 
 impl Preview {
@@ -375,7 +377,7 @@ impl Preview {
                 hCursor: LoadCursorA(std::ptr::null_mut(), IDC_ARROW as *const u8)
                     as windows_sys::Win32::UI::WindowsAndMessaging::HCURSOR,
                 hbrBackground: 0 as windows_sys::Win32::Graphics::Gdi::HBRUSH,
-                lpszClassName: CLASS_NAME.as_ptr() as *const u8,
+                lpszClassName: CLASS_NAME.as_ptr(),
                 style: CS_HREDRAW | CS_VREDRAW,
                 ..std::mem::zeroed()
             };
@@ -423,8 +425,8 @@ impl Preview {
             AdjustWindowRectEx(&mut rc, style, 0, exstyle);
             let hwnd = CreateWindowExA(
                 exstyle,
-                CLASS_NAME.as_ptr() as *const u8,
-                CAPTION.as_ptr() as *const u8,
+                CLASS_NAME.as_ptr(),
+                CAPTION.as_ptr(),
                 style,
                 x,
                 y,
@@ -437,7 +439,7 @@ impl Preview {
             );
             if hwnd.is_null() {
                 report_last_error("CreateWindowExA");
-                UnregisterClassA(CLASS_NAME.as_ptr() as *const u8, hinstance as _);
+                UnregisterClassA(CLASS_NAME.as_ptr(), hinstance as _);
                 return None;
             }
 
@@ -445,13 +447,11 @@ impl Preview {
             let hbmp = make_dib(mem_dc, 1, 1);
             if mem_dc.is_null() || hbmp.0.is_null() {
                 DestroyWindow(hwnd);
-                UnregisterClassA(CLASS_NAME.as_ptr() as *const u8, hinstance as _);
+                UnregisterClassA(CLASS_NAME.as_ptr(), hinstance as _);
                 return None;
             }
 
             toolbar::install_menu_bar(hwnd);
-
-            let paint_res = PaintResources::new();
 
             Some(Preview {
                 hwnd,
@@ -467,6 +467,7 @@ impl Preview {
                 hbmp: hbmp.0,
                 mem_dc,
                 bits: hbmp.1,
+                gdi: GdiCache::create(),
                 zoom: 100.0,
                 fit: true,
                 scroll: (0, 0),
@@ -480,7 +481,6 @@ impl Preview {
                 image_gen: 0,
                 viewport_cache: ScaledViewportCache::default(),
                 back_buffer: BackBuffer::default(),
-                paint_res,
             })
         }
     }
@@ -489,6 +489,7 @@ impl Preview {
     /// invoking synchronous window-activation calls.
     fn load_open_image(&mut self, image: RgbaImage) -> HWND {
         unsafe {
+            let shared = Arc::new(image);
             // A second capture into a live editor adds a tab rather than
             // replacing the first (spec 04 §11 Tabs).
             if self.image.is_some() && !self.tabs.is_empty() {
@@ -496,13 +497,13 @@ impl Preview {
                 let n = self.tabs.len() + 1;
                 self.tabs.push(Tab::new(
                     crate::i18n::t("prev.tab_capture").replace("{n}", &n.to_string()),
-                    image.clone(),
+                    Arc::clone(&shared),
                 ));
                 self.active_tab = self.tabs.len() - 1;
             } else {
                 self.tabs = vec![Tab::new(
                     crate::i18n::t("prev.tab_capture").replace("{n}", "1"),
-                    image.clone(),
+                    Arc::clone(&shared),
                 )];
                 self.active_tab = 0;
             }
@@ -510,8 +511,8 @@ impl Preview {
             self.redo.clear();
             self.drag_mode = DragMode::None;
             self.sel = None;
-            self.image = Some(image.clone());
-            self.reload_dib(&image);
+            self.image = Some(Arc::clone(&shared));
+            self.reload_dib(&shared);
             // Spec 04 §7: a freshly loaded image is shown fitted.
             self.fit = true;
             self.zoom = 100.0;
@@ -537,7 +538,7 @@ impl Preview {
         }
         let mut bmp = BITMAP::default();
         let got = GetObjectA(
-            self.hbmp as *mut std::ffi::c_void,
+            self.hbmp,
             std::mem::size_of::<BITMAP>() as i32,
             &mut bmp as *mut BITMAP as *mut std::ffi::c_void,
         );
@@ -545,7 +546,7 @@ impl Preview {
         let cur_h = if got > 0 { bmp.bmHeight.abs() } else { 0 };
         if cur_w != image.width as i32 || cur_h != image.height as i32 {
             SelectObject(self.mem_dc, std::ptr::null_mut());
-            DeleteObject(self.hbmp as *mut std::ffi::c_void);
+            DeleteObject(self.hbmp);
             let dib = make_dib(self.mem_dc, image.width as i32, image.height as i32);
             if dib.0.is_null() {
                 self.hbmp = std::ptr::null_mut();
@@ -581,8 +582,6 @@ impl Preview {
             windows_sys::Win32::Graphics::Gdi::InvalidateRect(self.hwnd, std::ptr::null(), TRUE);
         }
     }
-
-    /// The image rect inside the client area, plus the scale actually used.
 
     fn image_width(&self) -> i32 {
         self.image.as_ref().map(|i| i.width as i32).unwrap_or(0)
@@ -657,7 +656,7 @@ impl Preview {
             eprintln!("[preview] D pressed but no Draw page was spawned");
             return;
         };
-        let Some(image) = self.image.clone() else {
+        let Some(image) = self.image.as_ref().map(|img| (**img).clone()) else {
             eprintln!("[preview] D pressed with no image loaded");
             return;
         };
@@ -755,8 +754,9 @@ impl Preview {
     /// draw-accepted path so both reset fit/zoom identically.
     fn reload_image(&mut self, image: RgbaImage) {
         unsafe {
-            self.image = Some(image.clone());
-            self.reload_dib(&image);
+            let shared = Arc::new(image);
+            self.image = Some(Arc::clone(&shared));
+            self.reload_dib(&shared);
             self.sync_active_tab();
             self.fit = true;
             self.zoom = 100.0;
@@ -809,8 +809,6 @@ fn report_last_error(what: &str) {
     }
 }
 
-/// Allocate a 32-bit top-down DIB section and select it into `mem_dc`.
-
 fn wnd_boundary<F>(hwnd: HWND, msg: u32, body: F) -> LRESULT
 where
     F: FnOnce() -> LRESULT + std::panic::UnwindSafe,
@@ -846,7 +844,7 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             let hdc = windows_sys::Win32::Graphics::Gdi::BeginPaint(hwnd, &mut ps);
             if !hdc.is_null() {
                 let _ = with_live(|p| unsafe {
-                    p.paint(hdc);
+                    p.paint(hdc, &ps.rcPaint);
                     if let Some(t0) = p.opened_at.take() {
                         if std::env::var_os("FSC_RS_TRACE").is_some() {
                             let (w, h) = p
@@ -863,8 +861,8 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                         }
                     }
                 });
+                windows_sys::Win32::Graphics::Gdi::EndPaint(hwnd, &ps);
             }
-            windows_sys::Win32::Graphics::Gdi::EndPaint(hwnd, &ps);
             0
         }
         // paint() fills the whole client area, so erasing is wasted work.
@@ -1139,7 +1137,7 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 p.bits = std::ptr::null_mut();
                 p.viewport_cache.release();
                 p.back_buffer.release();
-                p.paint_res.release();
+                p.gdi.destroy();
             });
             LIVE.with(|c| {
                 if let Ok(mut slot) = c.try_borrow_mut() {
@@ -1305,6 +1303,7 @@ mod safety_tests {
             hbmp: std::ptr::null_mut(),
             mem_dc: std::ptr::null_mut(),
             bits: std::ptr::null_mut(),
+            gdi: GdiCache::empty(),
             zoom: 100.0,
             fit: true,
             scroll: (0, 0),
@@ -1318,7 +1317,6 @@ mod safety_tests {
             image_gen: 0,
             viewport_cache: ScaledViewportCache::default(),
             back_buffer: BackBuffer::default(),
-            paint_res: PaintResources::default(),
         };
         let _guard = LiveSessionGuard::enter(&mut p as *mut Preview, std::ptr::null_mut());
         let nested = with_live(|_outer| with_live(|_inner| 123usize));

@@ -10,6 +10,7 @@
 //!     click-click from drag), then a second click >= 300 ms later on
 //!     the scrollbar's down arrow starts the loop; that click point is
 //!     replayed by the engine
+//!
 //! During the run the overlay hides, the system cursor hides, the
 //! pointer is clipped to 3x3 px around the arrow, and global ESC/SPACE
 //! hotkeys (no modifiers) stop the loop (spec 02 §5.4/§6). On finish
@@ -130,6 +131,8 @@ struct Overlay {
     atom_space: u16,
     /// Tip window shown during the run.
     tip_hwnd: HWND,
+    /// Per-session cache of DWM/Win32 window bounds and process-ID queries.
+    query_cache: hit::WindowQueryCache,
 }
 
 thread_local! {
@@ -198,6 +201,7 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
             atom_esc: 0,
             atom_space: 0,
             tip_hwnd: std::ptr::null_mut(),
+            query_cache: hit::WindowQueryCache::new(),
         });
 
         SOV.with(|cell| {
@@ -254,7 +258,7 @@ fn create_and_run() -> bool {
             hCursor: std::ptr::null_mut(),
             hbrBackground: std::ptr::null_mut(),
             lpszMenuName: std::ptr::null(),
-            lpszClassName: class_name.as_ptr() as *const u8,
+            lpszClassName: class_name.as_ptr(),
             hIconSm: std::ptr::null_mut(),
         };
         if RegisterClassExA(&wc) == 0 && windows_sys::Win32::Foundation::GetLastError() != 1410 {
@@ -265,8 +269,8 @@ fn create_and_run() -> bool {
         let d = with(|o| o.desktop).expect("overlay missing");
         let hwnd = CreateWindowExA(
             WS_EX_TOPMOST,
-            class_name.as_ptr() as *const u8,
-            b"FSCaptureScroll\0".as_ptr() as *const u8,
+            class_name.as_ptr(),
+            c"FSCaptureScroll".as_ptr().cast(),
             WS_POPUP,
             d.left,
             d.top,
@@ -373,14 +377,6 @@ unsafe fn force_foreground(hwnd: HWND, d: DesktopRect) {
 
 // --- hover / rubber band ----------------------------------------------------
 
-/// Returns true if `hwnd` belongs to our own process (our overlay, main
-/// panel, hidden shell, etc.).
-unsafe fn is_own_process_window(hwnd: HWND) -> bool {
-    let mut pid: u32 = 0;
-    GetWindowThreadProcessId(hwnd, &mut pid);
-    pid != 0 && pid == std::process::id()
-}
-
 /// Clone `region` (screen coords) and offset it into overlay client coords
 /// (`(-desktop.left, -desktop.top)`) for negative-origin multi-monitor setups.
 unsafe fn clone_region_to_client(region: HRGN, desktop: DesktopRect) -> HRGN {
@@ -413,11 +409,11 @@ unsafe fn build_grid(ov: &mut Overlay) {
             let cy = d.top + ry * GRID_TILE + GRID_TILE / 2;
             let pt = POINT { x: cx, y: cy };
             let hwnd = WindowFromPoint(pt);
-            if hwnd.is_null() || hwnd == ov.hwnd || is_own_process_window(hwnd) {
+            if hwnd.is_null() || hwnd == ov.hwnd || ov.query_cache.is_own_process(hwnd) {
                 continue;
             }
             // Only keep windows with usable bounds (the pick gate).
-            let (rect, _) = hit::visible_bounds(hwnd);
+            let (rect, _) = ov.query_cache.visible_bounds(hwnd);
             if rect.right > rect.left && rect.bottom > rect.top {
                 ov.grid[(ry * cols + rx) as usize] = Some(hwnd);
             }
@@ -425,20 +421,15 @@ unsafe fn build_grid(ov: &mut Overlay) {
     }
 }
 
-/// Grid lookup: the window item whose cell contains the point. The
-/// original's `FUN_008997fc` maps a point to an item via the grid +
-/// neighbour propagation; we take the cell's hwnd directly (the tile is
-/// small enough that a point near a cell edge still resolves to the
-/// window it is visually over in almost all cases).
-unsafe fn pick_object(ov: &Overlay, sx: i32, sy: i32) -> Option<WindowItem> {
+/// Look up the precomputed grid cell's HWND at screen point `(sx, sy)`.
+fn grid_hwnd(ov: &Overlay, sx: i32, sy: i32) -> Option<HWND> {
     let rx = (sx - ov.desktop.left) / GRID_TILE;
     let ry = (sy - ov.desktop.top) / GRID_TILE;
     if rx < 0 || ry < 0 || rx >= ov.grid_cols {
         return None;
     }
     let idx = (ry * ov.grid_cols + rx) as usize;
-    let hwnd = ov.grid.get(idx).copied().flatten()?;
-    hit::item_for(hwnd)
+    ov.grid.get(idx).copied().flatten()
 }
 
 unsafe fn update_hover(ov: &mut Overlay, sx: i32, sy: i32) {
@@ -449,9 +440,9 @@ unsafe fn update_hover(ov: &mut Overlay, sx: i32, sy: i32) {
     match ov.mode {
         Mode::Auto => {
             let prev = ov.hovered.as_ref().map(|i| i.hwnd);
-            let next = pick_object(ov, sx, sy);
-            let next_hwnd = next.as_ref().map(|i| i.hwnd);
+            let next_hwnd = grid_hwnd(ov, sx, sy);
             if prev != next_hwnd {
+                let next = next_hwnd.and_then(|h| ov.query_cache.item_for(h));
                 drop(ov.hovered.take());
                 ov.hovered = next;
                 repaint(ov);
@@ -653,7 +644,7 @@ unsafe fn draw_hint_panel(
             dc,
             px + scale(10, ov.dpi),
             py + scale(6, ov.dpi) + i as i32 * lh,
-            bytes.as_ptr() as *const u8,
+            bytes.as_ptr(),
             bytes.len() as i32,
         );
     }
@@ -1020,7 +1011,7 @@ unsafe fn create_tip_window(ov: &Overlay) -> HWND {
         hCursor: std::ptr::null_mut(),
         hbrBackground: std::ptr::null_mut(),
         lpszMenuName: std::ptr::null(),
-        lpszClassName: class_name.as_ptr() as *const u8,
+        lpszClassName: class_name.as_ptr(),
         hIconSm: std::ptr::null_mut(),
     };
     if RegisterClassExA(&wc) == 0 && windows_sys::Win32::Foundation::GetLastError() != 1410 {
@@ -1032,7 +1023,7 @@ unsafe fn create_tip_window(ov: &Overlay) -> HWND {
     let mut sz = windows_sys::Win32::Foundation::SIZE { cx: 0, cy: 0 };
     windows_sys::Win32::Graphics::Gdi::GetTextExtentPoint32A(
         hdc,
-        RUN_TIP.as_ptr() as *const u8,
+        RUN_TIP.as_ptr(),
         RUN_TIP.len() as i32,
         &mut sz,
     );
@@ -1049,8 +1040,8 @@ unsafe fn create_tip_window(ov: &Overlay) -> HWND {
     }
     let hwnd = CreateWindowExA(
         WS_EX_TOPMOST,
-        class_name.as_ptr() as *const u8,
-        b"FSCaptureScrollTip\0".as_ptr() as *const u8,
+        class_name.as_ptr(),
+        c"FSCaptureScrollTip".as_ptr().cast(),
         WS_POPUP,
         x,
         y,
@@ -1098,7 +1089,7 @@ unsafe extern "system" fn tip_proc(
                     dc,
                     scale(5, ov.dpi),
                     scale(2, ov.dpi),
-                    bytes.as_ptr() as *const u8,
+                    bytes.as_ptr(),
                     bytes.len() as i32,
                 );
                 windows_sys::Win32::Graphics::Gdi::SetBkMode(dc, old_bk);
@@ -1232,12 +1223,8 @@ unsafe fn run_loop_detached(
 
     // Ping-pong 24-bit DIB sections reused across frames to avoid per-frame
     // GDI CreateDIBSection / DeleteObject churn and extra row copies.
-    let Some(mut dib_prev) = crate::win32_gdi::DibSection::new_24_top_down(w, h) else {
-        return None;
-    };
-    let Some(mut dib_cur) = crate::win32_gdi::DibSection::new_24_top_down(w, h) else {
-        return None;
-    };
+    let mut dib_prev = crate::win32_gdi::DibSection::new_24_top_down(w, h)?;
+    let mut dib_cur = crate::win32_gdi::DibSection::new_24_top_down(w, h)?;
     let frame_stride = dib_cur.stride();
     let frame_bytes = frame_stride * h as usize;
 
