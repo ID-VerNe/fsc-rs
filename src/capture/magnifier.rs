@@ -858,8 +858,10 @@ mod tests {
 
     #[test]
     fn zoom_index_out_of_range_falls_back_to_default() {
-        let mut s = ProgramSettings::default();
-        s.magnifier_size = Some(9); // the fsc.db default
+        let mut s = ProgramSettings {
+            magnifier_size: Some(9), // the fsc.db default
+            ..Default::default()
+        };
         let (zoom, _, _, _, _, _, _, _) = settings_for(&s);
         assert_eq!(zoom, DEFAULT_ZOOM);
         s.magnifier_size = Some(4);

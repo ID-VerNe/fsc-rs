@@ -31,6 +31,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
+use crate::capture::overlay_win32::{hiword_i16, loword_i16};
 use crate::config::ProgramSettings;
 
 const MIN_RULER_LEN: i32 = 120;
@@ -129,14 +130,6 @@ fn with_state<R>(f: impl FnOnce(&mut RulerState) -> R) -> Option<R> {
         let slot = unsafe { &mut *cell.get() };
         slot.as_mut().map(|st| f(st))
     })
-}
-
-fn loword_i16(lp: LPARAM) -> i32 {
-    (lp as usize & 0xFFFF) as u16 as i16 as i32
-}
-
-fn hiword_i16(lp: LPARAM) -> i32 {
-    ((lp as usize >> 16) & 0xFFFF) as u16 as i16 as i32
 }
 
 /// Run the standalone on-screen Pixel Ruler until Esc or right-click.
