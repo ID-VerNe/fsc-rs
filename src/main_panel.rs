@@ -1246,7 +1246,7 @@ pub fn create(parent: HWND, icon: IconSize) -> HWND {
         hCursor: unsafe { LoadCursorA(std::ptr::null_mut(), IDC_ARROW as *const u8) },
         hbrBackground: std::ptr::null_mut(),
         lpszMenuName: std::ptr::null(),
-        lpszClassName: class.as_ptr() as *const u8,
+        lpszClassName: class.as_ptr(),
         hIconSm: std::ptr::null_mut(),
     };
     unsafe {
@@ -1257,8 +1257,8 @@ pub fn create(parent: HWND, icon: IconSize) -> HWND {
     let hwnd = unsafe {
         CreateWindowExA(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-            class.as_ptr() as *const u8,
-            b"FastStone Capture\0".as_ptr() as *const u8,
+            class.as_ptr(),
+            c"FastStone Capture".as_ptr().cast(),
             WS_POPUP,
             x,
             y,

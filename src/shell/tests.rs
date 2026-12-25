@@ -1,6 +1,9 @@
-use super::dispatch::plan_capture_outcome;
+use super::dispatch::{explorer_exe_path, plan_capture_outcome, resolve_explorer_path_from};
 use super::hotkeys::{mode_for_slot, mode_label, vk_label};
-use super::output::{sanitize_filename_stem, save_rgba_to_path};
+use super::output::{
+    debug_dump_path, find_next_available_path, is_debug_dump_enabled, sanitize_filename_stem,
+    save_rgba_to_path, spawn_background_save,
+};
 use super::tray::{render_tray_bgra, tray_icon_for, TrayLifecycle};
 use super::*;
 use crate::winvis::{Action, Role, WinEvent};
@@ -58,7 +61,7 @@ fn tray_icon_for_maps_each_tier_to_its_logical_edge() {
         assert_eq!(spec.size, tier.pixels());
         let bgra = render_tray_bgra(spec.size);
         assert_eq!(bgra.len(), (spec.size * spec.size * 4) as usize);
-        assert!(bgra.chunks_exact(4).any(|px| px[3] == 0xFF));
+        assert!(bgra.as_chunks::<4>().0.iter().any(|px| px[3] == 0xFF));
     }
 }
 
@@ -558,4 +561,172 @@ fn sanitize_filename_strips_control_chars_traversal_trailing_dots_and_reserved_n
         "2026-04-09_00004"
     );
     assert_eq!(sanitize_filename_stem("", ""), "capture");
+}
+
+#[test]
+fn resolve_explorer_path_prefers_windows_dir_and_falls_back_to_system_root() {
+    let win_dir = Path::new(r"C:\Windows");
+    assert_eq!(
+        resolve_explorer_path_from(Some(win_dir), Some(r"D:\AltWindows")),
+        Some(PathBuf::from(r"C:\Windows\explorer.exe"))
+    );
+
+    // Falls back to %SystemRoot% when GetWindowsDirectoryW result is absent or invalid.
+    assert_eq!(
+        resolve_explorer_path_from(None, Some(r"  C:\Windows  ")),
+        Some(PathBuf::from(r"C:\Windows\explorer.exe"))
+    );
+    assert_eq!(
+        resolve_explorer_path_from(Some(Path::new("relative\\dir")), Some(r"C:\Windows")),
+        Some(PathBuf::from(r"C:\Windows\explorer.exe"))
+    );
+}
+
+#[test]
+fn resolve_explorer_path_rejects_relative_empty_traversal_unc_and_nul() {
+    for bad in [
+        "",
+        "   ",
+        "Windows",
+        r".\Windows",
+        r"\Windows",
+        r"C:\Windows\..\evil",
+        "C:\\Windows\0evil",
+        r"\\attacker\share\Windows",
+    ] {
+        assert_eq!(
+            resolve_explorer_path_from(Some(Path::new(bad)), Some(bad)),
+            None,
+            "untrusted windows root {bad:?} must be rejected"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn explorer_exe_path_resolves_to_existing_system_binary() {
+    let path = explorer_exe_path().expect("explorer.exe path must resolve on Windows");
+    assert!(path.is_absolute(), "path must be absolute: {path:?}");
+    assert_eq!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some("explorer.exe")
+    );
+    assert!(path.is_file(), "resolved explorer.exe must exist: {path:?}");
+}
+
+#[test]
+fn debug_dump_is_disabled_by_default_and_requires_explicit_opt_in() {
+    // Default off: unset, empty, whitespace, or falsy values never dump even if FSC_RS_OUT is set.
+    for val in [
+        None,
+        Some(""),
+        Some("   "),
+        Some("0"),
+        Some("false"),
+        Some("off"),
+        Some("no"),
+    ] {
+        assert!(!is_debug_dump_enabled(val), "val={val:?} should be off");
+        assert_eq!(
+            debug_dump_path(val, Some(r"C:\tmp\custom.png")),
+            None,
+            "val={val:?} must not produce a dump path"
+        );
+    }
+
+    // Explicit opt-in truthy values enable dumping.
+    for val in ["1", "true", "TRUE", " yes ", "On"] {
+        assert!(is_debug_dump_enabled(Some(val)), "val={val:?} should be on");
+        let default_path = debug_dump_path(Some(val), None)
+            .expect("enabled debug dump without FSC_RS_OUT should use temp dir");
+        assert_eq!(
+            default_path,
+            std::env::temp_dir().join("fsc-rs-capture.png")
+        );
+        let custom = debug_dump_path(Some(val), Some("  /tmp/out.png  "))
+            .expect("enabled debug dump with FSC_RS_OUT should use custom path");
+        assert_eq!(custom, PathBuf::from("/tmp/out.png"));
+        let blank_out = debug_dump_path(Some(val), Some("   "))
+            .expect("blank FSC_RS_OUT should fall back to temp dir");
+        assert_eq!(blank_out, std::env::temp_dir().join("fsc-rs-capture.png"));
+    }
+}
+
+#[test]
+fn find_next_available_path_skips_many_existing_files_and_in_flight_reservations() {
+    use std::collections::HashSet;
+
+    let dir = std::env::temp_dir().join(format!("fsc_rs_seq_probe_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let dt = LocalDateTime {
+        year: 2026,
+        month: 4,
+        day: 9,
+        hour: 7,
+        minute: 5,
+        second: 3,
+    };
+
+    // Fast path: empty directory picks serial 1 immediately.
+    let empty_reserved = HashSet::new();
+    let (p0, s0) = find_next_available_path(&dir, "$Y-$M-$D_#####", dt, "png", 1, &empty_reserved);
+    assert_eq!(s0, 1);
+    assert_eq!(p0, dir.join("2026-04-09_00001.png"));
+
+    // Populate 500 sequential files (simulating a busy screenshot folder).
+    for i in 1..=500u32 {
+        let name = format!("2026-04-09_{i:05}.png");
+        std::fs::write(dir.join(name), b"").expect("create placeholder file");
+    }
+
+    // Reserve slot 501 as in-flight (e.g. concurrent background auto-save).
+    let mut reserved = HashSet::new();
+    reserved.insert(
+        dir.join("2026-04-09_00501.png")
+            .to_string_lossy()
+            .to_ascii_lowercase(),
+    );
+
+    let (p_next, s_next) =
+        find_next_available_path(&dir, "$Y-$M-$D_#####", dt, "png", 1, &reserved);
+    assert_eq!(s_next, 502);
+    assert_eq!(p_next, dir.join("2026-04-09_00502.png"));
+
+    // Non-serial template collision uses _2, _3, ... suffix.
+    std::fs::write(dir.join("2026-04-09.png"), b"").expect("create base file");
+    std::fs::write(dir.join("2026-04-09_2.png"), b"").expect("create _2 file");
+    let (p_noserial, s_noserial) =
+        find_next_available_path(&dir, "$Y-$M-$D", dt, "png", 1, &empty_reserved);
+    assert_eq!(s_noserial, 3);
+    assert_eq!(p_noserial, dir.join("2026-04-09_3.png"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn spawn_background_save_writes_valid_png_atomically_off_thread() {
+    use std::sync::{Arc, Mutex};
+
+    let dir = std::env::temp_dir().join(format!("fsc_rs_bg_save_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let path = dir.join("bg_capture.png");
+
+    let img = crate::image::RgbaImage::from_raw(4, 3, [12, 34, 56, 255].repeat(12))
+        .expect("valid 4x3 image");
+    let outcome: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
+    let outcome_cb = Arc::clone(&outcome);
+
+    let handle = spawn_background_save(img, path.clone(), 90, move |res| {
+        *outcome_cb.lock().expect("lock outcome") = Some(res.is_ok());
+    })
+    .expect("background save thread must spawn");
+    handle.join().expect("background save thread panicked");
+
+    assert_eq!(*outcome.lock().expect("lock outcome"), Some(true));
+    let bytes = std::fs::read(&path).expect("read background-saved png");
+    assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+    let _ = std::fs::remove_dir_all(&dir);
 }

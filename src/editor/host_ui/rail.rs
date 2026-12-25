@@ -91,7 +91,7 @@ impl Page {
         // gesture description.
         let tip = match item {
             Tool(t) => {
-                let sc = t.shortcut();
+                let sc = shortcut_label(t).unwrap_or_default();
                 let sc = if sc.is_empty() {
                     String::new()
                 } else {
@@ -113,6 +113,7 @@ impl Page {
             Undo => crate::i18n::t("rail.undo").into(),
             Redo => crate::i18n::t("rail.redo").into(),
             ZoomIn => crate::i18n::t("rail.zoom_in").into(),
+            ZoomOut => crate::i18n::t("rail.zoom_out").into(),
             ActualSize => crate::i18n::t("rail.actual_size").into(),
             Fit => crate::i18n::t("rail.fit").into(),
         };
@@ -141,6 +142,7 @@ impl Page {
                     Undo => "Undo",
                     Redo => "Redo",
                     ZoomIn => "Zoom In",
+                    ZoomOut => "Zoom Out",
                     ActualSize => "Actual Size",
                     Fit => "Fit",
                     Tool(_) => unreachable!(),
@@ -176,15 +178,10 @@ impl Page {
                     self.sync_base_dimensions();
                     self.mark_annot_dirty();
                 }
-                ZoomIn => {
-                    self.board.zoom_to((self.board.zoom * 1.25).min(1600.0));
-                }
-                ActualSize => self.board.zoom_to(100.0),
-                Fit => {
-                    if let Some((aw, ah)) = self.active_size() {
-                        self.board.fit(aw as u32, ah as u32, self.canvas_size);
-                    }
-                }
+                ZoomIn => self.zoom_step_center(1),
+                ZoomOut => self.zoom_step_center(-1),
+                ActualSize => self.zoom_actual_size(),
+                Fit => self.fit_to_canvas(),
             }
         }
     }
@@ -255,6 +252,7 @@ impl Page {
         );
         if save_as_resp.clicked() {
             self.request_save();
+            col.ctx().request_repaint();
         }
         col.add_space(4.0);
         let copy_clip_resp = col.add_sized(
@@ -288,6 +286,22 @@ impl Page {
             )
             .size(11.0),
         );
+        col.add_space(6.0);
+        col.label(
+            RichText::new(crate::i18n::t("draw.col_zoom"))
+                .size(10.0)
+                .color(MUTED),
+        );
+        let zoom_text = if self.board.fit {
+            format!(
+                "{:.0}%  ({})",
+                self.board.zoom,
+                crate::i18n::t("draw.zoom_fit")
+            )
+        } else {
+            format!("{:.0}%", self.board.zoom)
+        };
+        col.label(RichText::new(zoom_text).size(11.0));
         col.add_space(6.0);
         col.label(
             RichText::new(crate::i18n::t("draw.col_objects"))
@@ -366,43 +380,64 @@ impl Page {
     // ------------------------------------------------------------------
 }
 
-/// F-key + Ctrl bindings (DFM Hint suffixes). A physical slot maps to at
-/// most one tool; the uniqueness/coverage tests below guard this table.
+/// Left-hand-only tool shortcuts (desktop 单手左键位): every slot is a plain
+/// or Ctrl-held key inside the letter rows and the number row, reachable with
+/// the left hand alone. `Ctrl+` marks the second variant of a tool family
+/// (e.g. `R` outline rect / `Ctrl+R` filled rect). A physical slot maps to at
+/// most one tool; the tests below guard this table.
 pub(super) const SHORTCUT_BINDINGS: [(egui::Key, bool, Tool); 23] = [
-    (egui::Key::F1, false, Tool::Select),
-    (egui::Key::F2, false, Tool::SelectImage),
-    (egui::Key::F3, false, Tool::TextRectBox),
-    (egui::Key::F3, true, Tool::TextOvalBox),
-    (egui::Key::F4, false, Tool::Text),
-    (egui::Key::F5, false, Tool::Number),
-    (egui::Key::F6, false, Tool::Line),
-    (egui::Key::F6, true, Tool::Line2),
-    (egui::Key::F7, false, Tool::Polyline),
-    (egui::Key::F7, true, Tool::Eraser),
-    (egui::Key::F8, false, Tool::PLine),
-    (egui::Key::F8, true, Tool::Polygon),
-    (egui::Key::F9, false, Tool::Rectangle1),
-    (egui::Key::F9, true, Tool::Rectangle2),
-    (egui::Key::F10, false, Tool::Ellipse1),
-    (egui::Key::F10, true, Tool::Ellipse2),
-    (egui::Key::F11, false, Tool::LMarker),
-    (egui::Key::F12, false, Tool::Marker),
-    // Issue #54: the five previously unbound tools. Slots below are the Ctrl
-    // halves of F-keys whose plain half and paired Ctrl half were both free;
-    // Ctrl+F5 is intentionally left spare.
-    (egui::Key::F1, true, Tool::LLine),
-    (egui::Key::F2, true, Tool::FloodFill),
-    (egui::Key::F4, true, Tool::Blur),
-    (egui::Key::F11, true, Tool::Bracket),
-    (egui::Key::F12, true, Tool::Magnifier),
+    // selection
+    (egui::Key::V, false, Tool::Select),      // V = move / select
+    (egui::Key::C, false, Tool::SelectImage), // C = crop / canvas selection
+    // text & numbering
+    (egui::Key::T, false, Tool::Text),        // T = text
+    (egui::Key::W, false, Tool::TextRectBox), // W = 文本框
+    (egui::Key::W, true, Tool::TextOvalBox),  // Ctrl+W = oval text box
+    (egui::Key::S, false, Tool::Number),      // S = 数字 / stamp
+    // lines & arrows
+    (egui::Key::A, false, Tool::Line),     // A = arrow line
+    (egui::Key::A, true, Tool::Line2),     // Ctrl+A = fancy line
+    (egui::Key::X, false, Tool::LLine),    // X = 线 (xian)
+    (egui::Key::Num2, false, Tool::PLine), // 2 = two-point arrow
+    // shapes
+    (egui::Key::R, false, Tool::Rectangle1), // R = rectangle
+    (egui::Key::R, true, Tool::Rectangle2),  // Ctrl+R = filled rect
+    (egui::Key::Q, false, Tool::Ellipse1),   // Q = 圈 (quan)
+    (egui::Key::Q, true, Tool::Ellipse2),    // Ctrl+Q = filled ellipse
+    (egui::Key::D, false, Tool::Polygon),    // D = 多边形 (duo)
+    (egui::Key::D, true, Tool::Polyline),    // Ctrl+D = polygon outline
+    // highlighters & pixel tools
+    (egui::Key::G, false, Tool::Marker), // G = 高亮 (gao liang)
+    (egui::Key::G, true, Tool::LMarker), // Ctrl+G = line marker
+    (egui::Key::F, false, Tool::FloodFill), // F = fill
+    (egui::Key::B, false, Tool::Blur),   // B = blur
+    (egui::Key::E, false, Tool::Eraser), // E = eraser
+    (egui::Key::Num3, false, Tool::Bracket), // 3 = bracket
+    (egui::Key::Z, false, Tool::Magnifier), // Z = zoom / magnifier
 ];
 
-/// Map an F-key + Ctrl to a tool (DFM Hint suffixes).
+/// Map a key + Ctrl to a tool (left-hand letter/number shortcuts).
 pub(super) fn shortcut_tool(key: egui::Key, ctrl: bool) -> Option<Tool> {
     SHORTCUT_BINDINGS
         .iter()
         .find(|(k, c, _)| *k == key && *c == ctrl)
         .map(|(_, _, t)| *t)
+}
+
+/// Tooltip label for a tool's shortcut ("A", "Ctrl+R", "2", …), derived from
+/// `SHORTCUT_BINDINGS` so the rail hint and the key handler cannot drift.
+pub(super) fn shortcut_label(tool: Tool) -> Option<String> {
+    SHORTCUT_BINDINGS
+        .iter()
+        .find(|(_, _, t)| *t == tool)
+        .map(|(key, ctrl, _)| {
+            let name = key.name();
+            if *ctrl {
+                format!("Ctrl+{name}")
+            } else {
+                name.to_string()
+            }
+        })
 }
 
 // ----------------------------------------------------------------------

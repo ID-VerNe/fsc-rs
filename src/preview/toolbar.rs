@@ -372,7 +372,7 @@ impl Preview {
 
     /// Hit-test a click on the top tab strip (`TOOLBAR_H .. TOOLBAR_H + TAB_H`).
     pub(super) fn tab_click(&mut self, x: i32, y: i32) -> bool {
-        if y < TOOLBAR_H || y >= TOOLBAR_H + TAB_H {
+        if !(TOOLBAR_H..TOOLBAR_H + TAB_H).contains(&y) {
             return false;
         }
         unsafe {
