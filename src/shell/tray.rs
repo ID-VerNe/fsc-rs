@@ -90,7 +90,7 @@ unsafe fn load_tray_icon(spec: TrayIconSpec) -> HICON {
     if color.is_null() {
         return std::ptr::null_mut();
     }
-    let mask_bytes = vec![0u8; ((spec.size as usize + 15) / 16 * 2) * spec.size as usize];
+    let mask_bytes = vec![0u8; ((spec.size as usize).div_ceil(16) * 2) * spec.size as usize];
     let mask = CreateBitmap(spec.size, spec.size, 1, 1, mask_bytes.as_ptr() as *const _);
     if mask.is_null() {
         DeleteObject(color as _);
