@@ -239,8 +239,8 @@ pub const EN: &[(&str, &str)] = &[
     ("rail.delete", "Delete Object  [Del]"),
     ("rail.undo", "Undo  [Ctrl+Z]"),
     ("rail.redo", "Redo  [Ctrl+Y]"),
-    ("rail.zoom_in", "Zoom In  [+]"),
-    ("rail.actual_size", "Actual Size  [1]"),
+    ("rail.zoom_in", "Zoom In  [Ctrl++]"),
+    ("rail.actual_size", "Actual Size  [Ctrl+1]"),
     ("rail.fit", "Fit image to window"),
     // --- Status messages ---
     ("status.copied", "Selection copied"),

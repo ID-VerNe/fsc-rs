@@ -587,6 +587,28 @@ pub(super) fn widget_tooltip(ui: &Ui, resp: &egui::Response, text: &str, widget_
     });
 }
 
+/// High-contrast outer focus ring colour (WCAG 2.2 SC 2.4.7 / Technique G195).
+/// Deep blue maintains > 6.5:1 contrast against light surfaces (`RAIL_BG`,
+/// `PANEL_BG`, white/yellow swatches), paired with an inner white halo so the
+/// indicator stays clearly visible on dark fills and active `ACCENT` buttons.
+const FOCUS_RING_OUTER: Color32 = Color32::from_rgb(0x00, 0x45, 0x78);
+
+/// Paint a dual-tone keyboard focus ring around `rect`.
+pub(super) fn draw_focus_ring(painter: &egui::Painter, rect: Rect, corner_radius: f32) {
+    painter.rect_stroke(
+        rect,
+        corner_radius,
+        Stroke::new(1.0, Color32::WHITE),
+        StrokeKind::Inside,
+    );
+    painter.rect_stroke(
+        rect,
+        corner_radius,
+        Stroke::new(2.0, FOCUS_RING_OUTER),
+        StrokeKind::Outside,
+    );
+}
+
 impl Page {
     // ------------------------------------------------------------------
     // entry point
@@ -606,7 +628,8 @@ impl Page {
 
         let mut cancel = false;
         let mut accepted = false;
-        self.handle_keys(ui, &ctx, &mut accepted, &mut cancel);
+        let popup_open_before = egui::Popup::is_any_open(&ctx);
+        let wants_kb_before = ctx.egui_wants_keyboard_input();
 
         // Harness contract (tests poll the last line): the object count is
         // traced every frame so a click-to-object-count wait is reliable.
@@ -616,12 +639,14 @@ impl Page {
 
         let vp = ctx.viewport_rect();
         let (rail_rect, action_rect, page_rect, canvas_rect) = panel_layout(vp, self.icon_size);
+        self.canvas_size = canvas_rect.size();
 
-        // Panels first: an option change must be visible in this frame's
-        // canvas texture, not one frame later.
-        self.option_panel(ui, page_rect, canvas_rect.size());
-        self.canvas_panel(ui, &ctx, canvas_rect);
+        // Instantiate panels in visual reading order (left tool rail -> center
+        // canvas -> bottom option panel -> right action column) so Tab focus
+        // order matches visual layout (WCAG 2.2 SC 2.4.3 / Technique G59).
         self.tool_rail(ui, rail_rect);
+        self.canvas_panel(ui, &ctx, canvas_rect);
+        self.option_panel(ui, page_rect, canvas_rect.size());
         if let Some(accept) = self.action_column(ui, action_rect) {
             if accept {
                 accepted = true;
@@ -641,6 +666,23 @@ impl Page {
         }
         if self.show_shadow {
             self.shadow_window(&ctx);
+        }
+
+        self.handle_keys(
+            ui,
+            &ctx,
+            &mut accepted,
+            &mut cancel,
+            popup_open_before,
+            wants_kb_before,
+        );
+        self.widget_had_focus = ctx.egui_wants_keyboard_input();
+
+        // Option-panel edits, modeless sub-windows, or key shortcuts may dirty
+        // the canvas after `canvas_panel` has already run; request an immediate
+        // repaint so the updated texture appears without waiting for the tick.
+        if self.is_dirty() {
+            ctx.request_repaint();
         }
 
         // --- D-to-first-paint measurement -----------------------------
@@ -752,6 +794,8 @@ impl Page {
         ctx: &egui::Context,
         accepted: &mut bool,
         cancel: &mut bool,
+        popup_open_before: bool,
+        wants_kb_before: bool,
     ) {
         let events: Vec<egui::Event> = ctx.input(|i| i.events.clone());
         let editing = self.board.text_edit.is_some();
@@ -818,6 +862,14 @@ impl Page {
             if typed {
                 self.mark_annot_dirty();
             }
+            let _ = ui;
+            return;
+        }
+
+        // Do not fire global shortcuts while any egui widget (DragValue,
+        // Hex TextEdit, focused button/swatch) owns keyboard focus or just
+        // released focus on this frame's Enter/Escape.
+        if wants_kb_before || ctx.egui_wants_keyboard_input() || self.widget_had_focus {
             let _ = ui;
             return;
         }
@@ -897,7 +949,22 @@ impl Page {
                         self.request_save();
                     }
                     egui::Key::Escape => {
-                        if !self.board.on_escape() {
+                        if popup_open_before {
+                            // `egui::Popup` already dismissed itself on Esc.
+                            ctx.request_repaint();
+                        } else if self.show_expand {
+                            self.show_expand = false;
+                            ctx.request_repaint();
+                        } else if self.show_shadow {
+                            self.show_shadow = false;
+                            ctx.request_repaint();
+                        } else if self.emoji_picker {
+                            self.emoji_picker = false;
+                            ctx.request_repaint();
+                        } else if self.cursor_picker {
+                            self.cursor_picker = false;
+                            ctx.request_repaint();
+                        } else if !self.board.on_escape() {
                             *cancel = true;
                         }
                     }
@@ -910,13 +977,13 @@ impl Page {
                             self.mark_annot_dirty();
                         }
                     }
-                    egui::Key::Num1 if !ctrl => {
+                    egui::Key::Num1 if ctrl => {
                         self.board.zoom_to(100.0);
                     }
-                    egui::Key::Plus | egui::Key::Equals if !ctrl => {
+                    egui::Key::Plus | egui::Key::Equals if ctrl => {
                         self.board.zoom_to((self.board.zoom + 25.0).min(1600.0));
                     }
-                    egui::Key::Minus if !ctrl => {
+                    egui::Key::Minus if ctrl => {
                         self.board.zoom_to((self.board.zoom - 25.0).max(10.0));
                     }
                     k @ (egui::Key::ArrowLeft
