@@ -2,7 +2,7 @@ pub mod settings;
 pub mod state;
 pub mod tpf0;
 
-pub use settings::{IconSize, ProgramSettings};
+pub use settings::{IconSize, ProgramSettings, SingleKeyShortcutMode};
 pub use tpf0::Root;
 
 use std::fs::{File, OpenOptions};

@@ -130,6 +130,11 @@ pub const EN: &[(&str, &str)] = &[
     ("menu.new_tab", "New Tab..."),
     ("menu.next_tab", "Next Tab"),
     ("menu.prev_tab", "Previous Tab"),
+    ("menu.sel_mode", "Selection &Mode"),
+    ("menu.single_key_shortcuts", "Single-&Key Shortcuts"),
+    ("menu.shortcuts_enabled", "&Enabled (Canvas Focus)"),
+    ("menu.shortcuts_require_alt", "Require &Alt Modifier"),
+    ("menu.shortcuts_disabled", "&Disabled"),
     // --- Preview selection modes ---
     ("sel.pan", "Pan"),
     ("sel.rect", "Rectangle"),
