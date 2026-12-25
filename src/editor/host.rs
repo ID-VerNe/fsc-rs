@@ -41,7 +41,6 @@ use egui::{Color32, ColorImage, Rect, TextureOptions, Vec2};
 #[path = "host_ui/mod.rs"]
 mod host_ui;
 pub use host_ui::Theme;
-use host_ui::{rail_width, ACTION_W, PAGES_H};
 
 /// What the shell asks the page to do.
 pub enum Cmd {
@@ -299,6 +298,9 @@ struct Page {
     last_lang: crate::i18n::Lang,
     /// In-page object clipboard for Ctrl+C / Ctrl+X / Ctrl+V.
     object_clipboard: Vec<model::DrawObject>,
+    /// Space/middle-button pan drag is in progress (keeps panning alive when
+    /// the pointer leaves the canvas mid-drag).
+    panning: bool,
 }
 
 /// The Expand Canvas panel's live state (spec 07 §12).
@@ -392,6 +394,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Result>, handle: EditorHandle, theme: Theme
                 show_shadow: false,
                 last_lang: crate::i18n::current(),
                 object_clipboard: Vec::new(),
+                panning: false,
             };
             Ok(Box::new(page) as Box<dyn eframe::App>)
         }),
@@ -423,20 +426,13 @@ impl Page {
                     self.uploaded_pixel_version = self.board.pixel_version;
                     self.base_dirty = false;
                     self.annot_dirty = true;
-                    // Spec 05 §1.6/§6: a freshly opened page shows the image
-                    // at 100 %, centred. Fit is a user action (BntFit).
-                    if let Some(b) = self.base.as_ref() {
-                        let vp = ctx.viewport_rect();
-                        let view = Vec2::new(
-                            (vp.width() - rail_width(self.icon_size) - ACTION_W).max(120.0),
-                            (vp.height() - PAGES_H).max(120.0),
-                        );
-                        self.board.zoom_to(100.0);
-                        self.board.scroll = Vec2::new(
-                            ((b.width as f32 - view.x) * 0.5).max(0.0),
-                            ((b.height as f32 - view.y) * 0.5).max(0.0),
-                        );
-                    }
+                    // Open at Fit: the whole image is visible and centred on
+                    // the first frame. `canvas_panel` re-runs `fit` against
+                    // the live canvas rect every frame while Fit mode is on,
+                    // so it also survives window resizes and crop/expand
+                    // until the user zooms manually.
+                    self.board.fit = true;
+                    self.panning = false;
                     self.reported_first_paint = false;
                     // Stamped by the sender, so this measures the real
                     // keypress-to-pixels interval rather than frame-to-frame.
@@ -1100,12 +1096,11 @@ pub(super) fn paste_objects_into_board(
         .undo
         .push(board::UndoSnapshot::Objects(board.objects.clone()));
     board.redo.clear();
-    let mut next_id = board.objects.iter().map(|o| o.id).max().unwrap_or(0) + 1;
+    let next_id = board.objects.iter().map(|o| o.id).max().unwrap_or(0) + 1;
     let start = board.objects.len();
-    for src in copies {
+    for (id, src) in (next_id..).zip(copies) {
         let mut o = src.clone();
-        o.id = next_id;
-        next_id += 1;
+        o.id = id;
         o.geom.translate(offset);
         board.objects.push(o);
     }
@@ -1366,6 +1361,17 @@ impl eframe::App for Page {
         // The whole Draw-page shell lives in `host_ui`; this impl only
         // keeps eframe's entry point next to the channel plumbing.
         self.page_ui(ui);
+    }
+}
+
+fn apply_save_target_with(handle: &EditorHandle, status: &mut String, target: SaveTarget) {
+    match target {
+        SaveTarget::Direct(path) => handle.save(path),
+        SaveTarget::Cancelled => {
+            // The user backed out of the dialog: write nothing and say so
+            // in the status strip.
+            *status = crate::i18n::t("status.save_cancelled").into();
+        }
     }
 }
 
@@ -1656,6 +1662,7 @@ mod tests {
             show_shadow: false,
             last_lang: crate::i18n::current(),
             object_clipboard: Vec::new(),
+            panning: false,
         }
     }
 
@@ -1756,16 +1763,5 @@ mod tests {
         let bytes = std::fs::read(&path).expect("read exported png");
         assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
         let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
-fn apply_save_target_with(handle: &EditorHandle, status: &mut String, target: SaveTarget) {
-    match target {
-        SaveTarget::Direct(path) => handle.save(path),
-        SaveTarget::Cancelled => {
-            // The user backed out of the dialog: write nothing and say so
-            // in the status strip.
-            *status = crate::i18n::t("status.save_cancelled").into();
-        }
     }
 }
