@@ -227,6 +227,9 @@ pub(super) fn paint_object(
                                 shape,
                                 None,
                             );
+                            // Sample pixel centres (+0.5) so 1:1 unscaled blits
+                            // never truncate `(dx / w) * w` down to `dx - 1` on
+                            // non-power-of-two widths.
                             canvas.blit_region_shaped(
                                 cl,
                                 ct,
@@ -235,10 +238,10 @@ pub(super) fn paint_object(
                                 &tmp.data,
                                 tmp.width,
                                 tmp.height,
-                                0.0,
-                                0.0,
-                                w as f32,
-                                h as f32,
+                                0.5,
+                                0.5,
+                                w as f32 + 0.5,
+                                h as f32 + 0.5,
                                 1.0,
                                 *round,
                                 *oval,
@@ -491,6 +494,9 @@ pub(super) fn paint_object(
                                     0,
                                     None,
                                 );
+                                // Sample pixel centres (+0.5) so 1:1 unscaled blits
+                                // never truncate `(dx / w) * w` down to `dx - 1` on
+                                // non-power-of-two widths.
                                 canvas.blit_region(
                                     rl,
                                     rt,
@@ -499,10 +505,10 @@ pub(super) fn paint_object(
                                     &tmp.data,
                                     tmp.width,
                                     tmp.height,
-                                    0.0,
-                                    0.0,
-                                    w as f32,
-                                    h as f32,
+                                    0.5,
+                                    0.5,
+                                    w as f32 + 0.5,
+                                    h as f32 + 0.5,
                                     1.0,
                                 );
                             }
@@ -1263,10 +1269,10 @@ fn composite_region_over_base(
     if canvas.width == 0 || canvas.height == 0 || base.len() != canvas.data.len() {
         return None;
     }
-    let cl = l.clamp(0, canvas.width as i64 - 1);
-    let ct = t.clamp(0, canvas.height as i64 - 1);
-    let cr = r.clamp(0, canvas.width as i64 - 1);
-    let cb = b.clamp(0, canvas.height as i64 - 1);
+    let cl = l.max(0);
+    let ct = t.max(0);
+    let cr = r.min(canvas.width as i64 - 1);
+    let cb = b.min(canvas.height as i64 - 1);
     if cr < cl || cb < ct {
         return None;
     }
@@ -1314,10 +1320,10 @@ fn copy_region(
     if canvas.width == 0 || canvas.height == 0 {
         return None;
     }
-    let cl = l.clamp(0, canvas.width as i64 - 1);
-    let ct = t.clamp(0, canvas.height as i64 - 1);
-    let cr = r.clamp(0, canvas.width as i64 - 1);
-    let cb = b.clamp(0, canvas.height as i64 - 1);
+    let cl = l.max(0);
+    let ct = t.max(0);
+    let cr = r.min(canvas.width as i64 - 1);
+    let cb = b.min(canvas.height as i64 - 1);
     if cr < cl || cb < ct {
         return None;
     }
@@ -1574,5 +1580,38 @@ mod local_composite_tests {
             false,
         );
         assert_eq!(c2.data, ref2.data);
+
+        // 3. Pixelated LineMarker (non-power-of-two bbox width).
+        let (base3, mut c3) = make_base_and_annot(w, h);
+        let mut ref3 = Canvas::from_rgba(w, h, c3.data.clone());
+        let mut lm = DrawObject::new(
+            3,
+            Kind::LineMarker,
+            Geom::Points {
+                pts: vec![Pos2::new(16.0, 18.0), Pos2::new(54.0, 44.0)],
+                closed: false,
+            },
+        );
+        lm.style.style_index = 0x40;
+        lm.style.pen_width = 8.0;
+        lm.style.transparency = 50;
+        paint_object(&mut c3, &font, &lm, None, Some(&base3));
+
+        let full3 = full_composite_reference(&ref3, &base3);
+        let mut tmp3 = Canvas::from_rgba(w, h, full3);
+        tmp3.blur_region(12, 14, 58, 48, 8, false, 0, None);
+        ref3.blit_region(
+            12, 14, 58, 48, &tmp3.data, w, h, 12.0, 14.0, 59.0, 49.0, 1.0,
+        );
+        let pen = lm.style.pen_color;
+        ref3.stroke_polyline(
+            &[(16.0, 18.0), (54.0, 44.0)],
+            false,
+            [pen.r(), pen.g(), pen.b(), pen.a()],
+            0.5,
+            8.0,
+            &[],
+        );
+        assert_eq!(c3.data, ref3.data);
     }
 }
