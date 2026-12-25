@@ -263,13 +263,50 @@ where
     Some(PathBuf::from(OsString::from_wide(slice)))
 }
 
+/// Validate that `dir` is an absolute local Windows directory without
+/// traversal components or NUL bytes, and return `<dir>\explorer.exe`.
+fn validate_windows_root(dir: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+
+    let raw = dir.as_os_str();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(s) = raw.to_str() {
+        if s.trim().is_empty() || s.contains('\0') {
+            return None;
+        }
+    }
+    if !dir.is_absolute() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        let has_local_disk_prefix = dir.components().next().is_some_and(|c| {
+            matches!(
+                c,
+                Component::Prefix(p)
+                    if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+            )
+        });
+        if !has_local_disk_prefix {
+            return None;
+        }
+    }
+    if dir
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return None;
+    }
+    Some(dir.join("explorer.exe"))
+}
+
 /// Validate a resolved Windows directory and return the absolute path to
 /// `explorer.exe` inside it if it exists as a regular file.
 pub(super) fn explorer_path_from_windows_dir(windows_dir: &Path) -> Option<PathBuf> {
-    if windows_dir.as_os_str().is_empty() || !windows_dir.is_absolute() {
-        return None;
-    }
-    let candidate = windows_dir.join("explorer.exe");
+    let candidate = validate_windows_root(windows_dir)?;
     if candidate.is_absolute() && candidate.is_file() {
         Some(candidate)
     } else {
@@ -277,19 +314,58 @@ pub(super) fn explorer_path_from_windows_dir(windows_dir: &Path) -> Option<PathB
     }
 }
 
-/// Resolve the trusted `%SystemRoot%\explorer.exe` path using
-/// `GetWindowsDirectoryW` so `Command::new` never searches the application
-/// directory or `PATH` (CWE-427).
-pub(super) fn resolve_explorer_path() -> Option<PathBuf> {
-    let windows_dir = windows_directory_with(|buf| unsafe {
-        GetWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32)
-    })?;
-    explorer_path_from_windows_dir(&windows_dir)
+/// Resolve the controlled absolute path to `explorer.exe`, preferring the
+/// Win32 `GetWindowsDirectoryW` result and falling back to `%SystemRoot%`.
+pub(super) fn resolve_explorer_path_from(
+    windows_dir: Option<&Path>,
+    system_root_env: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(dir) = windows_dir {
+        if let Some(path) = validate_windows_root(dir) {
+            return Some(path);
+        }
+    }
+    if let Some(root) = system_root_env {
+        let trimmed = root.trim();
+        if !trimmed.is_empty() {
+            if let Some(path) = validate_windows_root(Path::new(trimmed)) {
+                return Some(path);
+            }
+        }
+    }
+    None
 }
 
+/// Resolve `explorer.exe` to an existing absolute system path on this machine,
+/// preferring `GetWindowsDirectoryW` and falling back to `%SystemRoot%`.
+pub(super) fn explorer_exe_path() -> Option<PathBuf> {
+    let win_dir = windows_directory_with(|buf| unsafe {
+        GetWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32)
+    });
+    if let Some(path) = win_dir.as_deref().and_then(explorer_path_from_windows_dir) {
+        return Some(path);
+    }
+    let env_root = std::env::var("SystemRoot").ok();
+    let candidate = resolve_explorer_path_from(None, env_root.as_deref())?;
+    if candidate.is_absolute() && candidate.is_file() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+/// Resolve the trusted `%SystemRoot%\explorer.exe` path so `Command::new`
+/// never searches the application directory or `PATH` (CWE-427).
+pub(super) fn resolve_explorer_path() -> Option<PathBuf> {
+    explorer_exe_path()
+}
+
+/// Spawn Windows Explorer using its controlled absolute system path.
 fn spawn_explorer_with_arg(arg: impl AsRef<OsStr>) {
     let Some(explorer_path) = resolve_explorer_path() else {
-        eprintln!("[shell] failed to resolve trusted explorer.exe path");
+        eprintln!(
+            "[shell] failed to resolve system path for explorer.exe; refusing unqualified launch"
+        );
         show_messagebox(crate::i18n::t("err.explorer_not_found"), MB_ICONWARNING);
         return;
     };
