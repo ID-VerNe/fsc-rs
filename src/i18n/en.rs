@@ -238,7 +238,7 @@ pub const EN: &[(&str, &str)] = &[
     ("rail.expand_canvas", "Expand Canvas — add or remove canvas border"),
     ("rail.delete", "Delete Object  [Del]"),
     ("rail.undo", "Undo  [Ctrl+Z]"),
-    ("rail.redo", "Redo  [Ctrl+Y]"),
+    ("rail.redo", "Redo  [Ctrl+Shift+Z]"),
     ("rail.zoom_in", "Zoom In  [+]"),
     ("rail.actual_size", "Actual Size  [1]"),
     ("rail.fit", "Fit image to window"),

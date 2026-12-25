@@ -18,7 +18,7 @@
 | --- | --- |
 | `PageUp` / `PageDown` | 向上 / 向下翻页（一页 = 视口高度，image px） |
 | `Home` / `End` | 滚动到左上 / 右下角 |
-| `Num1` | 视图回到 100 % |
+| `1` | 视图回到 100 %（实际大小） |
 | `+` / `=` | 视图放大 25 %（上限 1600 %） |
 | `-` | 视图缩小 25 %（下限 10 %） |
 | `Ctrl+滚轮` | Fit ↔ 100 % 切换 |
@@ -27,33 +27,41 @@
 
 | 绑定 | 行为（非文本编辑态） | 文本编辑态 |
 | --- | --- | --- |
-| `Enter` | 确认（accepted） | 提交草稿 |
+| `Enter` | 确认（accepted）：应用并关闭，回到 preview | 提交草稿 |
 | `Escape` | 取消（cancel）；先关闭在途选择 / 拖拽 | 取消草稿 |
 | `Delete` / `Backspace` | 删除当前选中对象 | 退格删字 |
 | `Ctrl+Z` | 撤销一步 | — |
-| `Ctrl+Y` | 重做一步 | — |
-| `Ctrl+S` | 确认保存（accepted） | 不触发 |
+| `Ctrl+Shift+Z` | 重做一步 | — |
+| `Ctrl+S` | 确认（accepted）：与 `Enter` 同义，应用并关闭回到 preview；不弹另存为对话框 | 不触发 |
+
+写文件不走快捷键：用右列「另存为…」按钮（仍会弹系统保存对话框）。
 
 ## 工具快捷键（`shortcut_tool`）
 
 23 个工具（22 个持久化 id + Select）全部至少可达一个槽位；下表 Plain / `Ctrl+键` 两档各占一个物理键。
+**全部为左手单手即可按到的字母区 / 数字区键**（`V C T W S A X 2 R Q D G F B E 3 Z` 及 6 个 `Ctrl+` 变体），不再使用 F1–F12 或符号键。`Ctrl+` 是同一工具族的第二样式。
 
 | 键 | 工具（Plain） | `Ctrl+键` |
 | --- | --- | --- |
-| `F1` | Select | 直角折线（Line 2-point） |
-| `F2` | Select image | 填充（Flood fill） |
-| `F3` | 文本矩形框 | 文本椭圆框 |
-| `F4` | 文本 | 模糊（Blur） |
-| `F5` | 编号 | —（备用槽，未分配） |
-| `F6` | 直线 | 直线（第二样式） |
-| `F7` | 折线 | 橡皮 |
-| `F8` | 多边形折线 | 多边形 |
-| `F9` | 矩形 | 矩形（第二样式） |
-| `F10` | 椭圆 | 椭圆（第二样式） |
-| `F11` | L 形标记 | 方括号（Bracket） |
-| `F12` | 荧光笔 | 放大镜（Magnifier） |
+| `V` | Select（选择） | — |
+| `C` | Select image（选择画布） | — |
+| `T` | 文本（文字） | — |
+| `W` | 文本矩形框 | 文本椭圆框 |
+| `S` | 编号（序号） | — |
+| `A` | 线条（箭头线） | 花式线（第二样式） |
+| `X` | L 形线（两点直线） | — |
+| `2` | 箭头（两点） | — |
+| `R` | 矩形 | 实心矩形 |
+| `Q` | 椭圆 | 实心椭圆 |
+| `D` | 实心多边形 | 多边形轮廓（两点） |
+| `G` | 荧光笔 | 直线荧光笔 |
+| `F` | 颜色填充 | — |
+| `B` | 模糊（Blur） | — |
+| `E` | 橡皮擦 | — |
+| `3` | 括号（Bracket） | — |
+| `Z` | 放大镜（Magnifier） | — |
 
-**冲突规则**：同一 `(键, Ctrl)` 组合只能绑定一个工具，重复组合由单测 `shortcut_combinations_are_unique` 守卫；`Tool::ALL` 每个成员（含 Select 单独校验）必须在表中可达，由单测 `every_tool_is_reachable_from_a_shortcut` 守卫。这批键位是 egui 内部按键映射，不注册 Win32 全局热键；已知宿主级抢占：`F12` 常被浏览器 / IDE 占用打开开发者工具，`Ctrl+F4` 在部分宿主中关闭标签页，`Ctrl+F5` 在部分浏览器中触发强制刷新——宿主抢键时应用内收不到该组合，不静默换键。
+**冲突规则**：同一 `(键, Ctrl)` 组合只能绑定一个工具，重复组合由单测 `shortcut_combinations_are_unique` 守卫；`Tool::ALL` 每个成员（含 Select 单独校验）必须在表中可达，由单测 `every_tool_is_reachable_from_a_shortcut` 守卫；键位必须落在左手可达的字母/数字区且不与页面级编辑键（`Ctrl+Z/X/C/V/S`、`1` 实际大小）冲突，由单测 `tool_shortcuts_fit_one_left_hand_on_letters_and_digits` 守卫；tooltip 的 `[键]` 后缀由 `shortcut_label()` 从同一张 `SHORTCUT_BINDINGS` 派生，不再手写第二份。焦点在页内输入框（如颜色 Hex）时快捷键让位给输入，不抢字。这批键位是 egui 内部按键映射，不注册 Win32 全局热键。
 
 ## 登记说明
 
