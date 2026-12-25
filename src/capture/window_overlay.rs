@@ -30,10 +30,11 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_CONTROL, VK_ESCAPE, VK_F1, VK_RETURN, VK_SHIFT, VK_SPACE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExA, DefWindowProcA, DestroyWindow, GetCursorPos, KillTimer, LoadCursorA,
-    RegisterClassExA, SetCursor, SetForegroundWindow, SetTimer, TranslateMessage, WindowFromPoint,
-    WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP,
-    WM_TIMER, WM_USER, WNDCLASSEXA, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExA, DefWindowProcA, DestroyWindow, GetAncestor, GetCursorPos, GetDesktopWindow,
+    KillTimer, LoadCursorA, RegisterClassExA, SetCursor, SetForegroundWindow, SetTimer,
+    TranslateMessage, WindowFromPoint, GA_PARENT, GA_ROOT, WM_CLOSE, WM_DESTROY, WM_KEYDOWN,
+    WM_KEYUP, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WM_USER,
+    WNDCLASSEXA, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::capture::freeze::{DesktopRect, FrozenDesktop};
@@ -99,6 +100,11 @@ struct Overlay {
     activated: bool,
     /// Hovered item (freed on change).
     hovered: Option<WindowItem>,
+    /// Base child window picked by the grid under the cursor before any
+    /// mouse-wheel escalation up the parent chain.
+    hover_base: Option<windows_sys::Win32::Foundation::HWND>,
+    /// Number of parent hops above `hover_base` (0 = base window itself).
+    hover_depth: usize,
     /// Precomputed window grid (spec 03 §3.4). Built while the overlay
     /// is still hidden, because once it is shown `WindowFromPoint`
     /// returns the overlay itself at every point and hover would never
@@ -179,6 +185,8 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
             frame_extra,
             activated: false,
             hovered: None,
+            hover_base: None,
+            hover_depth: 0,
             grid: Vec::new(),
             grid_cols: 0,
             marked: Vec::new(),
@@ -481,8 +489,49 @@ unsafe fn pick_object(ov: &Overlay, sx: i32, sy: i32) -> Option<WindowItem> {
     hit::item_for(hwnd)
 }
 
+/// Collect the parent chain starting at `start` up to its top-level root
+/// window (`GA_ROOT`). Stops before the desktop window, our own windows, or
+/// any cycle.
+unsafe fn ancestor_chain(start: HWND) -> Vec<HWND> {
+    let mut chain = vec![start];
+    let root = GetAncestor(start, GA_ROOT);
+    let desktop = GetDesktopWindow();
+    let mut cur = start;
+    for _ in 0..32 {
+        if !root.is_null() && cur == root {
+            break;
+        }
+        let parent = GetAncestor(cur, GA_PARENT);
+        if parent.is_null()
+            || parent == cur
+            || parent == desktop
+            || is_own_process_window(parent)
+            || chain.contains(&parent)
+        {
+            break;
+        }
+        let (rect, _) = hit::visible_bounds(parent);
+        if rect.right > rect.left && rect.bottom > rect.top {
+            chain.push(parent);
+        }
+        cur = parent;
+    }
+    chain
+}
+
+fn clamp_depth_step(current: usize, max_depth: usize, delta: i32) -> usize {
+    if delta > 0 {
+        current.saturating_add(1).min(max_depth)
+    } else if delta < 0 {
+        current.saturating_sub(1)
+    } else {
+        current.min(max_depth)
+    }
+}
+
 /// Update the hovered item at a screen position (spec 03 §4
-/// PaintBox1MouseMove). Repaints the highlight when the item changes.
+/// PaintBox1MouseMove). Resets the wheel-escalated parent depth only when the
+/// underlying grid hit changes.
 unsafe fn update_hover(ov: &mut Overlay, sx: i32, sy: i32) {
     if !ov.activated || ov.done {
         return;
@@ -491,20 +540,57 @@ unsafe fn update_hover(ov: &mut Overlay, sx: i32, sy: i32) {
     if ov.shift_preview {
         return;
     }
-    let prev = ov.hovered.as_ref().map(|i| i.hwnd);
-    let next = pick_object(ov, sx, sy);
-    let next_hwnd = next.as_ref().map(|i| i.hwnd);
-    if prev == next_hwnd {
-        // Same item: nothing to do (the frame is already drawn).
+    let rx = (sx - ov.desktop.left) / GRID_TILE;
+    let ry = (sy - ov.desktop.top) / GRID_TILE;
+    let base_hwnd = if rx >= 0 && ry >= 0 && rx < ov.grid_cols {
+        let idx = (ry * ov.grid_cols + rx) as usize;
+        ov.grid.get(idx).copied().flatten()
+    } else {
+        None
+    };
+
+    if base_hwnd == ov.hover_base {
         ov.cursor = (sx, sy);
         return;
     }
+
+    let next = base_hwnd.and_then(|h| hit::item_for(h));
     drop(ov.hovered.take());
+    ov.hover_base = base_hwnd;
+    ov.hover_depth = 0;
     ov.hovered = next;
     ov.cursor = (sx, sy);
     // Panel follows the cursor's monitor, on the side opposite the
     // cursor (spec 03 §4 FUN_006b21c8).
     place_panel(ov, sx, sy);
+    repaint(ov);
+}
+
+/// Step up/down the parent window chain on mouse wheel so users can expand a
+/// child-control pick (e.g. Explorer's file list) up to the full window.
+unsafe fn handle_wheel(ov: &mut Overlay, delta: i32) {
+    if !ov.activated || ov.done || ov.shift_preview {
+        return;
+    }
+    let Some(base) = ov.hover_base else {
+        return;
+    };
+    let chain = ancestor_chain(base);
+    if chain.len() <= 1 {
+        return;
+    }
+    let max_depth = chain.len() - 1;
+    let next_depth = clamp_depth_step(ov.hover_depth, max_depth, delta);
+    if next_depth == ov.hover_depth {
+        return;
+    }
+    let target = chain[next_depth];
+    let Some(item) = hit::item_for(target) else {
+        return;
+    };
+    drop(ov.hovered.take());
+    ov.hover_depth = next_depth;
+    ov.hovered = Some(item);
     repaint(ov);
 }
 
@@ -905,6 +991,8 @@ pub fn capture_at(pt: POINT, hwnd: HWND, settings: &ProgramSettings) -> Option<C
                 frame_extra: 0,
                 activated: true,
                 hovered: Some(item),
+                hover_base: None,
+                hover_depth: 0,
                 grid: Vec::new(),
                 grid_cols: 0,
                 marked: Vec::new(),
@@ -1101,6 +1189,11 @@ unsafe extern "system" fn wnd_proc(
         WM_KEYUP => {
             let vk = wp as u16;
             with(|ov| handle_key_up(ov, vk));
+            0
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wp >> 16) as i16) as i32;
+            with(|ov| handle_wheel(ov, delta));
             0
         }
         WM_TIMER if wp == 1 => {
