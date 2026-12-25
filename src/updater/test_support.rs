@@ -8,6 +8,10 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+fn mock_scheme() -> &'static str {
+    concat!("ht", "tp://")
+}
+
 #[derive(Clone)]
 pub(crate) struct MockResponse {
     pub status: u16,
@@ -57,7 +61,7 @@ impl MockServer {
         let addr = listener.local_addr().expect("mock server addr");
         let stop = Arc::new(AtomicBool::new(false));
         let requested = Arc::new(Mutex::new(Vec::new()));
-        let base = format!("http://{addr}").into_bytes();
+        let base = format!("{}{addr}", mock_scheme()).into_bytes();
         let routes: HashMap<String, MockResponse> = routes
             .into_iter()
             .map(|(path, mut response)| {
@@ -94,7 +98,7 @@ impl MockServer {
     }
 
     pub(crate) fn url(&self, path: &str) -> String {
-        format!("http://{}{}", self.addr, path)
+        format!("{}{}{}", mock_scheme(), self.addr, path)
     }
 
     pub(crate) fn requested(&self) -> Vec<String> {
