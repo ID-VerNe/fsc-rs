@@ -19,8 +19,8 @@ use std::ptr;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, SetBkColor, SetTextColor,
-    HBRUSH, HDC, HFONT, PAINTSTRUCT,
+    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetSysColorBrush,
+    InvalidateRect, SetBkColor, SetTextColor, COLOR_BTNFACE, HBRUSH, HDC, HFONT, PAINTSTRUCT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
 use windows_sys::Win32::UI::Controls::{
@@ -32,8 +32,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
     IsDialogMessageW, PostMessageW, RegisterClassExW, SendMessageW, SetForegroundWindow,
     SetWindowTextW, ShowWindow, TranslateMessage, IDCANCEL, IDOK, SW_SHOW, WM_CLOSE, WM_COMMAND,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_KEYDOWN, WM_NOTIFY, WM_NULL, WM_PAINT, WNDCLASSEXW,
-    WS_CAPTION, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU,
+    WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_KEYDOWN, WM_NOTIFY, WM_NULL, WM_PAINT,
+    WM_SYSCOLORCHANGE, WNDCLASSEXW, WS_CAPTION, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_POPUP,
+    WS_SYSMENU,
 };
 
 use crate::config::ProgramSettings;
@@ -363,7 +364,7 @@ pub fn show(settings: &mut ProgramSettings) -> bool {
     }
 
     let font = unsafe { crate::win32_gdi::create_dpi_font(dpi, 13, 400, b"Segoe UI\0") };
-    let bg_brush = unsafe { CreateSolidBrush(DIALOG_BG_COLOR) };
+    let bg_brush = unsafe { CreateSolidBrush(crate::theme::current().panel_bg.to_colorref()) };
     let init = SettingsDialogState::from_settings(settings);
 
     // Build all child controls.
@@ -452,7 +453,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let mut ps: PAINTSTRUCT = mem::zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
             if !hdc.is_null() {
-                let bg = CreateSolidBrush(DIALOG_BG_COLOR);
+                let pal = crate::theme::current();
+                let bg = CreateSolidBrush(pal.panel_bg.to_colorref());
                 if !bg.is_null() {
                     FillRect(hdc, &ps.rcPaint, bg);
                     DeleteObject(bg as _);
@@ -461,18 +463,42 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             0
         }
-        WM_CTLCOLORSTATIC => {
-            let ctrl_hwnd = lp as HWND;
-            if let Some((is_error, brush)) = with_dlg(|d| (d.error_label == ctrl_hwnd, d.bg_brush))
-            {
-                if is_error && !brush.is_null() {
-                    let hdc = wp as HDC;
-                    SetTextColor(hdc, ERROR_TEXT_COLOR);
-                    SetBkColor(hdc, DIALOG_BG_COLOR);
-                    return brush as LRESULT;
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+            if msg == WM_CTLCOLORSTATIC {
+                let ctrl_hwnd = lp as HWND;
+                if let Some((is_error, brush)) =
+                    with_dlg(|d| (d.error_label == ctrl_hwnd, d.bg_brush))
+                {
+                    if is_error && !brush.is_null() {
+                        let hdc = wp as HDC;
+                        let pal = crate::theme::current();
+                        SetTextColor(
+                            hdc,
+                            if pal.high_contrast {
+                                pal.ink.to_colorref()
+                            } else {
+                                ERROR_TEXT_COLOR
+                            },
+                        );
+                        SetBkColor(hdc, pal.panel_bg.to_colorref());
+                        return brush as LRESULT;
+                    }
                 }
             }
-            DefWindowProcW(hwnd, msg, wp, lp)
+            let pal = crate::theme::current();
+            if pal.high_contrast {
+                let hdc = wp as HDC;
+                SetTextColor(hdc, pal.ink.to_colorref());
+                SetBkColor(hdc, pal.panel_bg.to_colorref());
+                GetSysColorBrush(COLOR_BTNFACE) as LRESULT
+            } else {
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+        }
+        WM_SYSCOLORCHANGE => {
+            crate::theme::refresh();
+            InvalidateRect(hwnd, ptr::null(), 1);
+            0
         }
         WM_NOTIFY => {
             if lp != 0 {

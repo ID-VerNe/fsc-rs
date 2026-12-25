@@ -63,14 +63,14 @@ const STATUS_CLEAR_TIMER: usize = 2;
 
 /// Mat colour behind the image (`EditorBackgroundColor`, `0xC8C8C8` in
 /// `fsc.db`; spec 04 §5.2).
-const MAT_COLOR: COLORREF = 0x00C8C8C8;
+const MAT_COLOR: COLORREF = crate::theme::ThemePalette::LIGHT_DEFAULT
+    .mat_bg
+    .to_colorref();
 /// Top action band ("ImgFrame.MainDock" in `TIMGFRAME.json`, simplified
 /// to the operations this shell implements) and bottom status strip.
 const TOOLBAR_H: i32 = 98;
 const TAB_H: i32 = crate::dpi::MIN_TARGET_PX;
 const STATUS_H: i32 = 20;
-const TOOLBAR_BG: COLORREF = 0x00F0F0F0;
-const TOOLBAR_EDGE: COLORREF = 0x00A0A0A0;
 /// Toolbar band holds two rows. The button edge is clamped to the row pitch so
 /// a tall tier can never paint over the second row (issue #47).
 const TOOLBAR_ROW_H: i32 = 34;
@@ -1303,6 +1303,17 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 p.invalidate();
             });
             DefWindowProcA(hwnd, msg, wp, lp)
+        }
+        WM_SYSCOLORCHANGE => {
+            crate::theme::refresh();
+            let _ = with_live_dispatch(|p| {
+                if let Some(ed) = &p.editor {
+                    ed.refresh_theme();
+                }
+                p.refresh_theme();
+                p.invalidate();
+            });
+            0
         }
         WM_CLOSE => {
             let _ = with_live_dispatch(|p| {

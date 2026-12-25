@@ -547,6 +547,8 @@ fn headless_page() -> Page {
         theme: Theme::default(),
         icon_size: IconSize::Small,
         themed: true,
+        ui_palette: crate::theme::ThemePalette::light_default(),
+        last_theme_gen: 0,
         canvas_size: Vec2::new(200.0, 200.0),
         emoji_picker: false,
         cursor_picker: false,
@@ -998,6 +1000,8 @@ fn sync_base_dimensions_tracks_crop_and_undo_redo() {
         theme: Theme::default(),
         icon_size: IconSize::Small,
         themed: true,
+        ui_palette: crate::theme::ThemePalette::light_default(),
+        last_theme_gen: 0,
         canvas_size: Vec2::new(200.0, 200.0),
         emoji_picker: false,
         cursor_picker: false,
@@ -1064,6 +1068,8 @@ fn test_page(visible: bool) -> Page {
         ctx: Arc::new(std::sync::OnceLock::new()),
     };
     Page {
+        ui_palette: crate::theme::current(),
+        last_theme_gen: crate::theme::generation(),
         rx,
         tx: out_tx,
         handle,
@@ -1422,6 +1428,8 @@ fn draw_controls_and_hover_cursor_enforce_24px_minimum_targets() {
         ctx: std::sync::Arc::new(std::sync::OnceLock::new()),
     };
     let mut page = Page {
+        ui_palette: crate::theme::current(),
+        last_theme_gen: crate::theme::generation(),
         rx,
         tx: out_tx,
         handle,
@@ -1541,6 +1549,8 @@ fn make_test_page() -> Page {
         ctx: Arc::new(std::sync::OnceLock::new()),
     };
     Page {
+        ui_palette: crate::theme::current(),
+        last_theme_gen: crate::theme::generation(),
         rx,
         tx: out_tx,
         handle,
@@ -1994,6 +2004,8 @@ fn make_a11y_test_page() -> Page {
         ctx: Arc::new(std::sync::OnceLock::new()),
     };
     Page {
+        ui_palette: crate::theme::current(),
+        last_theme_gen: crate::theme::generation(),
         rx,
         tx: out_tx,
         handle,

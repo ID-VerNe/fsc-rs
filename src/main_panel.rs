@@ -36,8 +36,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     HTCLIENT, IDC_ARROW, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, SPI_GETHIGHCONTRAST,
     SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DESTROY,
     WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS,
-    WM_LBUTTONUP, WM_NCHITTEST, WM_PAINT, WM_SETFOCUS, WM_TIMER, WNDCLASSEXA, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    WM_LBUTTONUP, WM_NCHITTEST, WM_PAINT, WM_SETFOCUS, WM_SYSCOLORCHANGE, WM_TIMER, WNDCLASSEXA,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::config::state::{load_panel_state, save_panel_state, PanelState, SavedDockEdge};
@@ -1205,7 +1205,14 @@ unsafe fn line(hdc: *mut core::ffi::c_void, x0: i32, y0: i32, x1: i32, y1: i32) 
 /// Vector approximations of the DFM `ImageList1` glyphs, drawn at 16×16.
 /// This keeps the panel crisp at 100/125/150 % without shipping a bitmap
 /// that would have to be resampled.
-unsafe fn icon(hdc: *mut core::ffi::c_void, cmd: i32, x: i32, y: i32, ink: u32) {
+unsafe fn icon(
+    hdc: *mut core::ffi::c_void,
+    cmd: i32,
+    x: i32,
+    y: i32,
+    ink: u32,
+    pal: &PanelPalette,
+) {
     let pen = CreatePen(PS_SOLID, 1, ink);
     let old = SelectObject(hdc, pen as *mut _);
     let hollow = windows_sys::Win32::Graphics::Gdi::GetStockObject(
@@ -1329,17 +1336,27 @@ unsafe fn icon(hdc: *mut core::ffi::c_void, cmd: i32, x: i32, y: i32, ink: u32) 
         }
         CMD_OUTPUT => {
             GdiEllipse(hdc, x + 1, y + 2, x + 14, y + 13);
-            let w = CreateSolidBrush(rgb(255, 255, 255));
+            let w = CreateSolidBrush(pal.btn_bg);
             let b = SelectObject(hdc, w as *mut _);
             GdiEllipse(hdc, x + 5, y + 7, x + 10, y + 11);
             SelectObject(hdc, b);
             DeleteObject(w as *mut _);
-            for (dx, dy, c) in [
-                (4, 5, rgb(220, 0, 0)),
-                (8, 4, rgb(0, 140, 0)),
-                (11, 7, rgb(0, 80, 200)),
-                (9, 9, rgb(230, 180, 0)),
-            ] {
+            let dots = if is_high_contrast() {
+                [
+                    (4, 5, ink),
+                    (8, 4, ink),
+                    (11, 7, ink),
+                    (9, 9, rgb(0x94, 0x68, 0x00)),
+                ]
+            } else {
+                [
+                    (4, 5, rgb(220, 0, 0)),
+                    (8, 4, rgb(0, 140, 0)),
+                    (11, 7, rgb(0, 80, 200)),
+                    (9, 9, rgb(0x94, 0x68, 0x00)),
+                ]
+            };
+            for (dx, dy, c) in dots {
                 let br = CreateSolidBrush(c);
                 let b = SelectObject(hdc, br as *mut _);
                 GdiEllipse(hdc, x + dx - 1, y + dy - 1, x + dx + 1, y + dy + 1);
@@ -1495,6 +1512,7 @@ fn paint(hwnd: HWND, m: &PanelMetrics) {
                 r.left + (m.btn - m.icon) / 2,
                 r.top + (m.btn - m.icon) / 2,
                 color,
+                &pal,
             );
 
             // Group separators after Open, Fixed and Picker.
@@ -1845,6 +1863,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_TIMER if wp == TIMER_EDGE_HIDE => {
             poll_edge_hide(hwnd);
+            0
+        }
+        WM_SYSCOLORCHANGE => {
+            crate::theme::refresh();
+            InvalidateRect(hwnd, std::ptr::null(), 1);
             0
         }
         WM_DESTROY => {
