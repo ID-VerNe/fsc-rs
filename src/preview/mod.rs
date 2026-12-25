@@ -134,7 +134,7 @@ mod toolbar;
 use render::make_dib;
 use selection::{DragMode, SelBox, SelMode, Tab};
 pub use toolbar::toolbar_metrics;
-use toolbar::{active_tier, toolbar_layout};
+use toolbar::{active_tier, preview_tooltip_specs, toolbar_layout};
 
 // The live preview, reachable from the window procedure.
 //
@@ -346,6 +346,10 @@ pub struct Preview {
     /// First-frame latency probe (issue #73): armed in `open()`, consumed on
     /// the first `WM_PAINT` under `FSC_RS_TRACE`.
     opened_at: Option<std::time::Instant>,
+    /// Native Win32 tooltip host for toolbar buttons, tab close boxes, and `+`.
+    tooltip: crate::win32_tooltip::TooltipHost,
+    /// Last `(tier, lang, client_w, tab_count)` synced into `tooltip`.
+    tooltip_state: Option<(IconSize, crate::i18n::Lang, i32, usize)>,
 }
 
 impl Preview {
@@ -439,6 +443,7 @@ impl Preview {
             }
 
             toolbar::install_menu_bar(hwnd);
+            let tooltip = crate::win32_tooltip::TooltipHost::create(hwnd);
 
             Some(Preview {
                 hwnd,
@@ -464,6 +469,8 @@ impl Preview {
                 last_saved: None,
                 vis: VisState::new(),
                 opened_at: None,
+                tooltip,
+                tooltip_state: None,
             })
         }
     }
@@ -500,8 +507,53 @@ impl Preview {
             self.zoom = 100.0;
             self.scroll = (0, 0);
             self.opened_at = Some(std::time::Instant::now());
+            self.sync_tooltips();
             self.invalidate();
             self.hwnd
+        }
+    }
+
+    pub(super) fn sync_tooltips(&mut self) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        let client_w = unsafe {
+            let mut rc = RECT::default();
+            if GetClientRect(self.hwnd, &mut rc) == 0 {
+                return;
+            }
+            rc.right
+        };
+        let tier = active_tier();
+        let lang = crate::i18n::current();
+        let specs = preview_tooltip_specs(tier, client_w, self.tabs.len());
+        let entries: Vec<(u32, RECT, &str)> = specs
+            .into_iter()
+            .map(|(id, rect, key)| (id, rect, crate::i18n::tr(lang, key)))
+            .collect();
+        self.tooltip.sync(&entries);
+        self.tooltip_state = Some((tier, lang, client_w, self.tabs.len()));
+    }
+
+    pub(super) fn sync_tooltips_if_needed(&mut self) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        let client_w = unsafe {
+            let mut rc = RECT::default();
+            if GetClientRect(self.hwnd, &mut rc) == 0 {
+                return;
+            }
+            rc.right
+        };
+        let state = (
+            active_tier(),
+            crate::i18n::current(),
+            client_w,
+            self.tabs.len(),
+        );
+        if self.tooltip_state != Some(state) {
+            self.sync_tooltips();
         }
     }
 
@@ -825,6 +877,7 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_PAINT => {
             let _ = with_live(|p| unsafe {
+                p.sync_tooltips_if_needed();
                 p.paint();
                 if let Some(t0) = p.opened_at.take() {
                     if std::env::var_os("FSC_RS_TRACE").is_some() {
@@ -1100,7 +1153,10 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             0
         }
         WM_SIZE => {
-            let _ = with_live_dispatch(|p| p.invalidate());
+            let _ = with_live_dispatch(|p| {
+                p.sync_tooltips();
+                p.invalidate();
+            });
             DefWindowProcA(hwnd, msg, wp, lp)
         }
         WM_DESTROY => {
@@ -1110,6 +1166,8 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             OPEN_PREVIEW.store(std::ptr::null_mut(), Ordering::Release);
             let _ = with_live(|p| unsafe {
                 p.closed = true;
+                p.tooltip.destroy();
+                p.tooltip_state = None;
                 if !p.mem_dc.is_null() {
                     DeleteDC(p.mem_dc);
                     p.mem_dc = std::ptr::null_mut();
@@ -1294,6 +1352,8 @@ mod safety_tests {
             last_saved: None,
             vis: VisState::new(),
             opened_at: None,
+            tooltip: crate::win32_tooltip::TooltipHost::empty(),
+            tooltip_state: None,
         };
         let _guard = LiveSessionGuard::enter(&mut p as *mut Preview, std::ptr::null_mut());
         let nested = with_live(|_outer| with_live(|_inner| 123usize));

@@ -14,6 +14,7 @@ mod probe;
 pub mod settings_dialog;
 mod shell;
 mod win32_gdi;
+mod win32_tooltip;
 mod winvis;
 
 use std::panic::PanicHookInfo;

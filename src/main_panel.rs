@@ -11,6 +11,7 @@
 //! Commands are posted to the shell, which owns capture dispatch and the
 //! preview loop; the panel never calls capture code on its own thread.
 
+use std::cell::RefCell;
 use std::mem;
 use std::sync::Mutex;
 
@@ -79,6 +80,11 @@ pub const fn panel_metrics(icon: IconSize) -> PanelMetrics {
 /// process-wide instance, so one slot is enough; `wnd_proc` rebuilds the
 /// layout from it without threading state through Win32 messages.
 static ACTIVE_ICON: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+thread_local! {
+    static PANEL_TOOLTIP: RefCell<(crate::win32_tooltip::TooltipHost, Option<crate::i18n::Lang>)> =
+        const { RefCell::new((crate::win32_tooltip::TooltipHost::empty(), None)) };
+}
 
 fn active_metrics() -> PanelMetrics {
     let tier = active_tier();
@@ -479,6 +485,7 @@ pub fn apply_tier(hwnd: HWND, tier: IconSize) {
         // fRepaint=1 queues the repaint so the new metrics show this frame.
         MoveWindow(hwnd, x, y, m.panel_w, m.panel_h, 1);
     }
+    sync_panel_tooltips(&m);
 }
 
 pub const CMD_WINDOW_OBJECT: i32 = 2;
@@ -692,6 +699,80 @@ fn hit(x: i32, y: i32, m: &PanelMetrics) -> Option<i32> {
             enabled(*cmd) && (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y)
         })
         .map(|(_, cmd)| cmd)
+}
+
+fn title_button_rects(m: &PanelMetrics) -> [(RECT, &'static str); 2] {
+    [
+        (
+            RECT {
+                left: m.panel_w - 44,
+                top: 0,
+                right: m.panel_w - 22,
+                bottom: m.header_h,
+            },
+            "tray.minimize",
+        ),
+        (
+            RECT {
+                left: m.panel_w - 22,
+                top: 0,
+                right: m.panel_w,
+                bottom: m.header_h,
+            },
+            "panel.close_tip",
+        ),
+    ]
+}
+
+fn toolbar_tooltip_key(cmd: i32) -> &'static str {
+    match cmd {
+        CMD_MORE => "panel.more_tip",
+        c => ITEMS
+            .iter()
+            .find(|i| i.cmd == c)
+            .map(|i| i.key)
+            .unwrap_or(""),
+    }
+}
+
+/// Pure tooltip layout builder for Main Panel: all 12 toolbar icon buttons
+/// plus the Minimize and Close titlebar buttons.
+fn panel_tooltip_specs(m: &PanelMetrics) -> Vec<(u32, RECT, &'static str)> {
+    let mut out = Vec::with_capacity(TOOLBAR.len() + 2);
+    for (i, (rc, cmd)) in toolbar_rects(m).into_iter().enumerate() {
+        out.push((i as u32, rc, toolbar_tooltip_key(cmd)));
+    }
+    for (j, (rc, key)) in title_button_rects(m).into_iter().enumerate() {
+        out.push((100 + j as u32, rc, key));
+    }
+    out
+}
+
+fn sync_panel_tooltips(m: &PanelMetrics) {
+    let lang = crate::i18n::current();
+    let specs = panel_tooltip_specs(m);
+    let entries: Vec<(u32, RECT, &str)> = specs
+        .into_iter()
+        .map(|(id, rc, key)| (id, rc, crate::i18n::tr(lang, key)))
+        .collect();
+    PANEL_TOOLTIP.with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut() {
+            slot.0.sync(&entries);
+            slot.1 = Some(lang);
+        }
+    });
+}
+
+fn sync_panel_tooltips_if_lang_changed(m: &PanelMetrics) {
+    let lang = crate::i18n::current();
+    let stale = PANEL_TOOLTIP.with(|cell| {
+        cell.try_borrow()
+            .map(|slot| slot.1 != Some(lang))
+            .unwrap_or(false)
+    });
+    if stale {
+        sync_panel_tooltips(m);
+    }
 }
 
 fn title_hit(x: i32, y: i32, m: &PanelMetrics) -> Option<i32> {
@@ -1058,9 +1139,11 @@ fn show_more_menu(hwnd: HWND) {
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_PAINT => {
+            let m = active_metrics();
+            sync_panel_tooltips_if_lang_changed(&m);
             let mut ps = mem::zeroed();
             BeginPaint(hwnd, &mut ps);
-            paint(hwnd, &active_metrics());
+            paint(hwnd, &m);
             EndPaint(hwnd, &ps);
             0
         }
@@ -1134,6 +1217,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_DESTROY => {
             persist_panel_state(hwnd);
             KillTimer(hwnd, TIMER_EDGE_HIDE);
+            PANEL_TOOLTIP.with(|cell| {
+                if let Ok(mut slot) = cell.try_borrow_mut() {
+                    slot.0.destroy();
+                    slot.1 = None;
+                }
+            });
             0
         }
         _ => DefWindowProcA(hwnd, msg, wp, lp),
@@ -1198,6 +1287,14 @@ pub fn create(parent: HWND, icon: IconSize) -> HWND {
         SetTimer(hwnd, TIMER_EDGE_HIDE, EDGE_POLL_MS, None);
         ShowWindow(hwnd, SW_SHOW);
     }
+    PANEL_TOOLTIP.with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut() {
+            slot.0.destroy();
+            slot.0 = crate::win32_tooltip::TooltipHost::create(hwnd);
+            slot.1 = None;
+        }
+    });
+    sync_panel_tooltips(&m);
     hwnd
 }
 
@@ -1390,5 +1487,49 @@ mod tests {
             collapsed_top,
             work
         ));
+    }
+
+    #[test]
+    fn panel_tooltip_specs_cover_all_buttons_and_resolve_in_both_languages() {
+        for tier in IconSize::ALL {
+            let m = panel_metrics(tier);
+            let specs = panel_tooltip_specs(&m);
+            let tb = toolbar_rects(&m);
+            // 12 toolbar buttons + 2 titlebar buttons (Minimize, Close).
+            assert_eq!(specs.len(), TOOLBAR.len() + 2);
+            for (spec, (tb_rc, _)) in specs.iter().zip(tb.iter()) {
+                assert_eq!(spec.1.left, tb_rc.left);
+                assert_eq!(spec.1.top, tb_rc.top);
+                assert_eq!(spec.1.right, tb_rc.right);
+                assert_eq!(spec.1.bottom, tb_rc.bottom);
+            }
+            for (i, (_, a, key)) in specs.iter().enumerate() {
+                assert!(a.left >= 0 && a.top >= 0);
+                assert!(a.right > a.left && a.bottom > a.top);
+                assert!(
+                    a.right <= m.panel_w,
+                    "tier {tier:?} rect {i} overflows right"
+                );
+                assert!(
+                    a.bottom <= m.panel_h,
+                    "tier {tier:?} rect {i} overflows bottom"
+                );
+                for lang in crate::i18n::Lang::ALL {
+                    let text = crate::i18n::tr(lang, key);
+                    assert!(
+                        !text.is_empty(),
+                        "panel tooltip key {key} empty in {lang:?}"
+                    );
+                    assert_ne!(text, *key, "panel tooltip key {key} leaked in {lang:?}");
+                }
+                for (j, (_, b, _)) in specs.iter().enumerate().skip(i + 1) {
+                    let overlap = a.left < b.right
+                        && b.left < a.right
+                        && a.top < b.bottom
+                        && b.top < a.bottom;
+                    assert!(!overlap, "tier {tier:?} tooltip rects {i} and {j} overlap");
+                }
+            }
+        }
     }
 }

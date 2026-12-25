@@ -133,6 +133,68 @@ pub(super) fn active_tier() -> IconSize {
     crate::main_panel::active_tier()
 }
 
+/// Pure tooltip layout builder for Preview: visible toolbar buttons from
+/// [`toolbar_layout`], each visible tab close `X`, and the `+` new-tab button.
+/// Truncated toolbar buttons and overflowing tabs are omitted so hidden
+/// controls never expose phantom tips.
+pub(super) fn preview_tooltip_specs(
+    tier: IconSize,
+    client_w: i32,
+    tab_count: usize,
+) -> Vec<(u32, RECT, &'static str)> {
+    let slots = Preview::toolbar_buttons();
+    let tip_keys = Preview::toolbar_tooltip_keys();
+    let mut out = Vec::new();
+    for r in toolbar_layout(tier, client_w, &slots) {
+        out.push((
+            r.idx as u32,
+            RECT {
+                left: r.left,
+                top: r.top,
+                right: r.left + r.w,
+                bottom: r.top + r.h,
+            },
+            tip_keys[r.idx],
+        ));
+    }
+
+    let tab_top = TOOLBAR_H;
+    let mut left = 6;
+    for i in 0..tab_count {
+        let w = 128;
+        if left + w > client_w - 30 {
+            break;
+        }
+        out.push((
+            100 + i as u32,
+            RECT {
+                left: left + w - 18,
+                top: tab_top + 2,
+                right: left + w,
+                bottom: tab_top + TAB_H - 1,
+            },
+            "prev.tab_close_tip",
+        ));
+        left += w + 2;
+    }
+
+    let plus_left = left.max(6);
+    let plus_right = plus_left + 22;
+    if plus_right <= client_w {
+        out.push((
+            200,
+            RECT {
+                left: plus_left,
+                top: tab_top + 2,
+                right: plus_right,
+                bottom: tab_top + TAB_H - 1,
+            },
+            "prev.tab_new_tip",
+        ));
+    }
+    out
+}
+
 /// Install the native Win32 menu bar on `hwnd`.
 pub(super) unsafe fn install_menu_bar(hwnd: HWND) {
     let bar = CreateMenu();
@@ -245,11 +307,32 @@ impl Preview {
             ("tb.del", 42, TOOLBAR_ROW1_TOP),
             ("tb.sel", 42, TOOLBAR_ROW1_TOP),
             ("tb.all", 42, TOOLBAR_ROW1_TOP),
-            ("-", 26, TOOLBAR_ROW1_TOP),
-            ("+", 26, TOOLBAR_ROW1_TOP),
+            ("tb.zoom_out", 26, TOOLBAR_ROW1_TOP),
+            ("tb.zoom_in", 26, TOOLBAR_ROW1_TOP),
             ("tb.fit", 38, TOOLBAR_ROW1_TOP),
             ("tb.actual", 38, TOOLBAR_ROW1_TOP),
             ("tb.width", 50, TOOLBAR_ROW1_TOP),
+        ]
+    }
+
+    pub(super) fn toolbar_tooltip_keys() -> [&'static str; 16] {
+        [
+            "tb.save_tip",
+            "tb.print_tip",
+            "tb.draw_tip",
+            "tb.copy_tip",
+            "tb.cut_tip",
+            "tb.paste_tip",
+            "tb.close_tip",
+            "tb.crop_tip",
+            "tb.del_tip",
+            "tb.sel_tip",
+            "tb.all_tip",
+            "tb.zoom_out_tip",
+            "tb.zoom_in_tip",
+            "tb.fit_tip",
+            "tb.actual_tip",
+            "tb.width_tip",
         ]
     }
 
