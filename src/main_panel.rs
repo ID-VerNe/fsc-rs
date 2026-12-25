@@ -17,16 +17,16 @@ use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CreatePen, CreateSolidBrush, DeleteObject, Ellipse as GdiEllipse, EndPaint,
-    FillRect, GetDC, GetMonitorInfoW, GetSysColor, InvalidateRect, LineTo, MonitorFromWindow,
-    MoveToEx, Polygon, ReleaseDC, SelectObject, SetBkMode, SetTextColor, COLOR_HIGHLIGHT,
-    COLOR_WINDOW, COLOR_WINDOWFRAME, COLOR_WINDOWTEXT, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    PS_DOT, PS_SOLID, TRANSPARENT,
+    BeginPaint, ClientToScreen, CreatePen, CreateSolidBrush, DeleteObject, Ellipse as GdiEllipse,
+    EndPaint, FillRect, GetDC, GetMonitorInfoW, GetSysColor, InvalidateRect, LineTo,
+    MonitorFromWindow, MoveToEx, Polygon, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
+    COLOR_HIGHLIGHT, COLOR_WINDOW, COLOR_WINDOWFRAME, COLOR_WINDOWTEXT, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, PS_DOT, PS_SOLID, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, RegisterHotKey, SetFocus, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
-    MOD_SHIFT, VK_APPS, VK_ESCAPE, VK_F10, VK_RETURN, VK_SHIFT, VK_SPACE,
+    MOD_SHIFT, VK_APPS, VK_ESCAPE, VK_F10, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExA, DefWindowProcA, DestroyMenu, GetClientRect,
@@ -34,16 +34,17 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     PostMessageA, RegisterClassExA, SetForegroundWindow, SetTimer, SetWindowLongPtrA, SetWindowPos,
     ShowWindow, SystemParametersInfoW, TrackPopupMenu, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
     HTCLIENT, IDC_ARROW, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, SPI_GETHIGHCONTRAST,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DESTROY,
-    WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS,
-    WM_LBUTTONUP, WM_NCHITTEST, WM_PAINT, WM_SETFOCUS, WM_SYSCOLORCHANGE, WM_TIMER, WNDCLASSEXA,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_HOTKEY,
+    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONUP, WM_NCHITTEST, WM_PAINT, WM_SETFOCUS, WM_SYSCOLORCHANGE,
+    WM_TIMER, WNDCLASSEXA, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::config::state::{load_panel_state, save_panel_state, PanelState, SavedDockEdge};
 use crate::config::IconSize;
 use crate::dpi::{scale_i32, window_dpi, BASE_DPI, MIN_TARGET_PX};
 use crate::shell::WM_USER_FSC_PANEL;
+use crate::ui_focus::{draw_focus_ring, FocusList};
 
 /// Pure panel geometry derived from the icon tier and window DPI (issue #14).
 /// Kept free of Win32 handles so the layout can be unit-tested without a window.
@@ -296,6 +297,87 @@ static DOCK_STATE: Mutex<DockState> = Mutex::new(DockState {
     dismissed_until_leave: false,
     leave_ticks: 0,
 });
+
+/// Keyboard focusable control on the floating panel, in reading/visual order:
+/// the 12 toolbar buttons followed by the header Minimize and Close actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PanelFocusItem {
+    Toolbar(usize),
+    Minimize,
+    Close,
+}
+
+#[derive(Debug)]
+struct PanelFocusState {
+    has_focus: bool,
+    list: FocusList,
+}
+
+static PANEL_FOCUS: Mutex<PanelFocusState> = Mutex::new(PanelFocusState {
+    has_focus: false,
+    list: FocusList::new(),
+});
+
+fn panel_focus_items() -> Vec<PanelFocusItem> {
+    let mut items = Vec::with_capacity(TOOLBAR.len() + 2);
+    for i in 0..TOOLBAR.len() {
+        items.push(PanelFocusItem::Toolbar(i));
+    }
+    items.push(PanelFocusItem::Minimize);
+    items.push(PanelFocusItem::Close);
+    items
+}
+
+fn panel_focus_item_enabled(item: PanelFocusItem) -> bool {
+    match item {
+        PanelFocusItem::Toolbar(i) => TOOLBAR.get(i).copied().map(enabled).unwrap_or(false),
+        PanelFocusItem::Minimize | PanelFocusItem::Close => true,
+    }
+}
+
+fn panel_focus_rect(item: PanelFocusItem, m: &PanelMetrics) -> RECT {
+    match item {
+        PanelFocusItem::Toolbar(i) => {
+            let left = m.left + i as i32 * (m.btn + m.gap);
+            RECT {
+                left,
+                top: m.toolbar_top,
+                right: left + m.btn,
+                bottom: m.toolbar_top + m.btn,
+            }
+        }
+        PanelFocusItem::Minimize => RECT {
+            left: m.panel_w - 44,
+            top: 2,
+            right: m.panel_w - 22,
+            bottom: m.header_h - 2,
+        },
+        PanelFocusItem::Close => RECT {
+            left: m.panel_w - 22,
+            top: 2,
+            right: m.panel_w - 1,
+            bottom: m.header_h - 2,
+        },
+    }
+}
+
+fn focused_panel_item() -> Option<(bool, PanelFocusItem)> {
+    let items = panel_focus_items();
+    let st = PANEL_FOCUS.lock().ok()?;
+    let idx = st.list.index().min(items.len().saturating_sub(1));
+    Some((st.has_focus, items[idx]))
+}
+
+fn anchor_screen_point_for_rect(hwnd: HWND, rc: RECT) -> POINT {
+    let mut pt = POINT {
+        x: rc.left,
+        y: rc.bottom,
+    };
+    unsafe {
+        ClientToScreen(hwnd, &mut pt);
+    }
+    pt
+}
 
 /// Decide which edge (if any) a panel rectangle should snap to within `work`.
 fn detect_dock_edge(rc: RECT, work: RECT, dpi: u32) -> Option<DockEdge> {
@@ -570,6 +652,10 @@ fn poll_edge_hide(hwnd: HWND) {
         let Ok(mut st) = DOCK_STATE.lock() else {
             return;
         };
+        if PANEL_FOCUS.lock().map(|f| f.has_focus).unwrap_or(false) {
+            st.leave_ticks = 0;
+            return;
+        }
         st.poll_step(pt, rc, work, dpi)
     };
 
@@ -1562,6 +1648,11 @@ fn paint(hwnd: HWND, m: &PanelMetrics) {
         }
 
         SelectObject(hdc, old_bbrush);
+
+        if let Some((true, item)) = focused_panel_item() {
+            let focus_rc = panel_focus_rect(item, m);
+            draw_focus_ring(hdc, &focus_rc);
+        }
         ReleaseDC(hwnd, hdc);
     }
 }
@@ -1589,7 +1680,7 @@ fn more_menu_entries() -> Vec<MoreMenuEntry> {
     entries
 }
 
-fn show_more_menu(hwnd: HWND, keyboard_anchor: bool) {
+fn show_more_menu(hwnd: HWND, anchor: Option<POINT>) {
     unsafe {
         let menu = CreatePopupMenu();
         if menu.is_null() {
@@ -1654,18 +1745,14 @@ fn show_more_menu(hwnd: HWND, keyboard_anchor: bool) {
                 }
             }
         }
-        let mut pt = POINT { x: 0, y: 0 };
-        if keyboard_anchor {
-            let mut wr = RECT::default();
-            if GetWindowRect(hwnd, &mut wr) != 0 {
-                pt.x = wr.left;
-                pt.y = wr.bottom;
-            } else {
-                GetCursorPos(&mut pt);
+        let pt = match anchor {
+            Some(p) => p,
+            None => {
+                let mut cur = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut cur);
+                cur
             }
-        } else {
-            GetCursorPos(&mut pt);
-        }
+        };
         SetForegroundWindow(hwnd);
         if let Ok(mut st) = DOCK_STATE.lock() {
             st.menu_open = true;
@@ -1696,6 +1783,39 @@ fn show_more_menu(hwnd: HWND, keyboard_anchor: bool) {
                 let parent = GetWindowLongPtrA(hwnd, GWLP_USERDATA) as HWND;
                 if !parent.is_null() {
                     PostMessageA(parent, WM_USER_FSC_PANEL, other as usize, hwnd as isize);
+                }
+            }
+        }
+    }
+}
+
+fn invoke_focus_item(hwnd: HWND, item: PanelFocusItem, m: &PanelMetrics) {
+    unsafe {
+        match item {
+            PanelFocusItem::Toolbar(i) => {
+                let Some(&cmd) = TOOLBAR.get(i) else {
+                    return;
+                };
+                if !enabled(cmd) {
+                    return;
+                }
+                if cmd == CMD_MORE {
+                    let pt = anchor_screen_point_for_rect(hwnd, panel_focus_rect(item, m));
+                    show_more_menu(hwnd, Some(pt));
+                } else {
+                    let parent = GetWindowLongPtrA(hwnd, GWLP_USERDATA) as HWND;
+                    if !parent.is_null() {
+                        PostMessageA(parent, WM_USER_FSC_PANEL, cmd as usize, hwnd as isize);
+                    }
+                }
+            }
+            PanelFocusItem::Minimize => {
+                ShowWindow(hwnd, windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE);
+            }
+            PanelFocusItem::Close => {
+                let parent = GetWindowLongPtrA(hwnd, GWLP_USERDATA) as HWND;
+                if !parent.is_null() {
+                    PostMessageA(parent, WM_USER_FSC_PANEL, CMD_EXIT as usize, hwnd as isize);
                 }
             }
         }
@@ -1746,54 +1866,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             0
         }
-        WM_SETFOCUS => {
-            let action = DOCK_STATE
-                .lock()
-                .ok()
-                .and_then(|mut st| st.on_focus_gained());
-            if let Some((edge, hidden)) = action {
-                apply_dock_transition(hwnd, edge, hidden);
-            } else {
-                InvalidateRect(hwnd, std::ptr::null(), 0);
-            }
-            0
-        }
-        WM_KILLFOCUS => {
-            if let Ok(mut st) = DOCK_STATE.lock() {
-                st.on_focus_lost();
-            }
-            InvalidateRect(hwnd, std::ptr::null(), 0);
-            0
-        }
         WM_HOTKEY if wp as i32 == HOTKEY_REVEAL_PANEL => {
             reveal_and_focus(hwnd);
             0
-        }
-        WM_KEYDOWN => {
-            let vk = wp as u16;
-            if vk == VK_ESCAPE {
-                let action = DOCK_STATE.lock().ok().and_then(|mut st| st.on_escape());
-                if let Some((edge, hidden)) = action {
-                    apply_dock_transition(hwnd, edge, hidden);
-                }
-                return 0;
-            }
-            if vk == VK_RETURN || vk == VK_SPACE {
-                let expanded = DOCK_STATE.lock().ok().and_then(|mut st| st.on_reveal());
-                if let Some((edge, hidden)) = expanded {
-                    apply_dock_transition(hwnd, edge, hidden);
-                } else {
-                    show_more_menu(hwnd, true);
-                }
-                return 0;
-            }
-            if vk == VK_APPS
-                || (vk == VK_F10 && (GetKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0)
-            {
-                show_more_menu(hwnd, true);
-                return 0;
-            }
-            DefWindowProcA(hwnd, msg, wp, lp)
         }
         WM_LBUTTONUP => {
             // Clicking the collapsed reveal handle expands the docked panel
@@ -1818,8 +1893,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 return 0;
             }
             if let Some(cmd) = hit(x, y, &m) {
+                if let Some(idx) = TOOLBAR.iter().position(|&c| c == cmd) {
+                    if let Ok(mut st) = PANEL_FOCUS.lock() {
+                        st.list.set(idx, TOOLBAR.len() + 2);
+                    }
+                }
                 if cmd == CMD_MORE {
-                    show_more_menu(hwnd, false);
+                    show_more_menu(hwnd, None);
                 } else {
                     let parent = GetWindowLongPtrA(hwnd, GWLP_USERDATA) as HWND;
                     if !parent.is_null() {
@@ -1827,6 +1907,142 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     }
                 }
             }
+            0
+        }
+        WM_SETFOCUS => {
+            let items = panel_focus_items();
+            if let Ok(mut st) = PANEL_FOCUS.lock() {
+                st.has_focus = true;
+                st.list
+                    .ensure_enabled(items.len(), |i| panel_focus_item_enabled(items[i]));
+            }
+            // If the panel was edge-docked and collapsed, expand it so the
+            // keyboard user can see the focused control.
+            let action = DOCK_STATE
+                .lock()
+                .ok()
+                .and_then(|mut st| st.on_focus_gained());
+            if let Some((edge, hidden)) = action {
+                apply_dock_transition(hwnd, edge, hidden);
+            } else {
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+            0
+        }
+        WM_KILLFOCUS => {
+            if let Ok(mut st) = PANEL_FOCUS.lock() {
+                st.has_focus = false;
+            }
+            if let Ok(mut st) = DOCK_STATE.lock() {
+                st.on_focus_lost();
+            }
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+            0
+        }
+        WM_KEYDOWN => {
+            const VK_TAB_U8: u8 = 0x09;
+            const VK_RETURN_U8: u8 = 0x0D;
+            const VK_SPACE_U8: u8 = 0x20;
+            const VK_END_U8: u8 = 0x23;
+            const VK_HOME_U8: u8 = 0x24;
+            const VK_LEFT_U8: u8 = 0x25;
+            const VK_UP_U8: u8 = 0x26;
+            const VK_RIGHT_U8: u8 = 0x27;
+            const VK_DOWN_U8: u8 = 0x28;
+
+            let vk = wp as u16;
+            let shift = (GetKeyState(VK_SHIFT as i32) as u32 & 0x8000) != 0;
+            if vk == VK_ESCAPE {
+                let action = DOCK_STATE.lock().ok().and_then(|mut st| st.on_escape());
+                if let Some((edge, hidden)) = action {
+                    apply_dock_transition(hwnd, edge, hidden);
+                }
+                return 0;
+            }
+            if vk == VK_APPS || (vk == VK_F10 && shift) {
+                let m = active_metrics_for_hwnd(hwnd);
+                let anchor = focused_panel_item().map(|(_, item)| {
+                    anchor_screen_point_for_rect(hwnd, panel_focus_rect(item, &m))
+                });
+                show_more_menu(hwnd, anchor);
+                return 0;
+            }
+            let items = panel_focus_items();
+            let moved = match wp as u8 {
+                VK_TAB_U8 if shift => PANEL_FOCUS
+                    .lock()
+                    .ok()
+                    .and_then(|mut st| {
+                        st.has_focus = true;
+                        st.list
+                            .prev_where(items.len(), |i| panel_focus_item_enabled(items[i]))
+                    })
+                    .is_some(),
+                VK_TAB_U8 | VK_RIGHT_U8 | VK_DOWN_U8 => PANEL_FOCUS
+                    .lock()
+                    .ok()
+                    .and_then(|mut st| {
+                        st.has_focus = true;
+                        st.list
+                            .next_where(items.len(), |i| panel_focus_item_enabled(items[i]))
+                    })
+                    .is_some(),
+                VK_LEFT_U8 | VK_UP_U8 => PANEL_FOCUS
+                    .lock()
+                    .ok()
+                    .and_then(|mut st| {
+                        st.has_focus = true;
+                        st.list
+                            .prev_where(items.len(), |i| panel_focus_item_enabled(items[i]))
+                    })
+                    .is_some(),
+                VK_HOME_U8 => PANEL_FOCUS
+                    .lock()
+                    .ok()
+                    .and_then(|mut st| {
+                        st.has_focus = true;
+                        st.list
+                            .first_where(items.len(), |i| panel_focus_item_enabled(items[i]))
+                    })
+                    .is_some(),
+                VK_END_U8 => PANEL_FOCUS
+                    .lock()
+                    .ok()
+                    .and_then(|mut st| {
+                        st.has_focus = true;
+                        st.list
+                            .last_where(items.len(), |i| panel_focus_item_enabled(items[i]))
+                    })
+                    .is_some(),
+                VK_RETURN_U8 | VK_SPACE_U8 => {
+                    let expanded = DOCK_STATE.lock().ok().and_then(|mut st| st.on_reveal());
+                    if let Some((edge, hidden)) = expanded {
+                        apply_dock_transition(hwnd, edge, hidden);
+                    } else if let Some((_, item)) = focused_panel_item() {
+                        invoke_focus_item(hwnd, item, &active_metrics_for_hwnd(hwnd));
+                    }
+                    return 0;
+                }
+                _ => false,
+            };
+            if moved {
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                return 0;
+            }
+            DefWindowProcA(hwnd, msg, wp, lp)
+        }
+        WM_CONTEXTMENU => {
+            let m = active_metrics_for_hwnd(hwnd);
+            let anchor = if lp == -1 {
+                focused_panel_item()
+                    .map(|(_, item)| anchor_screen_point_for_rect(hwnd, panel_focus_rect(item, &m)))
+            } else {
+                Some(POINT {
+                    x: (lp & 0xFFFF) as i16 as i32,
+                    y: ((lp >> 16) & 0xFFFF) as i16 as i32,
+                })
+            };
+            show_more_menu(hwnd, anchor);
             0
         }
         WM_NCHITTEST => {
@@ -1913,7 +2129,7 @@ pub fn create(parent: HWND, icon: IconSize) -> HWND {
     let (x, y, edge, hidden, pinned) = restore_initial_placement(saved, &m);
     let hwnd = unsafe {
         CreateWindowExA(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST,
             class.as_ptr(),
             c"FastStone Capture".as_ptr().cast(),
             WS_POPUP,
@@ -2243,6 +2459,41 @@ mod tests {
             work,
             DEFAULT_DPI
         ));
+    }
+
+    #[test]
+    fn panel_focus_order_covers_all_toolbar_buttons_and_header_actions() {
+        let items = panel_focus_items();
+        assert_eq!(items.len(), TOOLBAR.len() + 2);
+        assert_eq!(items[0], PanelFocusItem::Toolbar(0));
+        assert_eq!(items[TOOLBAR.len() - 1], PanelFocusItem::Toolbar(11));
+        assert_eq!(items[TOOLBAR.len()], PanelFocusItem::Minimize);
+        assert_eq!(items[TOOLBAR.len() + 1], PanelFocusItem::Close);
+
+        // Every focusable item has a valid non-empty rect within the panel bounds.
+        for tier in IconSize::ALL {
+            let m = panel_metrics(tier);
+            for &item in &items {
+                let r = panel_focus_rect(item, &m);
+                assert!(r.right > r.left && r.bottom > r.top);
+                assert!(r.left >= 0 && r.top >= 0 && r.right <= m.panel_w && r.bottom <= m.panel_h);
+            }
+        }
+
+        // Wrap-around traversal visits every enabled item and wraps cleanly.
+        let mut list = FocusList::new();
+        assert_eq!(
+            list.ensure_enabled(items.len(), |i| panel_focus_item_enabled(items[i])),
+            Some(0)
+        );
+        assert_eq!(
+            list.prev_where(items.len(), |i| panel_focus_item_enabled(items[i])),
+            Some(items.len() - 1)
+        );
+        assert_eq!(
+            list.next_where(items.len(), |i| panel_focus_item_enabled(items[i])),
+            Some(0)
+        );
     }
 
     #[test]

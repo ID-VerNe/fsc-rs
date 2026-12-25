@@ -1,5 +1,7 @@
 use super::*;
-use windows_sys::Win32::UI::WindowsAndMessaging::{CreateMenu, SetMenu, MF_POPUP};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CheckMenuRadioItem, CreateMenu, GetMenu, SetMenu, MF_BYCOMMAND, MF_POPUP,
+};
 
 // Shared command IDs for the Win32 menu bar (`WM_COMMAND`) and context menu.
 pub(super) const CMD_OPEN: usize = 1001;
@@ -60,6 +62,9 @@ pub(super) const CMD_NEXT_TAB: usize = 1074;
 pub(super) const CMD_PREV_TAB: usize = 1075;
 
 pub(super) const CMD_SEL_BASE: usize = 1080;
+pub(super) const CMD_SHORTCUTS_ENABLED: usize = 1090;
+pub(super) const CMD_SHORTCUTS_ALT: usize = 1091;
+pub(super) const CMD_SHORTCUTS_DISABLED: usize = 1092;
 
 /// Derive preview-toolbar button geometry from the active icon tier
 /// (issue #47). Shares the `IconSize` / `pixels()` definition with the Draw
@@ -380,6 +385,22 @@ pub(super) unsafe fn install_menu_bar(hwnd: HWND) {
     add_item(edit, CMD_CROP, crate::i18n::t("tb.crop"));
     add_item(edit, CMD_DELETE, crate::i18n::t("menu.delete"));
     add_item(edit, CMD_DRAW, crate::i18n::t("menu.draw_text"));
+    AppendMenuW(edit, MF_SEPARATOR, 0, std::ptr::null());
+    let sel_sub = CreatePopupMenu();
+    for (i, mode) in [
+        SelMode::Pan,
+        SelMode::Rect,
+        SelMode::Oval,
+        SelMode::Freehand,
+        SelMode::Freehand2,
+        SelMode::RoundRect,
+    ]
+    .iter()
+    .enumerate()
+    {
+        add_item(sel_sub, CMD_SEL_BASE + i, mode.label());
+    }
+    add_sub(edit, sel_sub, crate::i18n::t("menu.sel_mode"));
     add_sub(bar, edit, crate::i18n::t("menu.top.edit"));
 
     let xform = CreatePopupMenu();
@@ -440,6 +461,24 @@ pub(super) unsafe fn install_menu_bar(hwnd: HWND) {
         crate::i18n::t("menu.fit_width_shortcut"),
     );
     add_item(view, CMD_ZOOM_SEL, crate::i18n::t("menu.zoom_sel"));
+    AppendMenuW(view, MF_SEPARATOR, 0, std::ptr::null());
+    let sc_sub = CreatePopupMenu();
+    add_item(
+        sc_sub,
+        CMD_SHORTCUTS_ENABLED,
+        crate::i18n::t("menu.shortcuts_enabled"),
+    );
+    add_item(
+        sc_sub,
+        CMD_SHORTCUTS_ALT,
+        crate::i18n::t("menu.shortcuts_require_alt"),
+    );
+    add_item(
+        sc_sub,
+        CMD_SHORTCUTS_DISABLED,
+        crate::i18n::t("menu.shortcuts_disabled"),
+    );
+    add_sub(view, sc_sub, crate::i18n::t("menu.single_key_shortcuts"));
     add_sub(bar, view, crate::i18n::t("menu.top.view"));
 
     let tabs = CreatePopupMenu();
@@ -702,9 +741,61 @@ impl Preview {
                     SelMode::Freehand2,
                     SelMode::RoundRect,
                 ][n - CMD_SEL_BASE];
+                self.sync_menu_checks();
                 self.invalidate();
             }
+            CMD_SHORTCUTS_ENABLED | CMD_SHORTCUTS_ALT | CMD_SHORTCUTS_DISABLED => {
+                let mode = match cmd {
+                    CMD_SHORTCUTS_ALT => SingleKeyShortcutMode::RequireAlt,
+                    CMD_SHORTCUTS_DISABLED => SingleKeyShortcutMode::Disabled,
+                    _ => SingleKeyShortcutMode::Enabled,
+                };
+                self.settings.single_key_shortcut_mode = Some(mode.as_i8());
+                crate::shell::persist_single_key_shortcut_mode(mode);
+                self.sync_menu_checks();
+            }
             _ => {}
+        }
+    }
+
+    /// Synchronise radio checkmarks in the preview menu bar for `SelMode` and
+    /// `SingleKeyShortcutMode`.
+    pub(super) fn sync_menu_checks(&self) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        unsafe {
+            let menu = GetMenu(self.hwnd);
+            if menu.is_null() {
+                return;
+            }
+            let sel_offset = match self.sel_mode {
+                SelMode::Pan => 0,
+                SelMode::Rect => 1,
+                SelMode::Oval => 2,
+                SelMode::Freehand => 3,
+                SelMode::Freehand2 => 4,
+                SelMode::RoundRect => 5,
+            };
+            CheckMenuRadioItem(
+                menu,
+                CMD_SEL_BASE as u32,
+                (CMD_SEL_BASE + 5) as u32,
+                (CMD_SEL_BASE + sel_offset) as u32,
+                MF_BYCOMMAND,
+            );
+            let sc_cmd = match self.settings.single_key_shortcut_mode() {
+                SingleKeyShortcutMode::Enabled => CMD_SHORTCUTS_ENABLED,
+                SingleKeyShortcutMode::RequireAlt => CMD_SHORTCUTS_ALT,
+                SingleKeyShortcutMode::Disabled => CMD_SHORTCUTS_DISABLED,
+            };
+            CheckMenuRadioItem(
+                menu,
+                CMD_SHORTCUTS_ENABLED as u32,
+                CMD_SHORTCUTS_DISABLED as u32,
+                sc_cmd as u32,
+                MF_BYCOMMAND,
+            );
         }
     }
 
@@ -749,7 +840,7 @@ impl Preview {
 
     /// `PopupMenu1Popup` equivalent: every entry is present and enabled
     /// exactly when its precondition holds (spec 04 §7).
-    pub(super) fn context_menu(&mut self) {
+    pub(super) fn context_menu_at(&mut self, anchor: Option<POINT>) {
         let has_image = self.image.is_some();
         let has_sel = self.sel.filter(|s| !s.is_empty()).is_some();
         let has_tabs = self.tabs.len() > 1;
@@ -904,8 +995,11 @@ impl Preview {
                 let label = wide(&crate::i18n::t("prev.sel_menu").replace("{name}", mode.label()));
                 AppendMenuW(menu, flags, CMD_SEL_BASE + i, label.as_ptr());
             }
-            let mut pt = std::mem::zeroed();
-            GetCursorPos(&mut pt);
+            let pt = anchor.unwrap_or_else(|| {
+                let mut pt = std::mem::zeroed();
+                GetCursorPos(&mut pt);
+                pt
+            });
             SetForegroundWindow(self.hwnd);
             let cmd = TrackPopupMenu(
                 menu,
@@ -927,40 +1021,46 @@ impl Preview {
         if self.tab_click(x, y) {
             return;
         }
-        match Self::toolbar_hit(x, y) {
-            Some(0) => self.save_png(),
-            Some(1) => self.print_image(),
-            Some(2) => self.open_draw(),
-            Some(3) => {
+        if let Some(idx) = Self::toolbar_hit(x, y) {
+            self.activate_toolbar_button(idx, None);
+        }
+    }
+
+    pub(super) fn activate_toolbar_button(&mut self, idx: usize, anchor: Option<POINT>) {
+        match idx {
+            0 => self.save_png(),
+            1 => self.print_image(),
+            2 => self.open_draw(),
+            3 => {
                 self.copy_with_feedback(false);
             }
-            Some(4) => {
+            4 => {
                 self.copy_selection(true);
             }
-            Some(5) => self.paste_clipboard(),
-            Some(6) => {
+            5 => self.paste_clipboard(),
+            6 => {
                 self.request_close_window();
             }
-            Some(7) => self.crop_selection(),
-            Some(8) => self.delete_selection(),
-            Some(9) => self.selection_menu(),
-            Some(10) => self.select_all(),
-            Some(11) => {
+            7 => self.crop_selection(),
+            8 => self.delete_selection(),
+            9 => self.selection_menu_at(anchor),
+            10 => self.select_all(),
+            11 => {
                 let z = self.effective_zoom_percent();
                 self.zoom_to(z / 1.25);
             }
-            Some(12) => {
+            12 => {
                 let z = self.effective_zoom_percent();
                 self.zoom_to(z * 1.25);
             }
-            Some(13) => self.fit_to_window(),
-            Some(14) => self.actual_size(),
-            Some(15) => self.fit_to_width(),
+            13 => self.fit_to_window(),
+            14 => self.actual_size(),
+            15 => self.fit_to_width(),
             _ => {}
         }
     }
 
-    pub(super) fn selection_menu(&mut self) {
+    pub(super) fn selection_menu_at(&mut self, anchor: Option<POINT>) {
         unsafe {
             let menu = CreatePopupMenu();
             if menu.is_null() {
@@ -986,8 +1086,14 @@ impl Preview {
                 let label = wide(mode.label());
                 AppendMenuW(menu, flags, 300 + i, label.as_ptr());
             }
-            let mut pt = std::mem::zeroed();
-            GetCursorPos(&mut pt);
+            let pt = match anchor {
+                Some(p) => p,
+                None => {
+                    let mut cur = std::mem::zeroed();
+                    GetCursorPos(&mut cur);
+                    cur
+                }
+            };
             SetForegroundWindow(self.hwnd);
             let cmd = TrackPopupMenu(
                 menu,
@@ -1008,6 +1114,7 @@ impl Preview {
                     SelMode::Freehand2,
                     SelMode::RoundRect,
                 ][(cmd - 300) as usize];
+                self.sync_menu_checks();
                 self.invalidate();
             }
         }

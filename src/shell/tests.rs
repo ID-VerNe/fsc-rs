@@ -14,7 +14,10 @@ use super::output::{
     resolve_auto_save_target, sanitize_filename_stem, save_rgba_to_path, spawn_background_save,
     DirectDrawRoute, LocalDateTime,
 };
-use super::tray::{render_tray_bgra, tray_icon_for, TrayIconSink, TrayLifecycle};
+use super::tray::{
+    decode_tray_event, render_tray_bgra, tray_icon_for, tray_tooltip_text, TrayAction,
+    TrayIconSink, TrayLifecycle,
+};
 use super::*;
 use crate::winvis::{Action, Role, WinEvent};
 
@@ -73,6 +76,64 @@ fn tray_icon_for_maps_each_tier_to_its_logical_edge() {
         assert_eq!(bgra.len(), (spec.size * spec.size * 4) as usize);
         assert!(bgra.as_chunks::<4>().0.iter().any(|px| px[3] == 0xFF));
     }
+}
+
+#[test]
+fn tray_tooltip_uses_localized_app_title_not_skeleton() {
+    let tip = tray_tooltip_text();
+    assert_eq!(tip, crate::i18n::t("app.title"));
+    assert!(
+        !tip.contains("skeleton"),
+        "placeholder tooltip leaked: {tip}"
+    );
+}
+
+#[test]
+fn tray_v4_event_decoding_handles_keyboard_and_pointer_events() {
+    use super::tray::NIN_KEYSELECT;
+    use windows_sys::Win32::UI::Shell::NIN_SELECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP,
+    };
+
+    // High word of lParam carries the tray icon ID under NOTIFYICON_VERSION_4.
+    let pack_lp = |ev: u32| ((1usize << 16) | (ev as usize)) as isize;
+    let pack_wp = |x: i16, y: i16| ((y as u16 as usize) << 16) | (x as u16 as usize);
+
+    assert_eq!(
+        decode_tray_event(0, pack_lp(NIN_KEYSELECT), true),
+        Some(TrayAction::Activate)
+    );
+    assert_eq!(
+        decode_tray_event(0, pack_lp(NIN_SELECT), true),
+        Some(TrayAction::Activate)
+    );
+    assert_eq!(
+        decode_tray_event(0, pack_lp(WM_LBUTTONUP), true),
+        Some(TrayAction::Activate)
+    );
+    assert_eq!(
+        decode_tray_event(0, pack_lp(WM_LBUTTONDBLCLK), true),
+        Some(TrayAction::Activate)
+    );
+    assert_eq!(
+        decode_tray_event(pack_wp(1200, 1020), pack_lp(WM_CONTEXTMENU), true),
+        Some(TrayAction::ContextMenu {
+            anchor: Some((1200, 1020))
+        })
+    );
+    // Keyboard WM_CONTEXTMENU with zeroed wParam yields anchor: None so caller uses Shell_NotifyIconGetRect.
+    assert_eq!(
+        decode_tray_event(0, pack_lp(WM_CONTEXTMENU), true),
+        Some(TrayAction::ContextMenu { anchor: None })
+    );
+    // In v4 mode WM_RBUTTONUP is ignored because Windows follows it with WM_CONTEXTMENU.
+    assert_eq!(decode_tray_event(0, pack_lp(WM_RBUTTONUP), true), None);
+    // In legacy fallback mode WM_RBUTTONUP opens the context menu.
+    assert_eq!(
+        decode_tray_event(0, WM_RBUTTONUP as isize, false),
+        Some(TrayAction::ContextMenu { anchor: None })
+    );
 }
 
 #[test]

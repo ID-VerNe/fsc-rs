@@ -1,4 +1,4 @@
-use crate::config::{IconSize, ProgramSettings};
+use crate::config::{IconSize, ProgramSettings, SingleKeyShortcutMode};
 
 /// Allowed delay range before capture (seconds), matching `shell` countdown and tray menus.
 pub const DELAY_MIN: i8 = 0;
@@ -190,6 +190,7 @@ pub struct SettingsDialogState {
     pub output_format: i8,
     pub language_no: i8,
     pub icon_size: IconSize,
+    pub single_key_shortcuts: SingleKeyShortcutMode,
     /// `(ctrl_mask, vk_code)` for hotkey slots 1..=15.
     /// `ctrl_mask` bits: 1=Alt, 2=Ctrl, 4=Shift, 8=Win.
     pub hotkeys: [(u8, u8); 15],
@@ -247,6 +248,7 @@ impl SettingsDialogState {
             output_format: fmt,
             language_no: lang,
             icon_size: s.icon_size(),
+            single_key_shortcuts: s.single_key_shortcut_mode(),
             hotkeys,
         }
     }
@@ -270,8 +272,9 @@ impl SettingsDialogState {
         s.new_image_save_format = Some(format_name(fmt_code).to_string());
         s.language_no = Some(self.language_no);
         s.icon_size = Some(self.icon_size.as_i8());
-        for i in 0..15 {
-            write_hotkey_slot(s, i + 1, self.hotkeys[i].0, self.hotkeys[i].1);
+        s.single_key_shortcut_mode = Some(self.single_key_shortcuts.as_i8());
+        for (i, &(mods, vk)) in self.hotkeys.iter().enumerate() {
+            write_hotkey_slot(s, i + 1, mods, vk);
         }
     }
 }
