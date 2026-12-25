@@ -24,6 +24,7 @@ pub struct Canvas {
 }
 
 impl Canvas {
+    #[cfg(test)]
     pub fn new(width: usize, height: usize) -> Self {
         Canvas {
             width,

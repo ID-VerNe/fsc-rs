@@ -35,27 +35,21 @@ mod output;
 mod tests;
 mod tray;
 
-#[allow(unused_imports)]
-pub use hotkeys::{
-    MODE_ACTIVE_WINDOW, MODE_CROSSHAIR, MODE_FIXED_REGION, MODE_FOCUS, MODE_FREEHAND,
-    MODE_FULL_SCREEN, MODE_MAGNIFIER, MODE_PASTE_CLIPBOARD, MODE_PICKER, MODE_RECTANGLE,
-    MODE_REPEAT, MODE_RULER, MODE_SCROLLING, MODE_SETTINGS, MODE_WINDOW_OBJECT,
-};
-#[allow(unused_imports)]
-pub use tray::{TrayIconSink, WM_USER_FSC_PANEL};
+#[cfg(test)]
+pub use hotkeys::MODE_MAGNIFIER;
+pub use hotkeys::{MODE_RECTANGLE, MODE_SCROLLING, MODE_WINDOW_OBJECT};
+pub use tray::WM_USER_FSC_PANEL;
 
 pub(crate) use dispatch::dispatch_mode;
 pub(crate) use hotkeys::{combo_label, decode_slots, resolve_hotkey, Slot};
-#[allow(unused_imports)]
-pub(crate) use menu::{delay_menu_index, delay_secs_from_menu_index, CaptureDest};
-#[allow(unused_imports)]
-pub(crate) use output::{auto_save_extension, expand_filename_template, LocalDateTime};
+#[cfg(test)]
+pub(crate) use output::auto_save_extension;
 
 use dispatch::run_panel_command;
 use hotkeys::{
     build_conflict_report, mode_key, readiness_marker, register_hotkey_slots, HOTKEY_SLOTS,
 };
-use menu::{tray_menu, TRAY_ICON_BASE, TRAY_LANG_BASE};
+use menu::{tray_menu, CaptureDest, TRAY_ICON_BASE, TRAY_LANG_BASE};
 use output::poll_direct_draw;
 use tray::{add_tray, apply_icon_size_change, WinTraySink, WM_USER_FSC_TRAY};
 

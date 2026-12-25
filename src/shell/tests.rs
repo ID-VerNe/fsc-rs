@@ -1,10 +1,16 @@
 use super::dispatch::{explorer_exe_path, plan_capture_outcome, resolve_explorer_path_from};
-use super::hotkeys::{mode_for_slot, mode_label, vk_label};
-use super::output::{
-    debug_dump_path, find_next_available_path, is_debug_dump_enabled, sanitize_filename_stem,
-    save_rgba_to_path, spawn_background_save,
+use super::hotkeys::{
+    mode_for_slot, mode_label, vk_label, MODE_ACTIVE_WINDOW, MODE_CROSSHAIR, MODE_FIXED_REGION,
+    MODE_FOCUS, MODE_FREEHAND, MODE_FULL_SCREEN, MODE_MAGNIFIER, MODE_PASTE_CLIPBOARD, MODE_PICKER,
+    MODE_REPEAT, MODE_RULER, MODE_SETTINGS,
 };
-use super::tray::{render_tray_bgra, tray_icon_for, TrayLifecycle};
+use super::menu::{delay_menu_index, delay_secs_from_menu_index, CaptureDest};
+use super::output::{
+    auto_save_extension, debug_dump_path, expand_filename_template, find_next_available_path,
+    is_debug_dump_enabled, sanitize_filename_stem, save_rgba_to_path, spawn_background_save,
+    LocalDateTime,
+};
+use super::tray::{render_tray_bgra, tray_icon_for, TrayIconSink, TrayLifecycle};
 use super::*;
 use crate::winvis::{Action, Role, WinEvent};
 

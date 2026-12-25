@@ -258,7 +258,7 @@ impl ChunkedAccumulator {
         self.height
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn max_height(&self) -> i32 {
         self.max_height
     }
@@ -267,7 +267,7 @@ impl ChunkedAccumulator {
         self.height >= self.max_height
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn chunk_count(&self) -> usize {
         self.chunks.len()
     }
@@ -368,6 +368,7 @@ impl ChunkedAccumulator {
 /// `frame` must be `frame_h` rows of `frame_stride` bytes (24-bit);
 /// `acc` must have `acc_stride` bytes per row and at least `acc_rows`
 /// rows allocated. Each row copy is `acc_stride` bytes.
+#[cfg(test)]
 pub unsafe fn copy_block(
     frame: *const u8,
     frame_stride: usize,
@@ -576,12 +577,14 @@ fn match_offset(
 /// Returns the content's upward movement in px (>= 0), or 0 when no
 /// alignment was found. `max_search` bounds the search (the caller uses
 /// the running `maxD` plus a margin, so a big jump is still found).
+#[cfg(test)]
 pub fn detect_delta(prev: &Frame, cur: &Frame, max_search: i32) -> i32 {
     detect_delta_with_hint(prev, cur, max_search, 0)
 }
 
 /// Detect the vertical scroll delta between two frames, propagating
 /// `prev_delta` to the vote tie-breaker (spec 02 §8.1 step 5).
+#[cfg(test)]
 pub fn detect_delta_with_hint(prev: &Frame, cur: &Frame, max_search: i32, prev_delta: i32) -> i32 {
     detect_delta_and_blank(prev, cur, max_search, prev_delta).0
 }
@@ -643,6 +646,7 @@ pub fn detect_delta_and_blank(
 
 /// Returns true when the frame has no horizontal texture in any of the
 /// four probe bands (e.g. blank or loading page).
+#[cfg(test)]
 pub fn is_blank_frame(f: &Frame) -> bool {
     let band_h = f.h / 4;
     if band_h < 8 {
@@ -662,6 +666,7 @@ pub fn is_blank_frame(f: &Frame) -> bool {
 /// Stall limit for the current frame (spec 02 §9.2): 5 on normal content,
 /// relaxed to 20 on blank/loading pages so transient blank sections do not
 /// prematurely terminate scrolling.
+#[cfg(test)]
 pub fn stall_limit_for_frame(cur: &Frame) -> u32 {
     if is_blank_frame(cur) {
         20

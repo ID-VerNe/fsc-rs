@@ -692,6 +692,7 @@ impl Board {
     /// Non-Number objects are untouched — the original's loop also resets
     /// their flags (number=1, letter=0), which in this model are simply
     /// absent, so the observable behaviour is identical.
+    #[cfg(test)]
     pub fn renumber_all(&mut self, value: u32) {
         let value = value.min(99);
         self.push_undo(UndoSnapshot::Objects(self.objects.clone()));

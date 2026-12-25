@@ -495,7 +495,7 @@ pub(crate) fn auto_save_extension(settings: &ProgramSettings) -> &'static str {
 /// file + `flush` + `sync_all` + atomic replace) so the existing destination
 /// file is never deleted before replacement succeeds and no temp file is left
 /// behind on failure.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(super) fn save_rgba_to_path(
     img: &crate::image::RgbaImage,
     path: &Path,
