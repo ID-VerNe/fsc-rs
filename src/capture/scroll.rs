@@ -57,13 +57,10 @@ const PANEL_W: i32 = 252;
 const PANEL_H: i32 = 103;
 const PANEL_COLOR: u32 = 0x9B6733;
 
-const AUTO_LINES: [&str; 2] = ["Auto Scroll Mode", "Left click mouse"];
-const CUSTOM_LINES: [&str; 2] = ["Custom Scroll Mode", "Hold down CTRL key"];
-const CUSTOM_STEPS: [&str; 2] = [
-    "1. Select the scrollable region",
-    "2. Click on the down arrow on the scroll bar",
-];
-const RUN_TIP: &str = "Scrolling...  Press ESC key to stop manually.";
+const AUTO_LINE_KEYS: [&str; 2] = ["tips.scroll.auto.0", "tips.scroll.auto.1"];
+const CUSTOM_LINE_KEYS: [&str; 2] = ["tips.scroll.custom.0", "tips.scroll.custom.1"];
+const CUSTOM_STEP_KEYS: [&str; 2] = ["tips.scroll.step.0", "tips.scroll.step.1"];
+const RUN_TIP_KEY: &str = "tips.scroll.running";
 
 #[derive(PartialEq, Clone, Copy)]
 enum Mode {
@@ -485,37 +482,39 @@ unsafe fn repaint_band(ov: &mut Overlay) {
 
 fn hint_lines(ov: &Overlay) -> Option<&'static [&'static str]> {
     match ov.mode {
-        Mode::Auto => Some(&AUTO_LINES),
-        Mode::Custom => Some(&CUSTOM_LINES),
-        Mode::Region => Some(&CUSTOM_STEPS),
+        Mode::Auto => Some(&AUTO_LINE_KEYS),
+        Mode::Custom => Some(&CUSTOM_LINE_KEYS),
+        Mode::Region => Some(&CUSTOM_STEP_KEYS),
     }
 }
 
 unsafe fn draw_hint_panel(
     ov: &Overlay,
     dc: windows_sys::Win32::Graphics::Gdi::HDC,
-    lines: &[&'static str],
+    line_keys: &[&'static str],
 ) {
     let (sx, sy) = ov.cursor;
     let mon = monitor_at(sx, sy);
     if mon.index < 0 {
         return;
     }
+    let pw = scale(PANEL_W, ov.dpi);
+    let ph = scale(PANEL_H, ov.dpi);
     let off = scale(50, ov.dpi);
     let mid_x = (mon.left + mon.right) / 2;
     let mid_y = (mon.top + mon.bottom) / 2;
     let mut lx = if sx < mid_x {
-        mon.right - PANEL_W - off
+        mon.right - pw - off
     } else {
         mon.left + off
     };
     let mut ly = if sy < mid_y {
-        mon.bottom - PANEL_H - off
+        mon.bottom - ph - off
     } else {
         mon.top + off
     };
-    lx = lx.clamp(mon.left, mon.right - PANEL_W);
-    ly = ly.clamp(mon.top, mon.bottom - PANEL_H);
+    lx = lx.clamp(mon.left, mon.right - pw);
+    ly = ly.clamp(mon.top, mon.bottom - ph);
     let px = lx - ov.desktop.left;
     let py = ly - ov.desktop.top;
 
@@ -523,8 +522,8 @@ unsafe fn draw_hint_panel(
     let rc = RECT {
         left: px,
         top: py,
-        right: px + PANEL_W,
-        bottom: py + PANEL_H,
+        right: px + pw,
+        bottom: py + ph,
     };
     windows_sys::Win32::Graphics::Gdi::FillRect(dc, &rc, brush);
     DeleteObject(brush as _);
@@ -533,14 +532,12 @@ unsafe fn draw_hint_panel(
     let old_text = windows_sys::Win32::Graphics::Gdi::SetTextColor(dc, 0x00FFFFFF);
     let old_bk = windows_sys::Win32::Graphics::Gdi::SetBkMode(dc, 1);
     let lh = scale(13, ov.dpi);
-    for (i, line) in lines.iter().enumerate() {
-        let bytes = line.as_bytes();
-        windows_sys::Win32::Graphics::Gdi::TextOutA(
+    for (i, key) in line_keys.iter().enumerate() {
+        crate::win32_gdi::text_out_w(
             dc,
             px + scale(10, ov.dpi),
             py + scale(6, ov.dpi) + i as i32 * lh,
-            bytes.as_ptr(),
-            bytes.len() as i32,
+            crate::i18n::t(key),
         );
     }
     windows_sys::Win32::Graphics::Gdi::SetBkMode(dc, old_bk);
@@ -915,13 +912,7 @@ unsafe fn create_tip_window(ov: &Overlay) -> HWND {
     // Size from the text metrics + padding (spec 02 §13).
     let hdc = GetDC(std::ptr::null_mut());
     let _ = SelectObject(hdc, ov.tips_font as _);
-    let mut sz = windows_sys::Win32::Foundation::SIZE { cx: 0, cy: 0 };
-    windows_sys::Win32::Graphics::Gdi::GetTextExtentPoint32A(
-        hdc,
-        RUN_TIP.as_ptr(),
-        RUN_TIP.len() as i32,
-        &mut sz,
-    );
+    let sz = crate::win32_gdi::measure_text_w(hdc, crate::i18n::t(RUN_TIP_KEY));
     ReleaseDC(std::ptr::null_mut(), hdc);
     let w = sz.cx + scale(10, ov.dpi);
     let h = sz.cy + scale(4, ov.dpi) + 1;
@@ -979,13 +970,11 @@ unsafe extern "system" fn tip_proc(
                 let old_font = SelectObject(dc, ov.tips_font as _);
                 let old_text = windows_sys::Win32::Graphics::Gdi::SetTextColor(dc, 0x00FFFFFF);
                 let old_bk = windows_sys::Win32::Graphics::Gdi::SetBkMode(dc, 1);
-                let bytes = RUN_TIP.as_bytes();
-                windows_sys::Win32::Graphics::Gdi::TextOutA(
+                crate::win32_gdi::text_out_w(
                     dc,
                     scale(5, ov.dpi),
                     scale(2, ov.dpi),
-                    bytes.as_ptr(),
-                    bytes.len() as i32,
+                    crate::i18n::t(RUN_TIP_KEY),
                 );
                 windows_sys::Win32::Graphics::Gdi::SetBkMode(dc, old_bk);
                 windows_sys::Win32::Graphics::Gdi::SetTextColor(dc, old_text);

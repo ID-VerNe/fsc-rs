@@ -221,11 +221,11 @@ pub(super) unsafe fn install_menu_bar(hwnd: HWND) {
     add_item(file, CMD_PRINT, crate::i18n::t("menu.print"));
     AppendMenuW(file, MF_SEPARATOR, 0, std::ptr::null());
     add_item(file, CMD_CLOSE_WIN, crate::i18n::t("tb.close"));
-    add_sub(bar, file, "&File");
+    add_sub(bar, file, crate::i18n::t("menu.top.file"));
 
     let edit = CreatePopupMenu();
-    add_item(edit, CMD_UNDO, "Undo\tCtrl+Z");
-    add_item(edit, CMD_REDO, "Redo\tCtrl+Y");
+    add_item(edit, CMD_UNDO, crate::i18n::t("menu.undo"));
+    add_item(edit, CMD_REDO, crate::i18n::t("menu.redo"));
     AppendMenuW(edit, MF_SEPARATOR, 0, std::ptr::null());
     add_item(edit, CMD_COPY, crate::i18n::t("menu.copy"));
     add_item(
@@ -235,56 +235,72 @@ pub(super) unsafe fn install_menu_bar(hwnd: HWND) {
     );
     add_item(edit, CMD_CUT, crate::i18n::t("tb.cut"));
     add_item(edit, CMD_PASTE, crate::i18n::t("tb.paste"));
-    add_item(edit, CMD_SELECT_ALL, "Select All\tCtrl+A");
+    add_item(edit, CMD_SELECT_ALL, crate::i18n::t("menu.select_all"));
     AppendMenuW(edit, MF_SEPARATOR, 0, std::ptr::null());
     add_item(edit, CMD_CROP, crate::i18n::t("tb.crop"));
     add_item(edit, CMD_DELETE, crate::i18n::t("menu.delete"));
     add_item(edit, CMD_DRAW, crate::i18n::t("menu.draw_text"));
-    add_sub(bar, edit, "&Edit");
+    add_sub(bar, edit, crate::i18n::t("menu.top.edit"));
 
     let xform = CreatePopupMenu();
-    add_item(xform, CMD_ROTATE_CW, "Rotate 90° CW\tR");
-    add_item(xform, CMD_ROTATE_CCW, "Rotate 90° CCW\tL");
-    add_item(xform, CMD_ROTATE_180, "Rotate 180°");
+    add_item(xform, CMD_ROTATE_CW, crate::i18n::t("menu.rotate_cw"));
+    add_item(xform, CMD_ROTATE_CCW, crate::i18n::t("menu.rotate_ccw"));
+    add_item(xform, CMD_ROTATE_180, crate::i18n::t("menu.rotate_180"));
     AppendMenuW(xform, MF_SEPARATOR, 0, std::ptr::null());
-    add_item(xform, CMD_FLIP_H, "Flip Horizontal\tJ");
-    add_item(xform, CMD_FLIP_V, "Flip Vertical\tV");
+    add_item(xform, CMD_FLIP_H, crate::i18n::t("menu.flip_h"));
+    add_item(xform, CMD_FLIP_V, crate::i18n::t("menu.flip_v"));
     AppendMenuW(xform, MF_SEPARATOR, 0, std::ptr::null());
-    add_item(xform, CMD_RESIZE_50, "Resize 50%");
-    add_item(xform, CMD_RESIZE_75, "Resize 75%");
-    add_item(xform, CMD_RESIZE_125, "Resize 125%");
-    add_item(xform, CMD_RESIZE_150, "Resize 150%");
-    add_item(xform, CMD_RESIZE_200, "Resize 200%");
-    add_sub(bar, xform, "&Transform");
+    add_item(xform, CMD_RESIZE_50, crate::i18n::t("menu.resize_50"));
+    add_item(xform, CMD_RESIZE_75, crate::i18n::t("menu.resize_75"));
+    add_item(xform, CMD_RESIZE_125, crate::i18n::t("menu.resize_125"));
+    add_item(xform, CMD_RESIZE_150, crate::i18n::t("menu.resize_150"));
+    add_item(xform, CMD_RESIZE_200, crate::i18n::t("menu.resize_200"));
+    add_sub(bar, xform, crate::i18n::t("menu.top.transform"));
 
     let colors = CreatePopupMenu();
-    add_item(colors, CMD_GRAYSCALE, "Grayscale");
-    add_item(colors, CMD_INVERT, "Invert / Negative");
-    add_item(colors, CMD_SEPIA, "Sepia");
+    add_item(colors, CMD_GRAYSCALE, crate::i18n::t("menu.grayscale"));
+    add_item(colors, CMD_INVERT, crate::i18n::t("menu.invert"));
+    add_item(colors, CMD_SEPIA, crate::i18n::t("menu.sepia"));
     AppendMenuW(colors, MF_SEPARATOR, 0, std::ptr::null());
-    add_item(colors, CMD_BRIGHT_UP, "Brightness +15%");
-    add_item(colors, CMD_BRIGHT_DOWN, "Brightness -15%");
-    add_item(colors, CMD_CONTRAST_UP, "Contrast +20%");
-    add_item(colors, CMD_CONTRAST_DOWN, "Contrast -20%");
-    add_sub(bar, colors, "&Colors");
+    add_item(colors, CMD_BRIGHT_UP, crate::i18n::t("menu.bright_up"));
+    add_item(colors, CMD_BRIGHT_DOWN, crate::i18n::t("menu.bright_down"));
+    add_item(colors, CMD_CONTRAST_UP, crate::i18n::t("menu.contrast_up"));
+    add_item(
+        colors,
+        CMD_CONTRAST_DOWN,
+        crate::i18n::t("menu.contrast_down"),
+    );
+    add_sub(bar, colors, crate::i18n::t("menu.top.colors"));
 
     let effects = CreatePopupMenu();
-    add_item(effects, CMD_BLUR, "Blur (Selection / Image)");
-    add_item(effects, CMD_SPOTLIGHT, "Spotlight Selection");
+    add_item(effects, CMD_BLUR, crate::i18n::t("menu.blur"));
+    add_item(effects, CMD_SPOTLIGHT, crate::i18n::t("menu.spotlight"));
     AppendMenuW(effects, MF_SEPARATOR, 0, std::ptr::null());
-    add_item(effects, CMD_BORDER, "Add Border (4px)");
-    add_item(effects, CMD_DROP_SHADOW, "Drop Shadow");
-    add_item(effects, CMD_CAPTION, "Add Caption Banner");
-    add_sub(bar, effects, "E&ffects");
+    add_item(effects, CMD_BORDER, crate::i18n::t("menu.border"));
+    add_item(effects, CMD_DROP_SHADOW, crate::i18n::t("menu.drop_shadow"));
+    add_item(effects, CMD_CAPTION, crate::i18n::t("menu.caption"));
+    add_sub(bar, effects, crate::i18n::t("menu.top.effects"));
 
     let view = CreatePopupMenu();
-    add_item(view, CMD_ZOOM_IN, "Zoom In\t+");
-    add_item(view, CMD_ZOOM_OUT, "Zoom Out\t-");
-    add_item(view, CMD_ACTUAL_SIZE, "Actual Size (100%)\tA");
-    add_item(view, CMD_FIT_WINDOW, "Fit to Window\tF");
-    add_item(view, CMD_FIT_WIDTH, "Fit to Width\tW");
-    add_item(view, CMD_ZOOM_SEL, "Zoom Selection\tZ");
-    add_sub(bar, view, "&View");
+    add_item(view, CMD_ZOOM_IN, crate::i18n::t("menu.zoom_in"));
+    add_item(view, CMD_ZOOM_OUT, crate::i18n::t("menu.zoom_out"));
+    add_item(
+        view,
+        CMD_ACTUAL_SIZE,
+        crate::i18n::t("menu.actual_size_shortcut"),
+    );
+    add_item(
+        view,
+        CMD_FIT_WINDOW,
+        crate::i18n::t("menu.fit_window_shortcut"),
+    );
+    add_item(
+        view,
+        CMD_FIT_WIDTH,
+        crate::i18n::t("menu.fit_width_shortcut"),
+    );
+    add_item(view, CMD_ZOOM_SEL, crate::i18n::t("menu.zoom_sel"));
+    add_sub(bar, view, crate::i18n::t("menu.top.view"));
 
     let tabs = CreatePopupMenu();
     add_item(tabs, CMD_NEW_TAB, crate::i18n::t("menu.new_tab"));
@@ -294,7 +310,7 @@ pub(super) unsafe fn install_menu_bar(hwnd: HWND) {
     add_item(tabs, CMD_CLOSE_TAB, crate::i18n::t("menu.close_tab"));
     add_item(tabs, CMD_CLOSE_OTHER, crate::i18n::t("menu.close_other"));
     add_item(tabs, CMD_CLOSE_ALL, crate::i18n::t("menu.close_all"));
-    add_sub(bar, tabs, "&Tabs");
+    add_sub(bar, tabs, crate::i18n::t("menu.top.tabs"));
 
     SetMenu(hwnd, bar);
 }

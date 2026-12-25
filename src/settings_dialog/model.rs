@@ -1,13 +1,14 @@
 use crate::config::{IconSize, ProgramSettings};
 
-/// Destination codes matching `fsc.db` `CaptureDestination` (spec 04 §4.1).
+/// Destination codes matching `fsc.db` `CaptureDestination` (spec 04 §4.1),
+/// paired with existing `src/i18n` destination keys.
 pub const DESTINATIONS: &[(i8, &str)] = &[
-    (0, "To Editor"),
-    (1, "To Clipboard"),
-    (2, "To File (Save As)"),
-    (3, "To File (Auto Save)"),
-    (4, "To Printer"),
-    (9, "To Draw"),
+    (0, "tray.dest.0"),
+    (1, "tray.dest.2"),
+    (2, "tray.dest.3"),
+    (3, "tray.dest.4"),
+    (4, "tray.dest.5"),
+    (9, "tray.dest.1"),
 ];
 
 /// Output image formats matching `AutoOutputFormat` in `fsc.db`
@@ -15,30 +16,47 @@ pub const DESTINATIONS: &[(i8, &str)] = &[
 pub const FORMATS: &[(i8, &str)] = &[(4, "PNG"), (2, "JPEG"), (0, "BMP"), (1, "GIF"), (5, "TIFF")];
 
 /// Languages matching `LanguageNo` (`0=System`, `1=English`, `2=中文`).
+/// Entry `0` is localized via `settings.general.system_default`; explicit
+/// languages stay self-identifying.
 pub const LANGUAGES: &[(i8, &str)] = &[
-    (0, "System Default"),
+    (0, "settings.general.system_default"),
     (1, "English"),
-    (2, "中文 (Simplified)"),
+    (2, "中文（简体）"),
 ];
 
-/// Names of the 15 hotkey slots (spec 04 §1.4).
-pub const HOTKEY_SLOT_NAMES: [&str; 15] = [
-    "1. Active Window",
-    "2. Window / Object",
-    "3. Rectangular Region",
-    "4. Freehand Region",
-    "5. Full Screen",
-    "6. Scrolling Window",
-    "7. Screen Magnifier",
-    "8. Screen Color Picker",
-    "9. Screen Ruler",
-    "10. Fixed-Size Region",
-    "11. Repeat Last Capture",
-    "12. Paste from Clipboard",
-    "13. Screen Crosshair",
-    "14. Settings",
-    "15. Screen Focus",
+/// Resolve the display label for a [`LANGUAGES`] entry.
+pub fn language_display_label(code: i8, label_or_key: &'static str) -> &'static str {
+    if code == 0 {
+        crate::i18n::t(label_or_key)
+    } else {
+        label_or_key
+    }
+}
+
+/// i18n keys for the 15 hotkey slots (spec 04 §1.4), reusing `src/i18n`
+/// command keys.
+pub const HOTKEY_SLOT_KEYS: [&str; 15] = [
+    "cmd.active_window",
+    "cmd.window_object",
+    "cmd.rectangle_region",
+    "cmd.freehand_region",
+    "cmd.full_screen",
+    "cmd.scrolling_window",
+    "cmd.magnifier",
+    "cmd.color_picker",
+    "cmd.ruler",
+    "cmd.fixed_region",
+    "cmd.repeat_last",
+    "tray.open_file_clipboard",
+    "cmd.crosshair",
+    "cmd.settings",
+    "cmd.screen_focus",
 ];
+
+/// Format the localized display name for hotkey slot `idx` (`0..15`).
+pub fn hotkey_slot_label(idx: usize) -> String {
+    format!("{}. {}", idx + 1, crate::i18n::t(HOTKEY_SLOT_KEYS[idx]))
+}
 
 /// Selectable virtual keys in the hotkey editor dropdown.
 pub const VK_CHOICES: &[(u8, &str)] = &[

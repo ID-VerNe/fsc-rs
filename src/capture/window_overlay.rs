@@ -52,12 +52,12 @@ const PANEL_H: i32 = 103;
 /// Panel backdrop colour, DFM `Color 10184499` = $009B6733 -> RGB(51,103,155).
 const PANEL_COLOR: u32 = 0x9B6733;
 
-const TIPS_LINES: [&str; 5] = [
-    "- F1 key to hide / show this window",
-    "- Click with left mouse button to select",
-    "- [CTRL + Click] to make multiple selections",
-    "- SHIFT key to see captured region",
-    "- ENTER key to accept, ESC key to cancel",
+const TIPS_LINE_KEYS: [&str; 5] = [
+    "tips.window.0",
+    "tips.window.1",
+    "tips.window.2",
+    "tips.window.3",
+    "tips.window.4",
 ];
 
 /// Info panel placeholder (spec 03 §2.1 PaintPanel1 / appendix 2: the
@@ -467,22 +467,24 @@ unsafe fn place_panel(ov: &mut Overlay, sx: i32, sy: i32) {
         return;
     }
     let mon = monitor_at(sx, sy);
+    let pw = scale(PANEL_W, ov.dpi);
+    let ph = scale(PANEL_H, ov.dpi);
     let off = scale(50, ov.dpi);
     let mid_x = (mon.left + mon.right) / 2;
     let mid_y = (mon.top + mon.bottom) / 2;
     // Opposite side of the cursor within the monitor.
     let mut lx = if sx < mid_x {
-        mon.right - PANEL_W - off
+        mon.right - pw - off
     } else {
         mon.left + off
     };
     let mut ly = if sy < mid_y {
-        mon.bottom - PANEL_H - off
+        mon.bottom - ph - off
     } else {
         mon.top + off
     };
-    lx = lx.clamp(mon.left, mon.right - PANEL_W);
-    ly = ly.clamp(mon.top, mon.bottom - PANEL_H);
+    lx = lx.clamp(mon.left, mon.right - pw);
+    ly = ly.clamp(mon.top, mon.bottom - ph);
     ov.panel_rect = Some((lx - ov.desktop.left, ly - ov.desktop.top));
 }
 
@@ -600,47 +602,52 @@ unsafe fn blit_region_clipped(ov: &Overlay, dc: HDC, region: HRGN, rect: RECT, r
 
 /// Draw the steel-blue tips/info panel (spec 03 §2.1).
 unsafe fn draw_panel(ov: &Overlay, dc: HDC, px: i32, py: i32) {
+    let pw = scale(PANEL_W, ov.dpi);
+    let ph = scale(PANEL_H, ov.dpi);
     let brush = CreateSolidBrush(PANEL_COLOR);
     let rc = RECT {
         left: px,
         top: py,
-        right: px + PANEL_W,
-        bottom: py + PANEL_H,
+        right: px + pw,
+        bottom: py + ph,
     };
     windows_sys::Win32::Graphics::Gdi::FillRect(dc, &rc, brush);
     // Lowered bevel: dark top/left, light bottom/right (2 px, DFM bevels).
     let dark = CreatePen(PS_SOLID, 2, 0x00333333);
     let light = CreatePen(PS_SOLID, 2, 0x00FFFFFF);
     let old_pen = SelectObject(dc, dark as _);
-    windows_sys::Win32::Graphics::Gdi::MoveToEx(dc, px, py + PANEL_H - 1, std::ptr::null_mut());
+    windows_sys::Win32::Graphics::Gdi::MoveToEx(dc, px, py + ph - 1, std::ptr::null_mut());
     windows_sys::Win32::Graphics::Gdi::LineTo(dc, px, py);
-    windows_sys::Win32::Graphics::Gdi::LineTo(dc, px + PANEL_W - 1, py);
+    windows_sys::Win32::Graphics::Gdi::LineTo(dc, px + pw - 1, py);
     SelectObject(dc, light as _);
-    windows_sys::Win32::Graphics::Gdi::MoveToEx(dc, px + PANEL_W - 1, py, std::ptr::null_mut());
-    windows_sys::Win32::Graphics::Gdi::LineTo(dc, px + PANEL_W - 1, py + PANEL_H - 1);
-    windows_sys::Win32::Graphics::Gdi::LineTo(dc, px, py + PANEL_H - 1);
+    windows_sys::Win32::Graphics::Gdi::MoveToEx(dc, px + pw - 1, py, std::ptr::null_mut());
+    windows_sys::Win32::Graphics::Gdi::LineTo(dc, px + pw - 1, py + ph - 1);
+    windows_sys::Win32::Graphics::Gdi::LineTo(dc, px, py + ph - 1);
     SelectObject(dc, old_pen);
     DeleteObject(dark as _);
     DeleteObject(light as _);
     DeleteObject(brush as _);
 
-    let lines = match ov.panel {
-        Panel::Tips => &TIPS_LINES,
-        Panel::Info => &INFO_LINES,
+    let (lines, localized) = match ov.panel {
+        Panel::Tips => (&TIPS_LINE_KEYS, true),
+        Panel::Info => (&INFO_LINES, false),
         Panel::None => return,
     };
     let old_font = SelectObject(dc, ov.tips_font as _);
     let old_text = windows_sys::Win32::Graphics::Gdi::SetTextColor(dc, 0x00FFFFFF); // clWhite
     let old_bk = windows_sys::Win32::Graphics::Gdi::SetBkMode(dc, 1 /* TRANSPARENT */);
     let lh = scale(13, ov.dpi);
-    for (i, line) in lines.iter().enumerate() {
-        let bytes = line.as_bytes();
-        windows_sys::Win32::Graphics::Gdi::TextOutA(
+    for (i, &entry) in lines.iter().enumerate() {
+        let text = if localized {
+            crate::i18n::t(entry)
+        } else {
+            entry
+        };
+        crate::win32_gdi::text_out_w(
             dc,
             px + scale(10, ov.dpi),
             py + scale(6, ov.dpi) + i as i32 * lh,
-            bytes.as_ptr(),
-            bytes.len() as i32,
+            text,
         );
     }
     windows_sys::Win32::Graphics::Gdi::SetBkMode(dc, old_bk);

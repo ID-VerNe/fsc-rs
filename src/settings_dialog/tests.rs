@@ -83,6 +83,26 @@ fn hotkey_and_destination_formatters() {
     }
 }
 
+#[test]
+fn destinations_and_hotkey_slots_resolve_in_both_languages() {
+    for lang in crate::i18n::Lang::ALL {
+        for &(_, key) in DESTINATIONS {
+            let text = crate::i18n::tr(lang, key);
+            assert!(!text.is_empty(), "{key} empty in {lang:?}");
+            assert_ne!(text, key, "{key} leaked in {lang:?}");
+        }
+        assert_eq!(HOTKEY_SLOT_KEYS.len(), 15);
+        for key in HOTKEY_SLOT_KEYS {
+            let text = crate::i18n::tr(lang, key);
+            assert!(!text.is_empty(), "{key} empty in {lang:?}");
+            assert_ne!(text, key, "{key} leaked in {lang:?}");
+        }
+        let sys_default = crate::i18n::tr(lang, LANGUAGES[0].1);
+        assert!(!sys_default.is_empty());
+        assert_ne!(sys_default, LANGUAGES[0].1);
+    }
+}
+
 fn dummy_dialog_runtime() -> Box<DialogRuntime> {
     // SAFETY: All control structs contain only nullable Win32 HWND pointers,
     // which are zero-initialized here for headless unit tests.
