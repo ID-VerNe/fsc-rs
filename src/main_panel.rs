@@ -27,9 +27,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetWindowLongPtrA, GetWindowRect, KillTimer, LoadCursorA, MoveWindow,
     PostMessageA, RegisterClassExA, SetForegroundWindow, SetTimer, SetWindowLongPtrA, SetWindowPos,
     ShowWindow, TrackPopupMenu, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCLIENT, IDC_ARROW,
-    MF_GRAYED, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DESTROY, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_LBUTTONUP,
-    WM_NCHITTEST, WM_PAINT, WM_TIMER, WNDCLASSEXA, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, WM_DESTROY, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_LBUTTONUP, WM_NCHITTEST,
+    WM_PAINT, WM_TIMER, WNDCLASSEXA, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::config::state::{load_panel_state, save_panel_state, PanelState, SavedDockEdge};
@@ -1007,22 +1007,44 @@ fn paint(hwnd: HWND, m: &PanelMetrics) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MoreMenuEntry {
+    Command { key: &'static str, cmd: i32 },
+    Separator,
+}
+
+fn more_menu_entries() -> Vec<MoreMenuEntry> {
+    let mut entries = Vec::with_capacity(ITEMS.len() + 2);
+    for item in ITEMS {
+        if !item.enabled {
+            continue;
+        }
+        entries.push(MoreMenuEntry::Command {
+            key: item.key,
+            cmd: item.cmd,
+        });
+        if item.cmd == CMD_FIXED_REGION || item.cmd == CMD_REPEAT {
+            entries.push(MoreMenuEntry::Separator);
+        }
+    }
+    entries
+}
+
 fn show_more_menu(hwnd: HWND) {
     unsafe {
         let menu = CreatePopupMenu();
         if menu.is_null() {
             return;
         }
-        for item in ITEMS {
-            let flags = if item.enabled {
-                MF_STRING
-            } else {
-                MF_STRING | MF_GRAYED
-            };
-            let label = crate::i18n::wide_nul(crate::i18n::t(item.key));
-            AppendMenuW(menu, flags, item.cmd as usize, label.as_ptr());
-            if item.cmd == CMD_FIXED_REGION || item.cmd == CMD_JOIN {
-                AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        for entry in more_menu_entries() {
+            match entry {
+                MoreMenuEntry::Command { key, cmd } => {
+                    let label = crate::i18n::wide_nul(crate::i18n::t(key));
+                    AppendMenuW(menu, MF_STRING, cmd as usize, label.as_ptr());
+                }
+                MoreMenuEntry::Separator => {
+                    AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+                }
             }
         }
         let mut pt = POINT { x: 0, y: 0 };
@@ -1390,5 +1412,48 @@ mod tests {
             collapsed_top,
             work
         ));
+    }
+
+    #[test]
+    fn more_menu_shows_only_enabled_items_with_clean_separators() {
+        let entries = more_menu_entries();
+        let expected_enabled: Vec<i32> =
+            ITEMS.iter().filter(|i| i.enabled).map(|i| i.cmd).collect();
+        let actual_cmds: Vec<i32> = entries
+            .iter()
+            .filter_map(|e| match *e {
+                MoreMenuEntry::Command { cmd, .. } => Some(cmd),
+                MoreMenuEntry::Separator => None,
+            })
+            .collect();
+        assert_eq!(actual_cmds, expected_enabled);
+        assert_eq!(actual_cmds.len(), 18);
+
+        for disabled_cmd in [CMD_INTERVAL, CMD_RECORDER, CMD_SCAN, CMD_PDF, CMD_JOIN] {
+            assert!(
+                !actual_cmds.contains(&disabled_cmd),
+                "disabled command {disabled_cmd} must not appear in More menu"
+            );
+        }
+
+        // No leading, trailing, or adjacent separators.
+        assert_ne!(entries.first(), Some(&MoreMenuEntry::Separator));
+        assert_ne!(entries.last(), Some(&MoreMenuEntry::Separator));
+        for pair in entries.windows(2) {
+            assert!(
+                !(pair[0] == MoreMenuEntry::Separator && pair[1] == MoreMenuEntry::Separator),
+                "adjacent separators in More menu"
+            );
+        }
+
+        // Separators appear immediately after CMD_FIXED_REGION and CMD_REPEAT.
+        let sep_preceding_cmds: Vec<i32> = entries
+            .windows(2)
+            .filter_map(|pair| match (pair[0], pair[1]) {
+                (MoreMenuEntry::Command { cmd, .. }, MoreMenuEntry::Separator) => Some(cmd),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sep_preceding_cmds, vec![CMD_FIXED_REGION, CMD_REPEAT]);
     }
 }
