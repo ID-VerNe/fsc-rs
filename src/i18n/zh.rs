@@ -184,6 +184,8 @@ pub const ZH: &[(&str, &str)] = &[
     ("draw.object_count", "{n} 个对象"),
     ("draw.pick_emoji", "选择表情…"),
     ("draw.pick_cursor", "选择指针…"),
+    ("draw.text_scale", "文字缩放"),
+    ("draw.text_scale_tip", "调整绘图界面文字大小（100%–200%）"),
     (
         "draw.ready_hint",
         "此工具允许您在图像上添加文本、线条、矩形、椭圆和高亮等批注对象。",

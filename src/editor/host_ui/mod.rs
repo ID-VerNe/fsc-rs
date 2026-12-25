@@ -159,16 +159,41 @@ fn build_font_definitions() -> egui::FontDefinitions {
     fonts
 }
 
-/// Absolute `TTextBoard` split. At 1182×572 this is exactly
-/// `ImageEnV` 61,0 916×479 and `PagesPanel` 61,482 1119×80; the 3-px gap and
-/// the 10-px bottom margin are DFM geometry, not slack. Below the declared
-/// minimum viewport the ratios clamp, but the bottom strip keeps its order.
+/// Absolute `TTextBoard` split. At 1182×572 and 1.0x text scale this is
+/// exactly `ImageEnV` 61,0 916×479 and `PagesPanel` 61,482 1119×80; the 3-px
+/// gap and the 10-px bottom margin are DFM geometry, not slack. Below the
+/// declared minimum viewport the ratios clamp, but the bottom strip keeps its
+/// order.
+#[cfg(test)]
 fn panel_layout(vp: Rect, tier: IconSize) -> (Rect, Rect, Rect, Rect) {
+    panel_layout_scaled(vp, tier, 1.0)
+}
+
+/// Text-scale-aware `TTextBoard` split. Scales the action column width and
+/// option strip height with `text_scale` (clamped to `1.0..=2.0`) while
+/// reserving usable canvas area down to `[640.0, 400.0]`.
+pub(super) fn panel_layout_scaled(
+    vp: Rect,
+    tier: IconSize,
+    text_scale: f32,
+) -> (Rect, Rect, Rect, Rect) {
+    let s = text_scale.clamp(1.0, 2.0);
     let rail_w = rail_width(tier).min((vp.width() * 0.16).max(44.0));
-    let action_w = ACTION_W.min((vp.width() * 0.28).max(150.0));
-    let pages_h = PAGES_H.min((vp.height() * 0.24).max(60.0));
-    let canvas_bottom = (vp.max.y - pages_h - PAGES_BOTTOM_MARGIN - PAGE_GAP).max(120.0);
+    let action_cap = if s > 1.0 {
+        (vp.width() * 0.34).max(150.0)
+    } else {
+        (vp.width() * 0.28).max(150.0)
+    };
+    let action_w = (ACTION_W * s).min(action_cap);
+    let pages_cap = if s > 1.0 {
+        (vp.height() * 0.32).max(60.0)
+    } else {
+        (vp.height() * 0.24).max(60.0)
+    };
+    let pages_h = (PAGES_H * s).min(pages_cap);
+    let canvas_bottom = (vp.max.y - pages_h - PAGES_BOTTOM_MARGIN - PAGE_GAP).max(vp.min.y + 120.0);
     let page_top = canvas_bottom + PAGE_GAP;
+    let page_bottom = (page_top + pages_h).min(vp.max.y);
     let rail = Rect::from_min_max(vp.min, egui::pos2(vp.min.x + rail_w, vp.max.y));
     let action = Rect::from_min_max(
         egui::pos2(vp.max.x - action_w, vp.min.y),
@@ -176,13 +201,34 @@ fn panel_layout(vp: Rect, tier: IconSize) -> (Rect, Rect, Rect, Rect) {
     );
     let page = Rect::from_min_max(
         egui::pos2(vp.min.x + rail_w + 1.0, page_top),
-        egui::pos2(vp.max.x - 2.0, page_top + pages_h),
+        egui::pos2(vp.max.x - 2.0, page_bottom),
     );
     let canvas = Rect::from_min_max(
         egui::pos2(vp.min.x + rail_w + 1.0, vp.min.y),
-        egui::pos2(vp.max.x - action_w, canvas_bottom),
+        egui::pos2(
+            (vp.max.x - action_w).max(vp.min.x + rail_w + 1.0),
+            canvas_bottom,
+        ),
     );
     (rail, action, page, canvas)
+}
+
+/// Apply the Draw UI text scale (`1.0..=2.0`) to egui `Style` text styles and
+/// widget spacing. At `1.0` this reproduces the exact baseline Tahoma metrics.
+pub(super) fn apply_ui_text_scale(style: &mut egui::Style, scale: f32) {
+    let s = scale.clamp(1.0, 2.0);
+    style.spacing.item_spacing = egui::vec2(5.0 * s, 4.0 * s);
+    style.spacing.button_padding = egui::vec2(6.0 * s, 2.0 * s);
+    style.spacing.interact_size.y = crate::dpi::MIN_TARGET_F32 * s;
+    style.spacing.slider_width = 70.0 * s;
+    style.text_styles = [
+        (egui::TextStyle::Small, FontId::proportional(9.5 * s)),
+        (egui::TextStyle::Body, FontId::proportional(11.0 * s)),
+        (egui::TextStyle::Button, FontId::proportional(11.0 * s)),
+        (egui::TextStyle::Heading, FontId::proportional(12.5 * s)),
+        (egui::TextStyle::Monospace, FontId::monospace(10.0 * s)),
+    ]
+    .into();
 }
 
 /// Canvas viewport size for a tier. The rail side must follow the single
@@ -613,6 +659,12 @@ impl Page {
         let ctx = ui.ctx().clone();
         self.drain(&ctx);
         self.install_theme(&ctx);
+        if (self.ui_text_scale - self.applied_text_scale).abs() > f32::EPSILON {
+            let scale = self.ui_text_scale.clamp(1.0, 2.0);
+            self.ui_text_scale = scale;
+            self.applied_text_scale = scale;
+            ctx.all_styles_mut(|style| apply_ui_text_scale(style, scale));
+        }
 
         // eframe force-shows the window on its first frame; undo that
         // until a capture asks for the page (spec 04 §6.5).
@@ -637,7 +689,8 @@ impl Page {
         }
 
         let vp = ctx.viewport_rect();
-        let (rail_rect, action_rect, page_rect, canvas_rect) = panel_layout(vp, self.icon_size);
+        let (rail_rect, action_rect, page_rect, canvas_rect) =
+            panel_layout_scaled(vp, self.icon_size, self.ui_text_scale);
         self.canvas_size = canvas_rect.size();
 
         // Instantiate panels in visual reading order (left tool rail -> center
@@ -797,19 +850,10 @@ impl Page {
         }
         self.themed = true;
 
+        let scale = self.ui_text_scale.clamp(1.0, 2.0);
+        self.applied_text_scale = scale;
         ctx.all_styles_mut(|style| {
-            style.spacing.item_spacing = egui::vec2(5.0, 4.0);
-            style.spacing.button_padding = egui::vec2(6.0, 2.0);
-            style.spacing.interact_size.y = crate::dpi::MIN_TARGET_F32;
-            style.spacing.slider_width = 70.0;
-            style.text_styles = [
-                (egui::TextStyle::Small, FontId::proportional(9.5)),
-                (egui::TextStyle::Body, FontId::proportional(11.0)),
-                (egui::TextStyle::Button, FontId::proportional(11.0)),
-                (egui::TextStyle::Heading, FontId::proportional(12.5)),
-                (egui::TextStyle::Monospace, FontId::monospace(10.0)),
-            ]
-            .into();
+            apply_ui_text_scale(style, scale);
         });
 
         // Tahoma stays the Latin primary; CJK falls back through the Windows

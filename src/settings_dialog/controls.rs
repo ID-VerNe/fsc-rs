@@ -40,6 +40,63 @@ pub(super) const ID_HK_LIST: usize = 2001;
 pub(super) const ID_HK_APPLY: usize = 2002;
 pub(super) const ID_HK_CLEAR: usize = 2003;
 
+/// Unscaled 96-DPI geometry for a child control so `WM_DPICHANGED` can
+/// re-layout every control cleanly without rounding drift.
+#[derive(Clone, Copy)]
+pub(super) struct ControlLayout {
+    pub(super) hwnd: HWND,
+    pub(super) x96: i32,
+    pub(super) y96: i32,
+    pub(super) w96: i32,
+    pub(super) h96: i32,
+}
+
+/// Scale a 96-DPI control rectangle `(x, y, w, h)` to `dpi`.
+pub(super) fn scaled_control_rect(
+    x96: i32,
+    y96: i32,
+    w96: i32,
+    h96: i32,
+    dpi: i32,
+) -> (i32, i32, i32, i32) {
+    let dpi = if dpi > 0 { dpi } else { 96 };
+    (
+        crate::capture::tips::scale(x96, dpi),
+        crate::capture::tips::scale(y96, dpi),
+        crate::capture::tips::scale(w96, dpi),
+        crate::capture::tips::scale(h96, dpi),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn create_ctrl_tracked(
+    parent: HWND,
+    layouts: &mut Vec<ControlLayout>,
+    class: &str,
+    text: &str,
+    style: u32,
+    x96: i32,
+    y96: i32,
+    w96: i32,
+    h96: i32,
+    dpi: i32,
+    id: usize,
+    font: HFONT,
+) -> HWND {
+    let (x, y, w, h) = scaled_control_rect(x96, y96, w96, h96, dpi);
+    let hwnd = create_ctrl(parent, class, text, style, (x, y, w, h), id, font);
+    if !hwnd.is_null() {
+        layouts.push(ControlLayout {
+            hwnd,
+            x96,
+            y96,
+            w96,
+            h96,
+        });
+    }
+    hwnd
+}
+
 pub(super) unsafe fn create_ctrl(
     parent: HWND,
     class: &str,

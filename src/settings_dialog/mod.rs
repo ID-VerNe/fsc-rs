@@ -17,7 +17,7 @@ use std::cell::RefCell;
 use std::mem;
 use std::ptr;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetSysColorBrush,
     InvalidateRect, SetBkColor, SetTextColor, COLOR_BTNFACE, HBRUSH, HDC, HFONT, PAINTSTRUCT,
@@ -30,11 +30,12 @@ use windows_sys::Win32::UI::Controls::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    IsDialogMessageW, PostMessageW, RegisterClassExW, SendMessageW, SetForegroundWindow,
-    SetWindowTextW, ShowWindow, TranslateMessage, IDCANCEL, IDOK, SW_SHOW, WM_CLOSE, WM_COMMAND,
-    WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_KEYDOWN, WM_NOTIFY, WM_NULL, WM_PAINT,
-    WM_SYSCOLORCHANGE, WNDCLASSEXW, WS_CAPTION, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_POPUP,
-    WS_SYSMENU,
+    GetWindowRect, IsDialogMessageW, MoveWindow, PostMessageW, RegisterClassExW, SendMessageW,
+    SetForegroundWindow, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, IDCANCEL,
+    IDOK, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_NOTIFY, WM_NULL, WM_PAINT,
+    WM_SETFONT, WM_SYSCOLORCHANGE, WNDCLASSEXW, WS_CAPTION, WS_EX_CONTROLPARENT,
+    WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU,
 };
 
 use crate::config::ProgramSettings;
@@ -48,7 +49,8 @@ mod tests;
 pub use model::*;
 
 use controls::{
-    ID_CANCEL, ID_HK_APPLY, ID_HK_CLEAR, ID_HK_LIST, ID_OK, ID_TAB_CTRL, LBN_SELCHANGE,
+    scaled_control_rect, ControlLayout, ID_CANCEL, ID_HK_APPLY, ID_HK_CLEAR, ID_HK_LIST, ID_OK,
+    ID_TAB_CTRL, LBN_SELCHANGE,
 };
 use tabs::{
     apply_controls_snapshot, apply_show_ops, build_action_buttons, build_capture_tab,
@@ -66,6 +68,9 @@ const ERROR_TEXT_COLOR: u32 = 0x0020_00B0;
 
 struct DialogRuntime {
     hwnd: HWND,
+    dpi: i32,
+    font: HFONT,
+    layouts: Vec<ControlLayout>,
     tab_ctrl: HWND,
     error_label: HWND,
     bg_brush: HBRUSH,
@@ -78,6 +83,17 @@ struct DialogRuntime {
     hotkeys: HotkeyControls,
     accepted: bool,
     done: bool,
+}
+
+impl Drop for DialogRuntime {
+    fn drop(&mut self) {
+        if !self.font.is_null() {
+            unsafe {
+                DeleteObject(self.font as _);
+            }
+            self.font = ptr::null_mut();
+        }
+    }
 }
 
 /// Win32 operations that can synchronously re-enter `wnd_proc` (e.g.
@@ -101,6 +117,12 @@ enum DeferredAction {
         capture: CaptureControls,
         output: OutputControls,
         general: GeneralControls,
+    },
+    DpiChanged {
+        hwnd: HWND,
+        new_dpi: i32,
+        x: i32,
+        y: i32,
     },
     WakeLoop(HWND),
 }
@@ -213,6 +235,59 @@ fn drain_deferred_actions() {
                         }
                     }
                 },
+                DeferredAction::DpiChanged {
+                    hwnd,
+                    new_dpi,
+                    x,
+                    y,
+                } => {
+                    if hwnd.is_null() {
+                        continue;
+                    }
+                    let dpi = if new_dpi > 0 { new_dpi } else { 96 };
+                    let new_font =
+                        unsafe { crate::win32_gdi::create_dpi_font(dpi, 13, 400, b"Segoe UI\0") };
+                    let swapped = with_dlg(|d| {
+                        d.dpi = dpi;
+                        let old_font = if !new_font.is_null() {
+                            mem::replace(&mut d.font, new_font)
+                        } else {
+                            ptr::null_mut()
+                        };
+                        (old_font, d.font, d.layouts.clone())
+                    });
+                    if let Some((old_font, active_font, layouts)) = swapped {
+                        let win_w = crate::capture::tips::scale(540, dpi);
+                        let win_h = crate::capture::tips::scale(440, dpi);
+                        unsafe {
+                            SetWindowPos(
+                                hwnd,
+                                ptr::null_mut(),
+                                x,
+                                y,
+                                win_w,
+                                win_h,
+                                SWP_NOZORDER | SWP_NOACTIVATE,
+                            );
+                            for c in layouts {
+                                if !active_font.is_null() {
+                                    SendMessageW(c.hwnd, WM_SETFONT, active_font as WPARAM, 0);
+                                }
+                                let (cx, cy, cw, ch) =
+                                    scaled_control_rect(c.x96, c.y96, c.w96, c.h96, dpi);
+                                MoveWindow(c.hwnd, cx, cy, cw, ch, 1);
+                            }
+                            if !old_font.is_null() {
+                                DeleteObject(old_font as _);
+                            }
+                            InvalidateRect(hwnd, ptr::null(), 1);
+                        }
+                    } else if !new_font.is_null() {
+                        unsafe {
+                            DeleteObject(new_font as _);
+                        }
+                    }
+                }
                 DeferredAction::WakeLoop(hwnd) => {
                     if !hwnd.is_null() {
                         unsafe {
@@ -230,22 +305,16 @@ fn drain_deferred_actions() {
 /// normal exit or panic unwind.
 struct DialogSessionGuard {
     hwnd: HWND,
-    font: HFONT,
     bg_brush: HBRUSH,
 }
 
 impl DialogSessionGuard {
     #[cfg(test)]
     fn enter(rt: Box<DialogRuntime>) -> Self {
-        Self::enter_with_resources(rt, ptr::null_mut(), ptr::null_mut(), ptr::null_mut())
+        Self::enter_with_resources(rt, ptr::null_mut(), ptr::null_mut())
     }
 
-    fn enter_with_resources(
-        rt: Box<DialogRuntime>,
-        hwnd: HWND,
-        font: HFONT,
-        bg_brush: HBRUSH,
-    ) -> Self {
+    fn enter_with_resources(rt: Box<DialogRuntime>, hwnd: HWND, bg_brush: HBRUSH) -> Self {
         PENDING_ACTIONS.with(|q| {
             if let Ok(mut v) = q.try_borrow_mut() {
                 v.clear();
@@ -256,11 +325,7 @@ impl DialogSessionGuard {
                 *slot = Some(rt);
             }
         });
-        Self {
-            hwnd,
-            font,
-            bg_brush,
-        }
+        Self { hwnd, bg_brush }
     }
 
     fn take(self) -> Option<Box<DialogRuntime>> {
@@ -270,6 +335,12 @@ impl DialogSessionGuard {
 
 impl Drop for DialogSessionGuard {
     fn drop(&mut self) {
+        unsafe {
+            if !self.hwnd.is_null() {
+                DestroyWindow(self.hwnd);
+                self.hwnd = ptr::null_mut();
+            }
+        }
         DLG.with(|cell| {
             if let Ok(mut slot) = cell.try_borrow_mut() {
                 *slot = None;
@@ -281,14 +352,6 @@ impl Drop for DialogSessionGuard {
             }
         });
         unsafe {
-            if !self.hwnd.is_null() {
-                DestroyWindow(self.hwnd);
-                self.hwnd = ptr::null_mut();
-            }
-            if !self.font.is_null() {
-                DeleteObject(self.font as _);
-                self.font = ptr::null_mut();
-            }
             if !self.bg_brush.is_null() {
                 DeleteObject(self.bg_brush as _);
                 self.bg_brush = ptr::null_mut();
@@ -308,16 +371,15 @@ pub fn show(settings: &mut ProgramSettings) -> bool {
         InitCommonControlsEx(&icc);
     }
 
-    let dpi = crate::capture::tips::screen_dpi();
-    let s = |v: i32| crate::capture::tips::scale(v, dpi);
-    let win_w = s(540);
-    let win_h = s(440);
-
     let mut cur = POINT { x: 200, y: 200 };
     unsafe {
         GetCursorPos(&mut cur);
     }
     let mon = unsafe { crate::capture::tips::monitor_at(cur.x, cur.y) };
+    let dpi = unsafe { crate::capture::tips::monitor_dpi_at(cur.x, cur.y) };
+    let s = |v: i32| crate::capture::tips::scale(v, dpi);
+    let win_w = s(540);
+    let win_h = s(440);
     let wx = mon.left + ((mon.right - mon.left - win_w) / 2).max(0);
     let wy = mon.top + ((mon.bottom - mon.top - win_h) / 2).max(0);
 
@@ -366,16 +428,17 @@ pub fn show(settings: &mut ProgramSettings) -> bool {
     let font = unsafe { crate::win32_gdi::create_dpi_font(dpi, 13, 400, b"Segoe UI\0") };
     let bg_brush = unsafe { CreateSolidBrush(crate::theme::current().panel_bg.to_colorref()) };
     let init = SettingsDialogState::from_settings(settings);
+    let mut layouts = Vec::new();
 
     // Build all child controls.
     let (tab_ctrl, error_label, capture, output, general, hotkeys, tab_pages) = unsafe {
-        let tab_ctrl = build_tab_bar(hwnd, font, dpi);
-        let (capture, tab0) = build_capture_tab(hwnd, font, dpi, &init);
-        let (output, tab1) = build_output_tab(hwnd, font, dpi, &init);
-        let (general, tab2) = build_general_tab(hwnd, font, dpi, &init);
-        let (hotkeys, tab3) = build_hotkeys_tab(hwnd, font, dpi, &init);
-        let error_label = build_error_label(hwnd, font, dpi);
-        build_action_buttons(hwnd, font, dpi);
+        let tab_ctrl = build_tab_bar(hwnd, &mut layouts, font, dpi);
+        let (capture, tab0) = build_capture_tab(hwnd, &mut layouts, font, dpi, &init);
+        let (output, tab1) = build_output_tab(hwnd, &mut layouts, font, dpi, &init);
+        let (general, tab2) = build_general_tab(hwnd, &mut layouts, font, dpi, &init);
+        let (hotkeys, tab3) = build_hotkeys_tab(hwnd, &mut layouts, font, dpi, &init);
+        let error_label = build_error_label(hwnd, &mut layouts, font, dpi);
+        build_action_buttons(hwnd, &mut layouts, font, dpi);
         (
             tab_ctrl,
             error_label,
@@ -389,6 +452,9 @@ pub fn show(settings: &mut ProgramSettings) -> bool {
 
     let mut rt = Box::new(DialogRuntime {
         hwnd,
+        dpi,
+        font,
+        layouts,
         tab_ctrl,
         error_label,
         bg_brush,
@@ -406,7 +472,7 @@ pub fn show(settings: &mut ProgramSettings) -> bool {
     let initial_ops = collect_tab_show_ops(&mut rt, 0);
     apply_show_ops(&initial_ops);
 
-    let guard = DialogSessionGuard::enter_with_resources(rt, hwnd, font, bg_brush);
+    let guard = DialogSessionGuard::enter_with_resources(rt, hwnd, bg_brush);
 
     unsafe {
         ShowWindow(hwnd, SW_SHOW);
@@ -564,6 +630,31 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 }
                 _ => {}
             }
+            0
+        }
+        WM_DPICHANGED => {
+            let new_dpi = (wp & 0xFFFF) as i32;
+            let (x, y) = if lp != 0 {
+                let suggested = *(lp as *const RECT);
+                (suggested.left, suggested.top)
+            } else {
+                let mut wr = RECT::default();
+                GetWindowRect(hwnd, &mut wr);
+                (wr.left, wr.top)
+            };
+            let dpi = if new_dpi > 0 {
+                new_dpi
+            } else {
+                crate::capture::tips::window_dpi(hwnd)
+            };
+            with_dlg_dispatch(|_| {
+                defer_action(DeferredAction::DpiChanged {
+                    hwnd,
+                    new_dpi: dpi,
+                    x,
+                    y,
+                });
+            });
             0
         }
         WM_KEYDOWN => {
