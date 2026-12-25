@@ -10,6 +10,7 @@
 //!     click-click from drag), then a second click >= 300 ms later on
 //!     the scrollbar's down arrow starts the loop; that click point is
 //!     replayed by the engine
+//!
 //! During the run the overlay hides, the system cursor hides, the
 //! pointer is clipped to 3x3 px around the arrow, and global ESC/SPACE
 //! hotkeys (no modifiers) stop the loop (spec 02 §5.4/§6). On finish
@@ -254,7 +255,7 @@ fn create_and_run() -> bool {
             hCursor: std::ptr::null_mut(),
             hbrBackground: std::ptr::null_mut(),
             lpszMenuName: std::ptr::null(),
-            lpszClassName: class_name.as_ptr() as *const u8,
+            lpszClassName: class_name.as_ptr(),
             hIconSm: std::ptr::null_mut(),
         };
         if RegisterClassExA(&wc) == 0 && windows_sys::Win32::Foundation::GetLastError() != 1410 {
@@ -265,8 +266,8 @@ fn create_and_run() -> bool {
         let d = with(|o| o.desktop).expect("overlay missing");
         let hwnd = CreateWindowExA(
             WS_EX_TOPMOST,
-            class_name.as_ptr() as *const u8,
-            b"FSCaptureScroll\0".as_ptr() as *const u8,
+            class_name.as_ptr(),
+            c"FSCaptureScroll".as_ptr().cast(),
             WS_POPUP,
             d.left,
             d.top,
@@ -626,7 +627,7 @@ unsafe fn draw_hint_panel(
             dc,
             px + scale(10, ov.dpi),
             py + scale(6, ov.dpi) + i as i32 * lh,
-            bytes.as_ptr() as *const u8,
+            bytes.as_ptr(),
             bytes.len() as i32,
         );
     }
@@ -993,7 +994,7 @@ unsafe fn create_tip_window(ov: &Overlay) -> HWND {
         hCursor: std::ptr::null_mut(),
         hbrBackground: std::ptr::null_mut(),
         lpszMenuName: std::ptr::null(),
-        lpszClassName: class_name.as_ptr() as *const u8,
+        lpszClassName: class_name.as_ptr(),
         hIconSm: std::ptr::null_mut(),
     };
     if RegisterClassExA(&wc) == 0 && windows_sys::Win32::Foundation::GetLastError() != 1410 {
@@ -1005,7 +1006,7 @@ unsafe fn create_tip_window(ov: &Overlay) -> HWND {
     let mut sz = windows_sys::Win32::Foundation::SIZE { cx: 0, cy: 0 };
     windows_sys::Win32::Graphics::Gdi::GetTextExtentPoint32A(
         hdc,
-        RUN_TIP.as_ptr() as *const u8,
+        RUN_TIP.as_ptr(),
         RUN_TIP.len() as i32,
         &mut sz,
     );
@@ -1022,8 +1023,8 @@ unsafe fn create_tip_window(ov: &Overlay) -> HWND {
     }
     let hwnd = CreateWindowExA(
         WS_EX_TOPMOST,
-        class_name.as_ptr() as *const u8,
-        b"FSCaptureScrollTip\0".as_ptr() as *const u8,
+        class_name.as_ptr(),
+        c"FSCaptureScrollTip".as_ptr().cast(),
         WS_POPUP,
         x,
         y,
@@ -1071,7 +1072,7 @@ unsafe extern "system" fn tip_proc(
                     dc,
                     scale(5, ov.dpi),
                     scale(2, ov.dpi),
-                    bytes.as_ptr() as *const u8,
+                    bytes.as_ptr(),
                     bytes.len() as i32,
                 );
                 windows_sys::Win32::Graphics::Gdi::SetBkMode(dc, old_bk);
@@ -1205,12 +1206,8 @@ unsafe fn run_loop_detached(
 
     // Ping-pong 24-bit DIB sections reused across frames to avoid per-frame
     // GDI CreateDIBSection / DeleteObject churn and extra row copies.
-    let Some(mut dib_prev) = crate::win32_gdi::DibSection::new_24_top_down(w, h) else {
-        return None;
-    };
-    let Some(mut dib_cur) = crate::win32_gdi::DibSection::new_24_top_down(w, h) else {
-        return None;
-    };
+    let mut dib_prev = crate::win32_gdi::DibSection::new_24_top_down(w, h)?;
+    let mut dib_cur = crate::win32_gdi::DibSection::new_24_top_down(w, h)?;
     let frame_stride = dib_cur.stride();
     let frame_bytes = frame_stride * h as usize;
 

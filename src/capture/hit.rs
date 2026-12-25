@@ -32,15 +32,14 @@ type DwumGetAttrFn = unsafe extern "system" fn(HWND, i32, *mut std::ffi::c_void,
 fn dwm_get_window_attribute() -> Option<DwumGetAttrFn> {
     static DWM_GET_WINDOW_ATTRIBUTE: OnceLock<Option<DwumGetAttrFn>> = OnceLock::new();
     *DWM_GET_WINDOW_ATTRIBUTE.get_or_init(|| unsafe {
-        let lib = windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(
-            b"dwmapi\0".as_ptr() as *const u8
-        );
+        let lib =
+            windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(c"dwmapi".as_ptr().cast());
         if lib.is_null() {
             return None;
         }
         let p = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
             lib,
-            b"DwmGetWindowAttribute\0".as_ptr() as *const u8,
+            c"DwmGetWindowAttribute".as_ptr().cast(),
         )?;
         let f: DwumGetAttrFn = std::mem::transmute(p);
         Some(f)

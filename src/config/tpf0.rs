@@ -46,6 +46,10 @@ pub struct Error {
     pub kind: ErrorKind,
 }
 
+/// Maximum allowed nesting depth for recursive `Value::List` and
+/// `Value::Collection` containers to prevent stack overflow on crafted inputs.
+pub const MAX_NESTING_DEPTH: usize = 64;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ErrorKind {
     BadSignature,
@@ -53,6 +57,7 @@ pub enum ErrorKind {
     UnknownValueType(u8),
     ChildrenNotSupported,
     TrailingBytes(usize),
+    NestingTooDeep,
 }
 
 impl fmt::Display for Error {
@@ -63,6 +68,9 @@ impl fmt::Display for Error {
             ErrorKind::UnknownValueType(t) => write!(f, "unknown value type {t}"),
             ErrorKind::ChildrenNotSupported => write!(f, "root component has children"),
             ErrorKind::TrailingBytes(n) => write!(f, "{n} trailing bytes"),
+            ErrorKind::NestingTooDeep => {
+                write!(f, "nesting depth exceeds limit of {MAX_NESTING_DEPTH}")
+            }
         }
     }
 }
@@ -83,12 +91,17 @@ impl<'a> Reader<'a> {
             kind,
         })
     }
+    fn peek(&self) -> Option<u8> {
+        self.b.get(self.p).copied()
+    }
     fn take(&mut self, n: usize) -> R<&'a [u8]> {
-        if self.p + n > self.b.len() {
+        let Some(end) = self.p.checked_add(n) else {
             return self.err(ErrorKind::UnexpectedEof);
-        }
-        let s = &self.b[self.p..self.p + n];
-        self.p += n;
+        };
+        let Some(s) = self.b.get(self.p..end) else {
+            return self.err(ErrorKind::UnexpectedEof);
+        };
+        self.p = end;
         Ok(s)
     }
     fn u8(&mut self) -> R<u8> {
@@ -133,21 +146,20 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn read_value(r: &mut Reader, t: u8) -> R<Value> {
+fn read_value(r: &mut Reader, t: u8, depth: usize) -> R<Value> {
+    if depth > MAX_NESTING_DEPTH {
+        return r.err(ErrorKind::NestingTooDeep);
+    }
     Ok(match t {
         0 => Value::Null,
         1 => {
             let mut a = Vec::new();
             loop {
-                if r.p >= r.b.len() {
-                    return r.err(ErrorKind::UnexpectedEof);
-                }
-                if r.b[r.p] == 0 {
-                    r.p += 1;
+                let t2 = r.u8()?;
+                if t2 == 0 {
                     break;
                 }
-                let t2 = r.u8()?;
-                a.push(read_value(r, t2)?);
+                a.push(read_value(r, t2, depth + 1)?);
             }
             Value::List(a)
         }
@@ -195,7 +207,7 @@ fn read_value(r: &mut Reader, t: u8) -> R<Value> {
                 if b != 1 {
                     return r.err(ErrorKind::UnknownValueType(b));
                 }
-                items.push(read_props(r)?);
+                items.push(read_props(r, depth + 1)?);
             }
             Value::Collection(items)
         }
@@ -204,7 +216,10 @@ fn read_value(r: &mut Reader, t: u8) -> R<Value> {
         17 => Value::Date(r.f64()?),
         18 => {
             let n = r.u32()? as usize;
-            let s = r.take(n * 2)?;
+            let Some(byte_len) = n.checked_mul(2) else {
+                return r.err(ErrorKind::UnexpectedEof);
+            };
+            let s = r.take(byte_len)?;
             Value::WStr(
                 String::from_utf8_lossy(&s.chunks(2).map(|c| c[0]).collect::<Vec<u8>>())
                     .into_owned(),
@@ -221,7 +236,10 @@ fn read_value(r: &mut Reader, t: u8) -> R<Value> {
     })
 }
 
-fn read_props(r: &mut Reader) -> R<Props> {
+fn read_props(r: &mut Reader, depth: usize) -> R<Props> {
+    if depth > MAX_NESTING_DEPTH {
+        return r.err(ErrorKind::NestingTooDeep);
+    }
     let mut props = Props::new();
     loop {
         let name = r.short()?;
@@ -229,7 +247,7 @@ fn read_props(r: &mut Reader) -> R<Props> {
             break;
         }
         let t = r.u8()?;
-        props.push((name, read_value(r, t)?));
+        props.push((name, read_value(r, t, depth)?));
     }
     Ok(props)
 }
@@ -250,17 +268,18 @@ pub fn parse(bytes: &[u8]) -> R<Root> {
     }
     let class = r.short()?;
     let name = r.short()?;
-    let props = read_props(&mut r)?;
+    let props = read_props(&mut r, 0)?;
     // The child list is a single 0x00 when the root has no children.
-    if r.p >= bytes.len() {
+    let Some(child_marker) = r.peek() else {
         return r.err(ErrorKind::UnexpectedEof);
-    }
-    if bytes[r.p] != 0 {
+    };
+    if child_marker != 0 {
         return r.err(ErrorKind::ChildrenNotSupported);
     }
-    r.p += 1;
-    if r.p != bytes.len() {
-        return r.err(ErrorKind::TrailingBytes(bytes.len() - r.p));
+    let _ = r.u8()?;
+    let trailing = bytes.len().saturating_sub(r.p);
+    if trailing != 0 {
+        return r.err(ErrorKind::TrailingBytes(trailing));
     }
     Ok(Root { class, name, props })
 }
@@ -503,5 +522,114 @@ mod tests {
             parse(&bytes).unwrap_err().kind,
             ErrorKind::ChildrenNotSupported
         );
+    }
+
+    fn header_with_prop(prop_name: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"TPF0");
+        write_short(&mut bytes, b"TForm");
+        write_short(&mut bytes, b"Form1");
+        write_short(&mut bytes, prop_name);
+        bytes
+    }
+
+    #[test]
+    fn rejects_deeply_nested_lists_without_stack_overflow() {
+        // Nesting beyond MAX_NESTING_DEPTH must fail cleanly with NestingTooDeep.
+        let mut bytes = header_with_prop(b"L");
+        let depth = MAX_NESTING_DEPTH + 10;
+        bytes.resize(bytes.len() + depth, 1); // vaList
+        bytes.resize(bytes.len() + depth, 0); // end vaList
+        bytes.push(0); // end props
+        bytes.push(0); // end children
+        assert_eq!(parse(&bytes).unwrap_err().kind, ErrorKind::NestingTooDeep);
+    }
+
+    #[test]
+    fn allows_nested_lists_up_to_max_depth() {
+        let mut bytes = header_with_prop(b"L");
+        // Outer list at depth 0 contains MAX_NESTING_DEPTH nested lists;
+        // innermost list is at depth MAX_NESTING_DEPTH and closes immediately.
+        let depth = MAX_NESTING_DEPTH + 1;
+        bytes.resize(bytes.len() + depth, 1); // vaList
+        bytes.resize(bytes.len() + depth, 0); // end vaList
+        bytes.push(0); // end props
+        bytes.push(0); // end children
+        assert!(parse(&bytes).is_ok());
+    }
+
+    #[test]
+    fn rejects_deeply_nested_collections_without_stack_overflow() {
+        let mut bytes = header_with_prop(b"C");
+        let depth = MAX_NESTING_DEPTH + 5;
+        for _ in 0..depth {
+            bytes.push(14); // vaCollection
+            bytes.push(1); // collection item marker
+            write_short(&mut bytes, b"C");
+        }
+        bytes.push(9); // vaTrue
+        for _ in 0..depth {
+            bytes.push(0); // end item props
+            bytes.push(0); // end collection
+        }
+        bytes.push(0); // end root props
+        bytes.push(0); // end children
+        assert_eq!(parse(&bytes).unwrap_err().kind, ErrorKind::NestingTooDeep);
+    }
+
+    #[test]
+    fn rejects_truncated_headers_and_payloads() {
+        assert_eq!(parse(b"").unwrap_err().kind, ErrorKind::UnexpectedEof);
+        assert_eq!(parse(b"TPF").unwrap_err().kind, ErrorKind::UnexpectedEof);
+        assert_eq!(parse(b"XXXX").unwrap_err().kind, ErrorKind::BadSignature);
+
+        // Truncated class name short string (claims 10 bytes, only 2 present).
+        let mut trunc_class = b"TPF0".to_vec();
+        trunc_class.push(10);
+        trunc_class.extend_from_slice(b"TF");
+        assert_eq!(
+            parse(&trunc_class).unwrap_err().kind,
+            ErrorKind::UnexpectedEof
+        );
+
+        // Missing child terminator byte after empty props.
+        let mut no_child_term = b"TPF0".to_vec();
+        write_short(&mut no_child_term, b"TForm");
+        write_short(&mut no_child_term, b"Form1");
+        no_child_term.push(0); // end props, missing child terminator
+        assert_eq!(
+            parse(&no_child_term).unwrap_err().kind,
+            ErrorKind::UnexpectedEof
+        );
+
+        // Truncated Int32 payload (only 2 of 4 bytes).
+        let mut trunc_i32 = header_with_prop(b"X");
+        trunc_i32.push(4); // vaInt32
+        trunc_i32.extend_from_slice(&[0x01, 0x02]);
+        assert_eq!(
+            parse(&trunc_i32).unwrap_err().kind,
+            ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[test]
+    fn rejects_huge_and_overflowing_length_fields() {
+        for (tag, len) in [
+            (10u8, u32::MAX),    // vaBinary
+            (12u8, u32::MAX),    // vaLString
+            (20u8, u32::MAX),    // vaUTF8String
+            (18u8, u32::MAX),    // vaWString (n * 2 overflow on 32-bit, huge on 64-bit)
+            (18u8, 0x8000_0000), // vaWString (n * 2 == 2^32)
+        ] {
+            let mut bytes = header_with_prop(b"P");
+            bytes.push(tag);
+            bytes.extend_from_slice(&len.to_le_bytes());
+            bytes.extend_from_slice(&[0u8; 4]);
+            assert_eq!(
+                parse(&bytes).unwrap_err().kind,
+                ErrorKind::UnexpectedEof,
+                "tag {tag} with len {len:#x} must fail with UnexpectedEof"
+            );
+        }
     }
 }

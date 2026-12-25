@@ -328,7 +328,7 @@ fn paint_ruler(st: &RulerState) {
 
         let len = if st.horizontal { st.w } else { st.h };
         let ticks = generate_ticks(len, 2);
-        let pen = CreatePen(PS_SOLID as i32, 1, 0x00202020);
+        let pen = CreatePen(PS_SOLID, 1, 0x00202020);
         if !pen.is_null() {
             let old_pen = SelectObject(hdc, pen as _);
             for tick in &ticks {
@@ -377,7 +377,7 @@ fn paint_ruler(st: &RulerState) {
         }
 
         // Red hover cursor indicator line.
-        let red_pen = CreatePen(PS_SOLID as i32, 1, 0x000000DD);
+        let red_pen = CreatePen(PS_SOLID, 1, 0x000000DD);
         if !red_pen.is_null() {
             let old_pen = SelectObject(hdc, red_pen as _);
             if st.horizontal {
