@@ -1,0 +1,633 @@
+//! Main-panel skeleton: tray icon + global hotkey registration.
+//!
+//! Mirrors `TMainPanel` (spec 04): the panel window never takes focus
+//! (`WS_EX_NOACTIVATE`, 0x7663e8:458), and a failed `RegisterHotKey` leaves
+//! that slot unassigned instead of losing the action (spec 04 §1.6).
+//!
+//! Slot -> mode mapping is spec 04 §1.4 (verified against fsc.db bytes):
+//!   slot 2 -> window/object capture   slot 3 -> rectangle capture
+//!   slot 6 -> scrolling-window capture
+//! All 15 slots are read from settings; nothing is hard-coded.
+
+use std::mem;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::Mutex;
+
+use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExA, DefWindowProcA, DestroyWindow, DispatchMessageA, GetMessageA, MessageBoxW,
+    RegisterClassExA, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, MB_ICONWARNING, MB_OK,
+    SW_HIDE, SW_SHOW, WM_DESTROY, WM_HOTKEY, WM_TIMER, WNDCLASSEXA, WS_EX_NOACTIVATE, WS_POPUP,
+};
+
+use crate::config::{IconSize, ProgramSettings};
+use crate::editor::host::EditorHandle;
+use crate::winvis::VisState;
+
+mod countdown;
+mod dispatch;
+mod hotkeys;
+mod menu;
+mod output;
+#[cfg(test)]
+mod tests;
+mod tray;
+
+#[allow(unused_imports)]
+pub use hotkeys::{
+    MODE_ACTIVE_WINDOW, MODE_CROSSHAIR, MODE_FIXED_REGION, MODE_FOCUS, MODE_FREEHAND,
+    MODE_FULL_SCREEN, MODE_MAGNIFIER, MODE_PASTE_CLIPBOARD, MODE_PICKER, MODE_RECTANGLE,
+    MODE_REPEAT, MODE_RULER, MODE_SCROLLING, MODE_SETTINGS, MODE_WINDOW_OBJECT,
+};
+#[allow(unused_imports)]
+pub use tray::{TrayIconSink, WM_USER_FSC_PANEL};
+
+pub(crate) use dispatch::dispatch_mode;
+pub(crate) use hotkeys::{combo_label, decode_slots, resolve_hotkey, Slot};
+#[allow(unused_imports)]
+pub(crate) use menu::{delay_menu_index, delay_secs_from_menu_index, CaptureDest};
+#[allow(unused_imports)]
+pub(crate) use output::{auto_save_extension, expand_filename_template, LocalDateTime};
+
+use dispatch::run_panel_command;
+use hotkeys::{
+    build_conflict_report, mode_key, readiness_marker, register_hotkey_slots, HOTKEY_SLOTS,
+};
+use menu::{tray_menu, TRAY_ICON_BASE, TRAY_LANG_BASE};
+use output::poll_direct_draw;
+use tray::{add_tray, apply_icon_size_change, WinTraySink, WM_USER_FSC_TRAY};
+
+/// Visible non-blocking message box for a capture failure.
+pub(super) fn show_messagebox(text: &str, icon: u32) {
+    let caption = crate::i18n::wide_nul(crate::i18n::t("app.title"));
+    let body = crate::i18n::wide_nul(text);
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            body.as_ptr(),
+            caption.as_ptr(),
+            icon | MB_OK,
+        );
+    }
+}
+
+pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(), String> {
+    // Spawn the Draw page *before* anything else. Its first egui frame costs
+    // 205-260 ms on this machine (see src/editor/host.rs), and that cost has
+    // to land somewhere: either here, while the user is still reaching for
+    // the hotkey, or on the `D` press, where it would blow the 100 ms budget
+    // by 2.5x. Starting it first is the entire reason the architecture is
+    // shaped this way.
+    let theme = crate::editor::host::Theme::from_settings(&settings);
+    let editor = crate::editor::host::spawn_once(theme, settings.icon_size());
+    match &editor {
+        Some(_) => println!("[draw] page spawned, window built hidden"),
+        None => eprintln!("[draw] page thread failed to start; D will not work"),
+    }
+
+    let class_name = b"FSCaptureSkeletonPanel\0";
+    let hinstance = unsafe { GetModuleHandleA(std::ptr::null()) };
+
+    let wc = WNDCLASSEXA {
+        cbSize: mem::size_of::<WNDCLASSEXA>() as u32,
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(wnd_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinstance,
+        hIcon: std::ptr::null_mut(),
+        hCursor: std::ptr::null_mut(),
+        hbrBackground: std::ptr::null_mut(),
+        lpszMenuName: std::ptr::null(),
+        lpszClassName: class_name.as_ptr() as *const u8,
+        hIconSm: std::ptr::null_mut(),
+    };
+    if unsafe { RegisterClassExA(&wc) } == 0 && unsafe { GetLastError() } != 1410 {
+        return Err("RegisterClassExA failed".into());
+    }
+
+    // Zero-size popup, never activated. The tray icon is the user-facing
+    // surface for now; the preview host window arrives in step 3.
+    let hwnd = unsafe {
+        CreateWindowExA(
+            WS_EX_NOACTIVATE,
+            class_name.as_ptr() as *const u8,
+            b"FSCapture Skeleton\0".as_ptr() as *const u8,
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            std::ptr::null_mut(), // hwndParent
+            std::ptr::null_mut(), // hmenu
+            hinstance,
+            std::ptr::null(),
+        )
+    };
+    if hwnd.is_null() {
+        return Err("CreateWindowExA failed".into());
+    }
+
+    // --- Register the 15 hotkey slots from settings -----------------------
+    let slots = register_hotkey_slots(hwnd, &settings);
+    if let Ok(mut guard) = HOTKEY_SLOTS.lock() {
+        *guard = slots.clone();
+    }
+
+    // Conflict visibility: build the report, always log it to stderr.
+    // `not_show_hotkey_conflict` defaults to True (suppress the dialog);
+    // when it is False, show a non-blocking warning once at startup. The
+    // toolbar affordance for the slot survives later, so the action is not
+    // lost.
+    let failed: Vec<Slot> = slots.iter().filter(|s| !s.registered).cloned().collect();
+    if !failed.is_empty() {
+        let report = build_conflict_report(&failed);
+        eprintln!("{report}");
+        let suppress = settings.not_show_hotkey_conflict.unwrap_or(true);
+        if !suppress {
+            show_messagebox(&report, MB_ICONWARNING);
+        }
+    }
+
+    add_tray(hwnd, settings.icon_size());
+    let panel = crate::main_panel::create(hwnd, settings.icon_size());
+    if panel.is_null() {
+        eprintln!("[panel] creation failed; tray and hotkeys remain usable");
+    }
+
+    let trace = std::env::var_os("FSC_RS_TRACE").is_some();
+    // Readiness marker and slot table go to stderr: the e2e harnesses match
+    // `skeleton running` in the stderr log (issue #9, NIT-4); stdout used to
+    // leave every startup loop waiting the full 15 s deadline.
+    eprintln!("{}", readiness_marker(slots.len()));
+    for s in &slots {
+        // Internal trace stays English by design (see i18n.rs module docs).
+        let mode = crate::i18n::tr(crate::i18n::Lang::EnUs, mode_key(s.mode));
+        if s.registered {
+            eprintln!(
+                "  slot {:2}  combo={:<22} mode={}({}) registered=true",
+                s.id,
+                combo_label(s.mods, s.vk),
+                s.mode,
+                mode
+            );
+        } else {
+            eprintln!(
+                "  slot {:2}  combo={:<22} mode={}({}) registered=false last_error={}",
+                s.id,
+                combo_label(s.mods, s.vk),
+                s.mode,
+                mode,
+                s.last_error
+            );
+        }
+        if trace {
+            eprintln!(
+                "    [trace] slot {} mods={:#04x} vk={:#04x}",
+                s.id, s.mods, s.vk
+            );
+        }
+    }
+    eprintln!("press Ctrl+C to exit");
+
+    // Sync runtime atomics from persisted settings (spec 04 §4.1 / §3.1).
+    sync_atomics_from_settings(&settings);
+    if let Some(ref p) = settings.lastest_file_name_w {
+        if !p.is_empty() {
+            if let Ok(mut g) = LAST_SAVED_PATH.lock() {
+                *g = Some(PathBuf::from(p));
+            }
+        }
+    }
+
+    // Install thread-local shell state so `shell::wnd_proc` handles WM_HOTKEY,
+    // WM_USER_FSC_PANEL, WM_USER_FSC_TRAY, and DRAW_POLL_TIMER even while a
+    // nested Preview message loop is running (enabling 2nd-capture new tabs).
+    SHELL.with(|c| {
+        *c.borrow_mut() = Some(ShellState {
+            hwnd,
+            panel,
+            db_path,
+            editor,
+            settings,
+            vis: VisState::new(),
+            in_dispatch: false,
+            direct_draw_active: false,
+            exit_requested: false,
+            preview_run_seq: 0,
+        });
+    });
+
+    // Message loop: DispatchMessageA routes all shell messages into `wnd_proc`.
+    let mut msg = unsafe { mem::zeroed() };
+    loop {
+        let r = unsafe { GetMessageA(&mut msg, std::ptr::null_mut(), 0, 0) };
+        if r <= 0 {
+            break; // WM_QUIT (0) or error (-1)
+        }
+        unsafe {
+            TranslateMessage(&msg);
+            DispatchMessageA(&msg);
+        }
+        if shell_exit_requested() {
+            break;
+        }
+    }
+    SHELL.with(|c| {
+        *c.borrow_mut() = None;
+    });
+    unsafe {
+        DestroyWindow(hwnd);
+    }
+    Ok(())
+}
+
+/// Timer id for polling direct-to-Draw completion in the shell message loop.
+pub(super) const DRAW_POLL_TIMER: usize = 0x5101;
+
+pub(super) static CAPTURE_DEST: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+pub(super) static DELAY_SECS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+pub(super) static INCLUDE_CURSOR: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+pub(super) static LAST_SAVED_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+pub(super) fn sync_atomics_from_settings(settings: &ProgramSettings) {
+    let dest = CaptureDest::from_setting(settings.capture_destination);
+    CAPTURE_DEST.store(dest.as_setting() as i32, Ordering::Relaxed);
+    let delay = settings.delay_before_capture.unwrap_or(0).clamp(0, 9) as i32;
+    DELAY_SECS.store(delay, Ordering::Relaxed);
+    INCLUDE_CURSOR.store(
+        settings.display_mouse_cursor.unwrap_or(false),
+        Ordering::Relaxed,
+    );
+}
+
+pub(super) fn persist_settings(db_path: Option<&Path>, settings: &ProgramSettings, label: &str) {
+    if let Some(path) = db_path {
+        if let Err(e) = crate::config::save(path, settings) {
+            eprintln!("[settings] {label} not persisted: {e}");
+        }
+    }
+}
+
+pub(super) fn record_last_saved_path(
+    path: &Path,
+    settings: &mut ProgramSettings,
+    db_path: Option<&Path>,
+) {
+    if let Ok(mut g) = LAST_SAVED_PATH.lock() {
+        *g = Some(path.to_path_buf());
+    }
+    settings.lastest_file_name_w = Some(path.to_string_lossy().into_owned());
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            settings.last_save_as_path_w = Some(parent.to_string_lossy().into_owned());
+        }
+    }
+    persist_settings(db_path, settings, "last save path");
+}
+
+struct ShellState {
+    hwnd: HWND,
+    panel: HWND,
+    db_path: PathBuf,
+    editor: Option<EditorHandle>,
+    settings: ProgramSettings,
+    vis: VisState,
+    in_dispatch: bool,
+    direct_draw_active: bool,
+    exit_requested: bool,
+    preview_run_seq: u64,
+}
+
+thread_local! {
+    static SHELL: std::cell::RefCell<Option<ShellState>> = const { std::cell::RefCell::new(None) };
+}
+
+fn shell_exit_requested() -> bool {
+    SHELL.with(|c| {
+        c.borrow()
+            .as_ref()
+            .map(|s| s.exit_requested)
+            .unwrap_or(false)
+    })
+}
+
+fn request_shell_exit() {
+    SHELL.with(|c| {
+        if let Some(st) = c.borrow_mut().as_mut() {
+            st.exit_requested = true;
+        }
+    });
+    if let Some(prev_hwnd) = crate::preview::hwnd() {
+        unsafe {
+            DestroyWindow(prev_hwnd);
+        }
+    }
+}
+
+struct DispatchGuard;
+
+impl Drop for DispatchGuard {
+    fn drop(&mut self) {
+        SHELL.with(|c| {
+            if let Some(st) = c.borrow_mut().as_mut() {
+                st.in_dispatch = false;
+            }
+        });
+    }
+}
+
+pub(super) fn set_direct_draw_active(active: bool) {
+    SHELL.with(|c| {
+        if let Some(st) = c.borrow_mut().as_mut() {
+            st.direct_draw_active = active;
+        }
+    });
+}
+
+fn is_direct_draw_active() -> bool {
+    SHELL.with(|c| {
+        c.borrow()
+            .as_ref()
+            .map(|s| s.direct_draw_active)
+            .unwrap_or(false)
+    })
+}
+
+pub(super) fn release_dispatch_for_preview(settings: &ProgramSettings, vis: VisState) {
+    SHELL.with(|c| {
+        if let Some(st) = c.borrow_mut().as_mut() {
+            st.settings = settings.clone();
+            st.vis = vis;
+            st.in_dispatch = false;
+            st.preview_run_seq = st.preview_run_seq.wrapping_add(1);
+        }
+    });
+}
+
+pub(super) fn reacquire_dispatch_after_preview(vis: &mut VisState) {
+    SHELL.with(|c| {
+        if let Some(st) = c.borrow_mut().as_mut() {
+            st.in_dispatch = true;
+            *vis = st.vis;
+        }
+    });
+}
+
+fn handle_shell_message(msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
+    match msg {
+        WM_TIMER if wp == DRAW_POLL_TIMER => {
+            let snapshot = SHELL.with(|c| {
+                let mut b = c.borrow_mut();
+                let st = b.as_mut()?;
+                if st.in_dispatch {
+                    return None;
+                }
+                st.in_dispatch = true;
+                Some((
+                    st.hwnd,
+                    st.panel,
+                    st.settings.clone(),
+                    st.editor.clone(),
+                    st.vis,
+                ))
+            });
+            let Some((hwnd, panel, settings, editor, mut vis)) = snapshot else {
+                return true;
+            };
+            let _guard = DispatchGuard;
+            poll_direct_draw(hwnd, &settings, &editor, panel, &mut vis);
+            SHELL.with(|c| {
+                if let Some(st) = c.borrow_mut().as_mut() {
+                    st.vis = vis;
+                }
+            });
+            true
+        }
+        WM_HOTKEY => {
+            let id = wp as i32;
+            let trace = std::env::var_os("FSC_RS_TRACE").is_some();
+            let matched = HOTKEY_SLOTS
+                .lock()
+                .ok()
+                .and_then(|s| resolve_hotkey(&s, id).cloned());
+            if trace {
+                match &matched {
+                    Some(s) => eprintln!(
+                        "[trace] WM_HOTKEY id={} mode={} registered={}",
+                        id, s.mode, s.registered
+                    ),
+                    None => eprintln!("[trace] WM_HOTKEY id={} no matching slot", id),
+                }
+            }
+            let Some(s) = matched else {
+                return true;
+            };
+            if !s.registered {
+                return true;
+            }
+            let snapshot = SHELL.with(|c| {
+                let mut b = c.borrow_mut();
+                let st = b.as_mut()?;
+                if st.in_dispatch {
+                    return None;
+                }
+                st.in_dispatch = true;
+                Some((
+                    st.hwnd,
+                    st.panel,
+                    st.db_path.clone(),
+                    st.editor.clone(),
+                    st.settings.clone(),
+                    st.vis,
+                    st.preview_run_seq,
+                ))
+            });
+            let Some((hwnd, panel, db_path, editor, mut settings, mut vis, seq_before)) = snapshot
+            else {
+                return true;
+            };
+            let _guard = DispatchGuard;
+            dispatch_mode(
+                s.mode,
+                &mut settings,
+                Some(&db_path),
+                &editor,
+                hwnd,
+                panel,
+                &mut vis,
+            );
+            SHELL.with(|c| {
+                if let Some(st) = c.borrow_mut().as_mut() {
+                    if st.preview_run_seq == seq_before {
+                        st.settings = settings;
+                    }
+                    st.vis = vis;
+                }
+            });
+            true
+        }
+        WM_USER_FSC_TRAY => {
+            let event = (lp & 0xFFFF) as u32;
+            if event == 0x0202 || event == 0x0203 {
+                // Left click / double click on the tray icon restores the
+                // capture panel; it must not terminate the process (the
+                // old placeholder did).
+                let panel = SHELL.with(|c| c.borrow().as_ref().map(|s| s.panel));
+                if let Some(panel) = panel {
+                    if !panel.is_null() {
+                        unsafe { ShowWindow(panel, SW_SHOW) };
+                    }
+                }
+            } else if event == 0x0205 {
+                let snapshot = SHELL.with(|c| {
+                    let mut b = c.borrow_mut();
+                    let st = b.as_mut()?;
+                    if st.in_dispatch {
+                        return None;
+                    }
+                    st.in_dispatch = true;
+                    Some((
+                        st.hwnd,
+                        st.panel,
+                        st.db_path.clone(),
+                        st.editor.clone(),
+                        st.settings.clone(),
+                        st.vis,
+                    ))
+                });
+                let Some((hwnd, panel, db_path, editor, mut settings, mut vis)) = snapshot else {
+                    return true;
+                };
+                let _guard = DispatchGuard;
+                let sink = WinTraySink { hwnd };
+                if let Some(cmd) = tray_menu(hwnd, panel, &mut settings, &db_path) {
+                    if cmd == crate::main_panel::CMD_EXIT {
+                        request_shell_exit();
+                        return true;
+                    }
+                    if let Some(tier) = IconSize::ALL
+                        .iter()
+                        .find(|t| TRAY_ICON_BASE + t.as_i8() as usize == cmd as usize)
+                    {
+                        settings.icon_size = Some(tier.as_i8());
+                        persist_settings(Some(&db_path), &settings, "icon size");
+                        apply_icon_size_change(panel, &editor, &sink, *tier);
+                    } else {
+                        let lang_idx = (cmd as usize).wrapping_sub(TRAY_LANG_BASE);
+                        if (1..=2).contains(&lang_idx) {
+                            if let Some(lang) = crate::i18n::Lang::from_i8(lang_idx as i8) {
+                                crate::i18n::set_current(lang);
+                                settings.language_no = Some(lang.as_i8());
+                                persist_settings(Some(&db_path), &settings, "language");
+                            }
+                        } else {
+                            run_panel_command(
+                                cmd,
+                                &mut settings,
+                                Some(&db_path),
+                                &editor,
+                                hwnd,
+                                panel,
+                                &mut vis,
+                            );
+                        }
+                    }
+                }
+                SHELL.with(|c| {
+                    if let Some(st) = c.borrow_mut().as_mut() {
+                        st.settings = settings;
+                        st.vis = vis;
+                    }
+                });
+            }
+            true
+        }
+        WM_USER_FSC_PANEL => {
+            let cmd = wp as i32;
+            if cmd == crate::main_panel::CMD_EXIT {
+                request_shell_exit();
+                return true;
+            }
+            let snapshot = SHELL.with(|c| {
+                let mut b = c.borrow_mut();
+                let st = b.as_mut()?;
+                if st.in_dispatch {
+                    return None;
+                }
+                st.in_dispatch = true;
+                Some((
+                    st.hwnd,
+                    st.panel,
+                    st.db_path.clone(),
+                    st.editor.clone(),
+                    st.settings.clone(),
+                    st.vis,
+                    st.preview_run_seq,
+                ))
+            });
+            let Some((hwnd, panel, db_path, editor, mut settings, mut vis, seq_before)) = snapshot
+            else {
+                return true;
+            };
+            let _guard = DispatchGuard;
+            let keep_panel_visible = matches!(
+                cmd,
+                crate::main_panel::CMD_OUTPUT
+                    | crate::main_panel::CMD_DELAY
+                    | crate::main_panel::CMD_SETTINGS
+            );
+            let preview_was_open = crate::preview::is_open();
+            if !keep_panel_visible && !preview_was_open && !panel.is_null() {
+                unsafe { ShowWindow(panel, SW_HIDE) };
+            }
+            run_panel_command(
+                cmd,
+                &mut settings,
+                Some(&db_path),
+                &editor,
+                hwnd,
+                panel,
+                &mut vis,
+            );
+            if !keep_panel_visible
+                && !panel.is_null()
+                && !crate::preview::is_open()
+                && !is_direct_draw_active()
+            {
+                unsafe { ShowWindow(panel, SW_SHOW) };
+            }
+            SHELL.with(|c| {
+                if let Some(st) = c.borrow_mut().as_mut() {
+                    if st.preview_run_seq == seq_before {
+                        st.settings = settings;
+                    }
+                    st.vis = vis;
+                }
+            });
+            true
+        }
+        _ => false,
+    }
+}
+
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_DESTROY => {
+            // Issue #78: a panel destroy must not post WM_QUIT. The shell loop
+            // breaks only on the explicit `CMD_EXIT` command; leaking a WM_QUIT
+            // here would terminate the process behind any close gesture.
+            0
+        }
+        _ => {
+            if handle_shell_message(msg, wp, lp) {
+                0
+            } else {
+                unsafe { DefWindowProcA(hwnd, msg, wp, lp) }
+            }
+        }
+    }
+}
