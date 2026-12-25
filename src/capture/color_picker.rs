@@ -406,7 +406,7 @@ fn paint_picker(st: &PickerState) {
         // Center pixel reticle inside loupe.
         let center_x = loupe_x + (LOUPE_SRC_CELLS / 2) * cell;
         let center_y = loupe_y + (LOUPE_SRC_CELLS / 2) * cell;
-        let pen = CreatePen(PS_SOLID as i32, 1, 0x000000FF);
+        let pen = CreatePen(PS_SOLID, 1, 0x000000FF);
         if !pen.is_null() {
             let old_pen = SelectObject(hdc, pen as _);
             let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
