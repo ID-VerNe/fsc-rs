@@ -6,15 +6,21 @@ on:
     branches: [master]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 # PIPE-CI-001: 门禁至少包含 lint（clippy）与测试两类步骤。
 # job 名固定为 `build`，供分支保护 required check 引用（PIPE-CI-003）。
 jobs:
   build:
     name: build
     runs-on: windows-latest
+    permissions:
+      contents: read
+      actions: read
     steps:
       - name: checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # 格式门禁（#38 落地）：全仓 rustfmt 基线已提交，`cargo fmt --check` 必须无差异；
       # 放在 clippy 之前，先卡格式再跑 lint。
@@ -48,7 +54,7 @@ jobs:
 
       - name: upload test case list
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: test-case-list
           path: test-case-list.txt

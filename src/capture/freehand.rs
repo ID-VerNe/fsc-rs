@@ -351,7 +351,7 @@ fn paint_overlay(st: &FreehandState) {
         // Draw live freehand outline.
         if st.points.len() >= 2 {
             let pen_w = if st.dpi >= 192 { 3 } else { 2 };
-            let pen = CreatePen(PS_SOLID as i32, pen_w, OUTLINE_COLOR);
+            let pen = CreatePen(PS_SOLID, pen_w, OUTLINE_COLOR);
             if !pen.is_null() {
                 let old_pen = SelectObject(st.work.dc(), pen as _);
                 let gdi_pts: Vec<POINT> = st.points.iter().map(|&(x, y)| POINT { x, y }).collect();
@@ -361,7 +361,7 @@ fn paint_overlay(st: &FreehandState) {
             }
             // Faint closing segment from last point back to first.
             if st.points.len() >= 3 {
-                let pen = CreatePen(PS_SOLID as i32, 1, CLOSE_LINE_COLOR);
+                let pen = CreatePen(PS_SOLID, 1, CLOSE_LINE_COLOR);
                 if !pen.is_null() {
                     let old_pen = SelectObject(st.work.dc(), pen as _);
                     let close_pts = [
