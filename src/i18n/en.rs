@@ -378,5 +378,6 @@ pub const EN: &[(&str, &str)] = &[
     ("err.capture_start_failed", "{mode} failed to start:\n{err}\n\nPlease make sure the foreground window is interactive and retry."),
     ("err.print_failed", "Could not print the image."),
     ("err.open_last_location_empty", "No saved file location is available yet."),
+    ("err.explorer_not_found", "Could not locate Windows Explorer in the Windows system directory."),
     ("countdown.cancel_hint", "Esc to cancel"),
 ];

@@ -1,8 +1,11 @@
+use std::ffi::{OsStr, OsString};
+use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+use windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, MessageBoxW, ShowWindow, MB_ICONERROR, MB_ICONWARNING, MB_OK, SW_HIDE, SW_SHOW,
 };
@@ -234,6 +237,65 @@ fn import_from_clipboard(
     }
 }
 
+/// Query the Windows directory via a `GetWindowsDirectoryW`-compatible closure,
+/// retrying once if the initial buffer is too small.
+pub(super) fn windows_directory_with<F>(mut query: F) -> Option<PathBuf>
+where
+    F: FnMut(&mut [u16]) -> u32,
+{
+    const INITIAL_LEN: usize = 260;
+    let mut buf = vec![0u16; INITIAL_LEN];
+    let mut len = query(&mut buf);
+    if len == 0 {
+        return None;
+    }
+    if len as usize >= buf.len() {
+        buf.resize(len as usize, 0);
+        len = query(&mut buf);
+        if len == 0 || len as usize >= buf.len() {
+            return None;
+        }
+    }
+    let slice = &buf[..len as usize];
+    if slice.is_empty() || slice.contains(&0) {
+        return None;
+    }
+    Some(PathBuf::from(OsString::from_wide(slice)))
+}
+
+/// Validate a resolved Windows directory and return the absolute path to
+/// `explorer.exe` inside it if it exists as a regular file.
+pub(super) fn explorer_path_from_windows_dir(windows_dir: &Path) -> Option<PathBuf> {
+    if windows_dir.as_os_str().is_empty() || !windows_dir.is_absolute() {
+        return None;
+    }
+    let candidate = windows_dir.join("explorer.exe");
+    if candidate.is_absolute() && candidate.is_file() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+/// Resolve the trusted `%SystemRoot%\explorer.exe` path using
+/// `GetWindowsDirectoryW` so `Command::new` never searches the application
+/// directory or `PATH` (CWE-427).
+pub(super) fn resolve_explorer_path() -> Option<PathBuf> {
+    let windows_dir = windows_directory_with(|buf| unsafe {
+        GetWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32)
+    })?;
+    explorer_path_from_windows_dir(&windows_dir)
+}
+
+fn spawn_explorer_with_arg(arg: impl AsRef<OsStr>) {
+    let Some(explorer_path) = resolve_explorer_path() else {
+        eprintln!("[shell] failed to resolve trusted explorer.exe path");
+        show_messagebox(crate::i18n::t("err.explorer_not_found"), MB_ICONWARNING);
+        return;
+    };
+    let _ = std::process::Command::new(&explorer_path).arg(arg).spawn();
+}
+
 /// `TRAY` Open Last File Location: reveal the most recently saved file in
 /// Explorer, or open the configured auto-save folder.
 pub(super) fn open_last_saved_location(settings: &ProgramSettings) {
@@ -251,13 +313,11 @@ pub(super) fn open_last_saved_location(settings: &ProgramSettings) {
     if let Some(path) = saved_file {
         if path.is_file() {
             let arg = format!("/select,{}", path.display());
-            let _ = std::process::Command::new("explorer.exe").arg(arg).spawn();
+            spawn_explorer_with_arg(arg);
             return;
         }
         if path.is_dir() {
-            let _ = std::process::Command::new("explorer.exe")
-                .arg(&path)
-                .spawn();
+            spawn_explorer_with_arg(&path);
             return;
         }
     }
@@ -268,7 +328,7 @@ pub(super) fn open_last_saved_location(settings: &ProgramSettings) {
         .map(PathBuf::from)
     {
         if dir.is_dir() {
-            let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+            spawn_explorer_with_arg(&dir);
             return;
         }
     }

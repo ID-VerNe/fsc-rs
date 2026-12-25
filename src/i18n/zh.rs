@@ -382,5 +382,9 @@ pub const ZH: &[(&str, &str)] = &[
     ),
     ("err.print_failed", "无法打印图像。"),
     ("err.open_last_location_empty", "尚无已保存的文件位置。"),
+    (
+        "err.explorer_not_found",
+        "无法在 Windows 系统目录中找到资源管理器（explorer.exe）。",
+    ),
     ("countdown.cancel_hint", "按 Esc 取消"),
 ];
