@@ -1213,3 +1213,42 @@ fn page_ui_visible_idle_schedules_repaint_only_for_text_edit() {
         "visible page_ui with text_edit must schedule a 500 ms repaint, got {edit_delay:?}"
     );
 }
+
+#[test]
+fn idle_visible_draw_editor_schedules_no_polling_repaints() {
+    // Visible + idle: 0 Hz on-demand (no periodic timer).
+    assert_eq!(
+        decide_repaint_schedule(true, false, false, false, false),
+        RepaintSchedule::OnDemand
+    );
+
+    // Visible + any active work (dirty layer, pointer drag, first paint): immediate.
+    assert_eq!(
+        decide_repaint_schedule(true, true, false, false, false),
+        RepaintSchedule::Immediate
+    );
+    assert_eq!(
+        decide_repaint_schedule(true, false, true, false, false),
+        RepaintSchedule::Immediate
+    );
+    assert_eq!(
+        decide_repaint_schedule(true, false, false, true, false),
+        RepaintSchedule::Immediate
+    );
+
+    // Visible + idle + active inline text edit: 500 ms caret blink timer.
+    assert_eq!(
+        decide_repaint_schedule(true, false, false, false, true),
+        RepaintSchedule::After(std::time::Duration::from_millis(TEXT_CARET_BLINK_MS))
+    );
+
+    // Hidden: 0 Hz on-demand (EditorHandle::send wakes the bound context).
+    assert_eq!(
+        decide_repaint_schedule(false, false, false, false, false),
+        RepaintSchedule::OnDemand
+    );
+    assert_eq!(
+        decide_repaint_schedule(false, true, true, true, true),
+        RepaintSchedule::OnDemand
+    );
+}
