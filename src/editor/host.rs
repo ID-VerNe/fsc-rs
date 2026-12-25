@@ -1199,11 +1199,39 @@ const PALETTE_NAMES: [&str; 19] = [
     "teal",
 ];
 
+pub(super) const PALETTE_KEYS: [&str; 19] = [
+    "pal.black",
+    "pal.white",
+    "pal.red",
+    "pal.green",
+    "pal.blue",
+    "pal.yellow",
+    "pal.cyan",
+    "pal.magenta",
+    "pal.gray",
+    "pal.dark_gray",
+    "pal.light_red",
+    "pal.light_green",
+    "pal.light_blue",
+    "pal.orange",
+    "pal.purple",
+    "pal.brown",
+    "pal.gold",
+    "pal.silver",
+    "pal.teal",
+];
+
 /// A colour swatch. `name` labels the swatch in the `FSC_RS_TRACE` log
-/// ("" = unlabelled, as before); palette entries are always traced with
+/// ("" = unlabelled, as before); `accessible_label` provides the localized
+/// name exposed via AccessKit. Palette entries are always traced with
 /// their colour name, so a harness can click e.g. `pal red` after opening
 /// the `opt pen color` swatch.
-fn color_swatch(ui: &mut egui::Ui, color: &mut Color32, name: &str) -> egui::Response {
+fn color_swatch(
+    ui: &mut egui::Ui,
+    color: &mut Color32,
+    name: &str,
+    accessible_label: &str,
+) -> egui::Response {
     // 32x24 (issue #2 2-level: 24x18 was too small to hit reliably) with
     // the RGB value as a hover tooltip, so the swatch carries its own
     // colour identity instead of relying on memory.
@@ -1227,6 +1255,12 @@ fn color_swatch(ui: &mut egui::Ui, color: &mut Color32, name: &str) -> egui::Res
         color.g(),
         color.b()
     );
+    resp.widget_info(|| {
+        let mut info =
+            egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), accessible_label);
+        info.current_text_value = Some(tip.clone());
+        info
+    });
     host_ui::widget_tooltip(ui, &resp, &tip, rect);
     // Palette popup anchored to the swatch; clicking a swatch in the
     // palette closes it (PopupCloseBehavior::Selection closes on any
@@ -1245,7 +1279,8 @@ fn color_swatch(ui: &mut egui::Ui, color: &mut Color32, name: &str) -> egui::Res
     popup.show(|ui| {
         ui.horizontal_wrapped(|ui| {
             for (i, c) in PALETTE.iter().enumerate() {
-                let (r, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
+                let (r, swatch_resp) =
+                    ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
                 ui.painter().rect_filled(r, 2.0, *c);
                 ui.painter().rect_stroke(
                     r,
@@ -1259,21 +1294,41 @@ fn color_swatch(ui: &mut egui::Ui, color: &mut Color32, name: &str) -> egui::Res
                         PALETTE_NAMES[i], r.min.x, r.min.y, r.max.x, r.max.y
                     );
                 }
-                // `resp.clicked()` needs the pointer to have been hovering
-                // the swatch, but a popup opened this very frame has no
-                // hover history yet — the first click would be lost. Test
-                // the click position against the rect instead.
-                let clicked_here = ui.input(|i| {
-                    i.pointer
-                        .button_released(egui::PointerButton::Primary)
-                        .then(|| i.pointer.interact_pos())
-                        .flatten()
-                        .is_some_and(|p| r.contains(p))
-                });
+                // `resp.clicked()` handles standard clicks and AccessKit / UIA
+                // Invoke actions; the pointer release fallback handles a click
+                // on the very first frame the popup opens before hover history
+                // exists.
+                let clicked_here = swatch_resp.clicked()
+                    || ui.input(|i| {
+                        i.pointer
+                            .button_released(egui::PointerButton::Primary)
+                            .then(|| i.pointer.interact_pos())
+                            .flatten()
+                            .is_some_and(|p| r.contains(p))
+                    });
                 if clicked_here {
                     *color = *c;
                     ui.close();
                 }
+                let pal_name = crate::i18n::t(PALETTE_KEYS[i]);
+                let pal_rgb = format!(
+                    "{}({}, {}, {})",
+                    crate::i18n::t("fld.rgb"),
+                    c.r(),
+                    c.g(),
+                    c.b()
+                );
+                let selected = *color == *c;
+                swatch_resp.widget_info(|| {
+                    let mut info = egui::WidgetInfo::selected(
+                        egui::Role::Button,
+                        ui.is_enabled(),
+                        selected,
+                        pal_name,
+                    );
+                    info.current_text_value = Some(pal_rgb.clone());
+                    info
+                });
             }
         });
         // Inline editor (spec 07 §13: the fly-out carries a 19-swatch
@@ -1663,7 +1718,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut color = egui::Color32::from_rgb(12, 34, 56);
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            super::color_swatch(ui, &mut color, "test");
+            super::color_swatch(ui, &mut color, "test", crate::i18n::t("fld.color"));
         });
         out.textures_delta.clear();
         let calls = super::host_ui::take_tooltip_calls();

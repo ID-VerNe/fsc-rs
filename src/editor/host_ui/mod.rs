@@ -1003,6 +1003,21 @@ impl Page {
         // layout `rect`.
         let (canvas_rect, c_resp) =
             canvas_ui.allocate_exact_size(rect.size(), Sense::click_and_drag());
+        let canvas_name = crate::i18n::t("draw.canvas");
+        let canvas_status = crate::i18n::t("draw.canvas_status")
+            .replace("{mode}", self.board.tool.short_name())
+            .replace("{n}", &(self.board.zoom.round() as u32).to_string())
+            .replace(
+                "{name}",
+                &crate::i18n::t("draw.object_count")
+                    .replace("{n}", &self.board.selected.len().to_string()),
+            );
+        c_resp.widget_info(|| {
+            let mut info =
+                egui::WidgetInfo::labeled(egui::Role::Canvas, canvas_ui.is_enabled(), canvas_name);
+            info.current_text_value = Some(canvas_status.clone());
+            info
+        });
 
         // Hover cursor: resize handles, move over objects, text/crosshair for tools.
         if c_resp.hovered() {
