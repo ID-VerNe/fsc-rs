@@ -702,4 +702,25 @@ pub const EN: &[(&str, &str)] = &[
     ("a11y.window_hover", "{name}, {w} x {h} px"),
     ("a11y.unnamed_window", "Window"),
     ("a11y.color_status", "Color {name}"),
+    // --- Auto-updater ---
+    ("tray.check_update", "Check for Updates..."),
+    ("tray.install_update", "Install Update v{version}"),
+    ("update.caption", "FSC-rs Update"),
+    ("update.checking", "Checking for updates, please wait..."),
+    ("update.up_to_date", "FSC-rs {version} is up to date."),
+    (
+        "update.available_no_installer",
+        "A new version v{version} is available.\nDownload it from: {url}",
+    ),
+    (
+        "update.ready_confirm",
+        "FSC-rs v{version} has been downloaded and verified.\nInstall it now? The app will restart automatically.",
+    ),
+    ("update.balloon_title", "FSC-rs update ready"),
+    (
+        "update.balloon_body",
+        "Version v{version} is ready. Right-click the tray icon and choose Install Update to finish.",
+    ),
+    ("update.failed_manual", "Update check failed:\n{error}"),
+    ("update.install_failed", "Failed to launch the installer:\n{error}"),
 ];

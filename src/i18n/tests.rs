@@ -67,7 +67,7 @@ fn placeholder_tokens_match_between_tables() {
 fn filled_templates_have_no_residual_placeholder() {
     // Every token the tables use today; fill each so a missed token shows
     // up as a residual `{...}` instead of shipping to the UI.
-    const FILL: [(&str, &str); 12] = [
+    const FILL: [(&str, &str); 15] = [
         ("{n}", "1"),
         ("{w}", "1"),
         ("{h}", "1"),
@@ -80,6 +80,9 @@ fn filled_templates_have_no_residual_placeholder() {
         ("{code}", "1"),
         ("{err}", "x"),
         ("{path}", "x"),
+        ("{version}", "1.0.0"),
+        ("{url}", "x"),
+        ("{error}", "x"),
     ];
     for table in [EN, ZH] {
         for (key, value) in table {
