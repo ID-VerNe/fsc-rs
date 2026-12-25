@@ -152,22 +152,19 @@ impl RgbaImage {
     /// Save dispatching format by file extension (PNG, JPEG, BMP, GIF, TIFF)
     /// using atomic temp-file replacement and avoiding redundant pixel copies.
     /// Unknown or missing extensions default to PNG.
+    #[allow(dead_code)]
     pub fn save_with_quality(
         &self,
         path: &std::path::Path,
         jpeg_quality: u8,
     ) -> std::io::Result<()> {
-        let (w, h) = self.validated_dims()?;
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_ascii_lowercase());
-        encode_rgba_atomic(&self.data, None, w, h, ext.as_deref(), path, jpeg_quality)
+        save_rgba_borrowed(self, path, Some(jpeg_quality))
     }
 
     /// Consuming variant of [`Self::save_with_quality`]: moves `self.data`
     /// straight into the encoder when an owned buffer is required (GIF),
     /// eliminating the last remaining pixel-buffer clone.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn save_owned_with_quality(
         self,
         path: &std::path::Path,
@@ -185,15 +182,15 @@ impl RgbaImage {
             h,
             ext.as_deref(),
             path,
-            jpeg_quality,
+            Some(jpeg_quality),
         )
     }
 
     /// Save dispatching format by file extension (PNG, JPEG, BMP, GIF, TIFF)
-    /// using atomic temp-file replacement. Unknown or missing extensions
-    /// default to PNG.
+    /// using borrowed pixel encoding and atomic temp-file replacement.
+    /// Unknown or missing extensions default to PNG.
     pub fn save_auto(&self, path: &std::path::Path) -> std::io::Result<()> {
-        self.save_with_quality(path, 90)
+        save_rgba_borrowed(self, path, None)
     }
 }
 
@@ -220,7 +217,7 @@ fn encode_rgba_atomic(
     h: u32,
     ext: Option<&str>,
     path: &std::path::Path,
-    jpeg_quality: u8,
+    jpeg_quality: Option<u8>,
 ) -> std::io::Result<()> {
     let mut owned = owned;
     crate::config::atomic_write_with(path, |file| {
@@ -231,10 +228,13 @@ fn encode_rgba_atomic(
         match ext {
             Some("jpg" | "jpeg") => {
                 let rgb = rgba_to_rgb(data);
-                let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(
-                    &mut writer,
-                    jpeg_quality.clamp(1, 100),
-                );
+                let mut enc = match jpeg_quality {
+                    Some(q) => image::codecs::jpeg::JpegEncoder::new_with_quality(
+                        &mut writer,
+                        q.clamp(1, 100),
+                    ),
+                    None => image::codecs::jpeg::JpegEncoder::new(&mut writer),
+                };
                 enc.encode(&rgb, w, h, image::ExtendedColorType::Rgb8)
                     .map_err(|e| std::io::Error::other(e.to_string()))?;
             }
@@ -269,6 +269,54 @@ fn encode_rgba_atomic(
         }
         writer.flush()
     })
+}
+
+/// Atomically save a borrowed `RgbaImage` using zero-copy encoders for PNG,
+/// BMP, TIFF, and direct RGBA->RGB packing for JPEG. Only GIF allocates an
+/// owned `Vec<u8>` (required by `image::Frame::new`).
+pub fn save_rgba_borrowed(
+    img: &RgbaImage,
+    path: &std::path::Path,
+    jpeg_quality: Option<u8>,
+) -> std::io::Result<()> {
+    let (w, h) = img.validated_dims()?;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    encode_rgba_atomic(&img.data, None, w, h, ext.as_deref(), path, jpeg_quality)
+}
+
+/// Atomically save an `Arc<RgbaImage>` using zero-copy borrowed encoding for
+/// PNG, BMP, TIFF, direct RGBA->RGB packing for JPEG, and zero-clone buffer
+/// reuse via `Arc::try_unwrap` for GIF when the `Arc` is uniquely owned.
+pub fn save_arc_rgba_to_path(
+    img: std::sync::Arc<RgbaImage>,
+    path: &std::path::Path,
+    jpeg_quality: Option<u8>,
+) -> std::io::Result<()> {
+    let (w, h) = img.validated_dims()?;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    if ext.as_deref() == Some("gif") {
+        let owned_data = match std::sync::Arc::try_unwrap(img) {
+            Ok(owned) => owned.data,
+            Err(shared) => shared.data.clone(),
+        };
+        encode_rgba_atomic(
+            &[],
+            Some(owned_data),
+            w,
+            h,
+            ext.as_deref(),
+            path,
+            jpeg_quality,
+        )
+    } else {
+        encode_rgba_atomic(&img.data, None, w, h, ext.as_deref(), path, jpeg_quality)
+    }
 }
 
 /// Minimum DIB header size (`BITMAPINFOHEADER`).
@@ -507,6 +555,64 @@ mod tests {
             assert_eq!((loaded.width, loaded.height), (4, 3), "size for {name}");
             let _ = std::fs::remove_file(&path);
         }
+    }
+
+    #[test]
+    fn borrowed_and_arc_encoding_preserve_pixels_and_leave_no_temp_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "fsc_rs_borrowed_encode_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+
+        let mut img = RgbaImage::new(4, 3);
+        for y in 0..3 {
+            for x in 0..4 {
+                img.put(x, y, [40 + (x as u8) * 30, 80 + (y as u8) * 40, 180, 255]);
+            }
+        }
+
+        // Lossless formats must round-trip exact RGB(A) pixels via Arc save.
+        for (name, lossless) in [
+            ("out.png", true),
+            ("out.bmp", true),
+            ("out.tif", true),
+            ("out.jpg", false),
+            ("out.gif", false),
+        ] {
+            let path = dir.join(name);
+            let arc = std::sync::Arc::new(img.clone());
+            save_arc_rgba_to_path(arc, &path, Some(90))
+                .unwrap_or_else(|e| panic!("save_arc_rgba_to_path failed for {name}: {e}"));
+            let loaded = RgbaImage::load_image(&path).expect("decode saved image");
+            assert_eq!((loaded.width, loaded.height), (4, 3), "dims for {name}");
+            if lossless {
+                assert_eq!(loaded.get(0, 0), img.get(0, 0), "pixel (0,0) for {name}");
+                assert_eq!(loaded.get(3, 2), img.get(3, 2), "pixel (3,2) for {name}");
+            }
+            let _ = std::fs::remove_file(&path);
+        }
+
+        // Shared Arc GIF still succeeds (clones only when shared).
+        let shared = std::sync::Arc::new(img.clone());
+        let shared_gif = dir.join("shared.gif");
+        save_arc_rgba_to_path(std::sync::Arc::clone(&shared), &shared_gif, None)
+            .expect("shared Arc GIF save");
+        assert!(shared_gif.exists());
+        let _ = std::fs::remove_file(&shared_gif);
+
+        // Error case leaves no .tmp.* files behind.
+        let bad = std::sync::Arc::new(RgbaImage::new(0, 0));
+        assert!(save_arc_rgba_to_path(bad, &dir.join("empty.png"), None).is_err());
+
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name())
+            .collect();
+        assert!(leftovers.is_empty(), "leftover files found: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

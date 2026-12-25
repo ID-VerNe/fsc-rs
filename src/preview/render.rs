@@ -880,6 +880,40 @@ impl Preview {
         }
     }
 
+    /// Snapshot all open tabs as `(Arc<RgbaImage>, PathBuf)` pairs using
+    /// `<base_path>` for tab 0 and `<stem>_<i+1>.<ext>` for tab `i >= 1`.
+    /// O(1) per tab (atomic refcount bump only, zero pixel buffer clones).
+    pub(super) fn snapshot_all_tab_saves(
+        &mut self,
+        base_path: &std::path::Path,
+    ) -> Vec<(Arc<RgbaImage>, std::path::PathBuf)> {
+        self.sync_active_tab();
+        let parent = base_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let stem = base_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Screenshot");
+        let ext = base_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("png");
+        self.tabs
+            .iter()
+            .enumerate()
+            .map(|(i, tab)| {
+                let p = if i == 0 {
+                    base_path.to_path_buf()
+                } else {
+                    parent.join(format!("{stem}_{}.{ext}", i + 1))
+                };
+                (Arc::clone(&tab.image), p)
+            })
+            .collect()
+    }
+
     /// Pure-disk helper for Save All: writes tab 0 to `base_path` and tab `i`
     /// (`i >= 1`) to `<stem>_<i+1>.<ext>` in the same directory, clearing each
     /// saved tab's dirty flag.

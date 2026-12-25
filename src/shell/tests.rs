@@ -9,9 +9,10 @@ use super::hotkeys::{
 };
 use super::menu::{delay_menu_index, delay_secs_from_menu_index, CaptureDest};
 use super::output::{
-    auto_save_extension, debug_dump_path, decide_direct_draw_route, expand_filename_template,
-    find_next_available_path, is_debug_dump_enabled, sanitize_filename_stem, save_rgba_to_path,
-    spawn_background_save, DirectDrawRoute, LocalDateTime,
+    auto_save_extension, auto_save_image, debug_dump_path, decide_direct_draw_route,
+    expand_filename_template, find_next_available_path, is_debug_dump_enabled,
+    resolve_auto_save_target, sanitize_filename_stem, save_rgba_to_path, spawn_background_save,
+    DirectDrawRoute, LocalDateTime,
 };
 use super::tray::{render_tray_bgra, tray_icon_for, TrayIconSink, TrayLifecycle};
 use super::*;
@@ -570,6 +571,54 @@ fn sanitize_filename_strips_control_chars_traversal_trailing_dots_and_reserved_n
         "2026-04-09_00004"
     );
     assert_eq!(sanitize_filename_stem("", ""), "capture");
+}
+
+#[test]
+fn auto_save_image_increments_serial_past_127_with_single_probe() {
+    let dir = std::env::temp_dir().join(format!(
+        "fsc_rs_autosave_serial_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let mut settings = ProgramSettings::default();
+    settings.last_save_as_path_w = Some(dir.to_string_lossy().into_owned());
+    settings.filename_template_w = Some("shot_#####".into());
+    settings.auto_output_format = Some(4); // png
+    settings.auto_serial = Some(126);
+
+    let img = crate::image::RgbaImage::from_raw(2, 2, [10, 20, 30, 255].repeat(4))
+        .expect("valid 2x2 image");
+
+    // 126 -> 127 -> 128 -> 129: must increment monotonically past 127 without wrapping.
+    let p127 = auto_save_image(&img, &mut settings, None).expect("save 127");
+    assert_eq!(settings.auto_serial, Some(127));
+    assert_eq!(p127.file_name().unwrap(), "shot_00127.png");
+
+    let p128 = auto_save_image(&img, &mut settings, None).expect("save 128");
+    assert_eq!(settings.auto_serial, Some(128));
+    assert_eq!(p128.file_name().unwrap(), "shot_00128.png");
+
+    let p129 = auto_save_image(&img, &mut settings, None).expect("save 129");
+    assert_eq!(settings.auto_serial, Some(129));
+    assert_eq!(p129.file_name().unwrap(), "shot_00129.png");
+
+    // With no external collision at 130, resolve_auto_save_target completes in 1 probe.
+    let dt = LocalDateTime {
+        year: 2026,
+        month: 4,
+        day: 9,
+        hour: 7,
+        minute: 5,
+        second: 3,
+    };
+    let (target, chosen, probes) = resolve_auto_save_target(&dir, "shot_#####", "png", dt, 130);
+    assert_eq!(chosen, 130);
+    assert_eq!(probes, 1, "expected exactly 1 exists() probe");
+    assert_eq!(target.file_name().unwrap(), "shot_00130.png");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

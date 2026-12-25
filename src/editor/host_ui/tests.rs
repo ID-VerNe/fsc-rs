@@ -512,6 +512,7 @@ fn headless_page() -> Page {
     use std::sync::{mpsc, Arc, Mutex};
     let (tx, rx) = mpsc::channel();
     let (out_tx, out_rx) = mpsc::channel();
+    let (save_tx, save_rx) = mpsc::channel();
     let handle = EditorHandle {
         tx,
         out: Arc::new(Mutex::new(out_rx)),
@@ -552,6 +553,8 @@ fn headless_page() -> Page {
         show_shadow: false,
         last_lang: crate::i18n::Lang::EnUs,
         object_clipboard: Vec::new(),
+        save_tx,
+        save_rx,
         panning: false,
         session_dirty: SessionDirty::default(),
         confirm_discard: false,
@@ -959,6 +962,7 @@ fn sync_base_dimensions_tracks_crop_and_undo_redo() {
 
     let (tx, rx) = mpsc::channel();
     let (out_tx, out_rx) = mpsc::channel();
+    let (save_tx, save_rx) = mpsc::channel();
     let handle = EditorHandle {
         tx,
         out: Arc::new(Mutex::new(out_rx)),
@@ -999,6 +1003,8 @@ fn sync_base_dimensions_tracks_crop_and_undo_redo() {
         show_shadow: false,
         last_lang: crate::i18n::Lang::EnUs,
         object_clipboard: Vec::new(),
+        save_tx,
+        save_rx,
         panning: false,
         session_dirty: SessionDirty::default(),
         confirm_discard: false,
@@ -1049,6 +1055,7 @@ fn test_page(visible: bool) -> Page {
 
     let (tx, rx) = mpsc::channel();
     let (out_tx, out_rx) = mpsc::channel();
+    let (save_tx, save_rx) = mpsc::channel();
     let handle = EditorHandle {
         tx,
         out: Arc::new(Mutex::new(out_rx)),
@@ -1089,6 +1096,8 @@ fn test_page(visible: bool) -> Page {
         show_shadow: false,
         last_lang: crate::i18n::Lang::EnUs,
         object_clipboard: Vec::new(),
+        save_tx,
+        save_rx,
         panning: false,
         session_dirty: SessionDirty::default(),
         confirm_discard: false,

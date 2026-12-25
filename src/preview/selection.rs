@@ -802,9 +802,9 @@ impl Preview {
     }
 
     pub(super) fn replace_image(&mut self, image: RgbaImage) {
-        let shared = Arc::new(image);
-        self.image = Some(Arc::clone(&shared));
-        unsafe { self.reload_dib(&shared) };
+        let image = Arc::new(image);
+        unsafe { self.reload_dib(&image) };
+        self.image = Some(image);
         self.sync_active_tab();
         self.sel = None;
         self.invalidate();

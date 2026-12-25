@@ -434,6 +434,31 @@ pub fn as_i32(v: &Value) -> Option<i32> {
     }
 }
 
+/// Decodes a non-negative integer from any of TPF0's `Int8`, `Int16`, or
+/// `Int32` tags so legacy `fsc.db` files written with narrower tags remain
+/// readable when a counter widens past `i8::MAX`.
+pub fn as_u32(v: &Value) -> Option<u32> {
+    match v {
+        Value::Int8(n) => u32::try_from(*n).ok(),
+        Value::Int16(n) => u32::try_from(*n).ok(),
+        Value::Int32(n) => u32::try_from(*n).ok(),
+        _ => None,
+    }
+}
+
+/// Encodes a `u32` with the narrowest TPF0 integer tag (`Int8` for 0..=127,
+/// `Int16` for 128..=32767, `Int32` for larger values), matching Delphi's
+/// writer and preserving byte-for-byte compatibility with legacy `Int8` values.
+pub fn encode_u32(n: u32) -> Value {
+    if n <= i8::MAX as u32 {
+        Value::Int8(n as i8)
+    } else if n <= i16::MAX as u32 {
+        Value::Int16(n as i16)
+    } else {
+        Value::Int32(n.min(i32::MAX as u32) as i32)
+    }
+}
+
 pub fn as_bool(v: &Value) -> Option<bool> {
     match v {
         Value::True => Some(true),

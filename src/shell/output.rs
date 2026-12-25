@@ -21,8 +21,9 @@ use crate::winvis::{VisState, WinEvent};
 use super::dispatch::apply_actions;
 use super::menu::CaptureDest;
 use super::{
-    reacquire_dispatch_after_preview, record_last_saved_path, release_dispatch_for_preview,
-    set_direct_draw_active, show_messagebox, DRAW_POLL_TIMER, LAST_SAVED_PATH,
+    post_shell_save_event, reacquire_dispatch_after_preview, record_last_saved_path,
+    release_dispatch_for_preview, set_direct_draw_active, show_messagebox, ShellSaveEvent,
+    DRAW_POLL_TIMER, LAST_SAVED_PATH,
 };
 
 /// Route an accepted capture according to `settings.capture_destination`,
@@ -160,7 +161,7 @@ pub(super) fn route_capture_output(
         }
         CaptureDest::File => {
             let initial_dir = auto_save_dir(settings);
-            let serial = (settings.auto_serial.unwrap_or(0).max(0) as u32) + 1;
+            let serial = settings.auto_serial.unwrap_or(0).saturating_add(1);
             let tpl = settings
                 .filename_template_w
                 .as_deref()
@@ -172,63 +173,78 @@ pub(super) fn route_capture_output(
                 crate::editor::filedialog::save_image(&default_name, Some(&initial_dir), panel)
             {
                 let quality = settings.jpeg_quality.unwrap_or(90).clamp(1, 100) as u8;
-                record_last_saved_path(&path, settings, db_path);
-                let save_img = if preview_after {
-                    image.clone()
+                let hwnd_raw = shell_hwnd as usize;
+                let (save_img, preview_img) = if preview_after {
+                    (std::sync::Arc::new(image.clone()), Some(image))
                 } else {
-                    // Move directly into the background worker when no preview follows.
-                    let img_owned = image;
-                    let path_log = path.clone();
-                    let _ = spawn_background_save(img_owned, path, quality, move |res| match res {
-                        Ok(()) => println!("[output] saved to {}", path_log.display()),
-                        Err(e) => {
-                            eprintln!("[output] save failed: {e}");
-                            show_messagebox(
-                                &format!("{}\n{e}", crate::i18n::t("err.save")),
-                                MB_ICONERROR,
-                            );
-                        }
-                    });
-                    apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
-                    return;
+                    (std::sync::Arc::new(image), None)
                 };
-                let path_log = path.clone();
-                let _ = spawn_background_save(save_img, path, quality, move |res| match res {
-                    Ok(()) => println!("[output] saved to {}", path_log.display()),
-                    Err(e) => {
-                        eprintln!("[output] save failed: {e}");
-                        show_messagebox(
-                            &format!("{}\n{e}", crate::i18n::t("err.save")),
-                            MB_ICONERROR,
-                        );
-                    }
+                crate::save_worker::submit_single(save_img, path, Some(quality), move |result| {
+                    post_shell_save_event(
+                        hwnd_raw,
+                        ShellSaveEvent {
+                            is_auto_save: false,
+                            chosen_serial: None,
+                            result,
+                        },
+                    );
                 });
-            }
-            if preview_after {
+                if let Some(preview_img) = preview_img {
+                    open_preview_image(settings, preview_img, editor, panel, vis);
+                } else {
+                    apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
+                }
+            } else if preview_after {
                 open_preview_image(settings, image, editor, panel, vis);
             } else {
                 apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
             }
         }
         CaptureDest::AutoSave => {
-            if preview_after {
-                let save_img = image.clone();
-                if let Err(e) = auto_save_image_async(save_img, settings, db_path) {
-                    eprintln!("[output] auto-save failed: {e}");
-                    show_messagebox(
-                        &format!("{}\n{e}", crate::i18n::t("err.save")),
-                        MB_ICONERROR,
-                    );
-                }
-                open_preview_image(settings, image, editor, panel, vis);
+            let dir = auto_save_dir(settings);
+            let tpl = settings
+                .filename_template_w
+                .as_deref()
+                .unwrap_or("$Y-$M-$D_#####")
+                .to_string();
+            let ext = auto_save_extension(settings);
+            let dt = LocalDateTime::now();
+            let start_serial = settings.auto_serial.unwrap_or(0).saturating_add(1);
+            let quality = settings
+                .auto_jpeg_quality
+                .or(settings.jpeg_quality)
+                .unwrap_or(90)
+                .clamp(1, 100) as u8;
+            let hwnd_raw = shell_hwnd as usize;
+            let (save_img, preview_img) = if preview_after {
+                (std::sync::Arc::new(image.clone()), Some(image))
             } else {
-                if let Err(e) = auto_save_image_async(image, settings, db_path) {
-                    eprintln!("[output] auto-save failed: {e}");
-                    show_messagebox(
-                        &format!("{}\n{e}", crate::i18n::t("err.save")),
-                        MB_ICONERROR,
-                    );
-                }
+                (std::sync::Arc::new(image), None)
+            };
+            crate::save_worker::submit_custom(move || {
+                let res = std::fs::create_dir_all(&dir).and_then(|()| {
+                    let (target, chosen_serial, _probes) =
+                        resolve_auto_save_target(&dir, &tpl, ext, dt, start_serial);
+                    crate::image::save_arc_rgba_to_path(save_img, &target, Some(quality))
+                        .map(|()| (target, chosen_serial))
+                });
+                let event = match res {
+                    Ok((path, chosen_serial)) => ShellSaveEvent {
+                        is_auto_save: true,
+                        chosen_serial: Some(chosen_serial),
+                        result: Ok(path),
+                    },
+                    Err(e) => ShellSaveEvent {
+                        is_auto_save: true,
+                        chosen_serial: None,
+                        result: Err(e),
+                    },
+                };
+                post_shell_save_event(hwnd_raw, event);
+            });
+            if let Some(preview_img) = preview_img {
+                open_preview_image(settings, preview_img, editor, panel, vis);
+            } else {
                 apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
             }
         }
@@ -590,34 +606,36 @@ pub(crate) fn auto_save_extension(settings: &ProgramSettings) -> &'static str {
 }
 
 /// Save an `RgbaImage` atomically using the format indicated by `path`'s
-/// extension. Uses [`crate::config::atomic_write_with`] (same-directory temp
-/// file + `flush` + `sync_all` + atomic replace) so the existing destination
-/// file is never deleted before replacement succeeds and no temp file is left
-/// behind on failure.
-#[cfg(test)]
+/// extension. Delegates to [`crate::image::save_rgba_borrowed`] (borrowed
+/// zero-copy encoding + `atomic_write_with`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn save_rgba_to_path(
     img: &crate::image::RgbaImage,
     path: &Path,
     jpeg_quality: u8,
 ) -> std::io::Result<()> {
-    img.save_with_quality(path, jpeg_quality)
+    crate::image::save_rgba_borrowed(img, path, Some(jpeg_quality))
 }
 
 /// Active background export target paths, normalized to lowercase for
 /// case-insensitive collision safety on Windows.
+#[cfg_attr(not(test), allow(dead_code))]
 fn in_flight_saves() -> &'static Mutex<HashSet<String>> {
     static SET: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     SET.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn normalize_path_key(path: &Path) -> String {
     path.to_string_lossy().to_ascii_lowercase()
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 struct InFlightGuard {
     key: String,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl InFlightGuard {
     fn reserve(path: &Path) -> Self {
         let key = normalize_path_key(path);
@@ -636,12 +654,8 @@ impl Drop for InFlightGuard {
     }
 }
 
-/// Offload atomic image encoding & disk write onto a background worker thread
-/// so large PNG/JPEG/GIF exports do not stall the UI thread.
-///
-/// Reserves `path` in the in-flight set for the duration of the save so rapid
-/// consecutive auto-saves cannot pick the same destination filename. Falls back
-/// to synchronous execution if thread spawning fails.
+/// Offload atomic image encoding & disk write onto a background worker thread.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn spawn_background_save(
     img: crate::image::RgbaImage,
     path: PathBuf,
@@ -684,6 +698,7 @@ pub(super) fn spawn_background_save(
 /// issuing up to 10,000 sequential `Path::exists()` syscalls. Performs one
 /// final `!candidate.exists()` check on the chosen candidate to guard against
 /// concurrent external file creation.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn find_next_available_path(
     dir: &Path,
     tpl: &str,
@@ -713,7 +728,7 @@ pub(super) fn find_next_available_path(
     }
 
     for bump in 1..10_000u32 {
-        let candidate_serial = start_serial + bump;
+        let candidate_serial = start_serial.saturating_add(bump);
         let name = if has_serial {
             let stem = expand_filename_template(tpl, dt, candidate_serial);
             format!("{stem}.{ext}")
@@ -741,8 +756,43 @@ pub(super) fn find_next_available_path(
     (first_candidate, start_serial)
 }
 
-fn auto_save_image_async(
-    img: crate::image::RgbaImage,
+/// Resolve the next available auto-save path starting from `start_serial`,
+/// returning `(target_path, chosen_serial, exists_probe_count)`.
+pub(super) fn resolve_auto_save_target(
+    dir: &Path,
+    tpl: &str,
+    ext: &str,
+    dt: LocalDateTime,
+    start_serial: u32,
+) -> (PathBuf, u32, usize) {
+    let mut chosen_serial = start_serial;
+    let mut target = dir.join(format!(
+        "{}.{ext}",
+        expand_filename_template(tpl, dt, chosen_serial)
+    ));
+    let has_serial = tpl.contains('#');
+    let mut probes = 0usize;
+    for bump in 0..10_000u32 {
+        let candidate_serial = start_serial.saturating_add(bump);
+        let stem = expand_filename_template(tpl, dt, candidate_serial);
+        let candidate = if bump == 0 || has_serial {
+            dir.join(format!("{stem}.{ext}"))
+        } else {
+            dir.join(format!("{stem}_{}.{ext}", bump + 1))
+        };
+        probes += 1;
+        if !candidate.exists() {
+            chosen_serial = candidate_serial;
+            target = candidate;
+            break;
+        }
+    }
+    (target, chosen_serial, probes)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn auto_save_image(
+    img: &crate::image::RgbaImage,
     settings: &mut ProgramSettings,
     db_path: Option<&Path>,
 ) -> std::io::Result<PathBuf> {
@@ -755,33 +805,18 @@ fn auto_save_image_async(
         .to_string();
     let ext = auto_save_extension(settings);
     let dt = LocalDateTime::now();
-    let start_serial = (settings.auto_serial.unwrap_or(0).max(0) as u32) + 1;
-    let reserved = in_flight_saves()
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
-    let (target, chosen_serial) =
-        find_next_available_path(&dir, &tpl, dt, ext, start_serial, &reserved);
+    let start_serial = settings.auto_serial.unwrap_or(0).saturating_add(1);
+    let (target, chosen_serial, _probes) =
+        resolve_auto_save_target(&dir, &tpl, ext, dt, start_serial);
     let quality = settings
         .auto_jpeg_quality
         .or(settings.jpeg_quality)
         .unwrap_or(90)
         .clamp(1, 100) as u8;
-    settings.auto_serial = Some((chosen_serial % 127) as i8);
+    save_rgba_to_path(img, &target, quality)?;
+    settings.auto_serial = Some(chosen_serial);
     record_last_saved_path(&target, settings, db_path);
-    let target_ret = target.clone();
-    let target_log = target.clone();
-    let _ = spawn_background_save(img, target, quality, move |res| match res {
-        Ok(()) => println!("[output] auto-saved to {}", target_log.display()),
-        Err(e) => {
-            eprintln!("[output] auto-save failed: {e}");
-            show_messagebox(
-                &format!("{}\n{e}", crate::i18n::t("err.save")),
-                MB_ICONERROR,
-            );
-        }
-    });
-    Ok(target_ret)
+    Ok(target)
 }
 
 // ---------------------------------------------------------------------------

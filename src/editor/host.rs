@@ -66,6 +66,7 @@ pub enum Cmd {
     SetIconSize { tier: IconSize },
     /// Internal completion notification posted by a background save worker
     /// thread back onto the page's command channel.
+    #[cfg_attr(not(test), allow(dead_code))]
     SaveFinished { path: PathBuf, ok: bool },
 }
 
@@ -308,6 +309,9 @@ struct Page {
     last_lang: crate::i18n::Lang,
     /// In-page object clipboard for Ctrl+C / Ctrl+X / Ctrl+V.
     object_clipboard: Vec<model::DrawObject>,
+    /// Completion channel for background save worker jobs.
+    save_tx: Sender<std::result::Result<PathBuf, ()>>,
+    save_rx: Receiver<std::result::Result<PathBuf, ()>>,
     /// Space/middle-button pan drag is in progress (keeps panning alive when
     /// the pointer leaves the canvas mid-drag).
     panning: bool,
@@ -402,6 +406,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Result>, handle: EditorHandle, theme: Theme
         options,
         Box::new(move |cc| {
             let _ = handle.ctx.set(cc.egui_ctx.clone());
+            let (save_tx, save_rx) = mpsc::channel();
             let page = Page {
                 rx,
                 tx,
@@ -437,6 +442,8 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Result>, handle: EditorHandle, theme: Theme
                 show_shadow: false,
                 last_lang: crate::i18n::current(),
                 object_clipboard: Vec::new(),
+                save_tx,
+                save_rx,
                 panning: false,
                 session_dirty: SessionDirty::default(),
                 confirm_discard: false,
@@ -454,6 +461,7 @@ impl Page {
     // --- shell channel ---------------------------------------------------
 
     fn drain(&mut self, ctx: &egui::Context) {
+        self.poll_save_results();
         while let Ok(cmd) = self.rx.try_recv() {
             match cmd {
                 Cmd::Open { image, t } => {
@@ -500,7 +508,7 @@ impl Page {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 Cmd::Save { path } => {
-                    let _ = self.service_save_async(path, Some(ctx.clone()));
+                    self.service_save(path, ctx);
                 }
                 Cmd::SetIconSize { tier } => {
                     self.icon_size = tier;
@@ -525,10 +533,61 @@ impl Page {
         }
     }
 
-    /// Flatten the current board and offload encoding/atomic write onto a
-    /// background worker thread so large PNG/JPEG/GIF saves do not block the
-    /// Draw UI thread. Posts `Cmd::SaveFinished` back onto the page channel and
-    /// calls `ctx.request_repaint()` when done.
+    /// Apply a completed background (or synchronous `FSC_RS_OUT`) save result
+    /// on the egui UI thread.
+    fn apply_save_outcome(&mut self, outcome: std::result::Result<PathBuf, ()>) {
+        match outcome {
+            Ok(path) => self.complete_save(path, true),
+            Err(()) => {
+                self.status = crate::i18n::t("err.save").into();
+            }
+        }
+    }
+
+    /// Poll completed background save results without blocking the egui frame.
+    fn poll_save_results(&mut self) {
+        while let Ok(outcome) = self.save_rx.try_recv() {
+            self.apply_save_outcome(outcome);
+        }
+    }
+
+    /// Flatten the current board on the UI thread and offload encoding and
+    /// disk I/O to the background save worker. When `FSC_RS_OUT` is set
+    /// (harness / e2e override), waits for the worker job synchronously so
+    /// automated tests observe the written file immediately.
+    fn service_save(&mut self, path: PathBuf, ctx: &egui::Context) {
+        let Some((pixels, w, h)) = self.flatten_current() else {
+            self.status = "nothing to save".into();
+            return;
+        };
+        let img = match RgbaImage::from_raw(w as usize, h as usize, pixels) {
+            Some(img) => img,
+            None => {
+                self.status = "flatten produced a bad buffer".into();
+                return;
+            }
+        };
+        let sync_harness = env_override(
+            std::env::var_os("FSC_RS_OUT")
+                .and_then(|s| s.into_string().ok())
+                .as_deref(),
+        )
+        .is_some();
+        let img_arc = std::sync::Arc::new(img);
+        if sync_harness {
+            let res = crate::save_worker::submit_single_and_wait(img_arc, path, None);
+            self.apply_save_outcome(res.map_err(|_| ()));
+        } else {
+            let save_tx = self.save_tx.clone();
+            let repaint_ctx = ctx.clone();
+            crate::save_worker::submit_single(img_arc, path, None, move |res| {
+                let _ = save_tx.send(res.map_err(|_| ()));
+                repaint_ctx.request_repaint();
+            });
+        }
+    }
+
+    #[cfg(test)]
     fn service_save_async(
         &mut self,
         path: PathBuf,
@@ -1708,6 +1767,7 @@ mod tests {
     fn test_page_with_base(w: usize, h: usize) -> Page {
         let (tx, rx) = std::sync::mpsc::channel();
         let (out_tx, out_rx) = std::sync::mpsc::channel();
+        let (save_tx, save_rx) = std::sync::mpsc::channel();
         let handle = EditorHandle {
             tx,
             out: std::sync::Arc::new(std::sync::Mutex::new(out_rx)),
@@ -1760,6 +1820,8 @@ mod tests {
             show_shadow: false,
             last_lang: crate::i18n::current(),
             object_clipboard: Vec::new(),
+            save_tx,
+            save_rx,
             panning: false,
             session_dirty: SessionDirty::default(),
             confirm_discard: false,
