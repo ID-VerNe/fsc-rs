@@ -19,15 +19,21 @@ use std::ptr;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, HFONT, PAINTSTRUCT,
+    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, SetBkColor, SetTextColor,
+    HBRUSH, HDC, HFONT, PAINTSTRUCT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+use windows_sys::Win32::UI::Controls::{
+    InitCommonControlsEx, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX, NMHDR, TCM_GETCURSEL,
+    TCM_SETCURSEL, TCN_SELCHANGE,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    PostMessageW, RegisterClassExW, SetForegroundWindow, ShowWindow, TranslateMessage, SW_SHOW,
-    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_NULL, WM_PAINT, WNDCLASSEXW, WS_CAPTION,
-    WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU,
+    IsDialogMessageW, PostMessageW, RegisterClassExW, SendMessageW, SetForegroundWindow,
+    SetWindowTextW, ShowWindow, TranslateMessage, IDCANCEL, IDOK, SW_SHOW, WM_CLOSE, WM_COMMAND,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_KEYDOWN, WM_NOTIFY, WM_NULL, WM_PAINT, WNDCLASSEXW,
+    WS_CAPTION, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU,
 };
 
 use crate::config::ProgramSettings;
@@ -41,20 +47,27 @@ mod tests;
 pub use model::*;
 
 use controls::{
-    ID_CANCEL, ID_HK_APPLY, ID_HK_CLEAR, ID_HK_LIST, ID_OK, ID_TAB_CAPTURE, ID_TAB_GENERAL,
-    ID_TAB_HOTKEYS, ID_TAB_OUTPUT, LBN_SELCHANGE,
+    ID_CANCEL, ID_HK_APPLY, ID_HK_CLEAR, ID_HK_LIST, ID_OK, ID_TAB_CTRL, LBN_SELCHANGE,
 };
 use tabs::{
     apply_controls_snapshot, apply_show_ops, build_action_buttons, build_capture_tab,
-    build_general_tab, build_hotkeys_tab, build_output_tab, build_tab_bar, collect_tab_show_ops,
-    read_controls_snapshot, read_hotkey_slot_edit, sync_hotkey_editor_controls,
-    update_hotkey_listbox_row, CaptureControls, GeneralControls, HotkeyControls, OutputControls,
+    build_error_label, build_general_tab, build_hotkeys_tab, build_output_tab, build_tab_bar,
+    collect_tab_show_ops, read_controls_snapshot, read_hotkey_slot_edit,
+    sync_hotkey_editor_controls, update_hotkey_listbox_row, CaptureControls, GeneralControls,
+    HotkeyControls, OutputControls,
 };
+
+const DIALOG_BG_COLOR: u32 = 0x00F0_F0F0;
+/// High-contrast dark red (#B00020 in BGR COLORREF) for inline validation errors.
+const ERROR_TEXT_COLOR: u32 = 0x0020_00B0;
 
 // --- Win32 modal dialog runtime ---
 
 struct DialogRuntime {
     hwnd: HWND,
+    tab_ctrl: HWND,
+    error_label: HWND,
+    bg_brush: HBRUSH,
     state: SettingsDialogState,
     active_tab: usize,
     tab_pages: [Vec<HWND>; 4],
@@ -82,6 +95,8 @@ enum DeferredAction {
     },
     AcceptAndClose {
         hwnd: HWND,
+        tab_ctrl: HWND,
+        error_label: HWND,
         capture: CaptureControls,
         output: OutputControls,
         general: GeneralControls,
@@ -150,22 +165,53 @@ fn drain_deferred_actions() {
                 }
                 DeferredAction::AcceptAndClose {
                     hwnd,
+                    tab_ctrl,
+                    error_label,
                     capture,
                     output,
                     general,
-                } => {
-                    let snap = read_controls_snapshot(capture, output, general);
-                    let _ = with_dlg(|d| {
-                        apply_controls_snapshot(&mut d.state, snap);
-                        d.accepted = true;
-                        d.done = true;
-                    });
-                    if !hwnd.is_null() {
-                        unsafe {
-                            PostMessageW(hwnd, WM_NULL, 0, 0);
+                } => match read_controls_snapshot(capture, output, general) {
+                    Ok(snap) => {
+                        if !error_label.is_null() {
+                            let empty = crate::i18n::wide_nul("");
+                            unsafe {
+                                SetWindowTextW(error_label, empty.as_ptr());
+                            }
+                        }
+                        let _ = with_dlg(|d| {
+                            apply_controls_snapshot(&mut d.state, snap);
+                            d.accepted = true;
+                            d.done = true;
+                        });
+                        if !hwnd.is_null() {
+                            unsafe {
+                                PostMessageW(hwnd, WM_NULL, 0, 0);
+                            }
                         }
                     }
-                }
+                    Err(err) => {
+                        let target_tab = err.tab_index();
+                        if let Some(ops) = with_dlg(|d| collect_tab_show_ops(d, target_tab)) {
+                            apply_show_ops(&ops);
+                        }
+                        unsafe {
+                            if !tab_ctrl.is_null() {
+                                SendMessageW(tab_ctrl, TCM_SETCURSEL, target_tab, 0);
+                            }
+                            if !error_label.is_null() {
+                                let msg = crate::i18n::wide_nul(crate::i18n::t(err.message_key()));
+                                SetWindowTextW(error_label, msg.as_ptr());
+                            }
+                            let focus_hwnd = match err {
+                                ValidationError::InvalidDelay => capture.edit_delay,
+                                ValidationError::EmptyFilenameTemplate => output.edit_template,
+                            };
+                            if !focus_hwnd.is_null() {
+                                SetFocus(focus_hwnd);
+                            }
+                        }
+                    }
+                },
                 DeferredAction::WakeLoop(hwnd) => {
                     if !hwnd.is_null() {
                         unsafe {
@@ -184,15 +230,21 @@ fn drain_deferred_actions() {
 struct DialogSessionGuard {
     hwnd: HWND,
     font: HFONT,
+    bg_brush: HBRUSH,
 }
 
 impl DialogSessionGuard {
     #[cfg(test)]
     fn enter(rt: Box<DialogRuntime>) -> Self {
-        Self::enter_with_resources(rt, ptr::null_mut(), ptr::null_mut())
+        Self::enter_with_resources(rt, ptr::null_mut(), ptr::null_mut(), ptr::null_mut())
     }
 
-    fn enter_with_resources(rt: Box<DialogRuntime>, hwnd: HWND, font: HFONT) -> Self {
+    fn enter_with_resources(
+        rt: Box<DialogRuntime>,
+        hwnd: HWND,
+        font: HFONT,
+        bg_brush: HBRUSH,
+    ) -> Self {
         PENDING_ACTIONS.with(|q| {
             if let Ok(mut v) = q.try_borrow_mut() {
                 v.clear();
@@ -203,7 +255,11 @@ impl DialogSessionGuard {
                 *slot = Some(rt);
             }
         });
-        Self { hwnd, font }
+        Self {
+            hwnd,
+            font,
+            bg_brush,
+        }
     }
 
     fn take(self) -> Option<Box<DialogRuntime>> {
@@ -232,6 +288,10 @@ impl Drop for DialogSessionGuard {
                 DeleteObject(self.font as _);
                 self.font = ptr::null_mut();
             }
+            if !self.bg_brush.is_null() {
+                DeleteObject(self.bg_brush as _);
+                self.bg_brush = ptr::null_mut();
+            }
         }
     }
 }
@@ -239,10 +299,18 @@ impl Drop for DialogSessionGuard {
 /// Open the modal Settings dialog. Returns `true` if the user clicked OK
 /// (mutating `settings`), or `false` on Cancel / close.
 pub fn show(settings: &mut ProgramSettings) -> bool {
+    let icc = INITCOMMONCONTROLSEX {
+        dwSize: mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+        dwICC: ICC_TAB_CLASSES,
+    };
+    unsafe {
+        InitCommonControlsEx(&icc);
+    }
+
     let dpi = crate::capture::tips::screen_dpi();
     let s = |v: i32| crate::capture::tips::scale(v, dpi);
     let win_w = s(540);
-    let win_h = s(420);
+    let win_h = s(440);
 
     let mut cur = POINT { x: 200, y: 200 };
     unsafe {
@@ -275,7 +343,7 @@ pub fn show(settings: &mut ProgramSettings) -> bool {
     let title = crate::i18n::wide_nul(crate::i18n::t("cmd.settings"));
     let hwnd = unsafe {
         CreateWindowExW(
-            WS_EX_DLGMODALFRAME,
+            WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
             class_name.as_ptr(),
             title.as_ptr(),
             WS_POPUP | WS_CAPTION | WS_SYSMENU,
@@ -295,21 +363,34 @@ pub fn show(settings: &mut ProgramSettings) -> bool {
     }
 
     let font = unsafe { crate::win32_gdi::create_dpi_font(dpi, 13, 400, b"Segoe UI\0") };
+    let bg_brush = unsafe { CreateSolidBrush(DIALOG_BG_COLOR) };
     let init = SettingsDialogState::from_settings(settings);
 
     // Build all child controls.
-    let (capture, output, general, hotkeys, tab_pages) = unsafe {
-        build_tab_bar(hwnd, font, dpi);
+    let (tab_ctrl, error_label, capture, output, general, hotkeys, tab_pages) = unsafe {
+        let tab_ctrl = build_tab_bar(hwnd, font, dpi);
         let (capture, tab0) = build_capture_tab(hwnd, font, dpi, &init);
         let (output, tab1) = build_output_tab(hwnd, font, dpi, &init);
         let (general, tab2) = build_general_tab(hwnd, font, dpi, &init);
         let (hotkeys, tab3) = build_hotkeys_tab(hwnd, font, dpi, &init);
+        let error_label = build_error_label(hwnd, font, dpi);
         build_action_buttons(hwnd, font, dpi);
-        (capture, output, general, hotkeys, [tab0, tab1, tab2, tab3])
+        (
+            tab_ctrl,
+            error_label,
+            capture,
+            output,
+            general,
+            hotkeys,
+            [tab0, tab1, tab2, tab3],
+        )
     };
 
     let mut rt = Box::new(DialogRuntime {
         hwnd,
+        tab_ctrl,
+        error_label,
+        bg_brush,
         state: init,
         active_tab: 0,
         tab_pages,
@@ -324,11 +405,14 @@ pub fn show(settings: &mut ProgramSettings) -> bool {
     let initial_ops = collect_tab_show_ops(&mut rt, 0);
     apply_show_ops(&initial_ops);
 
-    let guard = DialogSessionGuard::enter_with_resources(rt, hwnd, font);
+    let guard = DialogSessionGuard::enter_with_resources(rt, hwnd, font, bg_brush);
 
     unsafe {
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
+        if !tab_ctrl.is_null() {
+            SetFocus(tab_ctrl);
+        }
     }
 
     let mut msg = unsafe { mem::zeroed() };
@@ -341,8 +425,10 @@ pub fn show(settings: &mut ProgramSettings) -> bool {
             break;
         }
         unsafe {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            if IsDialogMessageW(hwnd, &msg) == 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
         }
         if with_dlg(|d| d.done).unwrap_or(true) {
             break;
@@ -366,7 +452,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let mut ps: PAINTSTRUCT = mem::zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
             if !hdc.is_null() {
-                let bg = CreateSolidBrush(0x00F0F0F0);
+                let bg = CreateSolidBrush(DIALOG_BG_COLOR);
                 if !bg.is_null() {
                     FillRect(hdc, &ps.rcPaint, bg);
                     DeleteObject(bg as _);
@@ -375,34 +461,38 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             0
         }
+        WM_CTLCOLORSTATIC => {
+            let ctrl_hwnd = lp as HWND;
+            if let Some((is_error, brush)) = with_dlg(|d| (d.error_label == ctrl_hwnd, d.bg_brush))
+            {
+                if is_error && !brush.is_null() {
+                    let hdc = wp as HDC;
+                    SetTextColor(hdc, ERROR_TEXT_COLOR);
+                    SetBkColor(hdc, DIALOG_BG_COLOR);
+                    return brush as LRESULT;
+                }
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_NOTIFY => {
+            if lp != 0 {
+                let nmhdr = &*(lp as *const NMHDR);
+                if nmhdr.idFrom == ID_TAB_CTRL && nmhdr.code == TCN_SELCHANGE {
+                    let sel = SendMessageW(nmhdr.hwndFrom, TCM_GETCURSEL, 0, 0);
+                    if (0..4).contains(&sel) {
+                        with_dlg_dispatch(|d| {
+                            let ops = collect_tab_show_ops(d, sel as usize);
+                            defer_action(DeferredAction::ShowControls(ops));
+                        });
+                    }
+                }
+            }
+            0
+        }
         WM_COMMAND => {
             let id = wp & 0xFFFF;
             let notify = ((wp >> 16) & 0xFFFF) as u16;
             match id {
-                ID_TAB_CAPTURE => {
-                    with_dlg_dispatch(|d| {
-                        let ops = collect_tab_show_ops(d, 0);
-                        defer_action(DeferredAction::ShowControls(ops));
-                    });
-                }
-                ID_TAB_OUTPUT => {
-                    with_dlg_dispatch(|d| {
-                        let ops = collect_tab_show_ops(d, 1);
-                        defer_action(DeferredAction::ShowControls(ops));
-                    });
-                }
-                ID_TAB_GENERAL => {
-                    with_dlg_dispatch(|d| {
-                        let ops = collect_tab_show_ops(d, 2);
-                        defer_action(DeferredAction::ShowControls(ops));
-                    });
-                }
-                ID_TAB_HOTKEYS => {
-                    with_dlg_dispatch(|d| {
-                        let ops = collect_tab_show_ops(d, 3);
-                        defer_action(DeferredAction::ShowControls(ops));
-                    });
-                }
                 ID_HK_LIST if notify == LBN_SELCHANGE => {
                     with_dlg_dispatch(|d| {
                         defer_action(DeferredAction::SyncHotkeyEditor {
@@ -427,17 +517,19 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         });
                     });
                 }
-                ID_OK => {
+                id if id == ID_OK || id == IDOK as usize => {
                     with_dlg_dispatch(|d| {
                         defer_action(DeferredAction::AcceptAndClose {
                             hwnd: d.hwnd,
+                            tab_ctrl: d.tab_ctrl,
+                            error_label: d.error_label,
                             capture: d.capture,
                             output: d.output,
                             general: d.general,
                         });
                     });
                 }
-                ID_CANCEL => {
+                id if id == ID_CANCEL || id == IDCANCEL as usize => {
                     with_dlg_dispatch(|d| {
                         d.accepted = false;
                         d.done = true;
