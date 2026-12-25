@@ -206,6 +206,7 @@ pub(super) struct Tab {
     pub(super) image: RgbaImage,
     pub(super) undo: Vec<RgbaImage>,
     pub(super) redo: Vec<RgbaImage>,
+    pub(super) dirty: bool,
 }
 
 impl Tab {
@@ -215,11 +216,27 @@ impl Tab {
             image,
             undo: Vec::new(),
             redo: Vec::new(),
+            dirty: false,
         }
     }
 }
 
 impl Preview {
+    pub(super) fn mark_active_tab_dirty(&mut self) {
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.dirty = true;
+        }
+    }
+
+    pub(super) fn clear_active_tab_dirty(&mut self) {
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.dirty = false;
+        }
+    }
+
+    pub(super) fn has_dirty_tabs(&self) -> bool {
+        self.tabs.iter().any(|t| t.dirty)
+    }
     pub(super) fn sync_active_tab(&mut self) {
         if let (Some(img), Some(tab)) = (&self.image, self.tabs.get_mut(self.active_tab)) {
             tab.image = img.clone();
@@ -274,8 +291,7 @@ impl Preview {
     }
 
     pub(super) fn close_all_tabs(&mut self) {
-        self.closed = true;
-        unsafe { DestroyWindow(self.hwnd) };
+        self.request_close_window();
     }
 
     // --- Undo / Redo ------------------------------------------------------
@@ -628,6 +644,7 @@ impl Preview {
     pub(super) fn apply_image_edit(&mut self, image: RgbaImage) {
         self.push_undo();
         self.replace_image(image);
+        self.mark_active_tab_dirty();
     }
 
     pub(super) fn replace_image(&mut self, image: RgbaImage) {

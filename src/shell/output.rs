@@ -174,6 +174,32 @@ pub(super) fn route_capture_output(
     }
 }
 
+/// Routing decision for an accepted Direct Draw image (`CaptureDest::Draw`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DirectDrawRoute {
+    /// Open accepted image directly in Preview (`preview_in_editor == true`).
+    OpenPreview,
+    /// Clipboard copy succeeded; restore the main panel (`preview_in_editor == false`).
+    CopiedToClipboard,
+    /// Clipboard copy failed; show an error dialog and open Preview as a safe fallback.
+    ClipboardFailedFallbackPreview,
+}
+
+/// Decide where `DrawResult::Accepted` goes in Direct Draw mode without touching
+/// Win32 APIs directly so every branch stays unit-testable.
+pub(super) fn decide_direct_draw_route(
+    preview_in_editor: bool,
+    copy_to_clipboard: impl FnOnce() -> bool,
+) -> DirectDrawRoute {
+    if preview_in_editor {
+        DirectDrawRoute::OpenPreview
+    } else if copy_to_clipboard() {
+        DirectDrawRoute::CopiedToClipboard
+    } else {
+        DirectDrawRoute::ClipboardFailedFallbackPreview
+    }
+}
+
 /// Poll direct-to-Draw replies while `CaptureDest::Draw` is active.
 pub(super) fn poll_direct_draw(
     shell_hwnd: HWND,
@@ -200,12 +226,33 @@ pub(super) fn poll_direct_draw(
                 unsafe {
                     KillTimer(shell_hwnd, DRAW_POLL_TIMER);
                 }
-                if settings.preview_in_editor.unwrap_or(false) {
-                    if let Some(img) =
-                        crate::image::RgbaImage::from_raw(width as usize, height as usize, pixels)
-                    {
-                        open_preview_image(settings, img, editor, panel, vis);
-                        return;
+                let preview_after = settings.preview_in_editor.unwrap_or(false);
+                if let Some(img) =
+                    crate::image::RgbaImage::from_raw(width as usize, height as usize, pixels)
+                {
+                    match decide_direct_draw_route(preview_after, || {
+                        crate::editor::clipboard::set_image_with_owner(
+                            shell_hwnd, &img.data, img.width, img.height,
+                        )
+                    }) {
+                        DirectDrawRoute::OpenPreview => {
+                            open_preview_image(settings, img, editor, panel, vis);
+                            return;
+                        }
+                        DirectDrawRoute::CopiedToClipboard => {
+                            println!(
+                                "[output] copied Direct Draw {}x{} to clipboard",
+                                img.width, img.height
+                            );
+                        }
+                        DirectDrawRoute::ClipboardFailedFallbackPreview => {
+                            eprintln!(
+                                "[output] Direct Draw clipboard copy failed; falling back to Preview"
+                            );
+                            show_messagebox(crate::i18n::t("err.copy_failed"), MB_ICONERROR);
+                            open_preview_image(settings, img, editor, panel, vis);
+                            return;
+                        }
                     }
                 }
                 apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
