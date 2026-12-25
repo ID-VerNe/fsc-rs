@@ -1120,12 +1120,11 @@ pub(super) fn paste_objects_into_board(
         .undo
         .push(board::UndoSnapshot::Objects(board.objects.clone()));
     board.redo.clear();
-    let mut next_id = board.objects.iter().map(|o| o.id).max().unwrap_or(0) + 1;
+    let next_id = board.objects.iter().map(|o| o.id).max().unwrap_or(0) + 1;
     let start = board.objects.len();
-    for src in copies {
+    for (id, src) in (next_id..).zip(copies) {
         let mut o = src.clone();
-        o.id = next_id;
-        next_id += 1;
+        o.id = id;
         o.geom.translate(offset);
         board.objects.push(o);
     }
@@ -1386,6 +1385,23 @@ impl eframe::App for Page {
         // The whole Draw-page shell lives in `host_ui`; this impl only
         // keeps eframe's entry point next to the channel plumbing.
         self.page_ui(ui);
+    }
+}
+
+fn apply_save_target_with(
+    handle: &EditorHandle,
+    save_then_close: &mut SaveThenClose,
+    status: &mut String,
+    target: SaveTarget,
+) {
+    match target {
+        SaveTarget::Direct(path) => handle.save(path),
+        SaveTarget::Cancelled => {
+            // The user backed out of the dialog: do not arm-close behind
+            // them, and say so in the status strip.
+            save_then_close.disarm();
+            *status = crate::i18n::t("status.save_cancelled").into();
+        }
     }
 }
 
@@ -1821,22 +1837,5 @@ mod tests {
             base_id_1,
             "pixel edit must trigger a fresh base texture upload"
         );
-    }
-}
-
-fn apply_save_target_with(
-    handle: &EditorHandle,
-    save_then_close: &mut SaveThenClose,
-    status: &mut String,
-    target: SaveTarget,
-) {
-    match target {
-        SaveTarget::Direct(path) => handle.save(path),
-        SaveTarget::Cancelled => {
-            // The user backed out of the dialog: do not arm-close behind
-            // them, and say so in the status strip.
-            save_then_close.disarm();
-            *status = crate::i18n::t("status.save_cancelled").into();
-        }
     }
 }
