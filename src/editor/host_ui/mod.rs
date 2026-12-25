@@ -655,12 +655,6 @@ impl Page {
         }
 
         // --- report back ----------------------------------------------
-        // Ctrl+S "save then close" (issue #51): the close follows the
-        // successful `Saved` reply; a failed save already disarmed the flag
-        // in the save service, so this cannot close a page that did not save.
-        if self.save_then_close.take_pending_close() {
-            accepted = true;
-        }
         if accepted {
             if let Some((pixels, w, h)) = self.flatten_current() {
                 let _ = self.tx.send(Result::Accepted {
@@ -690,13 +684,11 @@ impl Page {
         }
 
         let awaiting_first_paint = self.opened_at.is_some() && !self.reported_first_paint;
-        let save_pending = self.save_then_close.armed || self.save_then_close.pending_close;
         match decide_repaint_schedule(
             self.visible,
             self.is_dirty(),
             self.board.is_pointer_held(),
             awaiting_first_paint,
-            save_pending,
         ) {
             RepaintSchedule::Immediate => ctx.request_repaint(),
             RepaintSchedule::After(d) => ctx.request_repaint_after(d),
@@ -833,6 +825,13 @@ impl Page {
             return;
         }
 
+        // A focused inline text field (e.g. the colour swatch hex box) owns
+        // the keyboard: single-letter tool shortcuts must not steal its
+        // keystrokes. The canvas text editor returned above already.
+        if ctx.text_edit_focused() {
+            return;
+        }
+
         let canvas_view = {
             let vp = ctx.viewport_rect();
             canvas_view_size(vp, self.icon_size)
@@ -849,13 +848,13 @@ impl Page {
                 let ctrl = modifiers.command || modifiers.ctrl;
                 let shift = modifiers.shift;
                 match key {
-                    egui::Key::Z if ctrl => {
-                        self.board.undo_step();
+                    egui::Key::Z if ctrl && shift => {
+                        self.board.redo_step();
                         self.sync_base_dimensions();
                         self.mark_annot_dirty();
                     }
-                    egui::Key::Y if ctrl => {
-                        self.board.redo_step();
+                    egui::Key::Z if ctrl => {
+                        self.board.undo_step();
                         self.sync_base_dimensions();
                         self.mark_annot_dirty();
                     }
@@ -901,12 +900,11 @@ impl Page {
                         }
                     }
                     egui::Key::S if ctrl => {
-                        // Arm "save then close" (issue #51): the page
-                        // closes only after the save replies `Saved`;
-                        // a failed save keeps the window open.
-                        self.save_then_close.arm();
-                        self.request_save();
-                        ctx.request_repaint();
+                        // Ctrl+S = 「应用并关闭」, same as Enter: hand the
+                        // flattened image back to the preview instead of
+                        // opening a save-as dialog. Writing a file stays on
+                        // the 另存为… button.
+                        *accepted = true;
                     }
                     egui::Key::Escape => {
                         if !self.board.on_escape() {
@@ -1252,7 +1250,7 @@ pub(super) const HIDDEN_POLL_MS: u64 = 250;
 /// Event-driven repaint decision for [`Page::page_ui`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RepaintSchedule {
-    /// Active interaction, dirty texture, or pending async/save transition.
+    /// Active interaction, dirty texture, or pending first paint.
     Immediate,
     /// Low-frequency fallback timer while the viewport is hidden.
     After(std::time::Duration),
@@ -1270,12 +1268,11 @@ pub(super) fn decide_repaint_schedule(
     is_dirty: bool,
     pointer_held: bool,
     awaiting_first_paint: bool,
-    save_pending: bool,
 ) -> RepaintSchedule {
     if !visible {
         return RepaintSchedule::After(std::time::Duration::from_millis(HIDDEN_POLL_MS));
     }
-    if is_dirty || pointer_held || awaiting_first_paint || save_pending {
+    if is_dirty || pointer_held || awaiting_first_paint {
         RepaintSchedule::Immediate
     } else {
         RepaintSchedule::OnDemand

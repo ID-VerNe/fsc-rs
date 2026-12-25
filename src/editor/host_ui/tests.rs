@@ -1,5 +1,5 @@
 use super::pages::{step_index_to_letter, step_letter_to_index, CURSOR_KEYS, EMOJI};
-use super::rail::{shortcut_tool, SHORTCUT_BINDINGS};
+use super::rail::{shortcut_label, shortcut_tool, SHORTCUT_BINDINGS};
 use super::*;
 use crate::editor::model::{DrawObject, Style};
 
@@ -387,7 +387,7 @@ fn swatch_tooltip_uses_the_same_placement_strategy_as_other_widgets() {
     assert!(tip.right() <= screen.right() + 1e-3);
 }
 
-/// Every F-key × Ctrl slot that `shortcut_tool` binds.
+/// Every left-hand letter/digit slot that `shortcut_tool` binds.
 fn shortcut_bindings() -> &'static [(egui::Key, bool, Tool)] {
     &SHORTCUT_BINDINGS
 }
@@ -421,12 +421,252 @@ fn every_tool_is_reachable_from_a_shortcut() {
             bindings.iter().any(|(_, _, bound)| *bound == tool),
             "{tool:?} has no shortcut binding"
         );
+        assert!(
+            shortcut_label(tool).is_some(),
+            "{tool:?} has no shortcut label for its tooltip"
+        );
     }
     assert_eq!(
-        shortcut_tool(egui::Key::F1, false),
+        shortcut_tool(egui::Key::V, false),
         Some(Tool::Select),
-        "Select (id 0) must stay on plain F1"
+        "Select (id 0) must stay on plain V"
     );
+}
+
+/// 单手左键位：每个工具快捷键都必须落在左手可达的字母区 / 数字区，
+/// 不与页面级编辑键（Ctrl+Z/X/C/V/S、1 = 实际大小）冲突，且不再占用 F1–F12。
+#[test]
+fn tool_shortcuts_fit_one_left_hand_on_letters_and_digits() {
+    const LEFT_HAND: [egui::Key; 20] = [
+        egui::Key::Num1,
+        egui::Key::Num2,
+        egui::Key::Num3,
+        egui::Key::Num4,
+        egui::Key::Num5,
+        egui::Key::Q,
+        egui::Key::W,
+        egui::Key::E,
+        egui::Key::R,
+        egui::Key::T,
+        egui::Key::A,
+        egui::Key::S,
+        egui::Key::D,
+        egui::Key::F,
+        egui::Key::G,
+        egui::Key::Z,
+        egui::Key::X,
+        egui::Key::C,
+        egui::Key::V,
+        egui::Key::B,
+    ];
+    for (key, ctrl, tool) in shortcut_bindings() {
+        assert!(
+            LEFT_HAND.contains(key),
+            "{tool:?} shortcut {key:?} is outside the left-hand letter/number zone"
+        );
+        assert!(
+            !(*ctrl
+                && matches!(
+                    key,
+                    egui::Key::Z | egui::Key::X | egui::Key::C | egui::Key::V | egui::Key::S
+                )),
+            "{tool:?} collides with a page editing shortcut"
+        );
+        // `1` is Actual Size (100 % zoom); no tool may shadow it.
+        assert!(
+            !(*key == egui::Key::Num1 && !*ctrl),
+            "{tool:?} must not shadow the Actual Size key 1"
+        );
+    }
+    // No F-key may come back as a default tool shortcut.
+    for key in [
+        egui::Key::F1,
+        egui::Key::F2,
+        egui::Key::F3,
+        egui::Key::F4,
+        egui::Key::F5,
+        egui::Key::F6,
+        egui::Key::F7,
+        egui::Key::F8,
+        egui::Key::F9,
+        egui::Key::F10,
+        egui::Key::F11,
+        egui::Key::F12,
+    ] {
+        assert_eq!(shortcut_tool(key, false), None, "{key:?} must be unbound");
+        assert_eq!(
+            shortcut_tool(key, true),
+            None,
+            "Ctrl+{key:?} must be unbound"
+        );
+    }
+    // Tooltip labels come from the same table: plain key / Ctrl+key.
+    assert_eq!(shortcut_label(Tool::Select).as_deref(), Some("V"));
+    assert_eq!(shortcut_label(Tool::Rectangle2).as_deref(), Some("Ctrl+R"));
+    assert_eq!(shortcut_label(Tool::PLine).as_deref(), Some("2"));
+}
+
+/// Minimal visible Draw page for headless key-event tests (no window opened).
+fn headless_page() -> Page {
+    use std::sync::{mpsc, Arc, Mutex};
+    let (tx, rx) = mpsc::channel();
+    let (out_tx, out_rx) = mpsc::channel();
+    let handle = EditorHandle {
+        tx,
+        out: Arc::new(Mutex::new(out_rx)),
+    };
+    Page {
+        rx,
+        tx: out_tx,
+        handle,
+        board: Board::new(),
+        base: None,
+        base_tex: None,
+        annot_tex: None,
+        font: None,
+        opened_at: None,
+        reported_first_paint: false,
+        visible: true,
+        base_dirty: false,
+        annot_dirty: false,
+        uploaded_pixel_version: 0,
+        annot_buf: Vec::new(),
+        log_once: false,
+        trace_ui: false,
+        trace_io: false,
+        countered_show: true,
+        last_image_dir: None,
+        last_save_dir: None,
+        expand: ExpandState::default(),
+        show_expand: false,
+        status: String::new(),
+        theme: Theme::default(),
+        icon_size: IconSize::Small,
+        themed: true,
+        canvas_size: Vec2::new(200.0, 200.0),
+        emoji_picker: false,
+        cursor_picker: false,
+        show_shadow: false,
+        last_lang: crate::i18n::Lang::EnUs,
+        object_clipboard: Vec::new(),
+    }
+}
+
+fn ctrl_mods() -> egui::Modifiers {
+    egui::Modifiers {
+        ctrl: true,
+        command: true,
+        ..Default::default()
+    }
+}
+
+/// Feed one `Event::Key` press through the production `handle_keys`.
+fn press_key(page: &mut Page, key: egui::Key, modifiers: egui::Modifiers) -> (bool, bool) {
+    let ctx = egui::Context::default();
+    let mut accepted = false;
+    let mut cancel = false;
+    let input = egui::RawInput {
+        events: vec![egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }],
+        ..Default::default()
+    };
+    let mut output = ctx.run_ui(input, |ui| {
+        page.handle_keys(ui, &ctx, &mut accepted, &mut cancel);
+    });
+    // Headless: no renderer consumes the atlas delta; clear before drop.
+    output.textures_delta.clear();
+    (accepted, cancel)
+}
+
+/// 走一遍完整 `handle_keys`：`SHORTCUT_BINDINGS` 的每个槽位（含 Ctrl 变体）
+/// 按下后确实切到对应工具，且不会误触发确认 / 取消。
+#[test]
+fn shortcut_keys_drive_the_tool_handler_end_to_end() {
+    for (key, is_ctrl, tool) in shortcut_bindings() {
+        let mut page = headless_page();
+        // Start on a different tool so the assertion sees a real switch.
+        let start = if *tool == Tool::Select {
+            Tool::Eraser
+        } else {
+            Tool::Select
+        };
+        page.board.set_tool(start);
+        let mods = if *is_ctrl {
+            ctrl_mods()
+        } else {
+            egui::Modifiers::default()
+        };
+        let (accepted, cancel) = press_key(&mut page, *key, mods);
+        assert!(!accepted, "{tool:?} shortcut must not accept the page");
+        assert!(!cancel, "{tool:?} shortcut must not cancel the page");
+        assert_eq!(
+            page.board.tool, *tool,
+            "{key:?} ctrl={is_ctrl} must select {tool:?}"
+        );
+    }
+}
+
+/// 编辑页 `Ctrl+S` = 「应用并关闭」：与 Enter 同语义，直接 accepted 回到
+/// preview，不弹另存为对话框、不排队 `Cmd::Save`；写文件只走「另存为…」按钮。
+#[test]
+fn ctrl_s_accepts_and_returns_to_preview_without_saving_to_file() {
+    let mut page = headless_page();
+    let (accepted, cancel) = press_key(&mut page, egui::Key::S, ctrl_mods());
+    assert!(accepted, "Ctrl+S must accept the page like Enter");
+    assert!(!cancel);
+    assert!(
+        page.status.is_empty(),
+        "Ctrl+S must not run the save-as path (status={:?})",
+        page.status
+    );
+    assert!(
+        page.rx.try_recv().is_err(),
+        "Ctrl+S must not queue Cmd::Save / open a save-as dialog"
+    );
+
+    // Enter stays on the same accept path.
+    let mut page = headless_page();
+    let (accepted, _) = press_key(&mut page, egui::Key::Enter, egui::Modifiers::default());
+    assert!(accepted, "Enter must still accept the page");
+}
+
+/// 重做改为左手可达的 `Ctrl+Shift+Z`；旧的 `Ctrl+Y` 不再绑定，
+/// 而单独的 `Z` 仍是放大镜工具（不和撤销 / 重做串线）。
+#[test]
+fn ctrl_shift_z_redoes_and_ctrl_y_is_unbound() {
+    let mut page = headless_page();
+    page.board
+        .init_pixel_layer(&vec![128u8; 20 * 10 * 4], 20, 10);
+    // One pixel-layer edit that records an undo checkpoint.
+    assert!(page.board.flood_fill(0, 0));
+    assert!(page.board.can_undo());
+    page.board.undo_step();
+    assert!(page.board.can_redo());
+
+    // Ctrl+Y is no longer a redo shortcut.
+    let _ = press_key(&mut page, egui::Key::Y, ctrl_mods());
+    assert!(page.board.can_redo(), "Ctrl+Y must no longer redo");
+
+    let ctrl_shift = egui::Modifiers {
+        ctrl: true,
+        command: true,
+        shift: true,
+        ..Default::default()
+    };
+    let _ = press_key(&mut page, egui::Key::Z, ctrl_shift);
+    assert!(!page.board.can_redo(), "Ctrl+Shift+Z must redo");
+
+    // Plain Z still picks the Magnifier and leaves the redo stack alone.
+    page.board.undo_step();
+    assert!(page.board.can_redo());
+    let _ = press_key(&mut page, egui::Key::Z, egui::Modifiers::default());
+    assert_eq!(page.board.tool, Tool::Magnifier);
+    assert!(page.board.can_redo(), "plain Z must not redo");
 }
 
 #[test]
@@ -684,7 +924,6 @@ fn sync_base_dimensions_tracks_crop_and_undo_redo() {
         emoji_picker: false,
         cursor_picker: false,
         show_shadow: false,
-        save_then_close: SaveThenClose::default(),
         last_lang: crate::i18n::Lang::EnUs,
         object_clipboard: Vec::new(),
     };
@@ -733,30 +972,26 @@ fn sync_base_dimensions_tracks_crop_and_undo_redo() {
 fn idle_visible_draw_editor_schedules_no_polling_repaints() {
     // Visible + idle: 0 Hz on-demand (no periodic timer).
     assert_eq!(
-        decide_repaint_schedule(true, false, false, false, false),
+        decide_repaint_schedule(true, false, false, false),
         RepaintSchedule::OnDemand
     );
 
-    // Visible + any active work (dirty layer, pointer drag, first paint, save): immediate.
+    // Visible + any active work (dirty layer, pointer drag, first paint): immediate.
     assert_eq!(
-        decide_repaint_schedule(true, true, false, false, false),
+        decide_repaint_schedule(true, true, false, false),
         RepaintSchedule::Immediate
     );
     assert_eq!(
-        decide_repaint_schedule(true, false, true, false, false),
+        decide_repaint_schedule(true, false, true, false),
         RepaintSchedule::Immediate
     );
     assert_eq!(
-        decide_repaint_schedule(true, false, false, true, false),
-        RepaintSchedule::Immediate
-    );
-    assert_eq!(
-        decide_repaint_schedule(true, false, false, false, true),
+        decide_repaint_schedule(true, false, false, true),
         RepaintSchedule::Immediate
     );
 
     // Hidden: low-frequency fallback timer (strictly slower than the old 80ms / 12.5 Hz poll).
-    match decide_repaint_schedule(false, false, false, false, false) {
+    match decide_repaint_schedule(false, false, false, false) {
         RepaintSchedule::After(d) => {
             assert_eq!(d, std::time::Duration::from_millis(HIDDEN_POLL_MS));
             assert!(d >= std::time::Duration::from_millis(200));
