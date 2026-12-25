@@ -33,15 +33,16 @@ impl GdiCache {
     }
 
     pub(super) unsafe fn create() -> Self {
+        let pal = crate::theme::current();
         Self {
-            mat_brush: CreateSolidBrush(MAT_COLOR),
-            toolbar_bg_brush: CreateSolidBrush(TOOLBAR_BG),
-            toolbar_edge_brush: CreateSolidBrush(TOOLBAR_EDGE),
-            white_brush: CreateSolidBrush(0x00FF_FFFF),
-            inactive_tab_brush: CreateSolidBrush(0x00E4_E4E4),
-            active_accent_brush: CreateSolidBrush(0x00D7_7800),
-            sel_pen: CreatePen(PS_DOT, 1, 0x0000_FFFF), // yellow, BGR
-            black_pen: CreatePen(PS_SOLID, 1, 0x0000_0000),
+            mat_brush: CreateSolidBrush(pal.mat_bg.to_colorref()),
+            toolbar_bg_brush: CreateSolidBrush(pal.panel_bg.to_colorref()),
+            toolbar_edge_brush: CreateSolidBrush(pal.border.to_colorref()),
+            white_brush: CreateSolidBrush(pal.surface_bg.to_colorref()),
+            inactive_tab_brush: CreateSolidBrush(pal.inactive_tab_bg.to_colorref()),
+            active_accent_brush: CreateSolidBrush(pal.accent.to_colorref()),
+            sel_pen: CreatePen(PS_DOT, 1, pal.dual_stroke_accent.to_colorref()),
+            black_pen: CreatePen(PS_SOLID, 1, pal.dual_stroke_base.to_colorref()),
         }
     }
 
@@ -235,6 +236,15 @@ impl Preview {
         }
     }
 
+    /// Rebuild cached GDI brushes/pens after a Windows High Contrast or
+    /// system colour change (`WM_SYSCOLORCHANGE`).
+    pub(super) fn refresh_theme(&mut self) {
+        unsafe {
+            self.gdi.destroy();
+            self.gdi = GdiCache::create();
+        }
+    }
+
     pub(super) unsafe fn paint(&self, hdc: HDC, dirty: &RECT) {
         if hdc.is_null() {
             return;
@@ -304,33 +314,50 @@ impl Preview {
         };
         let (l, t) = map(sel.l, sel.t);
         let (r, b) = map(sel.r, sel.b);
-        let old = SelectObject(hdc, self.gdi.sel_pen as *mut _);
         let hollow = GetStockObject(NULL_BRUSH);
         let old_b = SelectObject(hdc, hollow as *mut _);
-        match self.sel_mode {
-            SelMode::Oval => {
-                Ellipse(hdc, l, t, r, b);
+        let old_bk = SetBkMode(hdc, TRANSPARENT as i32);
+        let free_pts: Option<Vec<_>> =
+            if matches!(self.sel_mode, SelMode::Freehand | SelMode::Freehand2)
+                && self.freehand.len() >= 2
+            {
+                Some(
+                    self.freehand
+                        .iter()
+                        .map(|&(x, y)| {
+                            let (px, py) = map(x, y);
+                            windows_sys::Win32::Foundation::POINT { x: px, y: py }
+                        })
+                        .collect(),
+                )
+            } else {
+                None
+            };
+        // Dual-tone selection outline (WCAG 1.4.11): solid dark base stroke
+        // with a dashed yellow overlay, so the outline stays visible on both
+        // bright and dark images (mirrors the capture overlays).
+        for pen in [self.gdi.black_pen, self.gdi.sel_pen] {
+            let old = SelectObject(hdc, pen as *mut _);
+            match self.sel_mode {
+                SelMode::Oval => {
+                    Ellipse(hdc, l, t, r, b);
+                }
+                SelMode::RoundRect => {
+                    RoundRect(hdc, l, t, r, b, 14, 14);
+                }
+                SelMode::Freehand | SelMode::Freehand2 if self.freehand.len() >= 2 => {
+                    if let Some(pts) = &free_pts {
+                        Polyline(hdc, pts.as_ptr(), pts.len() as i32);
+                    }
+                }
+                _ => {
+                    Rectangle(hdc, l, t, r, b);
+                }
             }
-            SelMode::RoundRect => {
-                RoundRect(hdc, l, t, r, b, 14, 14);
-            }
-            SelMode::Freehand | SelMode::Freehand2 if self.freehand.len() >= 2 => {
-                let pts: Vec<_> = self
-                    .freehand
-                    .iter()
-                    .map(|&(x, y)| {
-                        let (px, py) = map(x, y);
-                        windows_sys::Win32::Foundation::POINT { x: px, y: py }
-                    })
-                    .collect();
-                Polyline(hdc, pts.as_ptr(), pts.len() as i32);
-            }
-            _ => {
-                Rectangle(hdc, l, t, r, b);
-            }
+            SelectObject(hdc, old);
         }
         SelectObject(hdc, old_b);
-        SelectObject(hdc, old);
+        SetBkMode(hdc, old_bk);
 
         // 8 handles: corners, edge midpoints.
         let hs = crate::dpi::scale_i32(3, self.dpi()).max(3);
@@ -376,7 +403,7 @@ impl Preview {
 
         let old = SelectObject(hdc, GetStockObject(DEFAULT_GUI_FONT));
         SetBkMode(hdc, TRANSPARENT as i32);
-        SetTextColor(hdc, 0x0000_0000);
+        SetTextColor(hdc, crate::theme::current().ink.to_colorref());
 
         if need_toolbar {
             let tb = RECT {

@@ -12,9 +12,9 @@ use std::ptr;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreatePen, CreateSolidBrush, DeleteObject, EndPaint, FillRect,
+    BeginPaint, BitBlt, CreatePen, CreateSolidBrush, DeleteObject, EndPaint, FillRect, FrameRect,
     InvalidateRect, Polyline, SelectObject, SetBkMode, SetTextColor, TextOutW, PAINTSTRUCT,
-    PS_SOLID, SRCCOPY, TRANSPARENT,
+    PS_DASH, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -38,8 +38,6 @@ use crate::win32_gdi::DibSection;
 
 /// Outline pen colour: bright red (`BGR = 0x000000FF` -> `RGB(255, 0, 0)`).
 const OUTLINE_COLOR: u32 = 0x000000FF;
-/// Closing segment preview colour: darker red.
-const CLOSE_LINE_COLOR: u32 = 0x000080FF;
 /// Minimum squared pixel distance between consecutive recorded polygon vertices.
 const MIN_STEP_SQ: i32 = 4;
 /// Squared radius for closing a click-placed polygon by clicking near the first vertex.
@@ -620,6 +618,8 @@ fn paint_overlay(st: &FreehandState) {
             SRCCOPY,
         );
 
+        let pal = crate::theme::current();
+
         // Draw live freehand outline.
         let pts = &st.builder.points;
         if pts.len() >= 2 {
@@ -632,32 +632,43 @@ fn paint_overlay(st: &FreehandState) {
                 SelectObject(st.work.dc(), old_pen);
                 DeleteObject(pen as _);
             }
-            // Faint closing segment from last point back to first.
+            // Dual-tone closing segment (WCAG 1.4.11): solid #000000 base
+            // stroke with a dashed #FFFF00 overlay so the closing line remains
+            // visible on both bright white and dark backgrounds.
             if pts.len() >= 3 {
-                let pen = CreatePen(PS_SOLID, 1, CLOSE_LINE_COLOR);
-                if !pen.is_null() {
-                    let old_pen = SelectObject(st.work.dc(), pen as _);
-                    let close_pts = [
-                        POINT {
-                            x: pts[pts.len() - 1].0,
-                            y: pts[pts.len() - 1].1,
-                        },
-                        POINT {
-                            x: pts[0].0,
-                            y: pts[0].1,
-                        },
-                    ];
+                let close_pts = [
+                    POINT {
+                        x: pts[pts.len() - 1].0,
+                        y: pts[pts.len() - 1].1,
+                    },
+                    POINT {
+                        x: pts[0].0,
+                        y: pts[0].1,
+                    },
+                ];
+                let old_bk = SetBkMode(st.work.dc(), TRANSPARENT as i32);
+                let base_pen = CreatePen(PS_SOLID, pen_w, pal.dual_stroke_base.to_colorref());
+                if !base_pen.is_null() {
+                    let old_pen = SelectObject(st.work.dc(), base_pen as _);
                     Polyline(st.work.dc(), close_pts.as_ptr(), 2);
                     SelectObject(st.work.dc(), old_pen);
-                    DeleteObject(pen as _);
+                    DeleteObject(base_pen as _);
                 }
+                let dash_pen = CreatePen(PS_DASH, 1, pal.dual_stroke_accent.to_colorref());
+                if !dash_pen.is_null() {
+                    let old_pen = SelectObject(st.work.dc(), dash_pen as _);
+                    Polyline(st.work.dc(), close_pts.as_ptr(), 2);
+                    SelectObject(st.work.dc(), old_pen);
+                    DeleteObject(dash_pen as _);
+                }
+                SetBkMode(st.work.dc(), old_bk);
             }
         }
         // In click-place / keyboard mode, draw a live rubber-band segment from
         // the last placed vertex to the current cursor.
         if st.builder.click_mode {
             if let Some(&(lx, ly)) = pts.last() {
-                let pen = CreatePen(PS_SOLID as i32, 1, CLOSE_LINE_COLOR);
+                let pen = CreatePen(PS_SOLID as i32, 1, pal.dual_stroke_accent.to_colorref());
                 if !pen.is_null() {
                     let old_pen = SelectObject(st.work.dc(), pen as _);
                     let seg = [
@@ -677,16 +688,21 @@ fn paint_overlay(st: &FreehandState) {
         // Draw compact hint banner at top-left of primary monitor area.
         let banner_h = crate::capture::tips::scale(24, st.dpi);
         let banner_w = crate::capture::tips::scale(520, st.dpi);
-        let bg = CreateSolidBrush(0x00242424);
+        let banner_r = RECT {
+            left: 12,
+            top: 12,
+            right: 12 + banner_w,
+            bottom: 12 + banner_h,
+        };
+        let bg = CreateSolidBrush(pal.overlay_bg.to_colorref());
         if !bg.is_null() {
-            let r = RECT {
-                left: 12,
-                top: 12,
-                right: 12 + banner_w,
-                bottom: 12 + banner_h,
-            };
-            FillRect(st.work.dc(), &r, bg);
+            FillRect(st.work.dc(), &banner_r, bg);
             DeleteObject(bg as _);
+        }
+        let border = CreateSolidBrush(pal.overlay_border.to_colorref());
+        if !border.is_null() {
+            FrameRect(st.work.dc(), &banner_r, border);
+            DeleteObject(border as _);
         }
         let font = crate::win32_gdi::create_dpi_font(st.dpi, 13, 400, b"Segoe UI\0");
         let old_font = if !font.is_null() {
@@ -695,7 +711,7 @@ fn paint_overlay(st: &FreehandState) {
             ptr::null_mut()
         };
         SetBkMode(st.work.dc(), TRANSPARENT as i32);
-        SetTextColor(st.work.dc(), 0x00FFFFFF);
+        SetTextColor(st.work.dc(), pal.overlay_text.to_colorref());
         let hint = crate::i18n::wide_nul(
             "Freehand: Drag or Click/Space vertices | Backspace: Undo | Enter/DblClick: Capture | Esc: Cancel",
         );

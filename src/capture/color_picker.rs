@@ -23,8 +23,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetMessageW, KillTimer, MoveWindow, PostMessageW, RegisterClassExW, SetTimer,
     SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, HC_ACTION,
     KBDLLHOOKSTRUCT, MSLLHOOKSTRUCT, SW_SHOWNA, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_CLOSE, WM_DESTROY,
-    WM_ERASEBKGND, WM_NULL, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    WM_ERASEBKGND, WM_NULL, WM_PAINT, WM_SYSCOLORCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::config::ProgramSettings;
@@ -351,12 +351,13 @@ fn paint_picker(st: &PickerState) {
             right: st.win_w,
             bottom: st.win_h,
         };
-        let bg = CreateSolidBrush(0x00222222);
+        let pal = crate::theme::current();
+        let bg = CreateSolidBrush(pal.overlay_bg.to_colorref());
         if !bg.is_null() {
             FillRect(hdc, &full, bg);
             DeleteObject(bg as _);
         }
-        let border = CreateSolidBrush(0x00606060);
+        let border = CreateSolidBrush(pal.overlay_border.to_colorref());
         if !border.is_null() {
             FrameRect(hdc, &full, border);
             DeleteObject(border as _);
@@ -422,7 +423,7 @@ fn paint_picker(st: &PickerState) {
             FillRect(hdc, &swatch_r, sw_brush);
             DeleteObject(sw_brush as _);
         }
-        let sw_frame = CreateSolidBrush(0x00AAAAAA);
+        let sw_frame = CreateSolidBrush(pal.overlay_swatch_frame.to_colorref());
         if !sw_frame.is_null() {
             FrameRect(hdc, &swatch_r, sw_frame);
             DeleteObject(sw_frame as _);
@@ -435,7 +436,7 @@ fn paint_picker(st: &PickerState) {
             ptr::null_mut()
         };
         SetBkMode(hdc, TRANSPARENT as i32);
-        SetTextColor(hdc, 0x00F0F0F0);
+        SetTextColor(hdc, pal.overlay_text.to_colorref());
 
         let lines = [
             format!("HEX {}", format_hex(r, g, b)),
@@ -452,7 +453,7 @@ fn paint_picker(st: &PickerState) {
         }
 
         // Footer hint across the bottom.
-        SetTextColor(hdc, 0x00B0B0B0);
+        SetTextColor(hdc, pal.overlay_muted_text.to_colorref());
         let hint = crate::i18n::wide_nul("Click/Enter: Copy  |  Arrows: Move  |  Esc: Cancel");
         TextOutW(
             hdc,
@@ -544,6 +545,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_PAINT => {
             with_state(|st| paint_picker(st));
+            0
+        }
+        WM_SYSCOLORCHANGE => {
+            crate::theme::refresh();
+            InvalidateRect(hwnd, ptr::null(), 1);
             0
         }
         WM_CLOSE | WM_DESTROY => {

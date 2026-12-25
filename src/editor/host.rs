@@ -68,6 +68,9 @@ pub enum Cmd {
     /// thread back onto the page's command channel.
     #[cfg_attr(not(test), allow(dead_code))]
     SaveFinished { path: PathBuf, ok: bool },
+    /// Re-query Windows High Contrast / system colors and refresh egui Visuals
+    /// live without restarting the Draw page.
+    RefreshTheme,
 }
 
 /// What the page reports back.
@@ -122,6 +125,10 @@ impl EditorHandle {
     /// Push a new icon tier to the page; it takes effect on the next frame.
     pub fn set_icon_size(&self, tier: IconSize) {
         self.send(Cmd::SetIconSize { tier });
+    }
+    /// Notify the Draw thread that Windows theme/High Contrast settings changed.
+    pub fn refresh_theme(&self) {
+        let _ = self.tx.send(Cmd::RefreshTheme);
     }
     /// Drain whatever the page has reported. Non-blocking.
     pub fn poll(&self) -> Vec<Result> {
@@ -297,6 +304,10 @@ struct Page {
     icon_size: IconSize,
     /// Set once the light Windows visuals + Tahoma font have been installed.
     themed: bool,
+    /// Shared accessible palette (default WCAG AA light or live Windows High Contrast).
+    ui_palette: crate::theme::ThemePalette,
+    /// Last observed `crate::theme::generation()` applied to `egui::Visuals`.
+    last_theme_gen: u64,
     /// Canvas rect size from the last frame, used by the rail's Fit button.
     canvas_size: Vec2,
     /// Emoji picker visibility (DFM `BntEmoji`).
@@ -441,6 +452,8 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Result>, handle: EditorHandle, theme: Theme
                 theme,
                 icon_size: icon,
                 themed: false,
+                ui_palette: crate::theme::current(),
+                last_theme_gen: 0,
                 canvas_size: Vec2::new(900.0, 480.0),
                 emoji_picker: false,
                 cursor_picker: false,
@@ -521,6 +534,11 @@ impl Page {
                 }
                 Cmd::SaveFinished { path, ok } => {
                     self.complete_save(path, ok);
+                }
+                Cmd::RefreshTheme => {
+                    self.ui_palette = crate::theme::refresh();
+                    self.last_theme_gen = crate::theme::generation();
+                    self.apply_visuals(ctx);
                 }
             }
         }
@@ -1349,13 +1367,14 @@ fn color_swatch(
     // 32x24 (issue #2 2-level: 24x18 was too small to hit reliably) with
     // the RGB value as a hover tooltip, so the swatch carries its own
     // colour identity instead of relying on memory.
+    let swatch_border = crate::theme::current().swatch_border.to_color32();
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(32.0, 24.0), egui::Sense::click());
     let painter = ui.painter();
     painter.rect_filled(rect, 2.0, *color);
     painter.rect_stroke(
         rect,
         2.0,
-        egui::Stroke::new(1.0, Color32::GRAY),
+        egui::Stroke::new(1.0, swatch_border),
         egui::StrokeKind::Middle,
     );
     if resp.has_focus() {
@@ -1405,11 +1424,38 @@ fn color_swatch(
                 ui.painter().rect_stroke(
                     r,
                     2.0,
-                    egui::Stroke::new(1.0, Color32::GRAY),
+                    egui::Stroke::new(1.0, swatch_border),
                     egui::StrokeKind::Middle,
                 );
                 if swatch_resp.has_focus() {
                     host_ui::draw_focus_ring(ui.painter(), r, 2.0);
+                }
+                // Non-color selection cue (WCAG 1.4.1): inner contrast ring
+                // plus checkmark in a contrasting ink against the swatch fill.
+                if *color == *c {
+                    let mark_ink = crate::theme::contrast_ink(crate::theme::Rgb::from_color32(*c))
+                        .to_color32();
+                    ui.painter().rect_stroke(
+                        r.shrink(2.0),
+                        1.0,
+                        egui::Stroke::new(1.5, mark_ink),
+                        egui::StrokeKind::Inside,
+                    );
+                    let stroke = egui::Stroke::new(2.0, mark_ink);
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(r.min.x + 5.0, r.center().y),
+                            egui::pos2(r.min.x + 8.5, r.max.y - 5.5),
+                        ],
+                        stroke,
+                    );
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(r.min.x + 8.5, r.max.y - 5.5),
+                            egui::pos2(r.max.x - 4.5, r.min.y + 5.5),
+                        ],
+                        stroke,
+                    );
                 }
                 if trace {
                     eprintln!(
@@ -1452,6 +1498,8 @@ fn color_swatch(
                     info.current_text_value = Some(pal_rgb.clone());
                     info
                 });
+                let pal_tip = format!("{} — {}", pal_name, pal_rgb);
+                host_ui::widget_tooltip(ui, &swatch_resp, &pal_tip, r);
             }
         });
         // Inline editor (spec 07 §13: the fly-out carries a 19-swatch
@@ -1882,6 +1930,8 @@ mod tests {
             theme: Theme::default(),
             icon_size: IconSize::Medium,
             themed: false,
+            ui_palette: crate::theme::ThemePalette::light_default(),
+            last_theme_gen: 0,
             canvas_size: Vec2::new(900.0, 480.0),
             emoji_picker: false,
             cursor_picker: false,

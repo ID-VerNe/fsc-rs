@@ -82,14 +82,6 @@ const ACTION_INSET_Y: f32 = 6.0;
 const OK_TOP: f32 = 38.0;
 const OK_CANCEL_GAP: f32 = 5.0;
 
-const BORDER: Color32 = Color32::from_rgb(0xC0, 0xC0, 0xC0);
-const PANEL_BG: Color32 = Color32::from_rgb(0xF0, 0xF0, 0xF0);
-const RAIL_BG: Color32 = Color32::from_rgb(0xE8, 0xE8, 0xE8);
-const PAGE_BG: Color32 = Color32::from_rgb(0xFA, 0xFA, 0xFA);
-const ACCENT: Color32 = Color32::from_rgb(0x00, 0x78, 0xD7);
-const HOVER: Color32 = Color32::from_rgb(0xE5, 0xF1, 0xFB);
-const PRESSED: Color32 = Color32::from_rgb(0xCC, 0xE4, 0xF7);
-
 /// One candidate face in the CJK fallback chain: its egui font name and the
 /// runtime-only path under `C:\Windows\Fonts`. Font binaries are never
 /// copied into the repo (issue #13).
@@ -202,9 +194,7 @@ pub(super) fn canvas_view_size(vp: Rect, tier: IconSize) -> Vec2 {
         (vp.height() - PAGES_H).max(60.0),
     )
 }
-const INK: Color32 = Color32::from_rgb(0x20, 0x20, 0x20);
-const MUTED: Color32 = Color32::from_rgb(0x66, 0x66, 0x66);
-const DISABLED: Color32 = Color32::from_rgb(0xB0, 0xB0, 0xB0);
+const INK: Color32 = crate::theme::ThemePalette::LIGHT_DEFAULT.ink.to_color32();
 
 /// Draw-page colours from the preview settings (spec 04 §5.2).
 #[derive(Clone, Copy, Debug)]
@@ -754,31 +744,58 @@ impl Page {
         }
     }
 
-    /// Light Windows look + Tahoma, matching `Color = clBtnFace` and the
-    /// DFM's `Font.Name = 'Tahoma'`. Installed once per page thread.
+    /// Apply the active [`crate::theme::ThemePalette`] to `egui::Visuals`.
+    ///
+    /// Leaves `override_text_color` as `None` so selected labels and anchor
+    /// buttons render `selection.stroke` (`#FFFFFF` on `#005A9E` = 7.10:1 in
+    /// light mode, or `COLOR_HIGHLIGHTTEXT` on `COLOR_HIGHLIGHT` in High
+    /// Contrast mode) instead of dark body text over the accent fill.
+    pub(super) fn apply_visuals(&self, ctx: &egui::Context) {
+        let p = &self.ui_palette;
+        let mut v = if p.high_contrast && p.is_dark_surface() {
+            egui::Visuals::dark()
+        } else {
+            egui::Visuals::light()
+        };
+        v.panel_fill = p.panel_bg.to_color32();
+        v.window_fill = p.panel_bg.to_color32();
+        v.window_stroke = Stroke::new(1.0, p.border.to_color32());
+        v.faint_bg_color = p.faint_bg.to_color32();
+        v.extreme_bg_color = p.surface_bg.to_color32();
+        v.override_text_color = None;
+        v.selection.bg_fill = p.accent.to_color32();
+        v.selection.stroke = Stroke::new(1.0, p.accent_fg.to_color32());
+        v.widgets.noninteractive.bg_fill = p.panel_bg.to_color32();
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border.to_color32());
+        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.ink.to_color32());
+        v.widgets.inactive.bg_fill = p.inactive_btn_bg.to_color32();
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0, p.inactive_border.to_color32());
+        v.widgets.inactive.fg_stroke = Stroke::new(1.0, p.btn_text.to_color32());
+        v.widgets.hovered.bg_fill = p.hover_bg.to_color32();
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0, p.accent.to_color32());
+        v.widgets.hovered.fg_stroke = Stroke::new(1.0, p.btn_text.to_color32());
+        v.widgets.active.bg_fill = p.pressed_bg.to_color32();
+        v.widgets.active.bg_stroke = Stroke::new(1.0, p.accent.to_color32());
+        v.widgets.active.fg_stroke = Stroke::new(1.0, p.pressed_fg.to_color32());
+        v.widgets.open.bg_fill = p.hover_bg.to_color32();
+        v.widgets.open.bg_stroke = Stroke::new(1.0, p.accent.to_color32());
+        v.widgets.open.fg_stroke = Stroke::new(1.0, p.btn_text.to_color32());
+        ctx.set_visuals(v);
+    }
+
+    /// Install fonts/spacing once per page thread and keep `egui::Visuals`
+    /// synchronized with the shared theme palette on every theme change.
     fn install_theme(&mut self, ctx: &egui::Context) {
+        let current_gen = crate::theme::generation();
+        if !self.themed || self.last_theme_gen != current_gen {
+            self.ui_palette = crate::theme::current();
+            self.last_theme_gen = current_gen;
+            self.apply_visuals(ctx);
+        }
         if self.themed {
             return;
         }
         self.themed = true;
-
-        let mut v = egui::Visuals::light();
-        v.panel_fill = PANEL_BG;
-        v.window_fill = PANEL_BG;
-        v.faint_bg_color = Color32::from_rgb(0xF7, 0xF7, 0xF7);
-        v.extreme_bg_color = Color32::WHITE;
-        v.override_text_color = Some(INK);
-        v.selection.bg_fill = ACCENT;
-        v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
-        v.widgets.noninteractive.bg_fill = PANEL_BG;
-        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
-        v.widgets.inactive.bg_fill = Color32::from_rgb(0xE1, 0xE1, 0xE1);
-        v.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
-        v.widgets.hovered.bg_fill = HOVER;
-        v.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT);
-        v.widgets.active.bg_fill = PRESSED;
-        v.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
-        ctx.set_visuals(v);
 
         ctx.all_styles_mut(|style| {
             style.spacing.item_spacing = egui::vec2(5.0, 4.0);
@@ -1156,13 +1173,18 @@ impl Page {
         self.canvas_size = rect.size();
         if self.base.is_none() {
             let p = ui.painter();
-            p.rect_filled(rect, 0.0, self.theme.mat);
+            let mat = if self.ui_palette.high_contrast {
+                self.ui_palette.mat_bg.to_color32()
+            } else {
+                self.theme.mat
+            };
+            p.rect_filled(rect, 0.0, mat);
             p.text(
                 rect.center(),
                 Align2::CENTER_CENTER,
                 crate::i18n::t("prev.no_image"),
                 FontId::proportional(12.0),
-                Color32::from_gray(90),
+                self.ui_palette.empty_state_text.to_color32(),
             );
             return;
         }

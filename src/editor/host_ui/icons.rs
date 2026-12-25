@@ -212,20 +212,32 @@ pub(super) fn paint_icon(p: &egui::Painter, rect: Rect, item: RailItem, c: Color
             ));
         }
         Tool(T::LMarker) => {
+            let marker = Color32::from_rgba_unmultiplied(
+                c.r(),
+                c.g(),
+                c.b(),
+                crate::theme::MARKER_ICON_ALPHA,
+            );
             line(
                 p,
                 Pos2::new(l + 2.0, bo - 3.0),
                 Pos2::new(r - 3.0, t + 3.0),
-                c.gamma_multiply(0.7),
+                marker,
                 6.0,
             );
         }
         Tool(T::Marker) => {
+            let marker = Color32::from_rgba_unmultiplied(
+                c.r(),
+                c.g(),
+                c.b(),
+                crate::theme::MARKER_ICON_ALPHA,
+            );
             let r2 = Rect::from_min_max(
                 Pos2::new(l + 1.0, b.center().y - 3.0),
                 Pos2::new(r - 1.0, b.center().y + 3.0),
             );
-            p.rect_filled(r2, 2.0, c.gamma_multiply(0.7));
+            p.rect_filled(r2, 2.0, marker);
         }
         Tool(T::FloodFill) => {
             poly(
