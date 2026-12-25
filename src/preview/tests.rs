@@ -18,6 +18,7 @@ fn fitted_view_is_centred_and_not_upscaled() {
         freehand: Vec::new(),
         undo: Vec::new(),
         redo: Vec::new(),
+        saved_undo_depth: Some(0),
         hbmp: std::ptr::null_mut(),
         mem_dc: std::ptr::null_mut(),
         bits: std::ptr::null_mut(),
@@ -259,6 +260,7 @@ fn saved_result_is_consumed_and_recorded() {
         freehand: Vec::new(),
         undo: Vec::new(),
         redo: Vec::new(),
+        saved_undo_depth: Some(0),
         hbmp: std::ptr::null_mut(),
         mem_dc: std::ptr::null_mut(),
         bits: std::ptr::null_mut(),
@@ -299,6 +301,7 @@ fn preview_for_test(image: Option<RgbaImage>) -> Preview {
         freehand: Vec::new(),
         undo: Vec::new(),
         redo: Vec::new(),
+        saved_undo_depth: Some(0),
         hbmp: std::ptr::null_mut(),
         mem_dc: std::ptr::null_mut(),
         bits: std::ptr::null_mut(),
@@ -901,4 +904,113 @@ fn clip_stretch_blt_clips_dirty_rects_and_skips_disjoint_regions() {
         clipped.src_w < img_w / 4 && clipped.src_h < img_h / 4,
         "clipped blit must cover only the dirty neighborhood, got {clipped:?}"
     );
+}
+
+#[test]
+fn preview_per_tab_dirty_tracking_handles_edit_undo_save_and_multitab() {
+    let mut p = preview_for_test(Some(RgbaImage::new(4, 4)));
+    p.tabs = vec![
+        Tab::new("Tab 1".into(), RgbaImage::new(4, 4)),
+        Tab::new("Tab 2".into(), RgbaImage::new(6, 6)),
+    ];
+    p.active_tab = 0;
+
+    assert!(!p.is_active_tab_dirty());
+    assert!(!p.has_dirty_tabs());
+    assert_eq!(p.dirty_tab_count(), 0);
+
+    // Edit tab 0 -> dirty.
+    p.push_undo();
+    assert!(p.is_active_tab_dirty());
+    assert!(p.has_dirty_tabs());
+    assert_eq!(p.dirty_tab_count(), 1);
+
+    // Undo back to initial state -> clean again.
+    assert!(p.undo());
+    assert!(!p.is_active_tab_dirty());
+    assert!(!p.has_dirty_tabs());
+
+    // Edit tab 0 again, then switch to clean tab 1 -> window is still dirty.
+    p.push_undo();
+    p.switch_tab(1);
+    assert!(!p.is_active_tab_dirty());
+    assert!(p.has_dirty_tabs());
+    assert_eq!(p.dirty_tab_count(), 1);
+    let dirty_img = p.dirty_tab_image().expect("must find dirty tab 0 image");
+    assert_eq!((dirty_img.width, dirty_img.height), (4, 4));
+
+    // Mark all tabs saved -> clean across all tabs.
+    p.mark_all_tabs_saved();
+    assert!(!p.has_dirty_tabs());
+    assert_eq!(p.dirty_tab_count(), 0);
+
+    // Branching after save: edit -> save -> undo -> new edit invalidates saved depth.
+    p.push_undo();
+    p.mark_active_tab_saved();
+    assert!(!p.is_active_tab_dirty());
+    assert!(p.undo());
+    assert!(p.is_active_tab_dirty());
+    p.push_undo();
+    assert!(
+        p.is_active_tab_dirty(),
+        "new edit on a diverged branch must stay dirty even at the previous saved depth"
+    );
+}
+
+#[test]
+fn preview_close_guard_transitions_and_recovery_slot_handoff() {
+    assert_eq!(map_messagebox_close_choice(IDYES), CloseChoice::SavePng);
+    assert_eq!(map_messagebox_close_choice(IDNO), CloseChoice::Discard);
+    assert_eq!(map_messagebox_close_choice(2), CloseChoice::KeepEditing);
+    assert_eq!(map_messagebox_close_choice(0), CloseChoice::KeepEditing);
+
+    // Drain any leftover deferred actions from earlier tests.
+    PENDING_ACTIONS.with(|q| q.borrow_mut().clear());
+
+    // Clean Preview closes immediately on request_close_window without prompting.
+    let mut clean = preview_for_test(Some(RgbaImage::new(8, 6)));
+    clean.request_close_window();
+    assert!(clean.closed, "clean Preview must close immediately");
+    let actions = PENDING_ACTIONS.with(|q| std::mem::take(&mut *q.borrow_mut()));
+    assert!(matches!(&actions[..], [DeferredAction::DestroyWindow(_)]));
+
+    // Dirty Preview queues ConfirmCloseWindow and stays open.
+    let mut dirty = preview_for_test(Some(RgbaImage::new(10, 8)));
+    dirty.push_undo();
+    dirty.request_close_window();
+    assert!(!dirty.closed, "dirty Preview must prompt before closing");
+    let actions = PENDING_ACTIONS.with(|q| std::mem::take(&mut *q.borrow_mut()));
+    assert!(matches!(
+        &actions[..],
+        [DeferredAction::ConfirmCloseWindow { .. }]
+    ));
+
+    // KeepEditing keeps Preview open with no deferred actions.
+    dirty.apply_close_choice(CloseChoice::KeepEditing);
+    assert!(!dirty.closed);
+    let actions = PENDING_ACTIONS.with(|q| std::mem::take(&mut *q.borrow_mut()));
+    assert!(actions.is_empty());
+
+    // SavePng queues SaveDialog with close_after_save = true and keeps open until saved.
+    dirty.apply_close_choice(CloseChoice::SavePng);
+    assert!(!dirty.closed);
+    let actions = PENDING_ACTIONS.with(|q| std::mem::take(&mut *q.borrow_mut()));
+    assert!(matches!(
+        &actions[..],
+        [DeferredAction::SaveDialog {
+            all_tabs: false,
+            close_after_save: true,
+            ..
+        }]
+    ));
+
+    // Discard records the dirty image into the shell recovery slot and closes.
+    crate::shell::clear_discarded_image();
+    dirty.apply_close_choice(CloseChoice::Discard);
+    assert!(dirty.closed);
+    let recovered = crate::shell::take_discarded_image()
+        .expect("Discard on dirty Preview must populate shell recovery slot");
+    assert_eq!((recovered.width, recovered.height), (10, 8));
+    let actions = PENDING_ACTIONS.with(|q| std::mem::take(&mut *q.borrow_mut()));
+    assert!(matches!(&actions[..], [DeferredAction::DestroyWindow(_)]));
 }

@@ -22,6 +22,7 @@ use super::hotkeys::{
 };
 use super::menu::{
     show_delay_popup, show_output_popup, TRAY_OPEN_FILE_CLIPBOARD, TRAY_OPEN_FILE_OPEN,
+    TRAY_REOPEN_DISCARDED,
 };
 use super::output::{open_preview_image, route_capture_output};
 use super::tray::{apply_icon_size_change, WinTraySink};
@@ -47,6 +48,9 @@ pub(super) fn run_panel_command(
         c if c == TRAY_OPEN_FILE_OPEN as i32 => open_file_in_editor(settings, editor, panel, vis),
         c if c == TRAY_OPEN_FILE_CLIPBOARD as i32 => {
             import_from_clipboard(settings, editor, panel, vis)
+        }
+        c if c == TRAY_REOPEN_DISCARDED as i32 => {
+            reopen_discarded_image(settings, editor, panel, vis)
         }
         CMD_ACTIVE_WINDOW => dispatch_mode(
             MODE_ACTIVE_WINDOW,
@@ -211,6 +215,23 @@ fn open_file_in_editor(
                 );
             }
         }
+    }
+}
+
+/// `TRAY` Reopen Last Discarded Image: restore the single-slot in-memory
+/// discarded draft into Preview and clear the slot deterministically.
+fn reopen_discarded_image(
+    settings: &ProgramSettings,
+    editor: &Option<EditorHandle>,
+    panel: HWND,
+    vis: &mut VisState,
+) {
+    if let Some(img) = super::take_discarded_image() {
+        println!(
+            "[recovery] reopening discarded {}x{} in Preview",
+            img.width, img.height
+        );
+        open_preview_image(settings, img, editor, panel, vis);
     }
 }
 

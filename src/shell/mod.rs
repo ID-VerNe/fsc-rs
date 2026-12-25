@@ -49,7 +49,10 @@ pub(crate) use hotkeys::{combo_label, decode_slots, resolve_hotkey, Slot};
 #[allow(unused_imports)]
 pub(crate) use menu::{delay_menu_index, delay_secs_from_menu_index, CaptureDest};
 #[allow(unused_imports)]
-pub(crate) use output::{auto_save_extension, expand_filename_template, LocalDateTime};
+pub(crate) use output::{
+    auto_save_extension, clear_discarded_image, expand_filename_template, has_discarded_image,
+    record_discarded_image, take_discarded_image, LocalDateTime,
+};
 
 use dispatch::run_panel_command;
 use hotkeys::{
@@ -235,6 +238,7 @@ pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(),
             break;
         }
     }
+    clear_discarded_image();
     SHELL.with(|c| {
         *c.borrow_mut() = None;
     });

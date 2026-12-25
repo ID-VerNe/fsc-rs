@@ -360,6 +360,7 @@ pub(super) struct Tab {
     pub(super) image: Arc<RgbaImage>,
     pub(super) undo: Vec<Arc<RgbaImage>>,
     pub(super) redo: Vec<Arc<RgbaImage>>,
+    pub(super) saved_undo_depth: Option<usize>,
 }
 
 impl Tab {
@@ -369,7 +370,12 @@ impl Tab {
             image: image.into(),
             undo: Vec::new(),
             redo: Vec::new(),
+            saved_undo_depth: Some(0),
         }
+    }
+
+    pub(super) fn is_dirty(&self) -> bool {
+        self.saved_undo_depth != Some(self.undo.len())
     }
 }
 
@@ -379,6 +385,7 @@ impl Preview {
             tab.image = Arc::clone(img);
             tab.undo = self.undo.clone();
             tab.redo = self.redo.clone();
+            tab.saved_undo_depth = self.saved_undo_depth;
         }
     }
 
@@ -387,11 +394,67 @@ impl Preview {
         let img = Arc::clone(&self.tabs[i].image);
         self.undo = self.tabs[i].undo.clone();
         self.redo = self.tabs[i].redo.clone();
+        self.saved_undo_depth = self.tabs[i].saved_undo_depth;
         self.image = Some(Arc::clone(&img));
         unsafe { self.reload_dib(&img) };
         self.sel = None;
         self.drag_mode = DragMode::None;
         self.invalidate();
+    }
+
+    pub(super) fn is_active_tab_dirty(&self) -> bool {
+        self.saved_undo_depth != Some(self.undo.len())
+    }
+
+    pub(super) fn has_dirty_tabs(&mut self) -> bool {
+        self.sync_active_tab();
+        if self.tabs.is_empty() {
+            self.is_active_tab_dirty()
+        } else {
+            self.tabs.iter().any(Tab::is_dirty)
+        }
+    }
+
+    pub(super) fn dirty_tab_count(&mut self) -> usize {
+        self.sync_active_tab();
+        if self.tabs.is_empty() {
+            usize::from(self.is_active_tab_dirty())
+        } else {
+            self.tabs.iter().filter(|t| t.is_dirty()).count()
+        }
+    }
+
+    pub(super) fn dirty_tab_image(&mut self) -> Option<RgbaImage> {
+        self.sync_active_tab();
+        if self.tabs.is_empty() {
+            return self
+                .is_active_tab_dirty()
+                .then(|| self.image.as_deref().cloned())
+                .flatten();
+        }
+        if let Some(active) = self.tabs.get(self.active_tab) {
+            if active.is_dirty() {
+                return Some((*active.image).clone());
+            }
+        }
+        self.tabs
+            .iter()
+            .rev()
+            .find(|t| t.is_dirty())
+            .map(|t| (*t.image).clone())
+    }
+
+    pub(super) fn mark_active_tab_saved(&mut self) {
+        self.saved_undo_depth = Some(self.undo.len());
+        self.sync_active_tab();
+    }
+
+    pub(super) fn mark_all_tabs_saved(&mut self) {
+        self.saved_undo_depth = Some(self.undo.len());
+        self.sync_active_tab();
+        for tab in &mut self.tabs {
+            tab.saved_undo_depth = Some(tab.undo.len());
+        }
     }
 
     pub(super) fn switch_tab(&mut self, i: usize) {
@@ -427,11 +490,6 @@ impl Preview {
         self.invalidate();
     }
 
-    pub(super) fn close_all_tabs(&mut self) {
-        self.closed = true;
-        unsafe { DestroyWindow(self.hwnd) };
-    }
-
     // --- Undo / Redo ------------------------------------------------------
 
     pub(super) fn can_undo(&self) -> bool {
@@ -448,6 +506,12 @@ impl Preview {
         };
         if self.undo.len() >= MAX_UNDO {
             self.undo.remove(0);
+            self.saved_undo_depth = self.saved_undo_depth.and_then(|d| d.checked_sub(1));
+        }
+        if let Some(saved) = self.saved_undo_depth {
+            if saved > self.undo.len() {
+                self.saved_undo_depth = None;
+            }
         }
         self.undo.push(cur);
         self.redo.clear();

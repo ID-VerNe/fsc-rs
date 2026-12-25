@@ -74,7 +74,7 @@ pub(super) fn route_capture_output(
                 );
                 let _ = vis.plan(WinEvent::DrawRequested);
                 set_direct_draw_active(true);
-                ed.open(image);
+                ed.open_direct(image, preview_after);
                 ed.raise();
                 if !shell_hwnd.is_null() {
                     unsafe {
@@ -198,6 +198,112 @@ pub(super) fn route_capture_output(
     }
 }
 
+/// Bounded single-slot in-memory recovery buffer for the last discarded dirty
+/// image from Draw or Preview. Never writes to disk and is cleared on exit.
+pub(crate) struct RecoverySlot {
+    slot: Mutex<Option<crate::image::RgbaImage>>,
+}
+
+impl RecoverySlot {
+    pub(crate) const fn new() -> Self {
+        Self {
+            slot: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn store(&self, img: crate::image::RgbaImage) {
+        if let Ok(mut guard) = self.slot.lock() {
+            *guard = Some(img);
+        }
+    }
+
+    pub(crate) fn has_image(&self) -> bool {
+        self.slot.lock().ok().is_some_and(|guard| guard.is_some())
+    }
+
+    pub(crate) fn take(&self) -> Option<crate::image::RgbaImage> {
+        self.slot.lock().ok().and_then(|mut guard| guard.take())
+    }
+
+    pub(crate) fn clear(&self) {
+        if let Ok(mut guard) = self.slot.lock() {
+            *guard = None;
+        }
+    }
+}
+
+static RECOVERY_SLOT: RecoverySlot = RecoverySlot::new();
+
+pub(crate) fn record_discarded_image(img: crate::image::RgbaImage) {
+    RECOVERY_SLOT.store(img);
+}
+
+pub(crate) fn has_discarded_image() -> bool {
+    RECOVERY_SLOT.has_image()
+}
+
+pub(crate) fn take_discarded_image() -> Option<crate::image::RgbaImage> {
+    RECOVERY_SLOT.take()
+}
+
+pub(crate) fn clear_discarded_image() {
+    RECOVERY_SLOT.clear();
+}
+
+/// Pure routing decision for a Direct Draw reply, split out from Win32 calls
+/// so every `DrawResult` variant is unit-testable headlessly.
+#[derive(Debug)]
+pub(crate) enum DirectDrawOutcome {
+    CopyToClipboard(crate::image::RgbaImage),
+    OpenPreview(crate::image::RgbaImage),
+    Saved(PathBuf),
+    RecordDiscarded(crate::image::RgbaImage),
+    Cancelled,
+}
+
+pub(crate) fn classify_direct_draw_result(
+    reply: DrawResult,
+    preview_in_editor: bool,
+) -> DirectDrawOutcome {
+    match reply {
+        DrawResult::Accepted {
+            pixels,
+            width,
+            height,
+        } => match crate::image::RgbaImage::from_raw(width as usize, height as usize, pixels) {
+            Some(img) if preview_in_editor => DirectDrawOutcome::OpenPreview(img),
+            Some(img) => DirectDrawOutcome::CopyToClipboard(img),
+            None => DirectDrawOutcome::Cancelled,
+        },
+        DrawResult::AcceptedToClipboard {
+            pixels,
+            width,
+            height,
+        } => match crate::image::RgbaImage::from_raw(width as usize, height as usize, pixels) {
+            Some(img) => DirectDrawOutcome::CopyToClipboard(img),
+            None => DirectDrawOutcome::Cancelled,
+        },
+        DrawResult::AcceptedToPreview {
+            pixels,
+            width,
+            height,
+        } => match crate::image::RgbaImage::from_raw(width as usize, height as usize, pixels) {
+            Some(img) => DirectDrawOutcome::OpenPreview(img),
+            None => DirectDrawOutcome::Cancelled,
+        },
+        DrawResult::Saved(path) => DirectDrawOutcome::Saved(path),
+        DrawResult::CancelledWithDraft {
+            pixels,
+            width,
+            height,
+        } => match crate::image::RgbaImage::from_raw(width as usize, height as usize, pixels) {
+            Some(img) => DirectDrawOutcome::RecordDiscarded(img),
+            None => DirectDrawOutcome::Cancelled,
+        },
+        DrawResult::Cancelled => DirectDrawOutcome::Cancelled,
+    }
+}
+
 /// Poll direct-to-Draw replies while `CaptureDest::Draw` is active.
 pub(super) fn poll_direct_draw(
     shell_hwnd: HWND,
@@ -213,42 +319,46 @@ pub(super) fn poll_direct_draw(
         }
         return;
     };
+    let preview_in_editor = settings.preview_in_editor.unwrap_or(false);
     for reply in ed.poll() {
-        match reply {
-            DrawResult::Accepted {
-                pixels,
-                width,
-                height,
-            } => {
-                set_direct_draw_active(false);
-                unsafe {
-                    KillTimer(shell_hwnd, DRAW_POLL_TIMER);
-                }
-                if settings.preview_in_editor.unwrap_or(false) {
-                    if let Some(img) =
-                        crate::image::RgbaImage::from_raw(width as usize, height as usize, pixels)
-                    {
-                        open_preview_image(settings, img, editor, panel, vis);
-                        return;
-                    }
-                }
-                apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
-            }
-            DrawResult::Cancelled => {
-                set_direct_draw_active(false);
-                unsafe {
-                    KillTimer(shell_hwnd, DRAW_POLL_TIMER);
+        set_direct_draw_active(false);
+        unsafe {
+            KillTimer(shell_hwnd, DRAW_POLL_TIMER);
+        }
+        match classify_direct_draw_result(reply, preview_in_editor) {
+            DirectDrawOutcome::CopyToClipboard(img) => {
+                if crate::editor::clipboard::set_image_with_owner(
+                    shell_hwnd, &img.data, img.width, img.height,
+                ) {
+                    println!(
+                        "[output] direct draw copied {}x{} to clipboard",
+                        img.width, img.height
+                    );
+                } else {
+                    eprintln!("[output] direct draw clipboard copy failed");
+                    show_messagebox(crate::i18n::t("err.copy_failed"), MB_ICONERROR);
                 }
                 apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
             }
-            DrawResult::Saved(path) => {
-                set_direct_draw_active(false);
+            DirectDrawOutcome::OpenPreview(img) => {
+                open_preview_image(settings, img, editor, panel, vis);
+                return;
+            }
+            DirectDrawOutcome::Saved(path) => {
                 if let Ok(mut g) = LAST_SAVED_PATH.lock() {
                     *g = Some(path);
                 }
-                unsafe {
-                    KillTimer(shell_hwnd, DRAW_POLL_TIMER);
-                }
+                apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
+            }
+            DirectDrawOutcome::RecordDiscarded(img) => {
+                println!(
+                    "[recovery] retained discarded Direct Draw {}x{} in memory",
+                    img.width, img.height
+                );
+                record_discarded_image(img);
+                apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
+            }
+            DirectDrawOutcome::Cancelled => {
                 apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
             }
         }

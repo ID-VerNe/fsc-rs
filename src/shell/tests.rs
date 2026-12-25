@@ -832,3 +832,127 @@ fn spawn_background_save_writes_valid_png_atomically_off_thread() {
     assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn classify_direct_draw_result_routes_every_variant_without_dropping_pixels() {
+    use super::output::{classify_direct_draw_result, DirectDrawOutcome};
+    use crate::editor::host::Result as DrawResult;
+
+    let px = [10u8, 20, 30, 255].repeat(4); // 2x2
+
+    // Default Accepted never drops pixels: copies when preview_in_editor is false,
+    // opens Preview when true.
+    assert!(matches!(
+        classify_direct_draw_result(
+            DrawResult::Accepted {
+                pixels: px.clone(),
+                width: 2,
+                height: 2,
+            },
+            false,
+        ),
+        DirectDrawOutcome::CopyToClipboard(img) if img.width == 2 && img.height == 2
+    ));
+    assert!(matches!(
+        classify_direct_draw_result(
+            DrawResult::Accepted {
+                pixels: px.clone(),
+                width: 2,
+                height: 2,
+            },
+            true,
+        ),
+        DirectDrawOutcome::OpenPreview(img) if img.width == 2 && img.height == 2
+    ));
+
+    // Explicit intents override the preview_in_editor toggle.
+    assert!(matches!(
+        classify_direct_draw_result(
+            DrawResult::AcceptedToClipboard {
+                pixels: px.clone(),
+                width: 2,
+                height: 2,
+            },
+            true,
+        ),
+        DirectDrawOutcome::CopyToClipboard(img) if img.width == 2 && img.height == 2
+    ));
+    assert!(matches!(
+        classify_direct_draw_result(
+            DrawResult::AcceptedToPreview {
+                pixels: px.clone(),
+                width: 2,
+                height: 2,
+            },
+            false,
+        ),
+        DirectDrawOutcome::OpenPreview(img) if img.width == 2 && img.height == 2
+    ));
+
+    // Saved path is preserved.
+    let saved_path = PathBuf::from(r"C:\shots\direct.png");
+    assert!(matches!(
+        classify_direct_draw_result(DrawResult::Saved(saved_path.clone()), false),
+        DirectDrawOutcome::Saved(p) if p == saved_path
+    ));
+
+    // Dirty discard populates the recovery buffer; clean cancel does not.
+    assert!(matches!(
+        classify_direct_draw_result(
+            DrawResult::CancelledWithDraft {
+                pixels: px.clone(),
+                width: 2,
+                height: 2,
+            },
+            false,
+        ),
+        DirectDrawOutcome::RecordDiscarded(img) if img.width == 2 && img.height == 2
+    ));
+    assert!(matches!(
+        classify_direct_draw_result(DrawResult::Cancelled, false),
+        DirectDrawOutcome::Cancelled
+    ));
+
+    // Malformed pixel buffer degrades safely to Cancelled without panicking.
+    assert!(matches!(
+        classify_direct_draw_result(
+            DrawResult::AcceptedToClipboard {
+                pixels: vec![0u8; 3],
+                width: 2,
+                height: 2,
+            },
+            false,
+        ),
+        DirectDrawOutcome::Cancelled
+    ));
+}
+
+#[test]
+fn recovery_slot_is_bounded_single_slot_and_clears_deterministically() {
+    use super::output::RecoverySlot;
+
+    let slot = RecoverySlot::new();
+    assert!(!slot.has_image());
+    assert!(slot.take().is_none());
+
+    let first = crate::image::RgbaImage::new(3, 2);
+    slot.store(first);
+    assert!(slot.has_image());
+
+    // Second store overwrites the first (bounded to 1 slot).
+    let second = crate::image::RgbaImage::new(5, 4);
+    slot.store(second);
+    assert!(slot.has_image());
+
+    let recovered = slot.take().expect("must return latest discarded image");
+    assert_eq!((recovered.width, recovered.height), (5, 4));
+    assert!(!slot.has_image(), "take must clear the slot");
+    assert!(slot.take().is_none());
+
+    // Explicit clear (exit cleanup) drops any retained draft.
+    slot.store(crate::image::RgbaImage::new(2, 2));
+    assert!(slot.has_image());
+    slot.clear();
+    assert!(!slot.has_image());
+    assert!(slot.take().is_none());
+}

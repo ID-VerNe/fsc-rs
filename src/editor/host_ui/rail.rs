@@ -190,7 +190,7 @@ impl Page {
     // right action column
     // ------------------------------------------------------------------
 
-    pub(super) fn action_column(&mut self, ui: &mut Ui, rect: Rect) -> Option<bool> {
+    pub(super) fn action_column(&mut self, ui: &mut Ui, rect: Rect) -> Option<DrawAction> {
         let p = ui.painter();
         p.rect_filled(rect, 0.0, PANEL_BG);
         p.line_segment(
@@ -201,7 +201,7 @@ impl Page {
             Stroke::new(1.0, BORDER),
         );
 
-        let mut request = None;
+        let mut request: Option<DrawAction> = None;
         let inner = Rect::from_min_max(
             egui::pos2(rect.min.x + ACTION_INSET_X, rect.min.y + ACTION_INSET_Y),
             egui::pos2(rect.max.x - 8.0, rect.max.y - ACTION_INSET_Y),
@@ -212,61 +212,139 @@ impl Page {
                 .layout(egui::Layout::top_down(egui::Align::LEFT)),
         );
         col.add_space(OK_TOP - ACTION_INSET_Y);
-        let ok = egui::Button::new(
-            RichText::new(crate::i18n::t("draw.ok"))
-                .strong()
-                .color(Color32::WHITE),
-        )
-        .fill(ACCENT)
-        .corner_radius(2.0);
-        let ok_resp = col.add_sized([ACTION_BTN_W, OK_H], ok);
-        widget_tooltip(&col, &ok_resp, crate::i18n::t("draw.ok_tip"), ok_resp.rect);
-        if ok_resp.clicked() {
-            request = Some(true);
-        }
-        col.add_space(OK_CANCEL_GAP);
-        let cancel_resp = col.add_sized(
-            [ACTION_BTN_W, CANCEL_H],
-            egui::Button::new(crate::i18n::t("draw.cancel")),
-        );
-        widget_tooltip(
-            &col,
-            &cancel_resp,
-            crate::i18n::t("draw.cancel_tip"),
-            cancel_resp.rect,
-        );
-        if cancel_resp.clicked() {
-            request = Some(false);
-        }
+        if self.launch_mode == LaunchMode::DirectDraw {
+            let copy_primary = !self.direct_preview_in_editor;
+            let copy_btn = if copy_primary {
+                egui::Button::new(
+                    RichText::new(crate::i18n::t("draw.copy_btn"))
+                        .strong()
+                        .color(Color32::WHITE),
+                )
+                .fill(ACCENT)
+                .corner_radius(2.0)
+            } else {
+                egui::Button::new(crate::i18n::t("draw.copy_btn"))
+            };
+            let copy_resp = col.add_sized([120.0, 26.0], copy_btn);
+            widget_tooltip(
+                &col,
+                &copy_resp,
+                crate::i18n::t("draw.copy_tip"),
+                copy_resp.rect,
+            );
+            if copy_resp.clicked() {
+                request = Some(DrawAction::CopyAndClose);
+            }
+            col.add_space(4.0);
 
-        col.add_space(10.0);
-        let save_as_resp = col.add_sized(
-            [120.0, 22.0],
-            egui::Button::new(crate::i18n::t("menu.save_as")),
-        );
-        widget_tooltip(
-            &col,
-            &save_as_resp,
-            crate::i18n::t("menu.save_as"),
-            save_as_resp.rect,
-        );
-        if save_as_resp.clicked() {
-            self.request_save();
-            col.ctx().request_repaint();
-        }
-        col.add_space(4.0);
-        let copy_clip_resp = col.add_sized(
-            [120.0, 22.0],
-            egui::Button::new(crate::i18n::t("tray.copy_clipboard")),
-        );
-        widget_tooltip(
-            &col,
-            &copy_clip_resp,
-            crate::i18n::t("tray.copy_clipboard"),
-            copy_clip_resp.rect,
-        );
-        if copy_clip_resp.clicked() {
-            self.copy_to_clipboard();
+            let save_resp = col.add_sized(
+                [120.0, 24.0],
+                egui::Button::new(crate::i18n::t("draw.save_btn")),
+            );
+            widget_tooltip(
+                &col,
+                &save_resp,
+                crate::i18n::t("draw.save_tip"),
+                save_resp.rect,
+            );
+            if save_resp.clicked() {
+                request = Some(DrawAction::SaveAndClose);
+            }
+            col.add_space(4.0);
+
+            let preview_btn = if !copy_primary {
+                egui::Button::new(
+                    RichText::new(crate::i18n::t("draw.preview_btn"))
+                        .strong()
+                        .color(Color32::WHITE),
+                )
+                .fill(ACCENT)
+                .corner_radius(2.0)
+            } else {
+                egui::Button::new(crate::i18n::t("draw.preview_btn"))
+            };
+            let preview_resp = col.add_sized([120.0, 24.0], preview_btn);
+            widget_tooltip(
+                &col,
+                &preview_resp,
+                crate::i18n::t("draw.preview_tip"),
+                preview_resp.rect,
+            );
+            if preview_resp.clicked() {
+                request = Some(DrawAction::PreviewAndClose);
+            }
+            col.add_space(OK_CANCEL_GAP);
+
+            let cancel_resp = col.add_sized(
+                [120.0, CANCEL_H],
+                egui::Button::new(crate::i18n::t("draw.cancel")),
+            );
+            widget_tooltip(
+                &col,
+                &cancel_resp,
+                crate::i18n::t("draw.cancel_tip"),
+                cancel_resp.rect,
+            );
+            if cancel_resp.clicked() {
+                request = Some(DrawAction::Cancel);
+            }
+        } else {
+            let ok = egui::Button::new(
+                RichText::new(crate::i18n::t("draw.ok"))
+                    .strong()
+                    .color(Color32::WHITE),
+            )
+            .fill(ACCENT)
+            .corner_radius(2.0);
+            let ok_resp = col.add_sized([ACTION_BTN_W, OK_H], ok);
+            widget_tooltip(&col, &ok_resp, crate::i18n::t("draw.ok_tip"), ok_resp.rect);
+            if ok_resp.clicked() {
+                request = Some(DrawAction::Accept);
+            }
+            col.add_space(OK_CANCEL_GAP);
+            let cancel_resp = col.add_sized(
+                [ACTION_BTN_W, CANCEL_H],
+                egui::Button::new(crate::i18n::t("draw.cancel")),
+            );
+            widget_tooltip(
+                &col,
+                &cancel_resp,
+                crate::i18n::t("draw.cancel_tip"),
+                cancel_resp.rect,
+            );
+            if cancel_resp.clicked() {
+                request = Some(DrawAction::Cancel);
+            }
+
+            col.add_space(10.0);
+            let save_as_resp = col.add_sized(
+                [120.0, 22.0],
+                egui::Button::new(crate::i18n::t("menu.save_as")),
+            );
+            widget_tooltip(
+                &col,
+                &save_as_resp,
+                crate::i18n::t("menu.save_as"),
+                save_as_resp.rect,
+            );
+            if save_as_resp.clicked() {
+                self.request_save();
+                col.ctx().request_repaint();
+            }
+            col.add_space(4.0);
+            let copy_clip_resp = col.add_sized(
+                [120.0, 22.0],
+                egui::Button::new(crate::i18n::t("tray.copy_clipboard")),
+            );
+            widget_tooltip(
+                &col,
+                &copy_clip_resp,
+                crate::i18n::t("tray.copy_clipboard"),
+                copy_clip_resp.rect,
+            );
+            if copy_clip_resp.clicked() {
+                self.copy_to_clipboard();
+            }
         }
 
         col.add_space(10.0);

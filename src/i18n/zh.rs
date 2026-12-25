@@ -390,4 +390,21 @@ pub const ZH: &[(&str, &str)] = &[
         "无法在 Windows 系统目录中找到资源管理器（explorer.exe）。",
     ),
     ("countdown.cancel_hint", "按 Esc 取消"),
+    // --- 直接绘图输出动作、关闭保护与恢复 ---
+    ("tray.reopen_discarded", "重新打开上次放弃的图片"),
+    ("draw.copy_btn", "复制"),
+    ("draw.save_btn", "保存"),
+    ("draw.preview_btn", "预览"),
+    ("draw.copy_tip", "将标注结果复制到剪贴板并关闭（Ctrl+C）"),
+    ("draw.save_tip", "将标注结果保存为 PNG 并关闭（Ctrl+S）"),
+    ("draw.preview_tip", "在预览窗口中打开标注结果"),
+    ("guard.title", "未保存的更改"),
+    ("guard.message", "当前有未保存的编辑内容，请选择操作："),
+    ("guard.save_png", "保存 PNG"),
+    ("guard.discard", "放弃"),
+    ("guard.keep_editing", "继续编辑"),
+    (
+        "guard.preview_prompt",
+        "当前有未保存的编辑内容。\n\n是：保存 PNG\n否：放弃（可从托盘菜单重新打开）\n取消：继续编辑",
+    ),
 ];

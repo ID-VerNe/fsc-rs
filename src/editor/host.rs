@@ -42,6 +42,33 @@ use egui::{Color32, ColorImage, Rect, TextureOptions, Vec2};
 mod host_ui;
 pub use host_ui::Theme;
 
+/// Whether Draw was launched from Preview (`D` key) or directly from a capture
+/// (`CaptureDest::Draw`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchMode {
+    Preview,
+    DirectDraw,
+}
+
+/// Three-way close-guard state machine for dirty Draw sessions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CloseGuardState {
+    /// Normal editing; no close confirmation is active.
+    None,
+    /// Showing the three-way prompt (`Save PNG` / `Discard` / `Keep Editing`).
+    Prompting,
+    /// Waiting for an async PNG save to finish; hides Draw only if `ok == true`.
+    SaveThenClose,
+}
+
+/// User selection in the Draw close-guard prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CloseGuardChoice {
+    SavePng,
+    Discard,
+    KeepEditing,
+}
+
 /// What the shell asks the page to do.
 pub enum Cmd {
     /// Show the page editing `image`. Taking the pixels by value is the
@@ -51,7 +78,12 @@ pub enum Cmd {
     /// page only learns about the request on its next frame, so measuring
     /// from inside `drain` would hide up to a whole frame of latency — which
     /// is exactly the number this project is trying to hit.
-    Open { image: RgbaImage, t: Instant },
+    Open {
+        image: RgbaImage,
+        t: Instant,
+        mode: LaunchMode,
+        preview_in_editor: bool,
+    },
     /// Hide the page, keeping the window and its tree alive for the next `D`.
     Close,
     /// Bring the page forward: show it (if hidden) and take focus. Used by
@@ -71,14 +103,33 @@ pub enum Cmd {
 
 /// What the page reports back.
 pub enum Result {
-    /// OK pressed: `pixels` is the flattened RGBA buffer.
+    /// OK pressed in Preview-launched Draw: `pixels` is the flattened RGBA buffer.
     Accepted {
         pixels: Vec<u8>,
         width: u32,
         height: u32,
     },
-    /// Cancel pressed; the caller's copy is untouched.
+    /// Direct Draw: copy flattened pixels to the system clipboard.
+    AcceptedToClipboard {
+        pixels: Vec<u8>,
+        width: u32,
+        height: u32,
+    },
+    /// Direct Draw: open flattened pixels in the Preview window.
+    AcceptedToPreview {
+        pixels: Vec<u8>,
+        width: u32,
+        height: u32,
+    },
+    /// Cancel pressed on a clean session; the caller's copy is untouched.
     Cancelled,
+    /// Discard confirmed on a dirty session: carries the flattened draft so the
+    /// shell can retain it in the bounded single-slot recovery buffer.
+    CancelledWithDraft {
+        pixels: Vec<u8>,
+        width: u32,
+        height: u32,
+    },
     /// A save completed.
     Saved(PathBuf),
 }
@@ -98,6 +149,16 @@ impl EditorHandle {
         let _ = self.tx.send(Cmd::Open {
             image,
             t: Instant::now(),
+            mode: LaunchMode::Preview,
+            preview_in_editor: false,
+        });
+    }
+    pub fn open_direct(&self, image: RgbaImage, preview_in_editor: bool) {
+        let _ = self.tx.send(Cmd::Open {
+            image,
+            t: Instant::now(),
+            mode: LaunchMode::DirectDraw,
+            preview_in_editor,
         });
     }
     pub fn close(&self) {
@@ -301,6 +362,16 @@ struct Page {
     /// Space/middle-button pan drag is in progress (keeps panning alive when
     /// the pointer leaves the canvas mid-drag).
     panning: bool,
+    /// Whether this Draw session was opened from Preview or Direct Draw.
+    pub(super) launch_mode: LaunchMode,
+    /// In Direct Draw mode, whether `Enter` defaults to opening Preview
+    /// (`true`) or copying to clipboard (`false`).
+    pub(super) direct_preview_in_editor: bool,
+    /// Three-way close-guard state (`None` / `Prompting` / `SaveThenClose`).
+    pub(super) close_guard: CloseGuardState,
+    /// Undo stack depth at the last clean/saved point, used together with
+    /// `board.modified` to determine whether closing should prompt.
+    pub(super) saved_undo_len: Option<usize>,
 }
 
 /// The Expand Canvas panel's live state (spec 07 §12).
@@ -395,6 +466,10 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Result>, handle: EditorHandle, theme: Theme
                 last_lang: crate::i18n::current(),
                 object_clipboard: Vec::new(),
                 panning: false,
+                launch_mode: LaunchMode::Preview,
+                direct_preview_in_editor: false,
+                close_guard: CloseGuardState::None,
+                saved_undo_len: Some(0),
             };
             Ok(Box::new(page) as Box<dyn eframe::App>)
         }),
@@ -411,7 +486,12 @@ impl Page {
     fn drain(&mut self, ctx: &egui::Context) {
         while let Ok(cmd) = self.rx.try_recv() {
             match cmd {
-                Cmd::Open { image, t } => {
+                Cmd::Open {
+                    image,
+                    t,
+                    mode,
+                    preview_in_editor,
+                } => {
                     // Already showing? Then `D` means "bring it forward", not
                     // "throw away what I drew". Resetting here would silently
                     // destroy annotations every time the user re-pressed the
@@ -426,6 +506,10 @@ impl Page {
                     self.uploaded_pixel_version = self.board.pixel_version;
                     self.base_dirty = false;
                     self.annot_dirty = true;
+                    self.launch_mode = mode;
+                    self.direct_preview_in_editor = preview_in_editor;
+                    self.close_guard = CloseGuardState::None;
+                    self.saved_undo_len = Some(0);
                     // Open at Fit: the whole image is visible and centred on
                     // the first frame. `canvas_panel` re-runs `fit` against
                     // the live canvas rect every frame while Fit mode is on,
@@ -443,6 +527,7 @@ impl Page {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 }
                 Cmd::Close => {
+                    self.close_guard = CloseGuardState::None;
                     self.visible = false;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 }
@@ -458,22 +543,122 @@ impl Page {
                     self.icon_size = tier;
                 }
                 Cmd::SaveFinished { path, ok } => {
-                    self.complete_save(path, ok);
+                    self.complete_save(path, ok, Some(ctx));
                 }
             }
         }
     }
 
+    /// Hide the Draw viewport while keeping the window alive for fast reuse
+    /// (< 100 ms reopen budget per `TASK.md`).
+    pub(super) fn hide_viewport(&mut self, ctx: Option<&egui::Context>) {
+        self.visible = false;
+        if let Some(c) = ctx {
+            c.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+    }
+
+    /// True when the current Draw session has unsaved vector or pixel edits.
+    pub(super) fn has_unsaved_edits(&self) -> bool {
+        self.board.modified || self.saved_undo_len != Some(self.board.undo.len())
+    }
+
     /// Apply the outcome of a completed background save on the UI thread.
-    fn complete_save(&mut self, path: PathBuf, ok: bool) {
+    fn complete_save(&mut self, path: PathBuf, ok: bool, ctx: Option<&egui::Context>) {
         if ok {
             self.last_save_dir = parent_dir(&path);
+            self.board.modified = false;
+            self.saved_undo_len = Some(self.board.undo.len());
             self.status =
                 crate::i18n::t("status.saved_to").replace("{path}", &path.display().to_string());
             let _ = self.tx.send(Result::Saved(path));
+            if self.close_guard == CloseGuardState::SaveThenClose {
+                self.close_guard = CloseGuardState::None;
+                self.hide_viewport(ctx);
+            }
         } else {
             self.status = crate::i18n::t("err.save").into();
+            if self.close_guard == CloseGuardState::SaveThenClose {
+                // Disk write failed: keep Draw open so the user does not lose edits.
+                self.close_guard = CloseGuardState::None;
+            }
         }
+    }
+
+    /// Handle a Cancel / `Esc` close request: clean sessions close immediately
+    /// without modal prompts; dirty sessions enter the three-way close guard.
+    pub(super) fn request_cancel(&mut self, ctx: Option<&egui::Context>) {
+        if !self.has_unsaved_edits() {
+            self.close_guard = CloseGuardState::None;
+            let _ = self.tx.send(Result::Cancelled);
+            self.hide_viewport(ctx);
+        } else {
+            self.close_guard = CloseGuardState::Prompting;
+        }
+    }
+
+    /// Apply the user's choice in the three-way Draw close-guard prompt.
+    pub(super) fn apply_close_guard_choice(
+        &mut self,
+        choice: CloseGuardChoice,
+        ctx: Option<&egui::Context>,
+    ) {
+        match choice {
+            CloseGuardChoice::SavePng => {
+                self.close_guard = CloseGuardState::None;
+                self.request_save_then_close();
+            }
+            CloseGuardChoice::Discard => {
+                self.close_guard = CloseGuardState::None;
+                if let Some((pixels, w, h)) = self.flatten_current() {
+                    let _ = self.tx.send(Result::CancelledWithDraft {
+                        pixels,
+                        width: w,
+                        height: h,
+                    });
+                } else {
+                    let _ = self.tx.send(Result::Cancelled);
+                }
+                self.hide_viewport(ctx);
+            }
+            CloseGuardChoice::KeepEditing => {
+                self.close_guard = CloseGuardState::None;
+            }
+        }
+    }
+
+    /// Apply a resolved save target for the `SaveThenClose` flow: arms
+    /// `CloseGuardState::SaveThenClose` and queues `Cmd::Save` on a picked path,
+    /// or keeps Draw open when cancelled.
+    pub(super) fn apply_save_target_then_close(&mut self, target: SaveTarget) {
+        match target {
+            SaveTarget::Direct(path) => {
+                self.close_guard = CloseGuardState::SaveThenClose;
+                self.handle.save(path);
+            }
+            SaveTarget::Cancelled => {
+                self.close_guard = CloseGuardState::None;
+                self.status = crate::i18n::t("status.save_cancelled").into();
+            }
+        }
+    }
+
+    /// Run the PNG Save As dialog (or `FSC_RS_OUT` override) and close Draw only
+    /// after the write succeeds.
+    pub(super) fn request_save_then_close(&mut self) {
+        let env = std::env::var_os("FSC_RS_OUT").and_then(|s| s.into_string().ok());
+        let pick = if env_override(env.as_deref()).is_some() {
+            None
+        } else {
+            let seed = save_dialog_seed(self.last_save_dir.clone());
+            crate::editor::filedialog::save_image(
+                "Screenshot.png",
+                seed.as_deref(),
+                std::ptr::null_mut(),
+            )
+        };
+        let target = resolve_save_target(env.as_deref(), pick);
+        self.apply_save_target_then_close(target);
     }
 
     /// Flatten the current board and offload encoding/atomic write onto a
@@ -498,6 +683,7 @@ impl Page {
         };
         let notify_tx = self.handle.tx.clone();
         let path_for_worker = path.clone();
+        let worker_ctx = ctx.clone();
         let payload = std::sync::Arc::new(std::sync::Mutex::new(Some(img)));
         let worker_payload = std::sync::Arc::clone(&payload);
         match std::thread::Builder::new()
@@ -512,7 +698,7 @@ impl Page {
                     path: path_for_worker,
                     ok,
                 });
-                if let Some(c) = ctx {
+                if let Some(c) = worker_ctx {
                     c.request_repaint();
                 }
             }) {
@@ -523,7 +709,7 @@ impl Page {
                     .ok()
                     .and_then(|mut g| g.take())
                     .is_some_and(|img| img.save_owned_with_quality(&path, 90).is_ok());
-                self.complete_save(path, ok);
+                self.complete_save(path, ok, ctx.as_ref());
                 None
             }
         }
@@ -1378,9 +1564,9 @@ fn apply_save_target_with(handle: &EditorHandle, status: &mut String, target: Sa
 #[cfg(test)]
 mod tests {
     use super::{
-        end_label, end_label_for, parent_dir, resolve_save_target, save_dialog_seed, Board, Cmd,
-        EditorHandle, ExpandState, Geom, IconSize, Page, Result, RgbaImage, SaveTarget, Theme,
-        Vec2,
+        end_label, end_label_for, parent_dir, resolve_save_target, save_dialog_seed, Board,
+        CloseGuardChoice, CloseGuardState, Cmd, EditorHandle, ExpandState, Geom, IconSize,
+        LaunchMode, Page, Result, RgbaImage, SaveTarget, Theme, Vec2,
     };
     use crate::editor::{model, raster};
     use crate::i18n::Lang;
@@ -1663,6 +1849,10 @@ mod tests {
             last_lang: crate::i18n::current(),
             object_clipboard: Vec::new(),
             panning: false,
+            launch_mode: LaunchMode::Preview,
+            direct_preview_in_editor: false,
+            close_guard: CloseGuardState::None,
+            saved_undo_len: Some(0),
         }
     }
 
@@ -1763,5 +1953,114 @@ mod tests {
         let bytes = std::fs::read(&path).expect("read exported png");
         assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn draw_close_guard_clean_session_closes_immediately_without_prompt() {
+        let ctx = egui::Context::default();
+        let mut page = test_page_with_base(16, 12);
+        assert!(!page.has_unsaved_edits());
+        assert!(page.visible);
+
+        page.request_cancel(Some(&ctx));
+
+        assert!(!page.visible, "clean cancel must hide the Draw viewport");
+        assert_eq!(page.close_guard, CloseGuardState::None);
+        let replies = page.handle.poll();
+        assert!(
+            matches!(&replies[..], [Result::Cancelled]),
+            "clean cancel must emit Result::Cancelled"
+        );
+    }
+
+    #[test]
+    fn draw_close_guard_dirty_session_supports_keep_editing_and_discard_with_draft() {
+        let ctx = egui::Context::default();
+        let mut page = test_page_with_base(16, 12);
+        page.board.add_object(model::DrawObject::new(
+            0,
+            model::Kind::Rect,
+            Geom::Box {
+                l: 1.0,
+                t: 1.0,
+                r: 8.0,
+                b: 8.0,
+                round: 0.0,
+                oval: false,
+            },
+        ));
+        assert!(page.has_unsaved_edits());
+
+        // First Esc / Cancel on a dirty session enters Prompting without closing.
+        page.request_cancel(Some(&ctx));
+        assert!(page.visible);
+        assert_eq!(page.close_guard, CloseGuardState::Prompting);
+        assert!(page.handle.poll().is_empty());
+
+        // Keep Editing dismisses the prompt and keeps the session live.
+        page.apply_close_guard_choice(CloseGuardChoice::KeepEditing, Some(&ctx));
+        assert!(page.visible);
+        assert_eq!(page.close_guard, CloseGuardState::None);
+        assert!(page.handle.poll().is_empty());
+
+        // Re-trigger and confirm Discard -> emits CancelledWithDraft and hides.
+        page.request_cancel(Some(&ctx));
+        assert_eq!(page.close_guard, CloseGuardState::Prompting);
+        page.apply_close_guard_choice(CloseGuardChoice::Discard, Some(&ctx));
+        assert!(
+            !page.visible,
+            "Discard must hide viewport without destroying"
+        );
+        assert_eq!(page.close_guard, CloseGuardState::None);
+        let replies = page.handle.poll();
+        assert!(
+            matches!(
+                &replies[..],
+                [Result::CancelledWithDraft {
+                    width: 16,
+                    height: 12,
+                    ..
+                }]
+            ),
+            "Discard on dirty Draw session must emit CancelledWithDraft"
+        );
+    }
+
+    #[test]
+    fn draw_save_then_close_only_closes_after_confirmed_save_success() {
+        let ctx = egui::Context::default();
+        let mut page = test_page_with_base(12, 10);
+        page.board.modified = true;
+
+        // Cancelled Save As dialog keeps Draw open and clears guard state.
+        page.close_guard = CloseGuardState::Prompting;
+        page.apply_save_target_then_close(SaveTarget::Cancelled);
+        assert!(page.visible);
+        assert_eq!(page.close_guard, CloseGuardState::None);
+
+        // Picked path transitions to SaveThenClose and queues Cmd::Save.
+        let target = PathBuf::from("test_save_then_close.png");
+        page.apply_save_target_then_close(SaveTarget::Direct(target.clone()));
+        assert!(page.visible);
+        assert_eq!(page.close_guard, CloseGuardState::SaveThenClose);
+        assert!(matches!(page.rx.try_recv(), Ok(Cmd::Save { path }) if path == target));
+
+        // Failed save write keeps Draw open and clears SaveThenClose.
+        page.complete_save(target.clone(), false, Some(&ctx));
+        assert!(page.visible, "failed save must not close Draw");
+        assert_eq!(page.close_guard, CloseGuardState::None);
+        assert!(page.handle.poll().is_empty());
+
+        // Confirmed successful save marks clean, emits Saved, and hides Draw.
+        page.close_guard = CloseGuardState::SaveThenClose;
+        page.complete_save(target.clone(), true, Some(&ctx));
+        assert!(!page.visible, "confirmed save must hide Draw");
+        assert_eq!(page.close_guard, CloseGuardState::None);
+        assert!(!page.has_unsaved_edits());
+        let replies = page.handle.poll();
+        assert!(
+            matches!(&replies[..], [Result::Saved(p)] if *p == target),
+            "expected Result::Saved({target:?})"
+        );
     }
 }

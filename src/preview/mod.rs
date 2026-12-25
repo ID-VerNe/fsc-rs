@@ -41,9 +41,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageA, GetClientRect, GetCursorPos, GetMessageA, GetSystemMetrics, IsWindowVisible,
     LoadCursorA, MessageBoxW, PostMessageW, RegisterClassExA, SetForegroundWindow, SetTimer,
     ShowWindow, TrackPopupMenu, TranslateMessage, UnregisterClassA, CS_HREDRAW, CS_VREDRAW,
-    IDC_ARROW, MB_ICONERROR, MB_OK, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOW,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WS_EX_ACCEPTFILES, WS_OVERLAPPEDWINDOW,
+    IDC_ARROW, IDNO, IDYES, MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_YESNOCANCEL, MF_CHECKED,
+    MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOW, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    WS_EX_ACCEPTFILES, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::editor::host::{EditorHandle, Result as DrawResult};
@@ -155,11 +156,34 @@ thread_local! {
 static OPEN_PREVIEW: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
 const WM_APP_ADD_TAB: u32 = 0x8000 + 0x51;
 
+/// Three-way close guard choice for dirty Preview sessions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CloseChoice {
+    SavePng,
+    Discard,
+    KeepEditing,
+}
+
+/// Map a Win32 `MessageBoxW(..., MB_YESNOCANCEL)` return value to a
+/// [`CloseChoice`]. Any unexpected or cancel value keeps editing.
+pub(super) fn map_messagebox_close_choice(ret: i32) -> CloseChoice {
+    if ret == IDYES {
+        CloseChoice::SavePng
+    } else if ret == IDNO {
+        CloseChoice::Discard
+    } else {
+        CloseChoice::KeepEditing
+    }
+}
+
 /// Win32 operations that can synchronously re-enter `wnd_proc` (or block in a
 /// nested modal loop). Queued while `&mut Preview` is borrowed inside
 /// `with_live` and executed immediately after the borrow ends.
 pub(super) enum DeferredAction {
     DestroyWindow(HWND),
+    ConfirmCloseWindow {
+        hwnd: HWND,
+    },
     MessageBoxError {
         hwnd: HWND,
         text: String,
@@ -177,6 +201,7 @@ pub(super) enum DeferredAction {
     SaveDialog {
         hwnd: HWND,
         all_tabs: bool,
+        close_after_save: bool,
     },
 }
 
@@ -235,6 +260,20 @@ fn drain_deferred_actions() {
                         unsafe { DestroyWindow(hwnd) };
                     }
                 }
+                DeferredAction::ConfirmCloseWindow { hwnd } => {
+                    let ret = unsafe {
+                        let msg = wide(crate::i18n::t("guard.preview_prompt"));
+                        let caption = wide(crate::i18n::t("guard.title"));
+                        MessageBoxW(
+                            hwnd,
+                            msg.as_ptr(),
+                            caption.as_ptr(),
+                            MB_YESNOCANCEL | MB_ICONWARNING,
+                        )
+                    };
+                    let choice = map_messagebox_close_choice(ret);
+                    let _ = with_live(|p| p.apply_close_choice(choice));
+                }
                 DeferredAction::MessageBoxError { hwnd, text } => {
                     show_error_box(hwnd, &text);
                 }
@@ -251,16 +290,32 @@ fn drain_deferred_actions() {
                 DeferredAction::PrintFile { hwnd, path } => {
                     render::execute_print_file(hwnd, path);
                 }
-                DeferredAction::SaveDialog { hwnd, all_tabs } => {
+                DeferredAction::SaveDialog {
+                    hwnd,
+                    all_tabs,
+                    close_after_save,
+                } => {
                     if let Some(path) =
                         crate::editor::filedialog::save_image("Screenshot.png", None, hwnd)
                     {
                         let save_res = with_live(|p| {
-                            if all_tabs {
+                            let res = if all_tabs {
                                 p.save_all_to_base(&path).map(|_| ())
                             } else {
                                 p.save_to(&path)
+                            };
+                            if res.is_ok() {
+                                if all_tabs {
+                                    p.mark_all_tabs_saved();
+                                } else {
+                                    p.mark_active_tab_saved();
+                                }
+                                if close_after_save {
+                                    p.closed = true;
+                                    defer_action(DeferredAction::DestroyWindow(p.hwnd));
+                                }
                             }
+                            res
                         });
                         if matches!(save_res, Some(Err(_))) {
                             show_error_box(hwnd, crate::i18n::t("err.save"));
@@ -321,6 +376,8 @@ pub struct Preview {
     /// Per-tab undo/redo stacks (synced into `Tab` via cheap `Arc` clones).
     undo: Vec<Arc<RgbaImage>>,
     redo: Vec<Arc<RgbaImage>>,
+    /// Undo depth at the last clean/saved state for the active tab.
+    saved_undo_depth: Option<usize>,
     /// DIB section + memory DC wrapping `image`, so painting is one blit.
     hbmp: HBITMAP,
     mem_dc: HDC,
@@ -455,6 +512,7 @@ impl Preview {
                 freehand: Vec::new(),
                 undo: Vec::new(),
                 redo: Vec::new(),
+                saved_undo_depth: Some(0),
                 hbmp: hbmp.0,
                 mem_dc,
                 bits: hbmp.1,
@@ -497,6 +555,7 @@ impl Preview {
             }
             self.undo.clear();
             self.redo.clear();
+            self.saved_undo_depth = Some(0);
             self.drag_mode = DragMode::None;
             self.sel = None;
             self.image = Some(Arc::clone(&shared));
@@ -669,6 +728,35 @@ impl Preview {
         }
     }
 
+    /// Request closing the Preview window. Clean sessions close immediately
+    /// without prompting; dirty sessions queue the native three-way guard.
+    pub(super) fn request_close_window(&mut self) {
+        if self.has_dirty_tabs() {
+            defer_action(DeferredAction::ConfirmCloseWindow { hwnd: self.hwnd });
+        } else {
+            self.closed = true;
+            defer_action(DeferredAction::DestroyWindow(self.hwnd));
+        }
+    }
+
+    /// Apply the user's choice from the Preview three-way close guard.
+    pub(super) fn apply_close_choice(&mut self, choice: CloseChoice) {
+        match choice {
+            CloseChoice::SavePng => {
+                let all_tabs = self.dirty_tab_count() > 1;
+                self.save_with_close(all_tabs, true);
+            }
+            CloseChoice::Discard => {
+                if let Some(img) = self.dirty_tab_image() {
+                    crate::shell::record_discarded_image(img);
+                }
+                self.closed = true;
+                defer_action(DeferredAction::DestroyWindow(self.hwnd));
+            }
+            CloseChoice::KeepEditing => {}
+        }
+    }
+
     /// Drain the page's replies. Called from `WM_TIMER`.
     fn poll_draw(&mut self) {
         let Some(editor) = self.editor.clone() else {
@@ -677,6 +765,11 @@ impl Preview {
         for r in editor.poll() {
             match r {
                 DrawResult::Accepted {
+                    pixels,
+                    width,
+                    height,
+                }
+                | DrawResult::AcceptedToPreview {
                     pixels,
                     width,
                     height,
@@ -701,10 +794,49 @@ impl Preview {
                         editor: self.editor.clone(),
                     });
                 }
+                DrawResult::AcceptedToClipboard {
+                    pixels,
+                    width,
+                    height,
+                } => {
+                    if let Some(img) =
+                        crate::image::RgbaImage::from_raw(width as usize, height as usize, pixels)
+                    {
+                        let _ = crate::editor::clipboard::set_image_with_owner(
+                            self.hwnd, &img.data, img.width, img.height,
+                        );
+                        self.push_undo();
+                        self.reload_image(img);
+                    }
+                    let actions = self.vis.plan(WinEvent::DrawAccepted);
+                    defer_action(DeferredAction::ApplyVis {
+                        actions,
+                        hwnd: self.hwnd,
+                        editor: self.editor.clone(),
+                    });
+                }
                 DrawResult::Cancelled => {
                     println!("[preview] draw cancelled; keeping the original");
                     // Rule 5: the page hides itself; the preview returns with
                     // the original pixels untouched, in the foreground.
+                    let actions = self.vis.plan(WinEvent::DrawCancelled);
+                    defer_action(DeferredAction::ApplyVis {
+                        actions,
+                        hwnd: self.hwnd,
+                        editor: self.editor.clone(),
+                    });
+                }
+                DrawResult::CancelledWithDraft {
+                    pixels,
+                    width,
+                    height,
+                } => {
+                    if let Some(img) =
+                        crate::image::RgbaImage::from_raw(width as usize, height as usize, pixels)
+                    {
+                        crate::shell::record_discarded_image(img);
+                    }
+                    println!("[preview] draw discarded; retained draft in recovery slot");
                     let actions = self.vis.plan(WinEvent::DrawCancelled);
                     defer_action(DeferredAction::ApplyVis {
                         actions,
@@ -729,6 +861,7 @@ impl Preview {
                 println!("[preview] draw saved {}", path.display());
                 self.reload_image(img);
                 self.last_saved = Some(path);
+                self.mark_active_tab_saved();
             }
             Err(err) => eprintln!(
                 "[preview] saved result at {} could not be read: {err}",
@@ -1076,8 +1209,7 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     true
                 }
                 VK_ESCAPE_U8 => {
-                    p.closed = true;
-                    defer_action(DeferredAction::DestroyWindow(hwnd));
+                    p.request_close_window();
                     true
                 }
                 _ => false,
@@ -1105,6 +1237,10 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         WM_SIZE => {
             let _ = with_live_dispatch(|p| p.invalidate());
             DefWindowProcA(hwnd, msg, wp, lp)
+        }
+        WM_CLOSE => {
+            let _ = with_live_dispatch(|p| p.request_close_window());
+            0
         }
         WM_DESTROY => {
             if tracing() {
@@ -1285,6 +1421,7 @@ mod safety_tests {
             freehand: Vec::new(),
             undo: Vec::new(),
             redo: Vec::new(),
+            saved_undo_depth: Some(0),
             hbmp: std::ptr::null_mut(),
             mem_dc: std::ptr::null_mut(),
             bits: std::ptr::null_mut(),

@@ -383,4 +383,21 @@ pub const EN: &[(&str, &str)] = &[
     ("err.open_last_location_empty", "No saved file location is available yet."),
     ("err.explorer_not_found", "Could not locate Windows Explorer in the Windows system directory."),
     ("countdown.cancel_hint", "Esc to cancel"),
+    // --- Direct Draw output actions, close guard, and recovery ---
+    ("tray.reopen_discarded", "Reopen Last Discarded Image"),
+    ("draw.copy_btn", "Copy"),
+    ("draw.save_btn", "Save"),
+    ("draw.preview_btn", "Preview"),
+    ("draw.copy_tip", "Copy annotated image to clipboard and close (Ctrl+C)"),
+    ("draw.save_tip", "Save annotated image as PNG and close (Ctrl+S)"),
+    ("draw.preview_tip", "Open annotated image in Preview"),
+    ("guard.title", "Unsaved Changes"),
+    ("guard.message", "You have unsaved edits. What would you like to do?"),
+    ("guard.save_png", "Save PNG"),
+    ("guard.discard", "Discard"),
+    ("guard.keep_editing", "Keep Editing"),
+    (
+        "guard.preview_prompt",
+        "You have unsaved edits.\n\nYes: Save PNG\nNo: Discard (recoverable from tray menu)\nCancel: Keep Editing",
+    ),
 ];

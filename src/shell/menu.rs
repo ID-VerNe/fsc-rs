@@ -271,6 +271,17 @@ pub(super) fn tray_menu(
             TRAY_OPEN_LAST_LOCATION,
             crate::i18n::t("tray.open_last_location"),
         );
+        item(
+            menu,
+            MF_STRING
+                | if super::has_discarded_image() {
+                    0
+                } else {
+                    MF_GRAYED
+                },
+            TRAY_REOPEN_DISCARDED,
+            crate::i18n::t("tray.reopen_discarded"),
+        );
         sep(menu);
 
         item(
@@ -555,6 +566,7 @@ const TRAY_MINIMIZE: usize = 1002;
 pub(super) const TRAY_OPEN_FILE_OPEN: usize = 1501;
 pub(super) const TRAY_OPEN_FILE_CLIPBOARD: usize = 1502;
 const TRAY_OPEN_LAST_LOCATION: usize = 1503;
+pub(super) const TRAY_REOPEN_DISCARDED: usize = 1504;
 const TRAY_RESET_POS: usize = 1531;
 const TRAY_POS_UR: usize = 1532;
 const TRAY_POS_LR: usize = 1533;

@@ -551,6 +551,10 @@ fn headless_page() -> Page {
         last_lang: crate::i18n::Lang::EnUs,
         object_clipboard: Vec::new(),
         panning: false,
+        launch_mode: LaunchMode::Preview,
+        direct_preview_in_editor: false,
+        close_guard: CloseGuardState::None,
+        saved_undo_len: Some(0),
     }
 }
 
@@ -562,11 +566,15 @@ fn ctrl_mods() -> egui::Modifiers {
     }
 }
 
-/// Feed one `Event::Key` press through the production `handle_keys`.
-fn press_key(page: &mut Page, key: egui::Key, modifiers: egui::Modifiers) -> (bool, bool) {
+/// Feed one `Event::Key` press through the production `handle_keys` and return
+/// the raw [`DrawAction`] emitted, if any.
+fn press_key_action(
+    page: &mut Page,
+    key: egui::Key,
+    modifiers: egui::Modifiers,
+) -> Option<DrawAction> {
     let ctx = egui::Context::default();
-    let mut accepted = false;
-    let mut cancel = false;
+    let mut action = None;
     let input = egui::RawInput {
         events: vec![egui::Event::Key {
             key,
@@ -578,11 +586,23 @@ fn press_key(page: &mut Page, key: egui::Key, modifiers: egui::Modifiers) -> (bo
         ..Default::default()
     };
     let mut output = ctx.run_ui(input, |ui| {
-        page.handle_keys(ui, &ctx, &mut accepted, &mut cancel);
+        page.handle_keys(ui, &ctx, &mut action);
     });
     // Headless: no renderer consumes the atlas delta; clear before drop.
     output.textures_delta.clear();
-    (accepted, cancel)
+    action
+}
+
+/// Feed one `Event::Key` press through the production `handle_keys`.
+fn press_key(page: &mut Page, key: egui::Key, modifiers: egui::Modifiers) -> (bool, bool) {
+    let action = press_key_action(page, key, modifiers);
+    (
+        matches!(
+            action,
+            Some(DrawAction::Accept | DrawAction::CopyAndClose | DrawAction::PreviewAndClose)
+        ),
+        matches!(action, Some(DrawAction::Cancel)),
+    )
 }
 
 /// 走一遍完整 `handle_keys`：`SHORTCUT_BINDINGS` 的每个槽位（含 Ctrl 变体）
@@ -994,6 +1014,10 @@ fn sync_base_dimensions_tracks_crop_and_undo_redo() {
         last_lang: crate::i18n::Lang::EnUs,
         object_clipboard: Vec::new(),
         panning: false,
+        launch_mode: LaunchMode::Preview,
+        direct_preview_in_editor: false,
+        close_guard: CloseGuardState::None,
+        saved_undo_len: Some(0),
     };
 
     assert_eq!(page.active_size(), Some((20, 10)));
@@ -1066,4 +1090,62 @@ fn idle_visible_draw_editor_schedules_no_polling_repaints() {
         }
         other => panic!("expected After(..), got {other:?}"),
     }
+}
+
+#[test]
+fn direct_draw_enter_copy_save_and_esc_shortcuts_map_to_explicit_actions() {
+    assert_eq!(
+        default_enter_action(LaunchMode::Preview, false),
+        DrawAction::Accept
+    );
+    assert_eq!(
+        default_enter_action(LaunchMode::Preview, true),
+        DrawAction::Accept
+    );
+    assert_eq!(
+        default_enter_action(LaunchMode::DirectDraw, false),
+        DrawAction::CopyAndClose
+    );
+    assert_eq!(
+        default_enter_action(LaunchMode::DirectDraw, true),
+        DrawAction::PreviewAndClose
+    );
+
+    // Direct Draw with preview_in_editor = false: Enter -> CopyAndClose,
+    // Ctrl+C (no selection) -> CopyAndClose, Ctrl+S -> SaveAndClose, Esc -> Cancel.
+    let mut page = headless_page();
+    page.launch_mode = LaunchMode::DirectDraw;
+    page.direct_preview_in_editor = false;
+    assert_eq!(
+        press_key_action(&mut page, egui::Key::Enter, egui::Modifiers::NONE),
+        Some(DrawAction::CopyAndClose)
+    );
+    assert_eq!(
+        press_key_action(&mut page, egui::Key::C, ctrl_mods()),
+        Some(DrawAction::CopyAndClose)
+    );
+    assert_eq!(
+        press_key_action(&mut page, egui::Key::S, ctrl_mods()),
+        Some(DrawAction::SaveAndClose)
+    );
+    assert_eq!(
+        press_key_action(&mut page, egui::Key::Escape, egui::Modifiers::NONE),
+        Some(DrawAction::Cancel)
+    );
+
+    // Direct Draw with preview_in_editor = true: Enter -> PreviewAndClose.
+    page.direct_preview_in_editor = true;
+    assert_eq!(
+        press_key_action(&mut page, egui::Key::Enter, egui::Modifiers::NONE),
+        Some(DrawAction::PreviewAndClose)
+    );
+
+    // While the close guard prompt is open, Esc dismisses the prompt instead
+    // of re-emitting Cancel.
+    page.close_guard = CloseGuardState::Prompting;
+    assert_eq!(
+        press_key_action(&mut page, egui::Key::Escape, egui::Modifiers::NONE),
+        None
+    );
+    assert_eq!(page.close_guard, CloseGuardState::None);
 }

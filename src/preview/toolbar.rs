@@ -432,7 +432,7 @@ impl Preview {
             CMD_ZOOM_900 => self.zoom_to(900.0),
             CMD_CLOSE_TAB => self.close_tab(self.active_tab),
             CMD_CLOSE_OTHER => self.close_other_tabs(),
-            CMD_CLOSE_ALL => self.close_all_tabs(),
+            CMD_CLOSE_ALL => self.request_close_window(),
             CMD_NEXT_TAB => self.cycle_tab(),
             CMD_PREV_TAB => {
                 if self.tabs.len() > 1 {
@@ -678,10 +678,7 @@ impl Preview {
                 self.copy_selection(true);
             }
             Some(5) => self.paste_clipboard(),
-            Some(6) => {
-                self.closed = true;
-                unsafe { DestroyWindow(self.hwnd) };
-            }
+            Some(6) => self.request_close_window(),
             Some(7) => self.crop_selection(),
             Some(8) => self.delete_selection(),
             Some(9) => self.selection_menu(),

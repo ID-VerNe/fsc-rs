@@ -588,6 +588,39 @@ pub(super) fn widget_tooltip(ui: &Ui, resp: &egui::Response, text: &str, widget_
     });
 }
 
+/// High-level completion or close intent emitted by Draw shortcuts or the
+/// right-hand action column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DrawAction {
+    /// Preview-launched OK / Enter / Ctrl+S: return flattened pixels to Preview.
+    Accept,
+    /// Direct Draw Copy / Enter (when `preview_in_editor == false`) / Ctrl+C.
+    CopyAndClose,
+    /// Direct Draw Preview / Enter (when `preview_in_editor == true`).
+    PreviewAndClose,
+    /// Direct Draw Save / Ctrl+S: save PNG and close only after write succeeds.
+    SaveAndClose,
+    /// Cancel / Esc: close immediately when clean, or open the three-way guard.
+    Cancel,
+}
+
+/// Resolve what pressing `Enter` does for a given Draw launch mode and
+/// `preview_in_editor` setting. Default acceptance in Direct Draw never drops
+/// pixels: it routes to Preview when `preview_in_editor` is true and copies to
+/// the clipboard otherwise.
+pub(super) fn default_enter_action(mode: LaunchMode, preview_in_editor: bool) -> DrawAction {
+    match mode {
+        LaunchMode::Preview => DrawAction::Accept,
+        LaunchMode::DirectDraw => {
+            if preview_in_editor {
+                DrawAction::PreviewAndClose
+            } else {
+                DrawAction::CopyAndClose
+            }
+        }
+    }
+}
+
 impl Page {
     // ------------------------------------------------------------------
     // entry point
@@ -605,9 +638,8 @@ impl Page {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
 
-        let mut cancel = false;
-        let mut accepted = false;
-        self.handle_keys(ui, &ctx, &mut accepted, &mut cancel);
+        let mut action: Option<DrawAction> = None;
+        self.handle_keys(ui, &ctx, &mut action);
 
         // Harness contract (tests poll the last line): the object count is
         // traced every frame so a click-to-object-count wait is reliable.
@@ -623,12 +655,8 @@ impl Page {
         self.option_panel(ui, page_rect, canvas_rect.size());
         self.canvas_panel(ui, &ctx, canvas_rect);
         self.tool_rail(ui, rail_rect);
-        if let Some(accept) = self.action_column(ui, action_rect) {
-            if accept {
-                accepted = true;
-            } else {
-                cancel = true;
-            }
+        if let Some(col_action) = self.action_column(ui, action_rect) {
+            action = Some(col_action);
         }
 
         if self.show_expand {
@@ -643,6 +671,9 @@ impl Page {
         if self.show_shadow {
             self.shadow_window(&ctx);
         }
+        if self.close_guard == CloseGuardState::Prompting {
+            self.close_guard_window(&ctx);
+        }
 
         // --- D-to-first-paint measurement -----------------------------
         if let Some(t) = self.opened_at {
@@ -656,32 +687,54 @@ impl Page {
         }
 
         // --- report back ----------------------------------------------
-        if accepted {
-            if let Some((pixels, w, h)) = self.flatten_current() {
-                let _ = self.tx.send(Result::Accepted {
-                    pixels: pixels.clone(),
-                    width: w,
-                    height: h,
-                });
-                // Bake the result in as the new base and drop the vector
-                // layer (spec 04 §6.4's in-place contract).
-                if let Some(img) = crate::image::RgbaImage::from_raw(w as usize, h as usize, pixels)
-                {
-                    self.base_tex = Some(upload(&ctx, "base", &img));
-                    self.base = Some(img);
-                    self.board = Board::new();
-                    self.uploaded_pixel_version = self.board.pixel_version;
+        if let Some(act) = action {
+            match act {
+                DrawAction::Accept | DrawAction::CopyAndClose | DrawAction::PreviewAndClose => {
+                    if let Some((pixels, w, h)) = self.flatten_current() {
+                        let reply = match act {
+                            DrawAction::Accept => Result::Accepted {
+                                pixels: pixels.clone(),
+                                width: w,
+                                height: h,
+                            },
+                            DrawAction::CopyAndClose => Result::AcceptedToClipboard {
+                                pixels: pixels.clone(),
+                                width: w,
+                                height: h,
+                            },
+                            DrawAction::PreviewAndClose => Result::AcceptedToPreview {
+                                pixels: pixels.clone(),
+                                width: w,
+                                height: h,
+                            },
+                            DrawAction::SaveAndClose | DrawAction::Cancel => unreachable!(),
+                        };
+                        let _ = self.tx.send(reply);
+                        // Bake the result in as the new base and drop the vector
+                        // layer (spec 04 §6.4's in-place contract).
+                        if let Some(img) =
+                            crate::image::RgbaImage::from_raw(w as usize, h as usize, pixels)
+                        {
+                            self.base_tex = Some(upload(&ctx, "base", &img));
+                            self.base = Some(img);
+                            self.board = Board::new();
+                            self.saved_undo_len = Some(0);
+                            self.uploaded_pixel_version = self.board.pixel_version;
+                        }
+                        self.base_dirty = false;
+                        self.annot_dirty = false;
+                    }
+                    self.close_guard = CloseGuardState::None;
+                    self.hide_viewport(Some(&ctx));
                 }
-                self.base_dirty = false;
-                self.annot_dirty = false;
+                DrawAction::SaveAndClose => {
+                    self.request_save_then_close();
+                    ctx.request_repaint();
+                }
+                DrawAction::Cancel => {
+                    self.request_cancel(Some(&ctx));
+                }
             }
-            self.visible = false;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        }
-        if cancel {
-            let _ = self.tx.send(Result::Cancelled);
-            self.visible = false;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
 
         let awaiting_first_paint = self.opened_at.is_some() && !self.reported_first_paint;
@@ -694,6 +747,41 @@ impl Page {
             RepaintSchedule::Immediate => ctx.request_repaint(),
             RepaintSchedule::After(d) => ctx.request_repaint_after(d),
             RepaintSchedule::OnDemand => {}
+        }
+    }
+
+    /// Three-way egui close-guard dialog shown when cancelling dirty Draw edits.
+    fn close_guard_window(&mut self, ctx: &egui::Context) {
+        let mut choice: Option<CloseGuardChoice> = None;
+        egui::Window::new(crate::i18n::t("guard.title"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(crate::i18n::t("guard.message"));
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    let save_btn = egui::Button::new(
+                        RichText::new(crate::i18n::t("guard.save_png"))
+                            .strong()
+                            .color(Color32::WHITE),
+                    )
+                    .fill(ACCENT)
+                    .corner_radius(2.0);
+                    if ui.add(save_btn).clicked() {
+                        choice = Some(CloseGuardChoice::SavePng);
+                    }
+                    if ui.button(crate::i18n::t("guard.discard")).clicked() {
+                        choice = Some(CloseGuardChoice::Discard);
+                    }
+                    if ui.button(crate::i18n::t("guard.keep_editing")).clicked() {
+                        choice = Some(CloseGuardChoice::KeepEditing);
+                    }
+                });
+            });
+        if let Some(c) = choice {
+            self.apply_close_guard_choice(c, Some(ctx));
+            ctx.request_repaint();
         }
     }
 
@@ -750,14 +838,27 @@ impl Page {
     // keyboard (spec 05 §3.1 DFM Hint table / §4.1 text edit)
     // ------------------------------------------------------------------
 
-    fn handle_keys(
-        &mut self,
-        ui: &Ui,
-        ctx: &egui::Context,
-        accepted: &mut bool,
-        cancel: &mut bool,
-    ) {
+    fn handle_keys(&mut self, ui: &Ui, ctx: &egui::Context, action: &mut Option<DrawAction>) {
         let events: Vec<egui::Event> = ctx.input(|i| i.events.clone());
+
+        // When the three-way close guard is open, Esc dismisses it back to
+        // editing and canvas shortcuts stay paused.
+        if self.close_guard == CloseGuardState::Prompting {
+            for ev in &events {
+                if let egui::Event::Key {
+                    key: egui::Key::Escape,
+                    pressed: true,
+                    ..
+                } = ev
+                {
+                    self.apply_close_guard_choice(CloseGuardChoice::KeepEditing, Some(ctx));
+                    break;
+                }
+            }
+            let _ = ui;
+            return;
+        }
+
         let editing = self.board.text_edit.is_some();
 
         // Character / IME / multi-line input into the in-progress text edit
@@ -866,6 +967,8 @@ impl Page {
                             && self.board.copy_selection()
                         {
                             self.status = crate::i18n::t("status.copied").into();
+                        } else if self.launch_mode == LaunchMode::DirectDraw {
+                            *action = Some(DrawAction::CopyAndClose);
                         } else {
                             self.copy_to_clipboard();
                         }
@@ -901,19 +1004,25 @@ impl Page {
                         }
                     }
                     egui::Key::S if ctrl => {
-                        // Ctrl+S = 「应用并关闭」, same as Enter: hand the
-                        // flattened image back to the preview instead of
-                        // opening a save-as dialog. Writing a file stays on
-                        // the 另存为… button.
-                        *accepted = true;
+                        if self.launch_mode == LaunchMode::DirectDraw {
+                            *action = Some(DrawAction::SaveAndClose);
+                        } else {
+                            // Preview-launched Draw: Ctrl+S = 「应用并关闭」,
+                            // same as Enter: hand the flattened image back to
+                            // Preview instead of opening a save-as dialog.
+                            *action = Some(DrawAction::Accept);
+                        }
                     }
                     egui::Key::Escape => {
                         if !self.board.on_escape() {
-                            *cancel = true;
+                            *action = Some(DrawAction::Cancel);
                         }
                     }
                     egui::Key::Enter => {
-                        *accepted = true;
+                        *action = Some(default_enter_action(
+                            self.launch_mode,
+                            self.direct_preview_in_editor,
+                        ));
                     }
                     egui::Key::Delete | egui::Key::Backspace => {
                         if !self.board.selected.is_empty() {

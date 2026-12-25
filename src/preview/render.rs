@@ -755,53 +755,60 @@ impl Preview {
         });
     }
 
-    /// Save through `FSC_RS_OUT` or the native save-as dialog.
-    pub(super) fn save_png(&mut self) {
+    /// Save through `FSC_RS_OUT` or the native save-as dialog, optionally
+    /// closing the Preview window once the save succeeds.
+    pub(super) fn save_with_close(&mut self, all_tabs: bool, close_after_save: bool) {
+        if all_tabs {
+            self.sync_active_tab();
+        }
+        let multi = all_tabs && self.tabs.len() > 1;
         let env_target = std::env::var_os("FSC_RS_OUT")
             .and_then(|s| s.into_string().ok())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .map(std::path::PathBuf::from);
         if let Some(path) = env_target {
-            if self.save_to(&path).is_err() {
-                defer_action(DeferredAction::MessageBoxError {
-                    hwnd: self.hwnd,
-                    text: crate::i18n::t("err.save").to_string(),
-                });
+            let res = if multi {
+                self.save_all_to_base(&path).map(|_| ())
+            } else {
+                self.save_to(&path)
+            };
+            match res {
+                Ok(()) => {
+                    if multi {
+                        self.mark_all_tabs_saved();
+                    } else {
+                        self.mark_active_tab_saved();
+                    }
+                    if close_after_save {
+                        self.closed = true;
+                        defer_action(DeferredAction::DestroyWindow(self.hwnd));
+                    }
+                }
+                Err(_) => {
+                    defer_action(DeferredAction::MessageBoxError {
+                        hwnd: self.hwnd,
+                        text: crate::i18n::t("err.save").to_string(),
+                    });
+                }
             }
         } else {
             defer_action(DeferredAction::SaveDialog {
                 hwnd: self.hwnd,
-                all_tabs: false,
+                all_tabs: multi,
+                close_after_save,
             });
         }
     }
 
+    /// Save through `FSC_RS_OUT` or the native save-as dialog.
+    pub(super) fn save_png(&mut self) {
+        self.save_with_close(false, false);
+    }
+
     /// Save all open tabs to a chosen base path (`<stem>.png`, `<stem>_2.png`, ...).
     pub(super) fn save_all_tabs(&mut self) {
-        self.sync_active_tab();
-        if self.tabs.len() <= 1 {
-            self.save_png();
-            return;
-        }
-        let env_target = std::env::var_os("FSC_RS_OUT")
-            .and_then(|s| s.into_string().ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .map(std::path::PathBuf::from);
-        if let Some(base_path) = env_target {
-            if self.save_all_to_base(&base_path).is_err() {
-                defer_action(DeferredAction::MessageBoxError {
-                    hwnd: self.hwnd,
-                    text: crate::i18n::t("err.save").to_string(),
-                });
-            }
-        } else {
-            defer_action(DeferredAction::SaveDialog {
-                hwnd: self.hwnd,
-                all_tabs: true,
-            });
-        }
+        self.save_with_close(true, false);
     }
 
     /// Pure-disk helper for Save All: writes tab 0 to `base_path` and tab `i`
