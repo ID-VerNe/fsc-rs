@@ -51,7 +51,7 @@ pub(super) struct HotkeyControls {
     cmb_hk_key: HWND,
 }
 
-pub(super) unsafe fn build_tab_bar(hwnd: HWND, font: HFONT, dpi: u32) {
+pub(super) unsafe fn build_tab_bar(hwnd: HWND, font: HFONT, dpi: i32) {
     let s = |v: i32| crate::capture::tips::scale(v, dpi);
     // Top tab bar buttons
     let tab_labels = ["Capture", "Output", "General", "Hotkeys"];
@@ -80,7 +80,7 @@ pub(super) unsafe fn build_tab_bar(hwnd: HWND, font: HFONT, dpi: u32) {
 pub(super) unsafe fn build_capture_tab(
     hwnd: HWND,
     font: HFONT,
-    dpi: u32,
+    dpi: i32,
     init: &SettingsDialogState,
 ) -> (CaptureControls, Vec<HWND>) {
     let s = |v: i32| crate::capture::tips::scale(v, dpi);
@@ -197,7 +197,7 @@ pub(super) unsafe fn build_capture_tab(
 pub(super) unsafe fn build_output_tab(
     hwnd: HWND,
     font: HFONT,
-    dpi: u32,
+    dpi: i32,
     init: &SettingsDialogState,
 ) -> (OutputControls, Vec<HWND>) {
     let s = |v: i32| crate::capture::tips::scale(v, dpi);
@@ -328,7 +328,7 @@ pub(super) unsafe fn build_output_tab(
 pub(super) unsafe fn build_general_tab(
     hwnd: HWND,
     font: HFONT,
-    dpi: u32,
+    dpi: i32,
     init: &SettingsDialogState,
 ) -> (GeneralControls, Vec<HWND>) {
     let s = |v: i32| crate::capture::tips::scale(v, dpi);
@@ -397,7 +397,7 @@ pub(super) unsafe fn build_general_tab(
 pub(super) unsafe fn build_hotkeys_tab(
     hwnd: HWND,
     font: HFONT,
-    dpi: u32,
+    dpi: i32,
     init: &SettingsDialogState,
 ) -> (HotkeyControls, Vec<HWND>) {
     let s = |v: i32| crate::capture::tips::scale(v, dpi);
@@ -532,7 +532,7 @@ pub(super) unsafe fn build_hotkeys_tab(
     (controls, page)
 }
 
-pub(super) unsafe fn build_action_buttons(hwnd: HWND, font: HFONT, dpi: u32) {
+pub(super) unsafe fn build_action_buttons(hwnd: HWND, font: HFONT, dpi: i32) {
     let s = |v: i32| crate::capture::tips::scale(v, dpi);
     // Bottom OK / Cancel buttons (always visible)
     create_ctrl(
