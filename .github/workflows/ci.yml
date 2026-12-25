@@ -21,6 +21,8 @@ jobs:
     steps:
       - name: checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       # 格式门禁（#38 落地）：全仓 rustfmt 基线已提交，`cargo fmt --check` 必须无差异；
       # 放在 clippy 之前，先卡格式再跑 lint。
