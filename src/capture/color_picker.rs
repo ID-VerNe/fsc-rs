@@ -23,8 +23,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetMessageW, KillTimer, MoveWindow, PostMessageW, RegisterClassExW, SetTimer,
     SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, HC_ACTION,
     KBDLLHOOKSTRUCT, MSLLHOOKSTRUCT, SW_SHOWNA, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_CLOSE, WM_DESTROY,
-    WM_ERASEBKGND, WM_NULL, WM_PAINT, WM_SYSCOLORCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_ERASEBKGND, WM_GETOBJECT, WM_NULL, WM_PAINT, WM_SYSCOLORCHANGE, WM_TIMER, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::config::ProgramSettings;
@@ -149,6 +149,7 @@ struct PickerState {
     rgb: (u8, u8, u8),
     picked: Option<(u8, u8, u8)>,
     done: bool,
+    announcer: crate::a11y::ThrottledAnnouncer,
 }
 
 thread_local! {
@@ -210,7 +211,8 @@ pub fn run(_settings: &ProgramSettings) {
         RegisterClassExW(&wc);
     }
 
-    let title = crate::i18n::wide_nul(crate::i18n::t("cmd.color_picker"));
+    let title_str = crate::i18n::t("cmd.color_picker");
+    let title = crate::i18n::wide_nul(title_str);
     let hwnd = unsafe {
         CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -231,6 +233,12 @@ pub fn run(_settings: &ProgramSettings) {
         eprintln!("[color_picker] CreateWindowExW failed");
         return;
     }
+    crate::a11y::register_live_window(
+        hwnd,
+        title_str,
+        "capture.color_picker",
+        crate::a11y::LiveSetting::Polite,
+    );
 
     let mouse_hook =
         unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll_proc), ptr::null_mut(), 0) };
@@ -258,6 +266,7 @@ pub fn run(_settings: &ProgramSettings) {
         rgb: sample_screen_pixel(cur.x, cur.y),
         picked: None,
         done: false,
+        announcer: crate::a11y::ThrottledAnnouncer::default_overlay(),
     });
     PICKER.with(|cell| unsafe { *cell.get() = Some(state) });
 
@@ -334,6 +343,11 @@ fn update_from_cursor(st: &mut PickerState) {
         MoveWindow(st.hwnd, ox, oy, st.win_w, st.win_h, 0);
         InvalidateRect(st.hwnd, ptr::null(), 0);
     }
+    let (r, g, b) = st.rgb;
+    let label = format!("{}, RGB {}", format_hex(r, g, b), format_rgb(r, g, b));
+    let text = crate::i18n::t("a11y.color_status").replace("{name}", &label);
+    st.announcer
+        .announce_if_ready(st.hwnd, &text, "capture.color");
 }
 
 fn paint_picker(st: &PickerState) {
@@ -547,12 +561,23 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             with_state(|st| paint_picker(st));
             0
         }
+        WM_GETOBJECT => {
+            if let Some(lr) = crate::a11y::handle_wm_getobject(hwnd, wp, lp) {
+                return lr;
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
         WM_SYSCOLORCHANGE => {
             crate::theme::refresh();
             InvalidateRect(hwnd, ptr::null(), 1);
             0
         }
-        WM_CLOSE | WM_DESTROY => {
+        WM_CLOSE => {
+            with_state(|st| st.done = true);
+            0
+        }
+        WM_DESTROY => {
+            crate::a11y::disconnect_window(hwnd);
             with_state(|st| st.done = true);
             0
         }

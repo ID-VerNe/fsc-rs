@@ -245,6 +245,32 @@ impl Preview {
         }
     }
 
+    /// Formatted bottom status-bar text shared by GDI rendering and UIA.
+    pub(super) fn status_bar_text(&self) -> String {
+        let zoom_label = if self.fit {
+            format!(
+                "{} ({:.0}%)",
+                crate::i18n::t("tb.fit"),
+                self.effective_zoom_percent()
+            )
+        } else {
+            format!("{:.0}%", self.zoom)
+        };
+        let sel_size = self
+            .sel
+            .filter(|s| !s.is_empty())
+            .map(|s| (s.width(), s.height()));
+        ops::format_status_bar(
+            self.active_tab,
+            self.tabs.len(),
+            self.image_width(),
+            self.image_height(),
+            &zoom_label,
+            sel_size,
+            self.status_message.as_deref(),
+        )
+    }
+
     pub(super) unsafe fn paint(&self, hdc: HDC, dirty: &RECT) {
         if hdc.is_null() {
             return;
@@ -588,28 +614,7 @@ impl Preview {
             };
             FillRect(hdc, &sb_edge, self.gdi.toolbar_edge_brush);
 
-            let zoom_label = if self.fit {
-                format!(
-                    "{} ({:.0}%)",
-                    crate::i18n::t("tb.fit"),
-                    self.effective_zoom_percent()
-                )
-            } else {
-                format!("{:.0}%", self.zoom)
-            };
-            let sel_size = self
-                .sel
-                .filter(|s| !s.is_empty())
-                .map(|s| (s.width(), s.height()));
-            let status = ops::format_status_bar(
-                self.active_tab,
-                self.tabs.len(),
-                self.image_width(),
-                self.image_height(),
-                &zoom_label,
-                sel_size,
-                self.status_message.as_deref(),
-            );
+            let status = self.status_bar_text();
             let status_w = wide(&status);
             TextOutW(
                 hdc,
@@ -883,6 +888,7 @@ impl Preview {
         tab.dirty = true;
         self.tabs.push(tab);
         self.load_tab_state(self.tabs.len() - 1);
+        self.notify_tabs_added();
     }
 
     /// Print through the registered PNG print verb (the OS print dialog owns

@@ -10,15 +10,17 @@ use windows_sys::Win32::Graphics::Gdi::{
     LOGPIXELSX, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
+use windows_sys::Win32::UI::Accessibility::NotificationProcessing_ImportantMostRecent;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExA, DefWindowProcA, DestroyWindow, DispatchMessageA, GetClientRect,
-    GetSystemMetrics, PeekMessageA, RegisterClassExA, ShowWindow, SystemParametersInfoA,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
+    GetSystemMetrics, PeekMessageW, RegisterClassExW, ShowWindow, SystemParametersInfoA,
     TranslateMessage, CS_HREDRAW, CS_VREDRAW, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA,
-    SW_SHOWNOACTIVATE, WM_PAINT, WNDCLASSEXA, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    SW_SHOWNOACTIVATE, WM_DESTROY, WM_GETOBJECT, WM_PAINT, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
+use crate::a11y::{self, ControlRole, LiveSetting, TreeSnapshot};
 use crate::config::ProgramSettings;
 
 use super::{persist_settings, DELAY_SECS};
@@ -35,6 +37,16 @@ unsafe extern "system" fn countdown_wnd_proc(
     wp: WPARAM,
     lp: LPARAM,
 ) -> LRESULT {
+    if msg == WM_GETOBJECT {
+        if let Some(lr) = a11y::handle_wm_getobject(hwnd, wp, lp) {
+            return lr;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    if msg == WM_DESTROY {
+        a11y::disconnect_window(hwnd);
+        return 0;
+    }
     if msg == WM_PAINT {
         let mut ps = mem::zeroed();
         let hdc = BeginPaint(hwnd, &mut ps);
@@ -134,7 +146,7 @@ unsafe extern "system" fn countdown_wnd_proc(
         EndPaint(hwnd, &ps);
         return 0;
     }
-    DefWindowProcA(hwnd, msg, wp, lp)
+    DefWindowProcW(hwnd, msg, wp, lp)
 }
 
 /// Wait `delay_secs` before capturing, showing a small non-stealing countdown
@@ -146,10 +158,12 @@ fn run_countdown(delay_secs: i32, show_countdown: bool) -> bool {
     }
     let hwnd = if show_countdown {
         unsafe {
-            let class = b"FSCaptureCountdown\0";
+            let class = crate::i18n::wide_nul("FSCaptureCountdown");
+            let title_str = crate::i18n::t("a11y.countdown_title");
+            let title = crate::i18n::wide_nul(title_str);
             let hinst = GetModuleHandleA(std::ptr::null());
-            let wc = WNDCLASSEXA {
-                cbSize: mem::size_of::<WNDCLASSEXA>() as u32,
+            let wc = WNDCLASSEXW {
+                cbSize: mem::size_of::<WNDCLASSEXW>() as u32,
                 style: CS_HREDRAW | CS_VREDRAW,
                 lpfnWndProc: Some(countdown_wnd_proc),
                 cbClsExtra: 0,
@@ -162,7 +176,7 @@ fn run_countdown(delay_secs: i32, show_countdown: bool) -> bool {
                 lpszClassName: class.as_ptr(),
                 hIconSm: std::ptr::null_mut(),
             };
-            RegisterClassExA(&wc);
+            RegisterClassExW(&wc);
             let dpi = {
                 let dc = GetDC(std::ptr::null_mut());
                 let d = if !dc.is_null() {
@@ -188,10 +202,10 @@ fn run_countdown(delay_secs: i32, show_countdown: bool) -> bool {
                 )
             };
             COUNTDOWN_SECS_DISPLAY.store(delay_secs, Ordering::Relaxed);
-            let hwnd = CreateWindowExA(
+            let hwnd = CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 class.as_ptr(),
-                c"Countdown".as_ptr().cast(),
+                title.as_ptr(),
                 WS_POPUP,
                 x.max(0),
                 y.max(0),
@@ -203,8 +217,26 @@ fn run_countdown(delay_secs: i32, show_countdown: bool) -> bool {
                 std::ptr::null(),
             );
             if !hwnd.is_null() {
+                a11y::register_window(
+                    hwnd,
+                    TreeSnapshot::live_window(
+                        title_str,
+                        "countdown_hud",
+                        ControlRole::Pane,
+                        LiveSetting::Assertive,
+                    ),
+                    None,
+                );
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 InvalidateRect(hwnd, std::ptr::null(), 1);
+                let start_msg =
+                    crate::i18n::t("a11y.countdown_start").replace("{n}", &delay_secs.to_string());
+                a11y::announce_on_window(
+                    hwnd,
+                    &start_msg,
+                    NotificationProcessing_ImportantMostRecent,
+                    "fsc.countdown",
+                );
             }
             hwnd
         }
@@ -222,14 +254,22 @@ fn run_countdown(delay_secs: i32, show_countdown: bool) -> bool {
     }
     while Instant::now() < deadline {
         unsafe {
-            while PeekMessageA(&mut msg, hwnd, 0, 0, PM_REMOVE) != 0 {
+            while PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE) != 0 {
                 TranslateMessage(&msg);
-                DispatchMessageA(&msg);
+                DispatchMessageW(&msg);
             }
             // Check both currently-down (0x8000) and pressed-since-last-poll (0x0001)
             // so a quick Esc tap during the 20 ms sleep is never missed.
             if (GetAsyncKeyState(VK_ESCAPE as i32) as u16) & 0x8001 != 0 {
                 completed = false;
+                if !hwnd.is_null() {
+                    a11y::announce_on_window(
+                        hwnd,
+                        crate::i18n::t("a11y.countdown_cancelled"),
+                        NotificationProcessing_ImportantMostRecent,
+                        "fsc.countdown",
+                    );
+                }
                 break;
             }
         }
@@ -245,6 +285,14 @@ fn run_countdown(delay_secs: i32, show_countdown: bool) -> bool {
                 unsafe {
                     InvalidateRect(hwnd, std::ptr::null(), 1);
                 }
+                let tick_msg =
+                    crate::i18n::t("a11y.countdown_tick").replace("{n}", &rem.to_string());
+                a11y::announce_on_window(
+                    hwnd,
+                    &tick_msg,
+                    NotificationProcessing_ImportantMostRecent,
+                    "fsc.countdown",
+                );
             }
         }
         std::thread::sleep(Duration::from_millis(20));
