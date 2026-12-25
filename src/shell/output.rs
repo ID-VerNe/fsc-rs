@@ -38,7 +38,8 @@ pub(super) fn route_capture_output(
     vis: &mut VisState,
 ) {
     let image = bgr_to_rgba(r);
-    // Optional debug PNG dump (default off; requires explicit FSC_RS_DEBUG_DUMP opt-in).
+    // Leave a debug PNG behind for the harness only when FSC_RS_DEBUG_DUMP is enabled
+    // (uses FSC_RS_OUT when set).
     save_debug_png(&image);
 
     let dest = CaptureDest::from_setting(settings.capture_destination);
@@ -827,6 +828,15 @@ fn bgr_to_rgba(r: &crate::capture::overlay::CaptureResult) -> crate::image::Rgba
     out
 }
 
+/// Resolve an explicit debug PNG output path from `FSC_RS_OUT`.
+///
+/// Returns `None` when unset, empty, or whitespace-only.
+fn debug_png_path(env: Option<&str>) -> Option<PathBuf> {
+    env.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
 /// Return true only when `FSC_RS_DEBUG_DUMP` is explicitly set to a truthy
 /// value (`1`, `true`, `yes`, `on`, case-insensitive). Defaults to disabled.
 pub(super) fn is_debug_dump_enabled(val: Option<&str>) -> bool {
@@ -848,13 +858,7 @@ pub(super) fn debug_dump_path(
     if !is_debug_dump_enabled(debug_dump_env) {
         return None;
     }
-    if let Some(out) = out_env {
-        let trimmed = out.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
-        }
-    }
-    Some(std::env::temp_dir().join("fsc-rs-capture.png"))
+    Some(debug_png_path(out_env).unwrap_or_else(|| std::env::temp_dir().join("fsc-rs-capture.png")))
 }
 
 fn save_debug_png(img: &crate::image::RgbaImage) {
@@ -869,5 +873,37 @@ fn save_debug_png(img: &crate::image::RgbaImage) {
     match img.save_png(&path) {
         Ok(_) => println!("[capture] saved debug PNG: {}", path.display()),
         Err(e) => eprintln!("[capture] PNG save failed: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_png_path_returns_none_when_unset() {
+        assert_eq!(debug_png_path(None), None);
+    }
+
+    #[test]
+    fn debug_png_path_returns_none_when_empty() {
+        assert_eq!(debug_png_path(Some("")), None);
+    }
+
+    #[test]
+    fn debug_png_path_returns_none_when_whitespace_only() {
+        assert_eq!(debug_png_path(Some("   \t\r\n  ")), None);
+    }
+
+    #[test]
+    fn debug_png_path_trims_valid_path() {
+        assert_eq!(
+            debug_png_path(Some("  C:/out/shot.png \t ")),
+            Some(PathBuf::from("C:/out/shot.png"))
+        );
+        assert_eq!(
+            debug_png_path(Some("C:/out/shot.png")),
+            Some(PathBuf::from("C:/out/shot.png"))
+        );
     }
 }
