@@ -6,6 +6,10 @@ on:
     branches: [master]
   workflow_dispatch:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
 permissions:
   contents: read
 
@@ -15,6 +19,7 @@ jobs:
   build:
     name: build
     runs-on: windows-latest
+    timeout-minutes: 20
     permissions:
       contents: read
       actions: read
@@ -29,6 +34,9 @@ jobs:
       - name: rustfmt --check
         shell: pwsh
         run: cargo fmt --all -- --check
+
+      - name: cache rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       # lint：恢复默认 deny 级门禁（rustc / clippy::correctness 命中将直接失败 CI），
       # 暂不加 `-- -D warnings`，避免历史 warn 级告警阻断构建。
