@@ -7,6 +7,7 @@
 pub mod a11y;
 pub mod color_picker;
 pub mod crosshair;
+pub mod dib_copy;
 pub mod fixed_region;
 pub mod focus;
 pub mod freehand;
@@ -249,7 +250,7 @@ pub fn run_headless_test(out_png: &std::path::Path) -> Result<(i32, i32, i32, i3
 
     // Encode to PNG (BGR -> RGB).
     let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
-    for p in pixels.chunks_exact(3) {
+    for p in pixels.as_chunks::<3>().0 {
         rgb.extend_from_slice(&[p[2], p[1], p[0]]);
     }
     let rgb_mean = rgb.iter().map(|b| *b as f32).sum::<f32>() / rgb.len().max(1) as f32;

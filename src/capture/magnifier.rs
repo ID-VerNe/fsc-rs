@@ -661,7 +661,7 @@ fn repaint(m: &mut Magnifier) {
             if m.border {
                 match m.shape {
                     1 => {
-                        let pen = CreatePen(PS_SOLID as i32, 1, BORDER_COLOR);
+                        let pen = CreatePen(PS_SOLID, 1, BORDER_COLOR);
                         if !pen.is_null() {
                             let old_pen = SelectObject(hdc_win, pen as _);
                             let old_brush = SelectObject(hdc_win, GetStockObject(NULL_BRUSH));
@@ -672,7 +672,7 @@ fn repaint(m: &mut Magnifier) {
                         }
                     }
                     2 => {
-                        let pen = CreatePen(PS_SOLID as i32, 1, BORDER_COLOR);
+                        let pen = CreatePen(PS_SOLID, 1, BORDER_COLOR);
                         if !pen.is_null() {
                             let old_pen = SelectObject(hdc_win, pen as _);
                             let old_brush = SelectObject(hdc_win, GetStockObject(NULL_BRUSH));
@@ -747,7 +747,7 @@ unsafe extern "system" fn mouse_ll_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
                                 m.zoom = step_zoom(m.zoom, delta);
                             });
                         }
-                        with(|m| repaint(m));
+                        with(repaint);
                         return 1;
                     }
                 }

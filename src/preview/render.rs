@@ -1,7 +1,165 @@
 use super::*;
+use windows_sys::Win32::Graphics::Gdi::{HBRUSH, HPEN};
 
 const CF_DIB: u32 = 8;
 const CF_DIBV5: u32 = 17;
+
+/// Persistent GDI brushes and pens reused across `WM_PAINT` frames so the
+/// preview window never creates or destroys GDI objects during painting.
+pub(super) struct GdiCache {
+    pub(super) mat_brush: HBRUSH,
+    pub(super) toolbar_bg_brush: HBRUSH,
+    pub(super) toolbar_edge_brush: HBRUSH,
+    pub(super) white_brush: HBRUSH,
+    pub(super) inactive_tab_brush: HBRUSH,
+    pub(super) active_accent_brush: HBRUSH,
+    pub(super) sel_pen: HPEN,
+    pub(super) black_pen: HPEN,
+}
+
+impl GdiCache {
+    #[cfg(test)]
+    pub(super) const fn empty() -> Self {
+        Self {
+            mat_brush: std::ptr::null_mut(),
+            toolbar_bg_brush: std::ptr::null_mut(),
+            toolbar_edge_brush: std::ptr::null_mut(),
+            white_brush: std::ptr::null_mut(),
+            inactive_tab_brush: std::ptr::null_mut(),
+            active_accent_brush: std::ptr::null_mut(),
+            sel_pen: std::ptr::null_mut(),
+            black_pen: std::ptr::null_mut(),
+        }
+    }
+
+    pub(super) unsafe fn create() -> Self {
+        Self {
+            mat_brush: CreateSolidBrush(MAT_COLOR),
+            toolbar_bg_brush: CreateSolidBrush(TOOLBAR_BG),
+            toolbar_edge_brush: CreateSolidBrush(TOOLBAR_EDGE),
+            white_brush: CreateSolidBrush(0x00FF_FFFF),
+            inactive_tab_brush: CreateSolidBrush(0x00E4_E4E4),
+            active_accent_brush: CreateSolidBrush(0x00D7_7800),
+            sel_pen: CreatePen(PS_DOT, 1, 0x0000_FFFF), // yellow, BGR
+            black_pen: CreatePen(PS_SOLID, 1, 0x0000_0000),
+        }
+    }
+
+    pub(super) unsafe fn destroy(&mut self) {
+        let del = |h: &mut *mut std::ffi::c_void| {
+            if !h.is_null() {
+                DeleteObject(*h);
+                *h = std::ptr::null_mut();
+            }
+        };
+        del(&mut self.mat_brush);
+        del(&mut self.toolbar_bg_brush);
+        del(&mut self.toolbar_edge_brush);
+        del(&mut self.white_brush);
+        del(&mut self.inactive_tab_brush);
+        del(&mut self.active_accent_brush);
+        del(&mut self.sel_pen);
+        del(&mut self.black_pen);
+    }
+}
+
+impl Drop for GdiCache {
+    fn drop(&mut self) {
+        unsafe { self.destroy() };
+    }
+}
+
+/// Source and destination rectangles for a `StretchBlt` clipped to the
+/// `WM_PAINT` dirty rectangle (`PAINTSTRUCT::rcPaint`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ClippedBlit {
+    pub(super) dst_x: i32,
+    pub(super) dst_y: i32,
+    pub(super) dst_w: i32,
+    pub(super) dst_h: i32,
+    pub(super) src_x: i32,
+    pub(super) src_y: i32,
+    pub(super) src_w: i32,
+    pub(super) src_h: i32,
+}
+
+/// Intersect the image's destination rectangle `dst` with the `WM_PAINT` dirty
+/// rectangle `dirty`, and map the intersection back to source-pixel-aligned
+/// `StretchBlt` coordinates (with a 1-px margin for `HALFTONE` resampling).
+///
+/// Returns `None` when `dirty` does not overlap `dst` or the image is empty.
+pub(super) fn clip_stretch_blt(
+    dst: &RECT,
+    dirty: &RECT,
+    img_w: i32,
+    img_h: i32,
+) -> Option<ClippedBlit> {
+    if img_w <= 0 || img_h <= 0 {
+        return None;
+    }
+    let full_dw = dst.right - dst.left;
+    let full_dh = dst.bottom - dst.top;
+    if full_dw <= 0 || full_dh <= 0 {
+        return None;
+    }
+
+    let clip_l = dst.left.max(dirty.left);
+    let clip_t = dst.top.max(dirty.top);
+    let clip_r = dst.right.min(dirty.right);
+    let clip_b = dst.bottom.min(dirty.bottom);
+    if clip_r <= clip_l || clip_b <= clip_t {
+        return None;
+    }
+
+    // Fast path: full image is dirty, no sub-rect calculation needed.
+    if clip_l <= dst.left && clip_t <= dst.top && clip_r >= dst.right && clip_b >= dst.bottom {
+        return Some(ClippedBlit {
+            dst_x: dst.left,
+            dst_y: dst.top,
+            dst_w: full_dw,
+            dst_h: full_dh,
+            src_x: 0,
+            src_y: 0,
+            src_w: img_w,
+            src_h: img_h,
+        });
+    }
+
+    let dw = full_dw as i64;
+    let dh = full_dh as i64;
+    let iw = img_w as i64;
+    let ih = img_h as i64;
+
+    // Map clipped destination range to source pixel range with a 1-px margin
+    // so HALFTONE filtering matches full-image blits at dirty-rect edges.
+    let src_l = ((((clip_l - dst.left) as i64) * iw) / dw)
+        .saturating_sub(1)
+        .clamp(0, iw - 1);
+    let src_t = ((((clip_t - dst.top) as i64) * ih) / dh)
+        .saturating_sub(1)
+        .clamp(0, ih - 1);
+    let src_r = ((((clip_r - dst.left) as i64) * iw + dw - 1) / dw + 1).clamp(src_l + 1, iw);
+    let src_b = ((((clip_b - dst.top) as i64) * ih + dh - 1) / dh + 1).clamp(src_t + 1, ih);
+
+    // Project the snapped source range back into destination coordinates so
+    // the stretch ratio matches the full image (GDI clips any 1-px overhang
+    // to `rcPaint` automatically).
+    let out_dst_l = dst.left + ((src_l * dw) / iw) as i32;
+    let out_dst_t = dst.top + ((src_t * dh) / ih) as i32;
+    let out_dst_r = dst.left + ((src_r * dw + iw - 1) / iw) as i32;
+    let out_dst_b = dst.top + ((src_b * dh + ih - 1) / ih) as i32;
+
+    Some(ClippedBlit {
+        dst_x: out_dst_l,
+        dst_y: out_dst_t,
+        dst_w: (out_dst_r - out_dst_l).max(1),
+        dst_h: (out_dst_b - out_dst_t).max(1),
+        src_x: src_l as i32,
+        src_y: src_t as i32,
+        src_w: (src_r - src_l) as i32,
+        src_h: (src_b - src_t) as i32,
+    })
+}
 
 /// Build the 40-byte `BITMAPINFOHEADER` for a CF_DIB. Pure so the header
 /// layout can be unit-tested without a window or the clipboard (issue #52).
@@ -74,41 +232,49 @@ impl Preview {
         }
     }
 
-    pub(super) unsafe fn paint(&self) {
-        let hdc = windows_sys::Win32::Graphics::Gdi::GetDC(self.hwnd);
+    pub(super) unsafe fn paint(&self, hdc: HDC, dirty: &RECT) {
         if hdc.is_null() {
             return;
         }
         let mut rc = RECT::default();
         GetClientRect(self.hwnd, &mut rc);
-        // Mat behind the image.
-        let brush = CreateSolidBrush(MAT_COLOR);
-        FillRect(hdc, &rc, brush);
-        DeleteObject(brush as *mut _);
+        let paint_rc = if dirty.right > dirty.left && dirty.bottom > dirty.top {
+            *dirty
+        } else {
+            rc
+        };
+
+        // Mat behind the image — only fill the dirty rectangle.
+        FillRect(hdc, &paint_rc, self.gdi.mat_brush);
 
         if let Some((dst, _z)) = self.view_rect() {
             if !self.hbmp.is_null() && !self.mem_dc.is_null() {
-                SetStretchBltMode(hdc, HALFTONE);
-                StretchBlt(
-                    hdc,
-                    dst.left,
-                    dst.top,
-                    dst.right - dst.left,
-                    dst.bottom - dst.top,
-                    self.mem_dc,
-                    0,
-                    0,
-                    self.image_width(),
-                    self.image_height(),
-                    SRCCOPY,
-                );
+                if let Some(blit) =
+                    clip_stretch_blt(&dst, &paint_rc, self.image_width(), self.image_height())
+                {
+                    SetStretchBltMode(hdc, HALFTONE);
+                    StretchBlt(
+                        hdc,
+                        blit.dst_x,
+                        blit.dst_y,
+                        blit.dst_w,
+                        blit.dst_h,
+                        self.mem_dc,
+                        blit.src_x,
+                        blit.src_y,
+                        blit.src_w,
+                        blit.src_h,
+                        SRCCOPY,
+                    );
+                }
             }
-            self.paint_selection(hdc);
+            if paint_rc.bottom > TOOLBAR_H + TAB_H && paint_rc.top < rc.bottom - STATUS_H {
+                self.paint_selection(hdc);
+            }
         }
         // Paint chrome AFTER the image so zoomed/panned images never bleed
         // over the toolbar, top tab strip, or bottom status bar.
-        self.paint_chrome(hdc, &rc);
-        ReleaseDC(self.hwnd, hdc);
+        self.paint_chrome(hdc, &rc, &paint_rc);
     }
 
     /// Draw the selection outline, the six modes' shapes and the eight
@@ -133,8 +299,7 @@ impl Preview {
         };
         let (l, t) = map(sel.l, sel.t);
         let (r, b) = map(sel.r, sel.b);
-        let pen = CreatePen(PS_DOT, 1, 0x0000FFFF); // yellow, BGR
-        let old = SelectObject(hdc, pen as *mut _);
+        let old = SelectObject(hdc, self.gdi.sel_pen as *mut _);
         let hollow = GetStockObject(NULL_BRUSH);
         let old_b = SelectObject(hdc, hollow as *mut _);
         match self.sel_mode {
@@ -161,13 +326,12 @@ impl Preview {
         }
         SelectObject(hdc, old_b);
         SelectObject(hdc, old);
-        DeleteObject(pen as *mut _);
 
         // 8 handles: corners, edge midpoints.
         let hx = [l, (l + r) / 2, r];
         let hy = [t, (t + b) / 2, b];
-        let white = CreateSolidBrush(0x00FFFFFF);
-        let black = CreatePen(PS_SOLID, 1, 0x00000000);
+        let oldp = SelectObject(hdc, self.gdi.black_pen as *mut _);
+        let oldb = SelectObject(hdc, hollow as *mut _);
         for (i, &x) in hx.iter().enumerate() {
             for (j, &y) in hy.iter().enumerate() {
                 if i == 1 && j == 1 {
@@ -179,220 +343,208 @@ impl Preview {
                     right: x + 3,
                     bottom: y + 3,
                 };
-                FillRect(hdc, &hr, white);
-                let oldp = SelectObject(hdc, black as *mut _);
-                let oldb = SelectObject(hdc, GetStockObject(NULL_BRUSH) as *mut _);
+                FillRect(hdc, &hr, self.gdi.white_brush);
                 Rectangle(hdc, hr.left, hr.top, hr.right, hr.bottom);
-                SelectObject(hdc, oldb);
-                SelectObject(hdc, oldp);
             }
         }
-        DeleteObject(black as *mut _);
-        DeleteObject(white as *mut _);
+        SelectObject(hdc, oldb);
+        SelectObject(hdc, oldp);
     }
 
     /// Top action band, top tab strip (directly below toolbar), and bottom
-    /// status strip.
-    pub(super) unsafe fn paint_chrome(&self, hdc: HDC, rc: &RECT) {
-        let tb = RECT {
-            left: 0,
-            top: 0,
-            right: rc.right,
-            bottom: TOOLBAR_H,
-        };
-        let brush = CreateSolidBrush(TOOLBAR_BG);
-        FillRect(hdc, &tb, brush);
-        DeleteObject(brush as *mut _);
-        let edge = RECT {
-            left: 0,
-            top: TOOLBAR_H - 1,
-            right: rc.right,
-            bottom: TOOLBAR_H,
-        };
-        let brush = CreateSolidBrush(TOOLBAR_EDGE);
-        FillRect(hdc, &edge, brush);
-        DeleteObject(brush as *mut _);
+    /// status strip. Skips bands that do not intersect `dirty`.
+    pub(super) unsafe fn paint_chrome(&self, hdc: HDC, rc: &RECT, dirty: &RECT) {
+        let need_toolbar = dirty.top < TOOLBAR_H;
+        let tab_top = TOOLBAR_H;
+        let need_tabs = dirty.top < tab_top + TAB_H && dirty.bottom > tab_top;
+        let need_status = dirty.bottom > rc.bottom - STATUS_H;
+        if !need_toolbar && !need_tabs && !need_status {
+            return;
+        }
 
         let old = SelectObject(hdc, GetStockObject(DEFAULT_GUI_FONT));
         SetBkMode(hdc, TRANSPARENT as i32);
         SetTextColor(hdc, 0x0000_0000);
-        let tier = active_tier();
-        let slots = Self::toolbar_buttons();
-        let (_, _, inset) = toolbar_metrics(tier);
-        for r in toolbar_layout(tier, rc.right, &slots) {
-            let label = slots[r.idx].0;
-            let rect = RECT {
-                left: r.left,
-                top: r.top,
-                right: r.left + r.w,
-                bottom: r.top + r.h,
+
+        if need_toolbar {
+            let tb = RECT {
+                left: 0,
+                top: 0,
+                right: rc.right,
+                bottom: TOOLBAR_H,
             };
-            let brush = CreateSolidBrush(0x00FF_FFFF);
-            FillRect(hdc, &rect, brush);
-            DeleteObject(brush as *mut _);
-            let brush = CreateSolidBrush(TOOLBAR_EDGE);
-            windows_sys::Win32::Graphics::Gdi::FrameRect(hdc, &rect, brush);
-            DeleteObject(brush as *mut _);
-            let text = wide(crate::i18n::t(label));
-            let dy = if r.h <= 28 { 7 } else { (r.h - 16) / 2 };
-            TextOutW(
-                hdc,
-                r.left + inset,
-                r.top + dy,
-                text.as_ptr(),
-                (text.len() - 1) as i32,
-            );
-        }
-        // Row 3 carries the image dimensions, like the third dock's
-        // read-only info panel. The dimension segment reuses the
-        // `draw.dimensions` template so the `px` unit follows the active
-        // language (issue #49). The preview holds no object list, so no
-        // object count is appended (issue #71).
-        let dims = crate::i18n::t("draw.dimensions")
-            .replace("{w}", &self.image_width().to_string())
-            .replace("{h}", &self.image_height().to_string());
-        let info = info_line(&dims);
-        let info_w = wide(&info);
-        TextOutW(hdc, 8, 72 + 7, info_w.as_ptr(), (info_w.len() - 1) as i32);
+            FillRect(hdc, &tb, self.gdi.toolbar_bg_brush);
+            let edge = RECT {
+                left: 0,
+                top: TOOLBAR_H - 1,
+                right: rc.right,
+                bottom: TOOLBAR_H,
+            };
+            FillRect(hdc, &edge, self.gdi.toolbar_edge_brush);
 
-        // Tab strip (TIMGFRAME.PageControl1) at the top directly below the
-        // toolbar: every open capture has a tab, an explicit close box, and a
-        // `+` for opening another file.
-        let tab_top = TOOLBAR_H;
-        let tabs = RECT {
-            left: 0,
-            top: tab_top,
-            right: rc.right,
-            bottom: tab_top + TAB_H,
-        };
-        let brush = CreateSolidBrush(TOOLBAR_BG);
-        FillRect(hdc, &tabs, brush);
-        DeleteObject(brush as *mut _);
-        let tab_edge = RECT {
-            left: 0,
-            top: tab_top + TAB_H - 1,
-            right: rc.right,
-            bottom: tab_top + TAB_H,
-        };
-        let brush = CreateSolidBrush(TOOLBAR_EDGE);
-        FillRect(hdc, &tab_edge, brush);
-        DeleteObject(brush as *mut _);
-
-        let mut left = 6;
-        for (i, tab) in self.tabs.iter().enumerate() {
-            let w = 128;
-            if left + w > rc.right - 30 {
-                break;
+            let tier = active_tier();
+            let slots = Self::toolbar_buttons();
+            let (_, _, inset) = toolbar_metrics(tier);
+            for r in toolbar_layout(tier, rc.right, &slots) {
+                let label = slots[r.idx].0;
+                let rect = RECT {
+                    left: r.left,
+                    top: r.top,
+                    right: r.left + r.w,
+                    bottom: r.top + r.h,
+                };
+                FillRect(hdc, &rect, self.gdi.white_brush);
+                windows_sys::Win32::Graphics::Gdi::FrameRect(
+                    hdc,
+                    &rect,
+                    self.gdi.toolbar_edge_brush,
+                );
+                let text = wide(crate::i18n::t(label));
+                let dy = if r.h <= 28 { 7 } else { (r.h - 16) / 2 };
+                TextOutW(
+                    hdc,
+                    r.left + inset,
+                    r.top + dy,
+                    text.as_ptr(),
+                    (text.len() - 1) as i32,
+                );
             }
-            let tr = RECT {
-                left,
+            // Row 3 carries the image dimensions, like the third dock's
+            // read-only info panel. The dimension segment reuses the
+            // `draw.dimensions` template so the `px` unit follows the active
+            // language (issue #49). The preview holds no object list, so no
+            // object count is appended (issue #71).
+            let dims = crate::i18n::t("draw.dimensions")
+                .replace("{w}", &self.image_width().to_string())
+                .replace("{h}", &self.image_height().to_string());
+            let info = info_line(&dims);
+            let info_w = wide(&info);
+            TextOutW(hdc, 8, 72 + 7, info_w.as_ptr(), (info_w.len() - 1) as i32);
+        }
+
+        if need_tabs {
+            // Tab strip (TIMGFRAME.PageControl1) at the top directly below the
+            // toolbar: every open capture has a tab, an explicit close box, and a
+            // `+` for opening another file.
+            let tabs = RECT {
+                left: 0,
+                top: tab_top,
+                right: rc.right,
+                bottom: tab_top + TAB_H,
+            };
+            FillRect(hdc, &tabs, self.gdi.toolbar_bg_brush);
+            let tab_edge = RECT {
+                left: 0,
+                top: tab_top + TAB_H - 1,
+                right: rc.right,
+                bottom: tab_top + TAB_H,
+            };
+            FillRect(hdc, &tab_edge, self.gdi.toolbar_edge_brush);
+
+            let mut left = 6;
+            for (i, tab) in self.tabs.iter().enumerate() {
+                let w = 128;
+                if left + w > rc.right - 30 {
+                    break;
+                }
+                let tr = RECT {
+                    left,
+                    top: tab_top + 2,
+                    right: left + w,
+                    bottom: tab_top + TAB_H - 1,
+                };
+                let bg_brush = if i == self.active_tab {
+                    self.gdi.white_brush
+                } else {
+                    self.gdi.inactive_tab_brush
+                };
+                FillRect(hdc, &tr, bg_brush);
+                windows_sys::Win32::Graphics::Gdi::FrameRect(hdc, &tr, self.gdi.toolbar_edge_brush);
+                if i == self.active_tab {
+                    let ar = RECT {
+                        left: tr.left,
+                        top: tr.top,
+                        right: tr.right,
+                        bottom: tr.top + 2,
+                    };
+                    FillRect(hdc, &ar, self.gdi.active_accent_brush);
+                }
+                let display_name = ops::truncate_tab_name(&tab.name, 14);
+                let name = wide(&display_name);
+                TextOutW(
+                    hdc,
+                    tr.left + 6,
+                    tab_top + 4,
+                    name.as_ptr(),
+                    (name.len() - 1) as i32,
+                );
+                // Close box.
+                MoveToEx(hdc, tr.right - 13, tab_top + 6, std::ptr::null_mut());
+                LineTo(hdc, tr.right - 7, tab_top + 12);
+                MoveToEx(hdc, tr.right - 7, tab_top + 6, std::ptr::null_mut());
+                LineTo(hdc, tr.right - 13, tab_top + 12);
+                left += w + 2;
+            }
+            // Plus button.
+            let plus = RECT {
+                left: left.max(6),
                 top: tab_top + 2,
-                right: left + w,
+                right: left.max(6) + 22,
                 bottom: tab_top + TAB_H - 1,
             };
-            let bg = if i == self.active_tab {
-                0x00FFFFFF
-            } else {
-                0x00E4E4E4
+            FillRect(hdc, &plus, self.gdi.white_brush);
+            windows_sys::Win32::Graphics::Gdi::FrameRect(hdc, &plus, self.gdi.toolbar_edge_brush);
+            let plus_w = wide("+");
+            TextOutW(hdc, plus.left + 6, tab_top + 3, plus_w.as_ptr(), 1);
+        }
+
+        if need_status {
+            // Bottom status bar with `1/N` tab counter, dimensions, zoom %, and selection W×H.
+            let sb = RECT {
+                left: 0,
+                top: rc.bottom - STATUS_H,
+                right: rc.right,
+                bottom: rc.bottom,
             };
-            let brush = CreateSolidBrush(bg);
-            FillRect(hdc, &tr, brush);
-            DeleteObject(brush as *mut _);
-            let brush = CreateSolidBrush(TOOLBAR_EDGE);
-            windows_sys::Win32::Graphics::Gdi::FrameRect(hdc, &tr, brush);
-            DeleteObject(brush as *mut _);
-            if i == self.active_tab {
-                let accent = CreateSolidBrush(0x00D77800);
-                let ar = RECT {
-                    left: tr.left,
-                    top: tr.top,
-                    right: tr.right,
-                    bottom: tr.top + 2,
-                };
-                FillRect(hdc, &ar, accent);
-                DeleteObject(accent as *mut _);
-            }
-            let display_name = ops::truncate_tab_name(&tab.name, 14);
-            let name = wide(&display_name);
+            FillRect(hdc, &sb, self.gdi.toolbar_bg_brush);
+            let sb_edge = RECT {
+                left: 0,
+                top: rc.bottom - STATUS_H,
+                right: rc.right,
+                bottom: rc.bottom - STATUS_H + 1,
+            };
+            FillRect(hdc, &sb_edge, self.gdi.toolbar_edge_brush);
+
+            let zoom_label = if self.fit {
+                format!(
+                    "{} ({:.0}%)",
+                    crate::i18n::t("tb.fit"),
+                    self.effective_zoom_percent()
+                )
+            } else {
+                format!("{:.0}%", self.zoom)
+            };
+            let sel_size = self
+                .sel
+                .filter(|s| !s.is_empty())
+                .map(|s| (s.width(), s.height()));
+            let status = ops::format_status_bar(
+                self.active_tab,
+                self.tabs.len(),
+                self.image_width(),
+                self.image_height(),
+                &zoom_label,
+                sel_size,
+            );
+            let status_w = wide(&status);
             TextOutW(
                 hdc,
-                tr.left + 6,
-                tab_top + 4,
-                name.as_ptr(),
-                (name.len() - 1) as i32,
+                6,
+                rc.bottom - STATUS_H + 3,
+                status_w.as_ptr(),
+                (status_w.len() - 1) as i32,
             );
-            // Close box.
-            MoveToEx(hdc, tr.right - 13, tab_top + 6, std::ptr::null_mut());
-            LineTo(hdc, tr.right - 7, tab_top + 12);
-            MoveToEx(hdc, tr.right - 7, tab_top + 6, std::ptr::null_mut());
-            LineTo(hdc, tr.right - 13, tab_top + 12);
-            left += w + 2;
         }
-        // Plus button.
-        let plus = RECT {
-            left: left.max(6),
-            top: tab_top + 2,
-            right: left.max(6) + 22,
-            bottom: tab_top + TAB_H - 1,
-        };
-        let brush = CreateSolidBrush(0x00FFFFFF);
-        FillRect(hdc, &plus, brush);
-        DeleteObject(brush as *mut _);
-        let brush = CreateSolidBrush(TOOLBAR_EDGE);
-        windows_sys::Win32::Graphics::Gdi::FrameRect(hdc, &plus, brush);
-        DeleteObject(brush as *mut _);
-        let plus_w = wide("+");
-        TextOutW(hdc, plus.left + 6, tab_top + 3, plus_w.as_ptr(), 1);
-
-        // Bottom status bar with `1/N` tab counter, dimensions, zoom %, and selection W×H.
-        let sb = RECT {
-            left: 0,
-            top: rc.bottom - STATUS_H,
-            right: rc.right,
-            bottom: rc.bottom,
-        };
-        let brush = CreateSolidBrush(TOOLBAR_BG);
-        FillRect(hdc, &sb, brush);
-        DeleteObject(brush as *mut _);
-        let sb_edge = RECT {
-            left: 0,
-            top: rc.bottom - STATUS_H,
-            right: rc.right,
-            bottom: rc.bottom - STATUS_H + 1,
-        };
-        let brush = CreateSolidBrush(TOOLBAR_EDGE);
-        FillRect(hdc, &sb_edge, brush);
-        DeleteObject(brush as *mut _);
-
-        let zoom_label = if self.fit {
-            format!(
-                "{} ({:.0}%)",
-                crate::i18n::t("tb.fit"),
-                self.effective_zoom_percent()
-            )
-        } else {
-            format!("{:.0}%", self.zoom)
-        };
-        let sel_size = self
-            .sel
-            .filter(|s| !s.is_empty())
-            .map(|s| (s.width(), s.height()));
-        let status = ops::format_status_bar(
-            self.active_tab,
-            self.tabs.len(),
-            self.image_width(),
-            self.image_height(),
-            &zoom_label,
-            sel_size,
-        );
-        let status_w = wide(&status);
-        TextOutW(
-            hdc,
-            6,
-            rc.bottom - STATUS_H + 3,
-            status_w.as_ptr(),
-            (status_w.len() - 1) as i32,
-        );
         SelectObject(hdc, old);
     }
 
@@ -469,23 +621,15 @@ impl Preview {
             }
             std::slice::from_raw_parts_mut(base, 40).copy_from_slice(&header);
             let pixels = std::slice::from_raw_parts_mut(base.add(40), stride * sh as usize);
+            let mask = mask_sel
+                .map(|sel| selection::SelectionMask::new(sel, self.sel_mode, &self.freehand));
             for row in 0..sh as usize {
                 let sy = (y0 as usize) + (sh as usize - 1 - row);
                 let dy = row * stride;
                 for col in 0..sw as usize {
                     let sx = x0 as usize + col;
-                    let p = match mask_sel {
-                        Some(sel)
-                            if !selection::point_in_selection(
-                                sx as i32,
-                                sy as i32,
-                                sel,
-                                self.sel_mode,
-                                &self.freehand,
-                            ) =>
-                        {
-                            [255, 255, 255, 255]
-                        }
+                    let p = match &mask {
+                        Some(m) if !m.contains(sx as i32, sy as i32) => [255, 255, 255, 255],
                         _ => img.get(sx as u32, sy as u32),
                     };
                     let o = dy + col * 4;
@@ -582,14 +726,21 @@ impl Preview {
                 });
                 return;
             };
-            self.sync_active_tab();
-            let n = self.tabs.len() + 1;
-            self.tabs.push(Tab::new(
-                crate::i18n::t("prev.tab_clipboard").replace("{n}", &n.to_string()),
-                img.clone(),
-            ));
-            self.load_tab_state(self.tabs.len() - 1);
+            self.add_pasted_tab(img);
         }
+    }
+
+    /// Add a clipboard-pasted image as a new dirty tab and switch to it.
+    pub(super) fn add_pasted_tab(&mut self, img: RgbaImage) {
+        self.sync_active_tab();
+        let n = self.tabs.len() + 1;
+        let mut tab = Tab::new(
+            crate::i18n::t("prev.tab_clipboard").replace("{n}", &n.to_string()),
+            img,
+        );
+        tab.dirty = true;
+        self.tabs.push(tab);
+        self.load_tab_state(self.tabs.len() - 1);
     }
 
     /// Print through the registered PNG print verb (the OS print dialog owns
@@ -661,9 +812,10 @@ impl Preview {
     }
 
     /// Pure-disk helper for Save All: writes tab 0 to `base_path` and tab `i`
-    /// (`i >= 1`) to `<stem>_<i+1>.<ext>` in the same directory.
+    /// (`i >= 1`) to `<stem>_<i+1>.<ext>` in the same directory, clearing each
+    /// saved tab's dirty flag.
     pub(super) fn save_all_to_base(
-        &self,
+        &mut self,
         base_path: &std::path::Path,
     ) -> std::io::Result<Vec<std::path::PathBuf>> {
         let parent = base_path
@@ -679,13 +831,14 @@ impl Preview {
             .and_then(|s| s.to_str())
             .unwrap_or("png");
         let mut written = Vec::with_capacity(self.tabs.len());
-        for (i, tab) in self.tabs.iter().enumerate() {
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
             let p = if i == 0 {
                 base_path.to_path_buf()
             } else {
                 parent.join(format!("{stem}_{}.{ext}", i + 1))
             };
             tab.image.save_auto(&p)?;
+            tab.dirty = false;
             written.push(p);
         }
         Ok(written)
@@ -697,7 +850,7 @@ pub(super) unsafe fn make_dib(mem_dc: HDC, w: i32, h: i32) -> (HBITMAP, *mut u8)
     let Some((hbmp, bits)) = crate::win32_gdi::create_top_down_dib(w, h, 32) else {
         return (std::ptr::null_mut(), std::ptr::null_mut());
     };
-    SelectObject(mem_dc, hbmp as *mut std::ffi::c_void);
+    SelectObject(mem_dc, hbmp);
     (hbmp, bits)
 }
 

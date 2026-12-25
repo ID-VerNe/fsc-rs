@@ -822,8 +822,10 @@ fn number_badge_flattens_visible_pixels() {
     };
     let flat = b.flatten(&base, 40, 40, &font);
     let changed = flat
-        .chunks_exact(4)
-        .zip(base.chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(base.as_chunks::<4>().0.iter())
         .filter(|(a, c)| a != c)
         .count();
     assert!(changed > 20, "number badge painted only {changed} px");
@@ -2443,7 +2445,7 @@ fn paint_with_base_magnifier_samples_base_and_below_objects() {
     let (w, h) = (40usize, 40usize);
     // Base screenshot: solid blue.
     let mut base = vec![0u8; w * h * 4];
-    for px in base.chunks_exact_mut(4) {
+    for px in base.as_chunks_mut::<4>().0 {
         px.copy_from_slice(&[0, 0, 220, 255]);
     }
     // Put a green filled rect right at the center (18..22, 18..22) below the
@@ -2655,7 +2657,14 @@ fn text_bold_italic_underline_render_distinctly() {
     let Some(font) = raster::default_font() else {
         return;
     };
-    let count_lit = |c: &Canvas| c.data.chunks_exact(4).filter(|p| p[3] > 0).count();
+    let count_lit = |c: &Canvas| {
+        c.data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[3] > 0)
+            .count()
+    };
 
     let mut plain = Canvas::new(80, 40);
     plain.draw_text_styled(
@@ -2993,7 +3002,7 @@ fn spotlight_partial_blur_keeps_selection_sharp_and_blurs_background() {
 fn pixel_patch_undo_redo_roundtrips_and_saves_memory() {
     let (w, h) = (128usize, 128usize);
     let mut data = vec![0u8; w * h * 4];
-    for (idx, chunk) in data.chunks_exact_mut(4).enumerate() {
+    for (idx, chunk) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         chunk[0] = (idx % 251) as u8;
         chunk[1] = ((idx * 3) % 251) as u8;
         chunk[2] = ((idx * 7) % 251) as u8;
@@ -3152,4 +3161,206 @@ fn shift_ctrl_arrow_resizes_by_10px() {
     b.on_nav_key(egui::Key::ArrowRight, true, true, egui::vec2(200.0, 200.0));
     let r = b.objects[0].geom.bounding();
     assert!((r.max.x - 70.0).abs() < 0.5, "max.x {}", r.max.x);
+}
+
+#[test]
+fn constrained_line_arrow_and_marker_snap_to_45_degrees() {
+    for tool in [Tool::Line, Tool::LLine, Tool::LMarker] {
+        // Horizontal snap (near 0 deg).
+        let mut b = Board::new();
+        b.tool = tool;
+        let from = Pos2::new(100.0, 100.0);
+        b.on_pointer_down(from, false);
+        assert!(b.on_pointer_drag_with_modifiers(Pos2::new(200.0, 112.0), true));
+        b.on_pointer_up(Pos2::new(200.0, 112.0));
+        let Geom::Points { pts, .. } = &b.objects[0].geom else {
+            panic!("{tool:?} must produce Points");
+        };
+        assert_eq!(pts[0], from);
+        assert!(
+            (pts[1].y - from.y).abs() < 1e-4 && pts[1].x > from.x,
+            "{tool:?} near-horizontal must snap to 0 deg: {:?}",
+            pts
+        );
+
+        // 45-degree diagonal snap (both positive and negative quadrants).
+        for (target, sx, sy) in [
+            (Pos2::new(180.0, 165.0), 1.0_f32, 1.0_f32),
+            (Pos2::new(20.0, 165.0), -1.0, 1.0),
+            (Pos2::new(20.0, 35.0), -1.0, -1.0),
+            (Pos2::new(180.0, 35.0), 1.0, -1.0),
+        ] {
+            let mut b = Board::new();
+            b.tool = tool;
+            b.on_pointer_down(from, false);
+            assert!(b.on_pointer_drag_with_modifiers(target, true));
+            let Geom::Points { pts, .. } = &b.objects[0].geom else {
+                panic!("{tool:?} must produce Points");
+            };
+            let dx = pts[1].x - from.x;
+            let dy = pts[1].y - from.y;
+            assert!(
+                (dx.abs() - dy.abs()).abs() < 1e-3,
+                "{tool:?} diagonal must have |dx|==|dy|, got ({dx}, {dy})"
+            );
+            assert_eq!(dx.signum(), sx);
+            assert_eq!(dy.signum(), sy);
+        }
+
+        // Vertical snap (near 270 deg / -90 deg).
+        let mut b = Board::new();
+        b.tool = tool;
+        b.on_pointer_down(from, false);
+        assert!(b.on_pointer_drag_with_modifiers(Pos2::new(108.0, 20.0), true));
+        let Geom::Points { pts, .. } = &b.objects[0].geom else {
+            panic!("{tool:?} must produce Points");
+        };
+        assert!(
+            (pts[1].x - from.x).abs() < 1e-4 && pts[1].y < from.y,
+            "{tool:?} near-vertical must snap to -90 deg: {:?}",
+            pts
+        );
+    }
+
+    // Zero-length constrained drag must not produce NaN.
+    let mut o = DrawObject::new(
+        1,
+        Kind::Line,
+        Geom::Points {
+            pts: vec![Pos2::new(50.0, 50.0)],
+            closed: false,
+        },
+    );
+    apply_create(
+        &mut o,
+        Pos2::new(50.0, 50.0),
+        Pos2::new(50.0, 50.0),
+        Tool::Line,
+        true,
+    );
+    let Geom::Points { pts, .. } = &o.geom else {
+        panic!("Line must produce Points");
+    };
+    assert_eq!(pts[0], Pos2::new(50.0, 50.0));
+    assert_eq!(pts[1], Pos2::new(50.0, 50.0));
+    assert!(pts[1].x.is_finite() && pts[1].y.is_finite());
+}
+
+#[test]
+fn constrained_rect_and_ellipse_lock_to_square_across_quadrants() {
+    let origin = Pos2::new(100.0, 100.0);
+    let cases = [
+        // (target, expected_min, expected_max)
+        (
+            Pos2::new(180.0, 140.0),
+            Pos2::new(100.0, 100.0),
+            Pos2::new(180.0, 180.0),
+        ),
+        (
+            Pos2::new(40.0, 190.0),
+            Pos2::new(10.0, 100.0),
+            Pos2::new(100.0, 190.0),
+        ),
+        (
+            Pos2::new(170.0, 60.0),
+            Pos2::new(100.0, 30.0),
+            Pos2::new(170.0, 100.0),
+        ),
+        (
+            Pos2::new(60.0, 20.0),
+            Pos2::new(20.0, 20.0),
+            Pos2::new(100.0, 100.0),
+        ),
+    ];
+
+    for tool in [
+        Tool::Rectangle1,
+        Tool::Rectangle2,
+        Tool::Ellipse1,
+        Tool::Ellipse2,
+    ] {
+        for (target, exp_min, exp_max) in cases {
+            let mut b = Board::new();
+            b.tool = tool;
+            b.on_pointer_down(origin, false);
+            assert!(b.on_pointer_drag_with_modifiers(target, true));
+            b.on_pointer_up(target);
+            let r = b.objects[0].geom.bounding();
+            assert!(
+                (r.width() - r.height()).abs() < 1e-4,
+                "{tool:?} constrained box must be 1:1, got {r:?}"
+            );
+            assert_eq!(
+                r.min, exp_min,
+                "{tool:?} min mismatch for target {target:?}"
+            );
+            assert_eq!(
+                r.max, exp_max,
+                "{tool:?} max mismatch for target {target:?}"
+            );
+        }
+    }
+
+    // Zero-length constrained box must stay finite and anchored at origin.
+    let mut o = rect_obj(0.0, 0.0, 0.0, 0.0);
+    apply_create(&mut o, origin, origin, Tool::Rectangle1, true);
+    let r = o.geom.bounding();
+    assert_eq!(r.min, origin);
+    assert_eq!(r.max, origin);
+}
+
+#[test]
+fn text_edit_cursor_supports_utf8_navigation_mid_string_edits_and_clamping() {
+    let mut b = Board::new();
+    let mut o = DrawObject::new(
+        1,
+        Kind::Text,
+        Geom::Box {
+            l: 0.0,
+            t: 0.0,
+            r: 200.0,
+            b: 80.0,
+            round: 0.0,
+            oval: false,
+        },
+    );
+    o.text.text = "你好😀!".to_owned();
+    b.objects.push(o);
+    b.begin_text_edit(0);
+
+    let edit = b.text_edit.as_mut().expect("text_edit active");
+    assert_eq!(edit.cursor, "你好😀!".len());
+
+    // Move left over '!' and '😀', insert '世' between '好' and '😀'.
+    assert!(edit.move_left());
+    assert!(edit.move_left());
+    assert!(edit.insert_str("世"));
+    assert_eq!(edit.draft, "你好世😀!");
+
+    // Delete forward removes '😀' (4-byte UTF-8).
+    assert!(edit.delete_forward());
+    assert_eq!(edit.draft, "你好世!");
+
+    // Backspace removes '世' (3-byte UTF-8).
+    assert!(edit.backspace());
+    assert_eq!(edit.draft, "你好!");
+
+    // Home / End on multi-line text.
+    edit.insert_char('\n');
+    edit.insert_str("abc");
+    assert_eq!(edit.draft, "你好\nabc!");
+    assert_eq!(edit.caret_line_context(), (1, "abc", "abc!"));
+
+    assert!(edit.move_home());
+    assert_eq!(edit.caret_line_context(), (1, "", "abc!"));
+    assert!(edit.move_end());
+    assert_eq!(edit.caret_line_context(), (1, "abc!", "abc!"));
+
+    // Clamping: invalid mid-codepoint and out-of-bounds cursors never panic.
+    edit.cursor = 1; // inside '你' (bytes 0..3)
+    assert_eq!(edit.clamped_cursor(), 0);
+    assert!(!edit.backspace());
+    edit.cursor = 9999;
+    assert_eq!(edit.clamped_cursor(), edit.draft.len());
+    assert!(!edit.delete_forward());
 }

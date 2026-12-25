@@ -249,6 +249,7 @@ pub fn polygon_bbox(points: &[(i32, i32)], max_w: i32, max_h: i32) -> Option<(i3
 }
 
 /// Even-odd ray-casting test for whether `(px, py)` lies inside `poly`.
+#[allow(dead_code)]
 pub fn point_in_polygon(px: f64, py: f64, poly: &[(i32, i32)]) -> bool {
     let n = poly.len();
     if n < 3 {
@@ -270,8 +271,27 @@ pub fn point_in_polygon(px: f64, py: f64, poly: &[(i32, i32)]) -> bool {
     inside
 }
 
+/// Convert a floating-point scanline intersection `x_int` into the exact
+/// integer column threshold `k` such that `(sx as f64 + 0.5) < x_int` iff
+/// `sx < k`, clamped to `[min_x, max_x]`.
+#[inline]
+fn scanline_col_bound(x_int: f64, min_x: i32, max_x: i32) -> i32 {
+    let v = (x_int - 0.5).ceil();
+    if v <= min_x as f64 {
+        min_x
+    } else if v >= max_x as f64 {
+        max_x
+    } else {
+        v as i32
+    }
+}
+
 /// Crop the bounding box of `poly` from a 24-bit BGR `master` image and mask
 /// every pixel whose centre lies outside `poly` to `backdrop_bgr`.
+///
+/// Uses an Active Edge Table (scanline intersection filling) over `[y0, y0 + h)`
+/// so complexity is `O(W * H + H * K + V)` instead of `O(W * H * V)` while
+/// preserving exact pixel-centre parity with [`point_in_polygon`].
 ///
 /// Returns `(min_x, min_y, width, height, pixels_bgr)` in image coordinates.
 pub fn crop_polygon_bgr(
@@ -288,25 +308,114 @@ pub fn crop_polygon_bgr(
         return None;
     }
 
-    let mut out = vec![0u8; (w as usize) * (h as usize) * 3];
-    for row in 0..h {
-        let sy = y0 + row;
+    #[derive(Clone, Copy)]
+    struct Edge {
+        xi: f64,
+        yi: f64,
+        xj: f64,
+        yj: f64,
+        y_end: i32,
+    }
+
+    let h_usize = h as usize;
+    let w_usize = w as usize;
+    let x1 = x0 + w;
+    let y1 = y0 + h;
+
+    // Bucket non-horizontal edges by their first intersected scanline row in
+    // `[y0, y0 + h)`. For integer vertices and half-integer scanlines
+    // `py = sy + 0.5`, `(yi > py) != (yj > py)` holds iff `min(yi, yj) <= sy < max(yi, yj)`.
+    let mut buckets: Vec<Vec<Edge>> = vec![Vec::new(); h_usize];
+    let n = poly.len();
+    let mut j = n - 1;
+    for i in 0..n {
+        let (p_xi, p_yi) = poly[i];
+        let (p_xj, p_yj) = poly[j];
+        j = i;
+        if p_yi == p_yj {
+            continue;
+        }
+        let y_min = p_yi.min(p_yj);
+        let y_max = p_yi.max(p_yj);
+        let sy_start = y_min.max(y0);
+        let sy_end = y_max.min(y1);
+        if sy_start >= sy_end {
+            continue;
+        }
+        buckets[(sy_start - y0) as usize].push(Edge {
+            xi: p_xi as f64,
+            yi: p_yi as f64,
+            xj: p_xj as f64,
+            yj: p_yj as f64,
+            y_end: sy_end,
+        });
+    }
+
+    let mut out = vec![0u8; w_usize * h_usize * 3];
+    let mut active: Vec<Edge> = Vec::new();
+    let mut xs: Vec<f64> = Vec::new();
+    let row_bytes = w_usize * 3;
+
+    for row in 0..h_usize {
+        let sy = y0 + row as i32;
+        active.retain(|e| sy < e.y_end);
+        if !buckets[row].is_empty() {
+            active.extend_from_slice(&buckets[row]);
+        }
+
+        let dst_row = row * row_bytes;
+        if active.len() < 2 {
+            for col in 0..w_usize {
+                let d = dst_row + col * 3;
+                out[d] = backdrop_bgr[0];
+                out[d + 1] = backdrop_bgr[1];
+                out[d + 2] = backdrop_bgr[2];
+            }
+            continue;
+        }
+
         let py = sy as f64 + 0.5;
+        xs.clear();
+        for e in &active {
+            // Exact same formula as `point_in_polygon` for bit-for-bit parity.
+            xs.push((e.xj - e.xi) * (py - e.yi) / (e.yj - e.yi) + e.xi);
+        }
+        xs.sort_unstable_by(|a, b| a.total_cmp(b));
+
         let src_row = sy as usize * stride;
-        let dst_row = row as usize * (w as usize) * 3;
-        for col in 0..w {
-            let sx = x0 + col;
-            let px = sx as f64 + 0.5;
-            let dst = dst_row + col as usize * 3;
-            if point_in_polygon(px, py, poly) {
-                let src = src_row + sx as usize * 3;
-                out[dst] = master[src];
-                out[dst + 1] = master[src + 1];
-                out[dst + 2] = master[src + 2];
-            } else {
-                out[dst] = backdrop_bgr[0];
-                out[dst + 1] = backdrop_bgr[1];
-                out[dst + 2] = backdrop_bgr[2];
+        let mut cursor = x0;
+        let mut pair = xs.chunks_exact(2);
+        for span in &mut pair {
+            let s = scanline_col_bound(span[0], x0, x1);
+            let e = scanline_col_bound(span[1], x0, x1);
+            if s > cursor {
+                let c0 = (cursor - x0) as usize;
+                let c1 = (s - x0) as usize;
+                for col in c0..c1 {
+                    let d = dst_row + col * 3;
+                    out[d] = backdrop_bgr[0];
+                    out[d + 1] = backdrop_bgr[1];
+                    out[d + 2] = backdrop_bgr[2];
+                }
+            }
+            if e > s {
+                let c0 = (s - x0) as usize;
+                let len = (e - s) as usize * 3;
+                let src_off = src_row + s as usize * 3;
+                let dst_off = dst_row + c0 * 3;
+                out[dst_off..dst_off + len].copy_from_slice(&master[src_off..src_off + len]);
+            }
+            if e > cursor {
+                cursor = e;
+            }
+        }
+        if cursor < x1 {
+            let c0 = (cursor - x0) as usize;
+            for col in c0..w_usize {
+                let d = dst_row + col * 3;
+                out[d] = backdrop_bgr[0];
+                out[d + 1] = backdrop_bgr[1];
+                out[d + 2] = backdrop_bgr[2];
             }
         }
     }
@@ -522,7 +631,7 @@ fn paint_overlay(st: &FreehandState) {
         let pts = &st.builder.points;
         if pts.len() >= 2 {
             let pen_w = if st.dpi >= 192 { 3 } else { 2 };
-            let pen = CreatePen(PS_SOLID as i32, pen_w, OUTLINE_COLOR);
+            let pen = CreatePen(PS_SOLID, pen_w, OUTLINE_COLOR);
             if !pen.is_null() {
                 let old_pen = SelectObject(st.work.dc(), pen as _);
                 let gdi_pts: Vec<POINT> = pts.iter().map(|&(x, y)| POINT { x, y }).collect();
@@ -532,7 +641,7 @@ fn paint_overlay(st: &FreehandState) {
             }
             // Faint closing segment from last point back to first.
             if pts.len() >= 3 {
-                let pen = CreatePen(PS_SOLID as i32, 1, CLOSE_LINE_COLOR);
+                let pen = CreatePen(PS_SOLID, 1, CLOSE_LINE_COLOR);
                 if !pen.is_null() {
                     let old_pen = SelectObject(st.work.dc(), pen as _);
                     let close_pts = [
@@ -843,5 +952,92 @@ mod tests {
         assert_eq!(b.pointer_move(30, 30), PolygonAction::Repaint);
         assert_eq!(b.pointer_up(10, 30), PolygonAction::Accept);
         assert!(b.points.len() >= 4);
+    }
+
+    #[test]
+    fn crop_polygon_bgr_matches_point_in_polygon_bit_for_bit() {
+        let w = 64i32;
+        let h = 48i32;
+        let stride = ((w as usize * 3) + 3) & !3;
+        let mut master = vec![0u8; stride * h as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let i = y * stride + x * 3;
+                master[i] = ((x * 7 + y * 13) % 251) as u8;
+                master[i + 1] = ((x * 11 + y * 5) % 251) as u8;
+                master[i + 2] = ((x * 17 + y * 3) % 251) as u8;
+            }
+        }
+
+        // Concave C-shape, self-intersecting hourglass, and out-of-bounds clipped star.
+        let cases: &[&[(i32, i32)]] = &[
+            &[
+                (5, 5),
+                (55, 5),
+                (55, 14),
+                (18, 14),
+                (18, 34),
+                (55, 34),
+                (55, 43),
+                (5, 43),
+            ],
+            &[(8, 4), (54, 42), (54, 4), (8, 42)],
+            &[(-10, 10), (30, -8), (72, 24), (40, 56), (12, 28)],
+        ];
+
+        for poly in cases {
+            let (x0, y0, cw, ch, actual) =
+                crop_polygon_bgr(&master, stride, w, h, poly, BACKDROP_BGR).expect("crop");
+            let mut expected = vec![0u8; (cw as usize) * (ch as usize) * 3];
+            for row in 0..ch {
+                let sy = y0 + row;
+                let py = sy as f64 + 0.5;
+                let src_row = sy as usize * stride;
+                let dst_row = row as usize * (cw as usize) * 3;
+                for col in 0..cw {
+                    let sx = x0 + col;
+                    let px = sx as f64 + 0.5;
+                    let dst = dst_row + col as usize * 3;
+                    if point_in_polygon(px, py, poly) {
+                        let src = src_row + sx as usize * 3;
+                        expected[dst..dst + 3].copy_from_slice(&master[src..src + 3]);
+                    } else {
+                        expected[dst..dst + 3].copy_from_slice(&BACKDROP_BGR);
+                    }
+                }
+            }
+            assert_eq!(actual, expected, "scanline crop diverged from ray-casting");
+        }
+    }
+
+    #[test]
+    fn crop_polygon_bgr_handles_1000_vertex_polygon_quickly() {
+        let w = 640i32;
+        let h = 480i32;
+        let stride = ((w as usize * 3) + 3) & !3;
+        let master = vec![42u8; stride * h as usize];
+        let n = 1000usize;
+        let mut poly = Vec::with_capacity(n);
+        for i in 0..n {
+            let theta = (i as f64) * std::f64::consts::TAU / (n as f64);
+            let r = 180.0 + 30.0 * (theta * 7.0).sin();
+            let x = (320.0 + r * theta.cos()).round() as i32;
+            let y = (240.0 + r * theta.sin()).round() as i32;
+            poly.push((x, y));
+        }
+        let t0 = std::time::Instant::now();
+        let (_, _, cw, ch, px) =
+            crop_polygon_bgr(&master, stride, w, h, &poly, BACKDROP_BGR).expect("crop");
+        let elapsed = t0.elapsed();
+        assert!(cw > 300 && ch > 300);
+        assert_eq!(px.len(), (cw as usize) * (ch as usize) * 3);
+        // Centre pixel is inside the star; corner pixel is outside.
+        let center_idx = ((ch / 2) as usize * cw as usize + (cw / 2) as usize) * 3;
+        assert_eq!(&px[center_idx..center_idx + 3], &[42, 42, 42]);
+        assert_eq!(&px[0..3], &BACKDROP_BGR);
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "scanline 1000-vertex crop took unexpectedly long: {elapsed:?}"
+        );
     }
 }
