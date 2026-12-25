@@ -535,6 +535,7 @@ impl Preview {
                 self.image_height(),
                 &zoom_label,
                 sel_size,
+                self.status_message.as_deref(),
             );
             let status_w = wide(&status);
             TextOutW(
@@ -654,9 +655,77 @@ impl Preview {
         }
     }
 
-    /// After a Ctrl+C copy succeeds, close the active tab (switching to an
-    /// adjacent tab if others remain, or destroying the preview window when it
-    /// was the last tab). A failed copy leaves the tab and window open.
+    /// Copy the active selection or whole image, emit visual and assistive-
+    /// technology status feedback on success, or show an error on failure.
+    /// Closes the active tab (or preview window if it is the last tab) only
+    /// when `close_after` is `true` (`Ctrl+Shift+C` / `Copy and Close`).
+    pub(super) fn copy_with_feedback(&mut self, close_after: bool) -> bool {
+        let copied = self.copy_image_or_selection(false);
+        self.finish_copy_with_feedback(copied, close_after);
+        copied
+    }
+
+    /// Apply the post-copy state transitions for a completed copy attempt.
+    /// Split from [`Self::copy_with_feedback`] so headless tests can verify
+    /// success and failure paths without touching the live OS clipboard.
+    pub(super) fn finish_copy_with_feedback(&mut self, copied: bool, close_after: bool) {
+        if !copied {
+            self.notify_copy_failed();
+            return;
+        }
+        if close_after {
+            let closing_window = self.tabs.len() <= 1;
+            if closing_window {
+                if !self.hwnd.is_null() {
+                    unsafe { KillTimer(self.hwnd, STATUS_CLEAR_TIMER) };
+                }
+                self.status_message = None;
+                self.request_close_after_copy(true);
+            } else {
+                self.request_close_after_copy(true);
+                self.set_status_message(crate::i18n::t("prev.status_copied").to_string());
+            }
+        } else {
+            self.set_status_message(crate::i18n::t("prev.status_copied").to_string());
+        }
+    }
+
+    /// Set a transient bottom status bar message, restart the auto-clear
+    /// timer, and raise a Win32 live-region notification for screen readers
+    /// without moving keyboard focus.
+    pub(super) fn set_status_message(&mut self, msg: String) {
+        if !self.hwnd.is_null() {
+            unsafe { KillTimer(self.hwnd, STATUS_CLEAR_TIMER) };
+        }
+        self.status_message = Some(msg);
+        if !self.hwnd.is_null() {
+            unsafe {
+                SetTimer(self.hwnd, STATUS_CLEAR_TIMER, STATUS_CLEAR_MS, None);
+                NotifyWinEvent(
+                    EVENT_OBJECT_LIVEREGIONCHANGED,
+                    self.hwnd,
+                    OBJID_CLIENT,
+                    CHILDID_SELF as i32,
+                );
+            }
+            self.invalidate();
+        }
+    }
+
+    /// Clear any active transient status bar message and stop its timer.
+    pub(super) fn clear_status_message(&mut self) {
+        if !self.hwnd.is_null() {
+            unsafe { KillTimer(self.hwnd, STATUS_CLEAR_TIMER) };
+        }
+        if self.status_message.take().is_some() && !self.hwnd.is_null() {
+            self.invalidate();
+        }
+    }
+
+    /// After an explicit Copy-and-Close (`Ctrl+Shift+C`) succeeds, close the
+    /// active tab (switching to an adjacent tab if others remain, or
+    /// destroying the preview window when it was the last tab). A failed copy
+    /// leaves the tab and window open.
     pub(super) fn request_close_after_copy(&mut self, copied: bool) {
         if !copied {
             return;
