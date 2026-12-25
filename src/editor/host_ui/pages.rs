@@ -144,7 +144,7 @@ impl Page {
         ui.checkbox(&mut st.shadow.on, crate::i18n::t("fld.shadow"));
         if st != before {
             self.board.apply_option(&st);
-            self.dirty = true;
+            self.mark_annot_dirty();
         }
     }
 
@@ -188,7 +188,7 @@ impl Page {
         ui.checkbox(&mut st.shadow.on, crate::i18n::t("fld.shadow"));
         if st != before {
             self.board.apply_option(&st);
-            self.dirty = true;
+            self.mark_annot_dirty();
         }
     }
 
@@ -231,7 +231,7 @@ impl Page {
             });
         if st != before {
             self.board.apply_option(&st);
-            self.dirty = true;
+            self.mark_annot_dirty();
         }
     }
 
@@ -270,7 +270,7 @@ impl Page {
         color_swatch(ui, &mut st.pen_color, "opt magnifier border");
         if st != before {
             self.board.apply_option(&st);
-            self.dirty = true;
+            self.mark_annot_dirty();
         }
     }
 
@@ -299,7 +299,7 @@ impl Page {
         }
         if st != before {
             self.board.apply_option(&st);
-            self.dirty = true;
+            self.mark_annot_dirty();
         }
     }
 
@@ -327,7 +327,7 @@ impl Page {
         }
         if st != before {
             self.board.apply_option(&st);
-            self.dirty = true;
+            self.mark_annot_dirty();
         }
     }
 
@@ -478,7 +478,7 @@ impl Page {
 
         if changed {
             self.board.apply_option(st);
-            self.dirty = true;
+            self.mark_annot_dirty();
         }
     }
 
@@ -605,11 +605,11 @@ impl Page {
 
         if ts != before {
             self.board.apply_text_option(&ts);
-            self.dirty = true;
+            self.mark_annot_dirty();
         }
         if st != style_before {
             self.board.apply_option(&st);
-            self.dirty = true;
+            self.mark_annot_dirty();
         }
     }
 
@@ -675,7 +675,7 @@ impl Page {
 
         if bs != before {
             self.board.apply_badge_option(&bs);
-            self.dirty = true;
+            self.mark_annot_dirty();
         }
     }
 
@@ -691,7 +691,7 @@ impl Page {
         ui.checkbox(&mut st.shadow.on, crate::i18n::t("fld.shadow"));
         if st != before {
             self.board.apply_option(&st);
-            self.dirty = true;
+            self.mark_annot_dirty();
         }
     }
 
@@ -741,7 +741,7 @@ impl Page {
         }
         if es != before {
             self.board.apply_option(&es);
-            self.dirty = true;
+            self.mark_annot_dirty();
         }
     }
 
@@ -808,7 +808,7 @@ impl Page {
                     }
                 }
             }
-            self.dirty = true;
+            self.mark_annot_dirty();
         }
     }
 
@@ -891,7 +891,7 @@ impl Page {
             });
             if self.board.crop_selection() {
                 self.sync_base_dimensions();
-                self.dirty = true;
+                self.mark_annot_dirty();
                 if self.trace_io {
                     let (ox, oy) = origin.unwrap_or((0, 0));
                     eprintln!(
@@ -916,7 +916,7 @@ impl Page {
                 self.board.init_pixel_layer(&b.data, b.width, b.height);
             }
             if self.board.cut_selection() {
-                self.dirty = true;
+                self.mark_annot_dirty();
                 self.status = crate::i18n::t("status.cut").into();
             }
         }
@@ -928,7 +928,7 @@ impl Page {
                 self.board.init_pixel_layer(&b.data, b.width, b.height);
             }
             if self.board.clear_selection() {
-                self.dirty = true;
+                self.mark_annot_dirty();
             }
         }
         let fill_color = self.board.fill_color;
@@ -940,7 +940,7 @@ impl Page {
                 self.board.init_pixel_layer(&b.data, b.width, b.height);
             }
             if self.board.fill_selection(fill_color) {
-                self.dirty = true;
+                self.mark_annot_dirty();
             }
         }
         if ui
@@ -954,7 +954,7 @@ impl Page {
                 self.board.init_pixel_layer(&b.data, b.width, b.height);
             }
             if self.board.spotlight() {
-                self.dirty = true;
+                self.mark_annot_dirty();
             }
         }
         if ui
@@ -975,7 +975,7 @@ impl Page {
                 let x = (self.board.pixel_w as i64 - img.width as i64) / 2;
                 let y = (self.board.pixel_h as i64 - img.height as i64) / 2;
                 if self.board.paste_at(&img, x.max(0), y.max(0)) {
-                    self.dirty = true;
+                    self.mark_annot_dirty();
                     self.status = crate::i18n::t("status.pasted").into();
                 }
             }
@@ -990,7 +990,7 @@ impl Page {
             if let (Some(b), Some(font)) = (self.base.as_ref(), self.font.as_ref()) {
                 self.board.init_pixel_layer(&b.data, b.width, b.height);
                 if self.board.flatten_objects(font, None) {
-                    self.dirty = true;
+                    self.mark_annot_dirty();
                     self.status = crate::i18n::t("status.flattened").into();
                 }
             }
@@ -1113,7 +1113,7 @@ impl Page {
             });
         if st != before {
             self.board.apply_option(&st);
-            self.dirty = true;
+            self.mark_annot_dirty();
         }
         self.show_shadow = open;
     }
@@ -1169,7 +1169,7 @@ impl Page {
         if let Some(ch) = picked {
             let (x, y) = self.insert_center();
             self.board.insert_emoji(ch, x, y);
-            self.dirty = true;
+            self.mark_annot_dirty();
             self.emoji_picker = false;
         } else {
             self.emoji_picker = open;
@@ -1213,7 +1213,7 @@ impl Page {
         if let Some(id) = picked {
             let (x, y) = self.insert_center();
             self.board.insert_cursor(id, x, y);
-            self.dirty = true;
+            self.mark_annot_dirty();
             self.cursor_picker = false;
         } else {
             self.cursor_picker = open;

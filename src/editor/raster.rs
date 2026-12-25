@@ -860,57 +860,168 @@ impl Canvas {
         shape: u8,
         mask: Option<&[bool]>,
     ) {
-        if k <= 0 || r < l || b < t {
+        if k <= 0 || r < l || b < t || self.width == 0 || self.height == 0 {
             return;
         }
+        let l = l.max(0);
+        let t = t.max(0);
+        let r = r.min(self.width as i64 - 1);
+        let b = b.min(self.height as i64 - 1);
+        if r < l || b < t {
+            return;
+        }
+        let lu = l as usize;
+        let tu = t as usize;
         let w = (r - l + 1) as usize;
         let h = (b - t + 1) as usize;
-        // Copy the region out so the source never aliases the write.
-        let mut src = vec![0u8; w * h * 4];
-        for y in 0..h {
-            let sy = ((t + y as i64) as usize) * self.width + l as usize;
-            src[y * w * 4..(y + 1) * w * 4].copy_from_slice(&self.data[sy * 4..sy * 4 + w * 4]);
-        }
-        let px = |x: usize, y: usize| (y * w + x) * 4;
         let k = k as usize;
-        for y in 0..h {
-            for x in 0..w {
-                // Shape mask: 0 = rectangle (always), 1 = rounded, 2 = oval.
-                if !shape_inside(shape, x as f32, y as f32, w, h) {
-                    continue;
+        let stride = self.width;
+
+        if !smooth {
+            // Mosaic / pixelate: iterate over K x K blocks in the outer loop,
+            // compute each disjoint block's average color once, then fill.
+            let mut by = 0usize;
+            while by < h {
+                let ey = (by + k).min(h);
+                let mut bx = 0usize;
+                while bx < w {
+                    let ex = (bx + k).min(w);
+                    let mut sr = 0u32;
+                    let mut sg = 0u32;
+                    let mut sb = 0u32;
+                    let mut n = 0u32;
+                    for yy in by..ey {
+                        let row_base = ((tu + yy) * stride + lu) * 4;
+                        for xx in bx..ex {
+                            let i = row_base + xx * 4;
+                            sr += self.data[i] as u32;
+                            sg += self.data[i + 1] as u32;
+                            sb += self.data[i + 2] as u32;
+                            n += 1;
+                        }
+                    }
+                    if n > 0 {
+                        let ar = (sr / n) as u8;
+                        let ag = (sg / n) as u8;
+                        let ab = (sb / n) as u8;
+                        for yy in by..ey {
+                            let row_base = ((tu + yy) * stride + lu) * 4;
+                            let mask_row = yy * w;
+                            for xx in bx..ex {
+                                if shape != 0 && !shape_inside(shape, xx as f32, yy as f32, w, h) {
+                                    continue;
+                                }
+                                if let Some(m) = mask {
+                                    if !m[mask_row + xx] {
+                                        continue;
+                                    }
+                                }
+                                let di = row_base + xx * 4;
+                                self.data[di] = ar;
+                                self.data[di + 1] = ag;
+                                self.data[di + 2] = ab;
+                            }
+                        }
+                    }
+                    bx += k;
                 }
-                // Optional subset mask (eraser disc / canvas selection).
-                if let Some(m) = mask {
-                    if !m[y * w + x] {
+                by += k;
+            }
+            return;
+        }
+
+        // Smooth box blur: two-pass separable sliding-window O(W * H).
+        // Pass 1 (horizontal): read directly from self.data (no full RGBA copy)
+        // into an intermediate RGB buffer `horiz` of size w * h * 3.
+        let half = k / 2;
+        let mut horiz = vec![0u8; w * h * 3];
+        for y in 0..h {
+            let src_row = ((tu + y) * stride + lu) * 4;
+            let dst_row = y * w * 3;
+            let mut sr = 0u32;
+            let mut sg = 0u32;
+            let mut sb = 0u32;
+            let mut cur_bx = 0usize;
+            let mut cur_ex = 0usize;
+            for x in 0..w {
+                let target_bx = x.saturating_sub(half);
+                let target_ex = (target_bx + k).min(w);
+                while cur_ex < target_ex {
+                    let si = src_row + cur_ex * 4;
+                    sr += self.data[si] as u32;
+                    sg += self.data[si + 1] as u32;
+                    sb += self.data[si + 2] as u32;
+                    cur_ex += 1;
+                }
+                while cur_bx < target_bx {
+                    let si = src_row + cur_bx * 4;
+                    sr -= self.data[si] as u32;
+                    sg -= self.data[si + 1] as u32;
+                    sb -= self.data[si + 2] as u32;
+                    cur_bx += 1;
+                }
+                let cnt = (cur_ex - cur_bx) as u32;
+                let di = dst_row + x * 3;
+                horiz[di] = (sr / cnt) as u8;
+                horiz[di + 1] = (sg / cnt) as u8;
+                horiz[di + 2] = (sb / cnt) as u8;
+            }
+        }
+
+        // Pass 2 (vertical): row-by-row sliding window using column accumulators
+        // for sequential cache-friendly memory access.
+        let mut col_r = vec![0u32; w];
+        let mut col_g = vec![0u32; w];
+        let mut col_b = vec![0u32; w];
+        let mut cur_by = 0usize;
+        let mut cur_ey = 0usize;
+        for y in 0..h {
+            let target_by = y.saturating_sub(half);
+            let target_ey = (target_by + k).min(h);
+            while cur_ey < target_ey {
+                let h_row = cur_ey * w * 3;
+                for x in 0..w {
+                    let hi = h_row + x * 3;
+                    col_r[x] += horiz[hi] as u32;
+                    col_g[x] += horiz[hi + 1] as u32;
+                    col_b[x] += horiz[hi + 2] as u32;
+                }
+                cur_ey += 1;
+            }
+            while cur_by < target_by {
+                let h_row = cur_by * w * 3;
+                for x in 0..w {
+                    let hi = h_row + x * 3;
+                    col_r[x] -= horiz[hi] as u32;
+                    col_g[x] -= horiz[hi + 1] as u32;
+                    col_b[x] -= horiz[hi + 2] as u32;
+                }
+                cur_by += 1;
+            }
+            let cnt = (cur_ey - cur_by) as u32;
+            let dst_row = ((tu + y) * stride + lu) * 4;
+            let mask_row = y * w;
+            if shape == 0 && mask.is_none() {
+                for x in 0..w {
+                    let di = dst_row + x * 4;
+                    self.data[di] = (col_r[x] / cnt) as u8;
+                    self.data[di + 1] = (col_g[x] / cnt) as u8;
+                    self.data[di + 2] = (col_b[x] / cnt) as u8;
+                }
+            } else {
+                for x in 0..w {
+                    if shape != 0 && !shape_inside(shape, x as f32, y as f32, w, h) {
                         continue;
                     }
-                }
-                // Kernel origin: smooth averages a k-wide window centred on
-                // the pixel; pixelated snaps to a k-aligned block.
-                let (bx, by) = if smooth {
-                    (x.saturating_sub(k / 2), y.saturating_sub(k / 2))
-                } else {
-                    ((x / k) * k, (y / k) * k)
-                };
-                let mut sr = 0u32;
-                let mut sg = 0u32;
-                let mut sb = 0u32;
-                let mut n = 0u32;
-                for yy in by..(by + k).min(h) {
-                    for xx in bx..(bx + k).min(w) {
-                        let i = px(xx, yy);
-                        sr += src[i] as u32;
-                        sg += src[i + 1] as u32;
-                        sb += src[i + 2] as u32;
-                        n += 1;
+                    if let Some(m) = mask {
+                        if !m[mask_row + x] {
+                            continue;
+                        }
                     }
-                }
-                if n > 0 {
-                    let di =
-                        (((t + y as i64) as usize) * self.width + ((l + x as i64) as usize)) * 4;
-                    self.data[di] = (sr / n) as u8;
-                    self.data[di + 1] = (sg / n) as u8;
-                    self.data[di + 2] = (sb / n) as u8;
+                    let di = dst_row + x * 4;
+                    self.data[di] = (col_r[x] / cnt) as u8;
+                    self.data[di + 1] = (col_g[x] / cnt) as u8;
+                    self.data[di + 2] = (col_b[x] / cnt) as u8;
                 }
             }
         }
@@ -1467,5 +1578,140 @@ mod tests {
         let f = font_by_name("Tahoma");
         assert!(f.is_some(), "Tahoma should resolve on Windows");
         assert!(font_by_name("NoSuchFontFace12345").is_none());
+    }
+
+    /// Naive O(W*H*K^2) reference implementation used to verify separable blur
+    /// and block-based mosaic against exact baseline behavior.
+    fn naive_blur_region(
+        src_data: &[u8],
+        width: usize,
+        l: usize,
+        t: usize,
+        r: usize,
+        b: usize,
+        k: usize,
+        smooth: bool,
+    ) -> Vec<u8> {
+        let mut out = src_data.to_vec();
+        let w = r - l + 1;
+        let h = b - t + 1;
+        for y in 0..h {
+            for x in 0..w {
+                let (bx, by) = if smooth {
+                    (x.saturating_sub(k / 2), y.saturating_sub(k / 2))
+                } else {
+                    ((x / k) * k, (y / k) * k)
+                };
+                let (mut sr, mut sg, mut sb, mut n) = (0u32, 0u32, 0u32, 0u32);
+                for yy in by..(by + k).min(h) {
+                    for xx in bx..(bx + k).min(w) {
+                        let i = ((t + yy) * width + (l + xx)) * 4;
+                        sr += src_data[i] as u32;
+                        sg += src_data[i + 1] as u32;
+                        sb += src_data[i + 2] as u32;
+                        n += 1;
+                    }
+                }
+                let di = ((t + y) * width + (l + x)) * 4;
+                out[di] = (sr / n) as u8;
+                out[di + 1] = (sg / n) as u8;
+                out[di + 2] = (sb / n) as u8;
+            }
+        }
+        out
+    }
+
+    fn patterned_canvas(w: usize, h: usize) -> Canvas {
+        let mut data = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                data[i] = ((x * 13 + y * 7) % 256) as u8;
+                data[i + 1] = ((x * 5 + y * 17) % 256) as u8;
+                data[i + 2] = ((x * 29 + y * 3) % 256) as u8;
+                data[i + 3] = 255;
+            }
+        }
+        Canvas::from_rgba(w, h, data)
+    }
+
+    #[test]
+    fn blur_region_smooth_matches_naive_within_1_lsb_across_edge_cases() {
+        for &(w, h, l, t, r, b, k) in &[
+            (1, 1, 0, 0, 0, 0, 1),
+            (1, 1, 0, 0, 0, 0, 5),
+            (5, 5, 0, 0, 4, 4, 1),
+            (12, 10, 0, 0, 11, 9, 4),
+            (12, 10, 2, 1, 9, 8, 5),
+            (8, 6, 0, 0, 7, 5, 20), // k > w and k > h
+        ] {
+            let mut c = patterned_canvas(w, h);
+            let expected = naive_blur_region(&c.data, w, l, t, r, b, k, true);
+            c.blur_region(
+                l as i64, t as i64, r as i64, b as i64, k as i64, true, 0, None,
+            );
+            for (idx, (&got, &exp)) in c.data.iter().zip(expected.iter()).enumerate() {
+                assert!(
+                    got.abs_diff(exp) <= 1,
+                    "smooth mismatch at byte {idx} for ({w}x{h}, k={k}): got {got}, expected {exp}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn blur_region_mosaic_matches_naive_exact_across_edge_cases() {
+        for &(w, h, l, t, r, b, k) in &[
+            (1, 1, 0, 0, 0, 0, 1),
+            (7, 5, 0, 0, 6, 4, 3),
+            (16, 12, 3, 2, 13, 10, 4),
+            (8, 6, 0, 0, 7, 5, 20),
+        ] {
+            let mut c = patterned_canvas(w, h);
+            let expected = naive_blur_region(&c.data, w, l, t, r, b, k, false);
+            c.blur_region(
+                l as i64, t as i64, r as i64, b as i64, k as i64, false, 0, None,
+            );
+            assert_eq!(
+                c.data, expected,
+                "mosaic exact mismatch for ({w}x{h}, k={k})"
+            );
+        }
+    }
+
+    #[test]
+    fn blur_region_k_zero_is_noop_and_mask_restricts_writes() {
+        let mut c = patterned_canvas(8, 8);
+        let orig = c.data.clone();
+        c.blur_region(0, 0, 7, 7, 0, true, 0, None);
+        assert_eq!(c.data, orig);
+
+        let mut mask = vec![false; 16];
+        mask[0] = true; // only (2, 2)
+        c.blur_region(2, 2, 5, 5, 3, false, 0, Some(&mask));
+        // Unmasked pixel inside region stays untouched.
+        assert_eq!(
+            &c.data[(3 * 8 + 3) * 4..(3 * 8 + 3) * 4 + 4],
+            &orig[(3 * 8 + 3) * 4..(3 * 8 + 3) * 4 + 4]
+        );
+    }
+
+    #[test]
+    #[ignore = "4K micro-benchmark; run with cargo test --release -- --ignored --nocapture"]
+    fn bench_4k_blur_and_mosaic() {
+        let (w, h) = (3840usize, 2160usize);
+        let base = patterned_canvas(w, h);
+
+        let mut c_blur = Canvas::from_rgba(w, h, base.data.clone());
+        let t0 = std::time::Instant::now();
+        c_blur.blur_region(0, 0, w as i64 - 1, h as i64 - 1, 12, true, 0, None);
+        let dt_blur = t0.elapsed();
+
+        let mut c_mosaic = Canvas::from_rgba(w, h, base.data);
+        let t1 = std::time::Instant::now();
+        c_mosaic.blur_region(0, 0, w as i64 - 1, h as i64 - 1, 12, false, 0, None);
+        let dt_mosaic = t1.elapsed();
+
+        println!("4K (3840x2160) k=12: separable blur={dt_blur:?}, block mosaic={dt_mosaic:?}");
     }
 }

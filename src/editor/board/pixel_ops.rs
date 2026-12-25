@@ -75,7 +75,7 @@ impl Board {
     /// spotlight edge feather. Only masked pixels are read back; the
     /// propagation itself runs over the whole region bbox so a 0 seed
     /// travelling in from the bottom-right (or any diagonal) is not lost.
-    fn feather_dist(&self, region: &SelRegion, mask: &[bool], dist: &mut [i64]) {
+    fn feather_dist(&self, region: &SelRegion, mask: &[bool], dist: &mut [u16]) {
         let w = self.pixel_w;
         let h = self.pixel_h;
         let l = (region.rect.min.x.floor() as i64).max(0) as usize;
@@ -85,18 +85,9 @@ impl Board {
         if r < l || b < t {
             return;
         }
-        // Two-pass chamfer distance over the region bbox. Seeds: every
-        // pixel adjacent to unmasked background (including the canvas
-        // border and anything outside the region bbox) is 0; deeper
-        // masked pixels are BIG. Pass 1 sweeps forward reading the
-        // left/up neighbours, pass 2 sweeps backward reading the
-        // right/down neighbours — the pairing must match the sweep
-        // direction or diagonal seeds never propagate (the earlier bug:
-        // a reverse sweep reading left/up neighbours lost the 0 coming
-        // in from the bottom-right, so the selection centre measured 2
-        // instead of 3). `saturating_add` keeps the sentinel from
-        // overflowing.
-        const BIG: i64 = i64::MAX / 4;
+        // Two-pass chamfer distance over the region bbox using u16 (saturating
+        // at u16::MAX for arbitrarily large images, 4x smaller than i64).
+        const BIG: u16 = u16::MAX;
         for y in t..=b {
             for x in l..=r {
                 let i = y * w + x;
@@ -140,21 +131,48 @@ impl Board {
         }
     }
 
+    /// Clipped pixel-layer bounding box `(x, y, w, h)` of the current canvas
+    /// selection, or `None` when empty or out of bounds.
+    fn selection_bbox(&self) -> Option<(usize, usize, usize, usize)> {
+        let regions = self.canvas_selection.as_ref()?;
+        if regions.is_empty() || self.pixel_w == 0 || self.pixel_h == 0 {
+            return None;
+        }
+        let (w, h) = (self.pixel_w as i64, self.pixel_h as i64);
+        let mut l = i64::MAX;
+        let mut t = i64::MAX;
+        let mut r = i64::MIN;
+        let mut b = i64::MIN;
+        for reg in regions {
+            l = l.min((reg.rect.min.x.floor() as i64).max(0));
+            t = t.min((reg.rect.min.y.floor() as i64).max(0));
+            r = r.max((reg.rect.max.x.ceil() as i64).min(w - 1));
+            b = b.max((reg.rect.max.y.ceil() as i64).min(h - 1));
+        }
+        if r < l || b < t {
+            return None;
+        }
+        Some((
+            l as usize,
+            t as usize,
+            (r - l + 1) as usize,
+            (b - t + 1) as usize,
+        ))
+    }
+
     /// Clear (erase to transparent) the canvas selection. One undo
     /// checkpoint. No-op without a selection or pixel layer.
     pub fn clear_selection(&mut self) -> bool {
-        let Some(regions) = self.canvas_selection.as_ref() else {
+        let Some((bx, by, bw, bh)) = self.selection_bbox() else {
             return false;
         };
-        if regions.is_empty() {
-            return false;
-        }
         if self.pixels.is_none() {
             return false;
         }
         let mask = self.selection_mask();
-        let before = self.pixels.clone().unwrap_or_default();
-        self.push_undo(UndoSnapshot::Pixels(before));
+        let patch =
+            PixelPatch::capture(self.pixels.as_ref().unwrap(), self.pixel_w, bx, by, bw, bh);
+        self.push_undo(UndoSnapshot::PixelPatch(patch));
         let pixels = self.pixels.as_mut().unwrap();
         let mut c = raster::Canvas::from_rgba(self.pixel_w, self.pixel_h, std::mem::take(pixels));
         c.clear_region(
@@ -165,6 +183,7 @@ impl Board {
             Some(&mask),
         );
         *pixels = c.data;
+        self.bump_pixel_version();
         self.modified = true;
         true
     }
@@ -173,18 +192,16 @@ impl Board {
     /// `FillSelColor`). One undo checkpoint. No-op without a selection or
     /// pixel layer.
     pub fn fill_selection(&mut self, color: Color32) -> bool {
-        let Some(regions) = self.canvas_selection.as_ref() else {
+        let Some((bx, by, bw, bh)) = self.selection_bbox() else {
             return false;
         };
-        if regions.is_empty() {
-            return false;
-        }
         if self.pixels.is_none() {
             return false;
         }
         let mask = self.selection_mask();
-        let before = self.pixels.clone().unwrap_or_default();
-        self.push_undo(UndoSnapshot::Pixels(before));
+        let patch =
+            PixelPatch::capture(self.pixels.as_ref().unwrap(), self.pixel_w, bx, by, bw, bh);
+        self.push_undo(UndoSnapshot::PixelPatch(patch));
         let pixels = self.pixels.as_mut().unwrap();
         let fill = [color.r(), color.g(), color.b(), color.a()];
         for (i, &inside) in mask.iter().enumerate() {
@@ -193,6 +210,7 @@ impl Board {
                 pixels[di..di + 4].copy_from_slice(&fill);
             }
         }
+        self.bump_pixel_version();
         self.modified = true;
         true
     }
@@ -260,6 +278,7 @@ impl Board {
         self.pixel_w = nw;
         self.pixel_h = nh;
         self.canvas_selection = None;
+        self.bump_pixel_version();
         self.modified = true;
         true
     }
@@ -353,6 +372,7 @@ impl Board {
         }
         self.pixel_w = nw as usize;
         self.pixel_h = nh as usize;
+        self.bump_pixel_version();
         self.modified = true;
         true
     }
@@ -396,10 +416,24 @@ impl Board {
         if self.pixels.is_none() || img.width == 0 || img.height == 0 {
             return false;
         }
-        let before = self.pixels.clone().unwrap_or_default();
-        self.push_undo(UndoSnapshot::Pixels(before));
-        let pixels = self.pixels.as_mut().unwrap();
         let (w, h) = (self.pixel_w as i64, self.pixel_h as i64);
+        let dl = x.max(0);
+        let dt = y.max(0);
+        let dr = (x + img.width as i64 - 1).min(w - 1);
+        let db = (y + img.height as i64 - 1).min(h - 1);
+        if dr < dl || db < dt {
+            return false;
+        }
+        let patch = PixelPatch::capture(
+            self.pixels.as_ref().unwrap(),
+            self.pixel_w,
+            dl as usize,
+            dt as usize,
+            (dr - dl + 1) as usize,
+            (db - dt + 1) as usize,
+        );
+        self.push_undo(UndoSnapshot::PixelPatch(patch));
+        let pixels = self.pixels.as_mut().unwrap();
         for py in 0..img.height as i64 {
             for px in 0..img.width as i64 {
                 let dx = x + px;
@@ -426,6 +460,7 @@ impl Board {
                 }
             }
         }
+        self.bump_pixel_version();
         self.modified = true;
         true
     }
@@ -468,6 +503,7 @@ impl Board {
             self.objects.remove(i);
         }
         self.selected.clear();
+        self.bump_pixel_version();
         self.modified = true;
         true
     }
@@ -529,17 +565,22 @@ impl Board {
             return false;
         }
         let mask = self.selection_mask();
+        // Edge feather: pixels near the selection edge blend toward the
+        // darkened background over this many px [U].
+        let feather = (self.spotlight_edge.min(100) as u16) * 12 / 100;
         // Distance from each masked pixel to the nearest unmasked pixel,
-        // for the feather blend. Computed per-region on the region's bbox.
-        let mut dist = vec![i64::MAX; mask.len()];
-        for region in regions {
-            self.feather_dist(region, &mask, &mut dist);
-        }
+        // for the feather blend. Stored as u16 (4x smaller than i64) and
+        // skipped entirely when feather == 0.
+        let dist = if feather > 0 {
+            let mut d = vec![u16::MAX; mask.len()];
+            for region in regions {
+                self.feather_dist(region, &mask, &mut d);
+            }
+            Some(d)
+        } else {
+            None
+        };
         // `regions` borrow ends here; the rest only touches self.pixels.
-        let l = 0i64;
-        let t = 0i64;
-        let r = w as i64 - 1;
-        let b = h as i64 - 1;
         let before = self.pixels.clone().unwrap_or_default();
         self.push_undo(UndoSnapshot::Pixels(before));
         let Some(pixels) = self.pixels.as_mut() else {
@@ -551,21 +592,24 @@ impl Board {
         let keep = 1.0 - dark;
         // Background blur kernel: 0..100 maps to 0..12 px [U].
         let k = (self.spotlight_blur.min(100) as i64 * 12 / 100).max(0);
-        // Edge feather: pixels near the selection edge blend toward the
-        // darkened background over this many px [U].
-        let feather = (self.spotlight_edge.min(100) as i64 * 12 / 100).max(0);
-        for y in t..=b {
-            for x in l..=r {
-                let i = ((y as usize) * w + (x as usize)) * 4;
-                let mi = (y as usize) * w + (x as usize);
-                let inside = mask[mi];
-                if inside {
+        // Track bounding box of unmasked (background) pixels so optional
+        // background blur only processes the necessary region.
+        let mut bg_l = w;
+        let mut bg_t = h;
+        let mut bg_r = 0usize;
+        let mut bg_b = 0usize;
+        let mut any_bg = false;
+        for y in 0..h {
+            for x in 0..w {
+                let mi = y * w + x;
+                let i = mi * 4;
+                if mask[mi] {
                     // Inside the selection: unchanged (lit). With feather,
                     // blend toward dark near the edge.
-                    if feather > 0 {
-                        let d = dist[mi].min(feather);
-                        if d < i64::MAX {
-                            let f = d as f32 / feather as f32;
+                    if let Some(ref d_buf) = dist {
+                        let raw_d = d_buf[mi];
+                        if raw_d < feather {
+                            let f = raw_d as f32 / feather as f32;
                             for ch in 0..3 {
                                 let v = pixels[i + ch] as f32;
                                 pixels[i + ch] = (v * (keep + (1.0 - keep) * f)) as u8;
@@ -574,6 +618,11 @@ impl Board {
                     }
                     continue;
                 }
+                any_bg = true;
+                bg_l = bg_l.min(x);
+                bg_t = bg_t.min(y);
+                bg_r = bg_r.max(x);
+                bg_b = bg_b.max(y);
                 // Outside: darken (and optionally greyscale).
                 let (mut rr, mut gg, mut bb) =
                     (pixels[i] as f32, pixels[i + 1] as f32, pixels[i + 2] as f32);
@@ -588,13 +637,34 @@ impl Board {
                 pixels[i + 2] = (bb * keep) as u8;
             }
         }
-        // Optional background blur, applied after the darkening so the
-        // kernel sees the final values.
-        if k > 0 {
+        // Optional background blur: only blur the unmasked bounding box and
+        // restrict writes to background pixels (`!mask`) so the spotlighted
+        // selection stays sharp and no unnecessary full-canvas blur occurs.
+        if k > 0 && any_bg {
+            let bw = bg_r - bg_l + 1;
+            let bh = bg_b - bg_t + 1;
+            let mut bg_mask = vec![false; bw * bh];
+            for y in 0..bh {
+                let src_row = (bg_t + y) * w + bg_l;
+                let dst_row = y * bw;
+                for x in 0..bw {
+                    bg_mask[dst_row + x] = !mask[src_row + x];
+                }
+            }
             let mut c = raster::Canvas::from_rgba(w, h, std::mem::take(pixels));
-            c.blur_region(0, 0, w as i64 - 1, h as i64 - 1, k, true, 0, None);
+            c.blur_region(
+                bg_l as i64,
+                bg_t as i64,
+                bg_r as i64,
+                bg_b as i64,
+                k,
+                true,
+                0,
+                Some(&bg_mask),
+            );
             *pixels = c.data;
         }
+        self.bump_pixel_version();
         self.modified = true;
         true
     }

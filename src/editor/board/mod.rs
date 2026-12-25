@@ -170,9 +170,18 @@ pub struct Board {
 
     pub undo: Vec<UndoSnapshot>,
     pub redo: Vec<UndoSnapshot>,
+    /// Memory budget for the undo stack (defaults to `UNDO_MEMORY_BUDGET_BYTES`).
+    pub undo_budget_bytes: usize,
+    /// Monotonically incremented whenever `self.pixels` changes, allowing the
+    /// host to skip re-uploading the `"base"` texture on vector-only edits.
+    pub pixel_version: u64,
     pub modified: bool,
 
     // --- interaction scratch ---
+    /// Dirty pixel bounding box `(min_x, min_y, max_x, max_y)` accumulated
+    /// during an in-flight Eraser or Blur drag so `on_pointer_up` can compact
+    /// the full-image undo snapshot into a compact `PixelPatch`.
+    stroke_dirty_bbox: Option<(usize, usize, usize, usize)>,
     drag_origin_screen: Pos2,
     drag_last_screen: Pos2,
     drag_origin_image: Pos2,
@@ -208,12 +217,61 @@ pub struct Board {
     eraser_axis_lock: Option<EraserAxisLock>,
 }
 
+/// Maximum memory retained in `Board::undo` before oldest entries are evicted
+/// (256 MiB), preventing OOM during repeated 4K pixel edits.
+pub const UNDO_MEMORY_BUDGET_BYTES: usize = 256 * 1024 * 1024;
+
+/// Cropped RGBA rectangle saved before a localized pixel operation so undo/redo
+/// stores only the dirty region instead of cloning the entire 4K canvas.
+#[derive(Clone, Debug)]
+pub struct PixelPatch {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+    pub rgba: Vec<u8>,
+}
+
+impl PixelPatch {
+    /// Capture the `[x..x+w, y..y+h)` rectangle from a full `img_w`-wide RGBA buffer.
+    pub fn capture(pixels: &[u8], img_w: usize, x: usize, y: usize, w: usize, h: usize) -> Self {
+        let mut rgba = vec![0u8; w * h * 4];
+        for row in 0..h {
+            let src_off = ((y + row) * img_w + x) * 4;
+            let dst_off = row * w * 4;
+            rgba[dst_off..dst_off + w * 4].copy_from_slice(&pixels[src_off..src_off + w * 4]);
+        }
+        PixelPatch { x, y, w, h, rgba }
+    }
+
+    /// Swap this patch's RGBA bytes in-place with the corresponding rectangle in
+    /// `pixels`, turning an undo patch into a redo patch (and vice versa) with
+    /// zero extra allocations.
+    pub fn swap_with(&mut self, pixels: &mut [u8], img_w: usize) {
+        for row in 0..self.h {
+            let dst_off = ((self.y + row) * img_w + self.x) * 4;
+            let patch_off = row * self.w * 4;
+            let len = self.w * 4;
+            if dst_off + len <= pixels.len() && patch_off + len <= self.rgba.len() {
+                pixels[dst_off..dst_off + len]
+                    .swap_with_slice(&mut self.rgba[patch_off..patch_off + len]);
+            }
+        }
+    }
+
+    pub fn approx_bytes(&self) -> usize {
+        self.rgba.len() + std::mem::size_of::<Self>()
+    }
+}
+
 /// One history entry. Vector edits snapshot the object list (cheap, and it
-/// makes undo trivially correct); pixel edits snapshot the RGBA buffer.
+/// makes undo trivially correct); pixel edits snapshot either a full RGBA
+/// buffer or a localized dirty-rectangle `PixelPatch`.
 #[derive(Clone)]
 pub enum UndoSnapshot {
     Objects(Vec<DrawObject>),
     Pixels(Vec<u8>),
+    PixelPatch(PixelPatch),
     Text {
         before: Box<DrawObject>,
         after: Box<DrawObject>,
@@ -223,6 +281,11 @@ pub enum UndoSnapshot {
     Composite {
         objects: Vec<DrawObject>,
         pixels: Vec<u8>,
+    },
+    /// Localized variant of `Composite` storing only the dirty pixel rectangle.
+    CompositePatch {
+        objects: Vec<DrawObject>,
+        patch: PixelPatch,
     },
     /// A crop (spec 07 §10.2): pixels, canvas dimensions and the object
     /// list all change; one undo step must restore all three.
@@ -234,14 +297,47 @@ pub enum UndoSnapshot {
     },
 }
 
+impl UndoSnapshot {
+    /// Approximate heap memory footprint of this undo entry in bytes.
+    pub fn approx_bytes(&self) -> usize {
+        let obj_bytes = |objs: &[DrawObject]| {
+            objs.len()
+                .saturating_mul(std::mem::size_of::<DrawObject>() + 64)
+        };
+        match self {
+            UndoSnapshot::Objects(v) => obj_bytes(v),
+            UndoSnapshot::Pixels(p) => p.len(),
+            UndoSnapshot::PixelPatch(patch) => patch.approx_bytes(),
+            UndoSnapshot::Text { .. } => std::mem::size_of::<DrawObject>() * 2 + 128,
+            UndoSnapshot::Composite { objects, pixels } => obj_bytes(objects) + pixels.len(),
+            UndoSnapshot::CompositePatch { objects, patch } => {
+                obj_bytes(objects) + patch.approx_bytes()
+            }
+            UndoSnapshot::Crop {
+                pixels, objects, ..
+            } => obj_bytes(objects) + pixels.len(),
+        }
+    }
+}
+
 impl std::fmt::Debug for UndoSnapshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             UndoSnapshot::Objects(v) => write!(f, "Objects({})", v.len()),
             UndoSnapshot::Pixels(_) => f.write_str("Pixels"),
+            UndoSnapshot::PixelPatch(p) => write!(f, "PixelPatch({}x{})", p.w, p.h),
             UndoSnapshot::Text { .. } => f.write_str("Text"),
             UndoSnapshot::Composite { objects, .. } => {
                 write!(f, "Composite({})", objects.len())
+            }
+            UndoSnapshot::CompositePatch { objects, patch } => {
+                write!(
+                    f,
+                    "CompositePatch({}, {}x{})",
+                    objects.len(),
+                    patch.w,
+                    patch.h
+                )
             }
             UndoSnapshot::Crop { .. } => f.write_str("Crop"),
         }
@@ -294,7 +390,10 @@ impl Board {
             next_id: 1,
             undo: Vec::new(),
             redo: Vec::new(),
+            undo_budget_bytes: UNDO_MEMORY_BUDGET_BYTES,
+            pixel_version: 0,
             modified: false,
+            stroke_dirty_bbox: None,
             drag_origin_screen: egui::pos2(0.0, 0.0),
             drag_last_screen: egui::pos2(0.0, 0.0),
             drag_origin_image: Pos2::ZERO,
@@ -396,9 +495,68 @@ impl Board {
 
     // --- history ----------------------------------------------------------
 
+    pub(super) fn bump_pixel_version(&mut self) {
+        self.pixel_version = self.pixel_version.wrapping_add(1);
+    }
+
+    pub(super) fn record_stroke_dirty(&mut self, l: i64, t: i64, r: i64, b: i64) {
+        if self.pixel_w == 0 || self.pixel_h == 0 || r < l || b < t {
+            return;
+        }
+        let cl = l.max(0).min(self.pixel_w as i64 - 1) as usize;
+        let ct = t.max(0).min(self.pixel_h as i64 - 1) as usize;
+        let cr = r.max(0).min(self.pixel_w as i64 - 1) as usize;
+        let cb = b.max(0).min(self.pixel_h as i64 - 1) as usize;
+        if cr < cl || cb < ct {
+            return;
+        }
+        self.stroke_dirty_bbox = Some(match self.stroke_dirty_bbox {
+            Some((ml, mt, mr, mb)) => (ml.min(cl), mt.min(ct), mr.max(cr), mb.max(cb)),
+            None => (cl, ct, cr, cb),
+        });
+    }
+
+    /// Compact the most recent `UndoSnapshot::Composite` (captured at drag start)
+    /// into a `CompositePatch` cropped to `stroke_dirty_bbox`, freeing the full
+    /// 4K pixel clone as soon as the stroke finishes.
+    pub(super) fn compact_last_stroke_undo(&mut self) {
+        let Some((l, t, r, b)) = self.stroke_dirty_bbox.take() else {
+            return;
+        };
+        let w = r - l + 1;
+        let h = b - t + 1;
+        if let Some(last) = self.undo.last_mut() {
+            if let UndoSnapshot::Composite { objects, pixels } = last {
+                if pixels.len() == self.pixel_w * self.pixel_h * 4 {
+                    let patch = PixelPatch::capture(pixels, self.pixel_w, l, t, w, h);
+                    let objs = std::mem::take(objects);
+                    *last = UndoSnapshot::CompositePatch {
+                        objects: objs,
+                        patch,
+                    };
+                }
+            }
+        }
+        self.enforce_undo_budget();
+    }
+
+    /// Total approximate memory currently used by the undo stack.
+    pub fn undo_memory_bytes(&self) -> usize {
+        self.undo.iter().map(UndoSnapshot::approx_bytes).sum()
+    }
+
+    fn enforce_undo_budget(&mut self) {
+        let mut total = self.undo_memory_bytes();
+        while self.undo.len() > 1 && total > self.undo_budget_bytes {
+            let evicted = self.undo.remove(0);
+            total = total.saturating_sub(evicted.approx_bytes());
+        }
+    }
+
     fn push_undo(&mut self, entry: UndoSnapshot) {
         self.undo.push(entry);
         self.redo.clear();
+        self.enforce_undo_budget();
         self.modified = true;
     }
 
@@ -420,8 +578,16 @@ impl Board {
             UndoSnapshot::Pixels(next) => {
                 let now = self.pixels.take();
                 self.pixels = Some(next);
+                self.bump_pixel_version();
                 self.redo
                     .push(UndoSnapshot::Pixels(now.unwrap_or_default()));
+            }
+            UndoSnapshot::PixelPatch(mut patch) => {
+                if let Some(pixels) = self.pixels.as_mut() {
+                    patch.swap_with(pixels, self.pixel_w);
+                    self.bump_pixel_version();
+                }
+                self.redo.push(UndoSnapshot::PixelPatch(patch));
             }
             UndoSnapshot::Text { before, after } => {
                 let id = before.id;
@@ -435,9 +601,22 @@ impl Board {
                 let now_pixels = self.pixels.take();
                 self.objects = objects;
                 self.pixels = Some(pixels);
+                self.bump_pixel_version();
                 self.redo.push(UndoSnapshot::Composite {
                     objects: now_objects,
                     pixels: now_pixels.unwrap_or_default(),
+                });
+            }
+            UndoSnapshot::CompositePatch { objects, mut patch } => {
+                let now_objects = self.objects.clone();
+                self.objects = objects;
+                if let Some(pixels) = self.pixels.as_mut() {
+                    patch.swap_with(pixels, self.pixel_w);
+                    self.bump_pixel_version();
+                }
+                self.redo.push(UndoSnapshot::CompositePatch {
+                    objects: now_objects,
+                    patch,
                 });
             }
             UndoSnapshot::Crop {
@@ -453,6 +632,7 @@ impl Board {
                 self.pixels = Some(pixels);
                 self.pixel_w = w;
                 self.pixel_h = h;
+                self.bump_pixel_version();
                 self.redo.push(UndoSnapshot::Crop {
                     pixels: now_pixels.unwrap_or_default(),
                     w: nw,
@@ -465,6 +645,7 @@ impl Board {
         self.creating_index = None;
         self.multipoint_active = false;
         self.eraser_axis_lock = None;
+        self.stroke_dirty_bbox = None;
         self.state = State::Idle;
         self.clamp_selection();
         self.modified = !self.objects.is_empty();
@@ -481,8 +662,16 @@ impl Board {
             UndoSnapshot::Pixels(next) => {
                 let now = self.pixels.take();
                 self.pixels = Some(next);
+                self.bump_pixel_version();
                 self.undo
                     .push(UndoSnapshot::Pixels(now.unwrap_or_default()));
+            }
+            UndoSnapshot::PixelPatch(mut patch) => {
+                if let Some(pixels) = self.pixels.as_mut() {
+                    patch.swap_with(pixels, self.pixel_w);
+                    self.bump_pixel_version();
+                }
+                self.undo.push(UndoSnapshot::PixelPatch(patch));
             }
             UndoSnapshot::Text { before, after } => {
                 let id = after.id;
@@ -496,9 +685,22 @@ impl Board {
                 let now_pixels = self.pixels.take();
                 self.objects = objects;
                 self.pixels = Some(pixels);
+                self.bump_pixel_version();
                 self.undo.push(UndoSnapshot::Composite {
                     objects: now_objects,
                     pixels: now_pixels.unwrap_or_default(),
+                });
+            }
+            UndoSnapshot::CompositePatch { objects, mut patch } => {
+                let now_objects = self.objects.clone();
+                self.objects = objects;
+                if let Some(pixels) = self.pixels.as_mut() {
+                    patch.swap_with(pixels, self.pixel_w);
+                    self.bump_pixel_version();
+                }
+                self.undo.push(UndoSnapshot::CompositePatch {
+                    objects: now_objects,
+                    patch,
                 });
             }
             UndoSnapshot::Crop {
@@ -514,6 +716,7 @@ impl Board {
                 self.pixels = Some(pixels);
                 self.pixel_w = w;
                 self.pixel_h = h;
+                self.bump_pixel_version();
                 self.undo.push(UndoSnapshot::Crop {
                     pixels: now_pixels.unwrap_or_default(),
                     w: nw,
@@ -526,6 +729,7 @@ impl Board {
         self.creating_index = None;
         self.multipoint_active = false;
         self.eraser_axis_lock = None;
+        self.stroke_dirty_bbox = None;
         self.state = State::Idle;
         self.clamp_selection();
         self.modified = !self.objects.is_empty();
@@ -659,10 +863,40 @@ impl Board {
         if self.objects.iter().all(|o| o.kind != Kind::Blur) {
             return;
         }
-        self.push_undo(UndoSnapshot::Composite {
-            objects: self.objects.clone(),
-            pixels: self.pixels.clone().unwrap_or_default(),
-        });
+        let mut bl = i64::MAX;
+        let mut bt = i64::MAX;
+        let mut br = i64::MIN;
+        let mut bb = i64::MIN;
+        for o in &self.objects {
+            if o.kind == Kind::Blur {
+                if let Geom::Box { l, t, r, b, .. } = o.geom {
+                    bl = bl.min((l.floor() as i64).max(0));
+                    bt = bt.min((t.floor() as i64).max(0));
+                    br = br.max((r.ceil() as i64).min(self.pixel_w as i64 - 1));
+                    bb = bb.max((b.ceil() as i64).min(self.pixel_h as i64 - 1));
+                }
+            }
+        }
+        if let Some(pixels) = self.pixels.as_ref() {
+            if br >= bl && bb >= bt && self.pixel_w > 0 && self.pixel_h > 0 {
+                let patch = PixelPatch::capture(
+                    pixels,
+                    self.pixel_w,
+                    bl as usize,
+                    bt as usize,
+                    (br - bl + 1) as usize,
+                    (bb - bt + 1) as usize,
+                );
+                self.push_undo(UndoSnapshot::CompositePatch {
+                    objects: self.objects.clone(),
+                    patch,
+                });
+            } else {
+                self.push_undo(UndoSnapshot::Objects(self.objects.clone()));
+            }
+        } else {
+            self.push_undo(UndoSnapshot::Objects(self.objects.clone()));
+        }
         let mut style = self.template(self.tool);
         style.blur_style = smooth;
         for i in 0..self.objects.len() {
@@ -731,6 +965,7 @@ impl Board {
             self.pixels = Some(base_rgba.to_vec());
             self.pixel_w = w;
             self.pixel_h = h;
+            self.bump_pixel_version();
         }
     }
 
@@ -769,18 +1004,24 @@ impl Board {
         }
         let tol = self.fill_tolerance as i32;
         let before = self.pixels.clone().unwrap();
-        self.push_undo(UndoSnapshot::Pixels(before));
         let Some(pixels) = self.pixels.as_mut() else {
             return false;
         };
-        // Iterative 4-connected flood fill.
+        // Iterative 4-connected flood fill; track dirty bbox to store a compact PixelPatch.
         let mut stack = vec![(x, y)];
         let mut visited = vec![false; self.pixel_w * self.pixel_h];
+        let mut min_x = self.pixel_w;
+        let mut min_y = self.pixel_h;
+        let mut max_x = 0usize;
+        let mut max_y = 0usize;
+        let mut filled_any = false;
         while let Some((cx, cy)) = stack.pop() {
             if cx < 0 || cy < 0 || cx >= w || cy >= h {
                 continue;
             }
-            let vi = (cy as usize) * self.pixel_w + (cx as usize);
+            let ux = cx as usize;
+            let uy = cy as usize;
+            let vi = uy * self.pixel_w + ux;
             if visited[vi] {
                 continue;
             }
@@ -793,10 +1034,27 @@ impl Board {
                 continue;
             }
             pixels[i..i + 4].copy_from_slice(&fill);
+            filled_any = true;
+            min_x = min_x.min(ux);
+            min_y = min_y.min(uy);
+            max_x = max_x.max(ux);
+            max_y = max_y.max(uy);
             stack.push((cx + 1, cy));
             stack.push((cx - 1, cy));
             stack.push((cx, cy + 1));
             stack.push((cx, cy - 1));
+        }
+        if filled_any {
+            let patch = PixelPatch::capture(
+                &before,
+                self.pixel_w,
+                min_x,
+                min_y,
+                max_x - min_x + 1,
+                max_y - min_y + 1,
+            );
+            self.push_undo(UndoSnapshot::PixelPatch(patch));
+            self.bump_pixel_version();
         }
         self.modified = true;
         true
@@ -825,6 +1083,7 @@ impl Board {
         let mut c = raster::Canvas::from_rgba(self.pixel_w, self.pixel_h, std::mem::take(pixels));
         c.blur_region(l, t, r, b, k, style.blur_style, style.blur_shape, None);
         *pixels = c.data;
+        self.bump_pixel_version();
         self.modified = true;
     }
 

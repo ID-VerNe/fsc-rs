@@ -237,6 +237,7 @@ impl Board {
                 },
             );
             o.style = self.template(self.tool);
+            self.stroke_dirty_bbox = None;
             self.push_undo(UndoSnapshot::Composite {
                 objects: self.objects.clone(),
                 pixels: self.pixels.clone().unwrap_or_default(),
@@ -274,6 +275,7 @@ impl Board {
             // edits and its object record must undo together (Composite).
             let blur = kind == Kind::Blur;
             if blur {
+                self.stroke_dirty_bbox = None;
                 self.push_undo(UndoSnapshot::Composite {
                     objects: self.objects.clone(),
                     pixels: self.pixels.clone().unwrap_or_default(),
@@ -408,6 +410,10 @@ impl Board {
                         }
                         if let (Some(a), Some(pixels)) = (last, self.pixels.as_mut()) {
                             let steps = ((ip - a).length() as i64).max(1);
+                            let min_px = (a.x.min(ip.x) as i64) - radius;
+                            let min_py = (a.y.min(ip.y) as i64) - radius;
+                            let max_px = (a.x.max(ip.x) as i64) + radius;
+                            let max_py = (a.y.max(ip.y) as i64) + radius;
                             let mut c = raster::Canvas::from_rgba(
                                 self.pixel_w,
                                 self.pixel_h,
@@ -420,6 +426,8 @@ impl Board {
                                 c.erase_disc(px, py, radius, blur);
                             }
                             *pixels = c.data;
+                            self.record_stroke_dirty(min_px, min_py, max_px, max_py);
+                            self.bump_pixel_version();
                         }
                     } else if self.tool == Tool::Polyline {
                         // Freehand polyline: accumulate drag points smoothly.
@@ -463,13 +471,12 @@ impl Board {
                                 let style = o.style.clone();
                                 let geom = o.geom.clone();
                                 if let Geom::Box { l, t, r, b, .. } = geom {
-                                    self.blur_rect(
-                                        (l.floor() as i64).max(0),
-                                        (t.floor() as i64).max(0),
-                                        (r.ceil() as i64).min(self.pixel_w as i64 - 1),
-                                        (b.ceil() as i64).min(self.pixel_h as i64 - 1),
-                                        &style,
-                                    );
+                                    let bl = (l.floor() as i64).max(0);
+                                    let bt = (t.floor() as i64).max(0);
+                                    let br = (r.ceil() as i64).min(self.pixel_w as i64 - 1);
+                                    let bb = (b.ceil() as i64).min(self.pixel_h as i64 - 1);
+                                    self.blur_rect(bl, bt, br, bb, &style);
+                                    self.record_stroke_dirty(bl, bt, br, bb);
                                 }
                             }
                         }
@@ -544,6 +551,7 @@ impl Board {
                         // The entry pushed at mouse-down is now stale; drop
                         // it so undo cannot resurrect a phantom object.
                         self.undo.pop();
+                        self.stroke_dirty_bbox = None;
                         // E-P0-7 (spec 05 §3.2): clicking an existing object
                         // (< 3 px) while another draw tool is armed switches
                         // to Select and selects that object.
@@ -580,14 +588,16 @@ impl Board {
                             let style = o.style.clone();
                             let geom = o.geom.clone();
                             if let Geom::Box { l, t, r, b, .. } = geom {
-                                self.blur_rect(
-                                    (l.floor() as i64).max(0),
-                                    (t.floor() as i64).max(0),
-                                    (r.ceil() as i64).min(self.pixel_w as i64 - 1),
-                                    (b.ceil() as i64).min(self.pixel_h as i64 - 1),
-                                    &style,
-                                );
+                                let bl = (l.floor() as i64).max(0);
+                                let bt = (t.floor() as i64).max(0);
+                                let br = (r.ceil() as i64).min(self.pixel_w as i64 - 1);
+                                let bb = (b.ceil() as i64).min(self.pixel_h as i64 - 1);
+                                self.blur_rect(bl, bt, br, bb, &style);
+                                self.record_stroke_dirty(bl, bt, br, bb);
                             }
+                            self.compact_last_stroke_undo();
+                        } else if self.objects[i].kind == Kind::Eraser {
+                            self.compact_last_stroke_undo();
                         }
                     }
                 }

@@ -226,6 +226,9 @@ pub(super) fn brightness_contrast(
 }
 
 /// Box blur on masked pixels with kernel half-width `radius`.
+///
+/// Uses a two-pass separable sliding-window box blur running in O(W * H) time
+/// regardless of `radius`.
 pub(super) fn blur_box(
     img: &RgbaImage,
     radius: usize,
@@ -235,40 +238,90 @@ pub(super) fn blur_box(
     if w == 0 || h == 0 || radius == 0 {
         return img.clone();
     }
-    let r = radius.min(12) as i32;
+    let r = radius.min(12);
+    // Pass 1 (horizontal): sliding window [x.saturating_sub(r) ..= (x + r).min(w - 1)].
+    let mut horiz = vec![0u8; w * h * 4];
+    for y in 0..h {
+        let src_row = y * w * 4;
+        let mut sr = 0u32;
+        let mut sg = 0u32;
+        let mut sb = 0u32;
+        let mut sa = 0u32;
+        let mut cur_x0 = 0usize;
+        let mut cur_x1 = 0usize; // exclusive
+        for x in 0..w {
+            let target_x0 = x.saturating_sub(r);
+            let target_x1 = (x + r + 1).min(w);
+            while cur_x1 < target_x1 {
+                let si = src_row + cur_x1 * 4;
+                sr += img.data[si] as u32;
+                sg += img.data[si + 1] as u32;
+                sb += img.data[si + 2] as u32;
+                sa += img.data[si + 3] as u32;
+                cur_x1 += 1;
+            }
+            while cur_x0 < target_x0 {
+                let si = src_row + cur_x0 * 4;
+                sr -= img.data[si] as u32;
+                sg -= img.data[si + 1] as u32;
+                sb -= img.data[si + 2] as u32;
+                sa -= img.data[si + 3] as u32;
+                cur_x0 += 1;
+            }
+            let cnt = (cur_x1 - cur_x0) as u32;
+            let di = src_row + x * 4;
+            horiz[di] = (sr / cnt) as u8;
+            horiz[di + 1] = (sg / cnt) as u8;
+            horiz[di + 2] = (sb / cnt) as u8;
+            horiz[di + 3] = (sa / cnt) as u8;
+        }
+    }
+
+    // Pass 2 (vertical): row-by-row sliding window using column sums,
+    // writing only where `mask(x, y)` holds.
     let mut out = img.clone();
-    for y in 0..h as i32 {
-        for x in 0..w as i32 {
-            if !mask(x, y) {
+    let mut col_r = vec![0u32; w];
+    let mut col_g = vec![0u32; w];
+    let mut col_b = vec![0u32; w];
+    let mut col_a = vec![0u32; w];
+    let mut cur_y0 = 0usize;
+    let mut cur_y1 = 0usize; // exclusive
+    for y in 0..h {
+        let target_y0 = y.saturating_sub(r);
+        let target_y1 = (y + r + 1).min(h);
+        while cur_y1 < target_y1 {
+            let h_row = cur_y1 * w * 4;
+            for x in 0..w {
+                let hi = h_row + x * 4;
+                col_r[x] += horiz[hi] as u32;
+                col_g[x] += horiz[hi + 1] as u32;
+                col_b[x] += horiz[hi + 2] as u32;
+                col_a[x] += horiz[hi + 3] as u32;
+            }
+            cur_y1 += 1;
+        }
+        while cur_y0 < target_y0 {
+            let h_row = cur_y0 * w * 4;
+            for x in 0..w {
+                let hi = h_row + x * 4;
+                col_r[x] -= horiz[hi] as u32;
+                col_g[x] -= horiz[hi + 1] as u32;
+                col_b[x] -= horiz[hi + 2] as u32;
+                col_a[x] -= horiz[hi + 3] as u32;
+            }
+            cur_y0 += 1;
+        }
+        let cnt = (cur_y1 - cur_y0) as u32;
+        let dst_row = y * w * 4;
+        for x in 0..w {
+            if !mask(x as i32, y as i32) {
                 continue;
             }
-            let (mut sr, mut sg, mut sb, mut sa, mut cnt) = (0u32, 0u32, 0u32, 0u32, 0u32);
-            let y0 = (y - r).max(0);
-            let y1 = (y + r).min(h as i32 - 1);
-            let x0 = (x - r).max(0);
-            let x1 = (x + r).min(w as i32 - 1);
-            for yy in y0..=y1 {
-                for xx in x0..=x1 {
-                    let p = img.get(xx as u32, yy as u32);
-                    sr += p[0] as u32;
-                    sg += p[1] as u32;
-                    sb += p[2] as u32;
-                    sa += p[3] as u32;
-                    cnt += 1;
-                }
-            }
-            if cnt > 0 {
-                out.put(
-                    x as u32,
-                    y as u32,
-                    [
-                        (sr / cnt) as u8,
-                        (sg / cnt) as u8,
-                        (sb / cnt) as u8,
-                        (sa / cnt) as u8,
-                    ],
-                );
-            }
+            let di = dst_row + x * 4;
+            out.data[di] = (col_r[x] / cnt) as u8;
+            out.data[di + 1] = (col_g[x] / cnt) as u8;
+            out.data[di + 2] = (col_b[x] / cnt) as u8;
+            out.data[di + 3] = (col_a[x] / cnt) as u8;
         }
     }
     out
@@ -336,38 +389,54 @@ pub(super) fn add_drop_shadow(img: &RgbaImage, shadow_size: usize, bg: [u8; 4]) 
         }
     }
     // Soft shadow falloff behind bottom-right offset `(pad + s/2, pad + s/2)`.
+    // Skip the interior `[pad .. pad + img.width) x [pad .. pad + img.height)`
+    // because the opaque original image overwrites it completely below.
     let ox = pad + s / 2;
     let oy = pad + s / 2;
+    let img_x1 = pad + img.width;
+    let img_y1 = pad + img.height;
+    let shade_px = |out: &mut RgbaImage, x: usize, y: usize| {
+        let dx = if x < ox {
+            ox - x
+        } else if x >= ox + img.width {
+            x - (ox + img.width) + 1
+        } else {
+            0
+        };
+        let dy = if y < oy {
+            oy - y
+        } else if y >= oy + img.height {
+            y - (oy + img.height) + 1
+        } else {
+            0
+        };
+        let dist = ((dx * dx + dy * dy) as f32).sqrt();
+        if dist <= s as f32 {
+            let alpha = (1.0 - dist / (s as f32 + 1.0)).powf(1.6) * 0.45;
+            let inv = 1.0 - alpha;
+            out.put(
+                x as u32,
+                y as u32,
+                [
+                    (bg[0] as f32 * inv).round() as u8,
+                    (bg[1] as f32 * inv).round() as u8,
+                    (bg[2] as f32 * inv).round() as u8,
+                    255,
+                ],
+            );
+        }
+    };
     for y in 0..nh {
-        for x in 0..nw {
-            let dx = if x < ox {
-                ox - x
-            } else if x >= ox + img.width {
-                x - (ox + img.width) + 1
-            } else {
-                0
-            };
-            let dy = if y < oy {
-                oy - y
-            } else if y >= oy + img.height {
-                y - (oy + img.height) + 1
-            } else {
-                0
-            };
-            let dist = ((dx * dx + dy * dy) as f32).sqrt();
-            if dist <= s as f32 {
-                let alpha = (1.0 - dist / (s as f32 + 1.0)).powf(1.6) * 0.45;
-                let inv = 1.0 - alpha;
-                out.put(
-                    x as u32,
-                    y as u32,
-                    [
-                        (bg[0] as f32 * inv).round() as u8,
-                        (bg[1] as f32 * inv).round() as u8,
-                        (bg[2] as f32 * inv).round() as u8,
-                        255,
-                    ],
-                );
+        if y >= pad && y < img_y1 {
+            for x in 0..pad {
+                shade_px(&mut out, x, y);
+            }
+            for x in img_x1..nw {
+                shade_px(&mut out, x, y);
+            }
+        } else {
+            for x in 0..nw {
+                shade_px(&mut out, x, y);
             }
         }
     }
@@ -613,4 +682,89 @@ pub(super) fn decode_dib(bytes: &[u8]) -> Option<RgbaImage> {
         }
     }
     Some(img)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_img(w: usize, h: usize) -> RgbaImage {
+        let mut img = RgbaImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                img.put(
+                    x as u32,
+                    y as u32,
+                    [
+                        ((x * 19 + y * 11) % 256) as u8,
+                        ((x * 7 + y * 23) % 256) as u8,
+                        ((x * 31 + y * 5) % 256) as u8,
+                        255,
+                    ],
+                );
+            }
+        }
+        img
+    }
+
+    #[test]
+    fn blur_box_edge_cases_and_mask_preservation() {
+        let mut img = sample_img(10, 8);
+        // Place a high-contrast impulse at (4, 3) so box blur clearly changes it.
+        img.put(4, 3, [255, 0, 255, 255]);
+        // radius 0 returns identical copy
+        assert_eq!(blur_box(&img, 0, |_, _| true).data, img.data);
+
+        // radius 1, 3, and large radius (> dims)
+        for radius in [1usize, 3, 20] {
+            let out = blur_box(&img, radius, |x, y| {
+                (2..=7).contains(&x) && (2..=5).contains(&y)
+            });
+            // Unmasked border pixels are untouched
+            assert_eq!(out.get(0, 0), img.get(0, 0));
+            assert_eq!(out.get(9, 7), img.get(9, 7));
+            // Masked impulse is smoothed toward its neighborhood
+            assert_ne!(out.get(4, 3), img.get(4, 3));
+        }
+
+        // 1x1 image
+        let tiny = sample_img(1, 1);
+        assert_eq!(blur_box(&tiny, 5, |_, _| true).data, tiny.data);
+    }
+
+    #[test]
+    fn add_drop_shadow_skips_interior_and_preserves_visible_shadow() {
+        let img = sample_img(24, 18);
+        let bg = [240, 240, 240, 255];
+        let s = 8usize;
+        let out = add_drop_shadow(&img, s, bg);
+        let pad = 4usize;
+        assert_eq!(out.width, img.width + pad + s + pad);
+        assert_eq!(out.height, img.height + pad + s + pad);
+
+        // Original image interior is intact at (pad, pad)
+        for y in 0..img.height {
+            for x in 0..img.width {
+                assert_eq!(
+                    out.get((x + pad) as u32, (y + pad) as u32),
+                    img.get(x as u32, y as u32)
+                );
+            }
+        }
+
+        // Visible drop shadow on the right and bottom margins is darker than bg
+        let right_shadow = out.get((pad + img.width + 2) as u32, (pad + img.height / 2) as u32);
+        assert!(
+            right_shadow[0] < bg[0],
+            "right shadow must darken bg, got {right_shadow:?}"
+        );
+        let bottom_shadow = out.get((pad + img.width / 2) as u32, (pad + img.height + 2) as u32);
+        assert!(
+            bottom_shadow[0] < bg[0],
+            "bottom shadow must darken bg, got {bottom_shadow:?}"
+        );
+        // Far top-left corner (0, 0) is outside shadow offset, stays close to or equal to bg
+        let tl = out.get(0, 0);
+        assert!(tl[0] > right_shadow[0]);
+    }
 }

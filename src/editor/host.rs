@@ -287,8 +287,15 @@ struct Page {
     /// two things the channel cannot: whether a second `Open` should reset
     /// the board or merely re-foreground, and how hard to repaint.
     visible: bool,
-    /// Set by any mutation that changes what the canvas must show.
-    dirty: bool,
+    /// Set when the base pixel layer changed and `"base"` must be re-uploaded.
+    base_dirty: bool,
+    /// Set when vector annotations changed and `"annotations"` must be re-rasterised.
+    annot_dirty: bool,
+    /// Last `board.pixel_version` uploaded to `base_tex`.
+    uploaded_pixel_version: u64,
+    /// Persistent RGBA scratch buffer reused by `retexture` across frames to
+    /// avoid allocating a fresh 4K buffer on every drag frame.
+    annot_buf: Vec<u8>,
     /// One-shot diagnostics log, see `ui`.
     log_once: bool,
     /// Set on `Open` when `FSC_RS_TRACE` is set; makes the first visible
@@ -415,7 +422,10 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Result>, handle: EditorHandle, theme: Theme
                 opened_at: None,
                 reported_first_paint: false,
                 visible: false,
-                dirty: false,
+                base_dirty: false,
+                annot_dirty: false,
+                uploaded_pixel_version: 0,
+                annot_buf: Vec::new(),
                 countered_show: false,
                 last_image_dir: None,
                 last_save_dir: None,
@@ -463,6 +473,9 @@ impl Page {
                     self.base_tex = Some(upload(ctx, "base", &image));
                     self.base = Some(image);
                     self.board = Board::new();
+                    self.uploaded_pixel_version = self.board.pixel_version;
+                    self.base_dirty = false;
+                    self.annot_dirty = true;
                     // Spec 05 §1.6/§6: a freshly opened page shows the image
                     // at 100 %, centred. Fit is a user action (BntFit).
                     if let Some(b) = self.base.as_ref() {
@@ -477,7 +490,6 @@ impl Page {
                             ((b.height as f32 - view.y) * 0.5).max(0.0),
                         );
                     }
-                    self.dirty = true;
                     self.reported_first_paint = false;
                     // Stamped by the sender, so this measures the real
                     // keypress-to-pixels interval rather than frame-to-frame.
@@ -645,7 +657,7 @@ impl Page {
             return false;
         }
         self.board.delete_selected();
-        self.dirty = true;
+        self.mark_annot_dirty();
         self.status = crate::i18n::t("status.cut").into();
         true
     }
@@ -656,7 +668,7 @@ impl Page {
             &self.object_clipboard,
             Vec2::new(12.0, 12.0),
         ) {
-            self.dirty = true;
+            self.mark_annot_dirty();
             self.status = crate::i18n::t("status.pasted").into();
             true
         } else {
@@ -672,7 +684,7 @@ impl Page {
             .filter_map(|&i| self.board.objects.get(i).cloned())
             .collect();
         if paste_objects_into_board(&mut self.board, &copies, Vec2::new(12.0, 12.0)) {
-            self.dirty = true;
+            self.mark_annot_dirty();
             true
         } else {
             false
@@ -681,7 +693,7 @@ impl Page {
 
     pub(super) fn bring_selected_to_front(&mut self) -> bool {
         if bring_to_front_objects(&mut self.board) {
-            self.dirty = true;
+            self.mark_annot_dirty();
             true
         } else {
             false
@@ -690,7 +702,7 @@ impl Page {
 
     pub(super) fn send_selected_to_back(&mut self) -> bool {
         if send_to_back_objects(&mut self.board) {
-            self.dirty = true;
+            self.mark_annot_dirty();
             true
         } else {
             false
@@ -726,7 +738,7 @@ impl Page {
         let cx = (aw as f32 / 2.0).max(1.0);
         let cy = (ah as f32 / 2.0).max(1.0);
         self.board.insert_picture(pic, cx, cy);
-        self.dirty = true;
+        self.mark_annot_dirty();
         self.status = format!("inserted {}", path.display());
     }
 
@@ -753,16 +765,42 @@ impl Page {
                 b.height = self.board.pixel_h;
                 b.data = pixels;
             }
-            self.dirty = true;
+            self.mark_base_dirty();
         }
     }
 
     // --- textures --------------------------------------------------------
 
-    /// Re-rasterise the annotation layer and upload it. When a pixel layer
-    /// exists (a pixel tool has run), the base texture is re-uploaded from
-    /// it so the edited pixels are what the canvas shows.
+    pub(super) fn mark_annot_dirty(&mut self) {
+        self.annot_dirty = true;
+        if self.board.pixel_version != self.uploaded_pixel_version {
+            self.base_dirty = true;
+        }
+    }
+
+    pub(super) fn mark_base_dirty(&mut self) {
+        self.base_dirty = true;
+        self.annot_dirty = true;
+    }
+
+    pub(super) fn is_dirty(&self) -> bool {
+        self.base_dirty
+            || self.annot_dirty
+            || self.board.pixel_version != self.uploaded_pixel_version
+    }
+
+    /// Re-rasterise only the dirty layer(s) and upload them.
+    ///
+    /// Splitting `base_dirty` and `annot_dirty` guarantees that vector/annotation
+    /// dragging never redundantly re-uploads the `"base"` texture, and reusing
+    /// `self.annot_buf` avoids per-frame 4K buffer allocations.
     fn retexture(&mut self, ctx: &egui::Context) {
+        if self.board.pixel_version != self.uploaded_pixel_version {
+            self.base_dirty = true;
+        }
+        if !self.base_dirty && !self.annot_dirty {
+            return;
+        }
         self.sync_base_dimensions();
         let Some((w, h)) = self.active_size() else {
             return;
@@ -770,33 +808,44 @@ impl Page {
         let Some(font) = self.font.clone() else {
             return;
         };
-        // Pixel layer: re-upload the base texture from it when present.
-        if let Some(pixels) = self.board.pixels.as_ref() {
-            let img = ColorImage::from_rgba_unmultiplied(
-                [self.board.pixel_w, self.board.pixel_h],
-                pixels,
-            );
-            self.base_tex = Some(ctx.load_texture("base", img, TextureOptions::LINEAR));
+        // Pixel layer: only re-upload the base texture when pixel data changed.
+        if self.base_dirty {
+            if let Some(pixels) = self.board.pixels.as_ref() {
+                let img = ColorImage::from_rgba_unmultiplied(
+                    [self.board.pixel_w, self.board.pixel_h],
+                    pixels,
+                );
+                self.base_tex = Some(ctx.load_texture("base", img, TextureOptions::LINEAR));
+            }
+            self.uploaded_pixel_version = self.board.pixel_version;
+            self.base_dirty = false;
         }
-        // An empty vector layer must not cost a full-size texture. The
-        // annotation layer is transparent until something is drawn, and
-        // uploading a zeroed image the size of the grab dominated the first
-        // frame of a freshly opened page (~10 ms of memcpy for a 1080p grab).
-        if self.board.objects.is_empty() {
-            self.annot_tex = None;
-            self.dirty = false;
-            return;
+        if self.annot_dirty {
+            // An empty vector layer must not cost a full-size texture. The
+            // annotation layer is transparent until something is drawn, and
+            // uploading a zeroed image the size of the grab dominated the first
+            // frame of a freshly opened page (~10 ms of memcpy for a 1080p grab).
+            if self.board.objects.is_empty() {
+                self.annot_tex = None;
+                self.annot_dirty = false;
+                return;
+            }
+            let needed = w * h * 4;
+            let mut buf = std::mem::take(&mut self.annot_buf);
+            buf.resize(needed, 0);
+            buf.fill(0);
+            let mut canvas = raster::Canvas::from_rgba(w, h, buf);
+            let base_slice = self
+                .board
+                .pixels
+                .as_deref()
+                .or_else(|| self.base.as_ref().map(|b| b.data.as_slice()));
+            self.board.paint_with_base(&mut canvas, &font, base_slice);
+            let img = ColorImage::from_rgba_unmultiplied([w, h], &canvas.data);
+            self.annot_tex = Some(ctx.load_texture("annotations", img, TextureOptions::LINEAR));
+            self.annot_buf = canvas.data;
+            self.annot_dirty = false;
         }
-        let mut canvas = raster::Canvas::from_rgba(w, h, vec![0; w * h * 4]);
-        let base_slice = self
-            .board
-            .pixels
-            .as_deref()
-            .or_else(|| self.base.as_ref().map(|b| b.data.as_slice()));
-        self.board.paint_with_base(&mut canvas, &font, base_slice);
-        let img = ColorImage::from_rgba_unmultiplied([w, h], &canvas.data);
-        self.annot_tex = Some(ctx.load_texture("annotations", img, TextureOptions::LINEAR));
-        self.dirty = false;
     }
 
     // --- canvas painting -------------------------------------------------
@@ -1342,9 +1391,12 @@ impl eframe::App for Page {
 
 #[cfg(test)]
 mod tests {
-    use super::{end_label, end_label_for};
-    use super::{parent_dir, resolve_save_target, save_dialog_seed, SaveTarget, SaveThenClose};
-    use super::{Cmd, EditorHandle, Result};
+    use super::{
+        end_label, end_label_for, parent_dir, resolve_save_target, save_dialog_seed, Board, Cmd,
+        EditorHandle, ExpandState, Geom, IconSize, Page, Result, RgbaImage, SaveTarget,
+        SaveThenClose, Theme, Vec2,
+    };
+    use crate::editor::{model, raster};
     use crate::i18n::Lang;
     use std::path::PathBuf;
 
@@ -1647,6 +1699,128 @@ mod tests {
             "Cancelled must not enqueue Cmd::Save"
         );
         assert_eq!(status, crate::i18n::t("status.save_cancelled"));
+    }
+
+    fn test_page_with_base(w: usize, h: usize) -> Page {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (out_tx, out_rx) = std::sync::mpsc::channel();
+        let handle = EditorHandle {
+            tx,
+            out: std::sync::Arc::new(std::sync::Mutex::new(out_rx)),
+        };
+        let mut img = RgbaImage::new(w, h);
+        img.data.fill(200);
+        let mut board = Board::new();
+        board.init_pixel_layer(&img.data, w, h);
+        let font = raster::default_font().or_else(|| {
+            egui::FontDefinitions::default()
+                .font_data
+                .values()
+                .find_map(|d| {
+                    ab_glyph::FontArc::try_from_vec(d.font.as_ref().as_ref().to_vec()).ok()
+                })
+        });
+        Page {
+            rx,
+            tx: out_tx,
+            handle,
+            board,
+            base: Some(img),
+            base_tex: None,
+            annot_tex: None,
+            font,
+            opened_at: None,
+            reported_first_paint: false,
+            visible: true,
+            base_dirty: true,
+            annot_dirty: true,
+            uploaded_pixel_version: 0,
+            annot_buf: Vec::new(),
+            log_once: false,
+            trace_ui: false,
+            trace_io: false,
+            countered_show: false,
+            last_image_dir: None,
+            last_save_dir: None,
+            expand: ExpandState::default(),
+            show_expand: false,
+            status: String::new(),
+            theme: Theme::default(),
+            icon_size: IconSize::Medium,
+            themed: false,
+            canvas_size: Vec2::new(900.0, 480.0),
+            emoji_picker: false,
+            cursor_picker: false,
+            show_shadow: false,
+            save_then_close: SaveThenClose::default(),
+            last_lang: crate::i18n::current(),
+            object_clipboard: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn retexture_separates_base_and_annot_dirty_and_reuses_annot_buf() {
+        let ctx = egui::Context::default();
+        let mut page = test_page_with_base(32, 24);
+        let Some(_font) = page.font.as_ref() else {
+            // Skip GPU-less font-free environment if no system font is installed.
+            return;
+        };
+        // Add a vector object so annotation rasterisation runs.
+        page.board.add_object(model::DrawObject::new(
+            0,
+            model::Kind::Rect,
+            Geom::Box {
+                l: 2.0,
+                t: 2.0,
+                r: 20.0,
+                b: 16.0,
+                round: 0.0,
+                oval: false,
+            },
+        ));
+
+        // Initial retexture uploads both base and annotations.
+        page.retexture(&ctx);
+        assert!(!page.base_dirty);
+        assert!(!page.annot_dirty);
+        let base_id_1 = page.base_tex.as_ref().map(|t| t.id());
+        assert!(base_id_1.is_some());
+        let buf_ptr_1 = page.annot_buf.as_ptr();
+        let buf_cap_1 = page.annot_buf.capacity();
+        assert_eq!(page.annot_buf.len(), 32 * 24 * 4);
+
+        // Vector-only edit: only annot_dirty is set; base_tex is NOT re-uploaded
+        // and annot_buf reuses the exact same allocation.
+        page.board.objects[0].geom.translate(Vec2::new(2.0, 1.0));
+        page.mark_annot_dirty();
+        assert!(!page.base_dirty, "vector edit must not mark base_dirty");
+        assert!(page.annot_dirty);
+        page.retexture(&ctx);
+        assert_eq!(
+            page.base_tex.as_ref().map(|t| t.id()),
+            base_id_1,
+            "base texture must not be recreated on annotation-only drag"
+        );
+        assert_eq!(
+            page.annot_buf.as_ptr(),
+            buf_ptr_1,
+            "annot_buf must reuse its allocation across frames"
+        );
+        assert_eq!(page.annot_buf.capacity(), buf_cap_1);
+
+        // Pixel edit: board.pixel_version advances -> base_dirty becomes true
+        // and base_tex is re-uploaded.
+        page.board.blur_rect(0, 0, 10, 10, &model::Style::default());
+        assert!(page.is_dirty());
+        page.retexture(&ctx);
+        assert!(!page.base_dirty);
+        assert_eq!(page.uploaded_pixel_version, page.board.pixel_version);
+        assert_ne!(
+            page.base_tex.as_ref().map(|t| t.id()),
+            base_id_1,
+            "pixel edit must trigger a fresh base texture upload"
+        );
     }
 }
 

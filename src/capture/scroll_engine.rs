@@ -206,6 +206,159 @@ pub fn tail_block(frame_h: i32, d8: i32, h: i32) -> Option<StitchBlock> {
     })
 }
 
+/// Hard height limit for scrolling capture (32,768 px) to prevent OOM.
+pub const MAX_ACC_HEIGHT: i32 = 32_768;
+/// Hard pixel-data memory budget for scrolling capture (256 MiB).
+pub const MAX_ACC_BYTES: usize = 256 * 1024 * 1024;
+/// Rows per chunk in `ChunkedAccumulator`, avoiding repeated full-buffer
+/// reallocations and copies as the stitched document grows.
+pub const ACC_CHUNK_ROWS: usize = 512;
+
+/// Chunked 24-bit BGR scroll accumulator backed by `Vec<Vec<u8>>`.
+///
+/// Grows by appending fixed-size row chunks instead of reallocating and copying
+/// one giant contiguous buffer on every scroll step, and enforces both height
+/// and byte caps so long captures stop gracefully instead of OOMing.
+pub struct ChunkedAccumulator {
+    width: i32,
+    stride: usize,
+    height: i32,
+    max_height: i32,
+    chunks: Vec<Vec<u8>>,
+}
+
+impl ChunkedAccumulator {
+    pub fn new(width: i32, stride: usize, initial_h: i32) -> Self {
+        Self::with_limits(width, stride, initial_h, MAX_ACC_HEIGHT, MAX_ACC_BYTES)
+    }
+
+    pub fn with_limits(
+        width: i32,
+        stride: usize,
+        initial_h: i32,
+        max_height: i32,
+        max_bytes: usize,
+    ) -> Self {
+        let row_bytes = stride.max(1);
+        let max_by_mem = (max_bytes / row_bytes).min(i32::MAX as usize) as i32;
+        let effective_max = max_height.min(max_by_mem).max(initial_h.max(1));
+        let init_h = initial_h.clamp(1, effective_max);
+        let mut acc = Self {
+            width,
+            stride,
+            height: 0,
+            max_height: effective_max,
+            chunks: Vec::new(),
+        };
+        acc.ensure_rows(init_h);
+        acc
+    }
+
+    pub fn height(&self) -> i32 {
+        self.height
+    }
+
+    #[allow(dead_code)]
+    pub fn max_height(&self) -> i32 {
+        self.max_height
+    }
+
+    pub fn is_at_cap(&self) -> bool {
+        self.height >= self.max_height
+    }
+
+    #[allow(dead_code)]
+    pub fn chunk_count(&self) -> usize {
+        self.chunks.len()
+    }
+
+    fn ensure_rows(&mut self, new_h: i32) {
+        let clamped = new_h.min(self.max_height);
+        if clamped <= self.height {
+            return;
+        }
+        let needed_chunks = (clamped as usize).div_ceil(ACC_CHUNK_ROWS);
+        while self.chunks.len() < needed_chunks {
+            self.chunks.push(vec![0u8; ACC_CHUNK_ROWS * self.stride]);
+        }
+        self.height = clamped;
+    }
+
+    /// Grow the accumulator by `delta` rows, clamping to `max_height`.
+    /// Returns `true` when the cap has been reached (caller should stop gracefully).
+    pub fn grow_by(&mut self, delta: i32) -> bool {
+        if delta > 0 {
+            let target = self.height.saturating_add(delta);
+            self.ensure_rows(target);
+        }
+        self.is_at_cap()
+    }
+
+    /// Copy the initial frame into rows `0..h`.
+    pub fn write_initial_frame(&mut self, frame: &[u8], frame_stride: usize, h: i32) {
+        let copy_rows = h.min(self.height).max(0) as usize;
+        let row_bytes = (self.width.max(0) as usize * 3)
+            .min(self.stride)
+            .min(frame_stride);
+        for y in 0..copy_rows {
+            let src = &frame[y * frame_stride..y * frame_stride + row_bytes];
+            let dst = self.row_mut(y);
+            dst[..row_bytes].copy_from_slice(src);
+        }
+    }
+
+    /// Copy one `StitchBlock` from a 24-bit frame into the chunked accumulator,
+    /// clipping safely at both frame and accumulator bounds.
+    pub fn copy_block(
+        &mut self,
+        frame: &[u8],
+        frame_stride: usize,
+        frame_h: i32,
+        blk: StitchBlock,
+    ) {
+        let row_bytes = (self.width.max(0) as usize * 3)
+            .min(self.stride)
+            .min(frame_stride);
+        let mut rows = 0i32;
+        while rows < blk.height {
+            let sy = blk.src_y + rows;
+            let dy = blk.dest_y + rows;
+            if sy >= 0 && sy < frame_h && dy >= 0 && dy < self.height {
+                let s_off = sy as usize * frame_stride;
+                if s_off + row_bytes <= frame.len() {
+                    let src = &frame[s_off..s_off + row_bytes];
+                    let dst = self.row_mut(dy as usize);
+                    dst[..row_bytes].copy_from_slice(src);
+                }
+            }
+            rows += 1;
+        }
+    }
+
+    fn row_mut(&mut self, y: usize) -> &mut [u8] {
+        let chunk_idx = y / ACC_CHUNK_ROWS;
+        let local_y = y % ACC_CHUNK_ROWS;
+        let off = local_y * self.stride;
+        &mut self.chunks[chunk_idx][off..off + self.stride]
+    }
+
+    /// Pack all accumulated rows into a contiguous `width * height * 3` BGR buffer.
+    pub fn into_packed_bgr(self) -> Vec<u8> {
+        let row_bytes = self.width.max(0) as usize * 3;
+        let total_rows = self.height.max(0) as usize;
+        let mut pixels = vec![0u8; row_bytes * total_rows];
+        for row in 0..total_rows {
+            let chunk_idx = row / ACC_CHUNK_ROWS;
+            let local_y = row % ACC_CHUNK_ROWS;
+            let src_off = local_y * self.stride;
+            let dst_off = row * row_bytes;
+            pixels[dst_off..dst_off + row_bytes]
+                .copy_from_slice(&self.chunks[chunk_idx][src_off..src_off + row_bytes]);
+        }
+        pixels
+    }
+}
+
 /// Copy one stitch block out of a 24-bit frame into the accumulator,
 /// clipping at both ends (the GDI side clips at the source bottom; we
 /// clip at the accumulator bottom, which never grows past `d8 + delta`
@@ -281,17 +434,41 @@ fn structure_fraction(f: &Frame, y: i32, step: i32) -> f32 {
     }
 }
 
+/// Precompute lightweight per-row RGB sums across the coarse x samples
+/// (`0, 4, 8, ...`). Because each differing pixel can change a row's channel
+/// sum by at most `3 * 255 = 765`, `|prev_sum[y+d] - cur_sum[y]|` provides an
+/// exact, zero-false-negative lower bound on row pixel mismatches.
+fn compute_row_sums(f: &Frame) -> Vec<u32> {
+    let h = f.h.max(0) as usize;
+    let w = f.w.max(0) as usize;
+    let mut sums = Vec::with_capacity(h);
+    for y in 0..h {
+        let row_base = y * f.stride;
+        let mut sum = 0u32;
+        let mut x = 0usize;
+        while x < w {
+            let i = row_base + x * 3;
+            sum += f.bits[i] as u32 + f.bits[i + 1] as u32 + f.bits[i + 2] as u32;
+            x += 4;
+        }
+        sums.push(sum);
+    }
+    sums
+}
+
 /// Best vertical offset `d` (content moved up by `d` px) such that the
 /// current frame's rows `[y0, y1)` match the previous frame's rows
 /// `[y0 + d, y1 + d)`. Searches `d` in `1..=max_search`, sampling every
 /// `row_step` rows within the band. Returns -1 when nothing matches.
 ///
-/// This is the simplified stand-in for the original's two scan-line
-/// probe families + vote (§8.1): one band, structured-row gated, exact
-/// row comparison with a mismatch budget.
+/// Uses zero per-band heap allocations, row-feature lower-bound pre-filtering,
+/// adaptive early-exit pruning against `best_mismatches`, and immediate exit
+/// upon finding a 0-mismatch match.
 fn match_offset(
     prev: &Frame,
     cur: &Frame,
+    prev_sums: &[u32],
+    cur_sums: &[u32],
     y0: i32,
     y1: i32,
     max_search: i32,
@@ -300,41 +477,91 @@ fn match_offset(
     if y1 <= y0 || max_search <= 0 {
         return -1;
     }
-    let rows: Vec<i32> = (y0..y1).step_by(row_step.max(1) as usize).collect();
-    if rows.is_empty() {
+    let step = row_step.max(1);
+    let row_count = ((y1 - y0 - 1) / step + 1) as usize;
+    if row_count == 0 {
         return -1;
     }
-    // Mismatch budget: a band of `rows.len()` rows tolerates up to 20%
+    // Mismatch budget: a band of `row_count` rows tolerates up to 20%
     // differing samples (antialiasing, caret blink) [S].
-    let budget = ((rows.len() / 5).max(1)) as i32;
+    let budget = ((row_count / 5).max(1)) as i32;
+    let max_d = max_search.min(prev.h - 1 - (y0 + (row_count as i32 - 1) * step));
+    if max_d < 1 {
+        return -1;
+    }
     let mut best = -1i32;
     let mut best_mismatches = i32::MAX;
-    for d in 1..=max_search {
-        let mut mismatches = 0i32;
-        for &y in &rows {
-            let py = y + d;
-            if py >= prev.h {
-                mismatches = i32::MAX;
-                break;
+    let w = cur.w.max(0) as usize;
+
+    for d in 1..=max_d {
+        // Only offsets strictly better than `best_mismatches` and within `budget`
+        // can beat the current best.
+        let limit = if best_mismatches <= budget {
+            best_mismatches - 1
+        } else {
+            budget
+        };
+        if limit < 0 {
+            break;
+        }
+
+        // Row-feature pre-filter: each differing pixel shifts the RGB sum by at
+        // most 765, so ceil(|diff| / 765) is a guaranteed lower bound on pixel
+        // mismatches for that row.
+        let mut lb_mismatches = 0i32;
+        let mut y = y0;
+        let mut pruned = false;
+        while y < y1 {
+            let py = (y + d) as usize;
+            let diff = prev_sums[py].abs_diff(cur_sums[y as usize]);
+            if diff > 0 {
+                lb_mismatches += ((diff + 764) / 765) as i32;
+                if lb_mismatches > limit {
+                    pruned = true;
+                    break;
+                }
             }
-            // Compare the row at a coarse x step for speed.
-            let mut x = 0;
-            while x < cur.w {
-                if prev.px(x, py) != cur.px(x, y) {
+            y += step;
+        }
+        if pruned {
+            continue;
+        }
+
+        // Exact coarse-x pixel verification with adaptive early-exit.
+        let mut mismatches = 0i32;
+        let mut y = y0;
+        while y < y1 {
+            let py = (y + d) as usize;
+            let p_row = py * prev.stride;
+            let c_row = (y as usize) * cur.stride;
+            let mut x = 0usize;
+            while x < w {
+                let pi = p_row + x * 3;
+                let ci = c_row + x * 3;
+                if prev.bits[pi] != cur.bits[ci]
+                    || prev.bits[pi + 1] != cur.bits[ci + 1]
+                    || prev.bits[pi + 2] != cur.bits[ci + 2]
+                {
                     mismatches += 1;
-                    if mismatches > budget {
+                    if mismatches > limit {
                         break;
                     }
                 }
                 x += 4;
             }
-            if mismatches > budget {
+            if mismatches > limit {
                 break;
             }
+            y += step;
         }
-        if mismatches < best_mismatches {
+        if mismatches <= limit {
             best_mismatches = mismatches;
             best = d;
+            if best_mismatches == 0 {
+                // Strict `<` tie-breaking means the first 0-mismatch offset
+                // always wins; no need to scan further.
+                break;
+            }
         }
     }
     if best_mismatches <= budget {
@@ -356,26 +583,62 @@ pub fn detect_delta(prev: &Frame, cur: &Frame, max_search: i32) -> i32 {
 /// Detect the vertical scroll delta between two frames, propagating
 /// `prev_delta` to the vote tie-breaker (spec 02 §8.1 step 5).
 pub fn detect_delta_with_hint(prev: &Frame, cur: &Frame, max_search: i32, prev_delta: i32) -> i32 {
+    detect_delta_and_blank(prev, cur, max_search, prev_delta).0
+}
+
+/// Detect the vertical scroll delta AND whether `cur` is a blank/unstructured
+/// frame in a single pass, avoiding redundant `structure_fraction` scans.
+pub fn detect_delta_and_blank(
+    prev: &Frame,
+    cur: &Frame,
+    max_search: i32,
+    prev_delta: i32,
+) -> (i32, bool) {
     // Four bands down the frame (spec 02 §8.1 family 1: bands 0..3).
     let band_h = cur.h / 4;
     if band_h < 8 {
-        return 0;
+        return (0, true);
     }
-    let mut candidates: Vec<i32> = Vec::new();
-    for b in 0..4 {
-        let y0 = b * band_h;
+    let mut band_active = [false; 4];
+    let mut any_structured = false;
+    for (b, active) in band_active.iter_mut().enumerate() {
+        let y0 = b as i32 * band_h;
         let y1 = if b == 3 { cur.h } else { y0 + band_h };
-        // Structured-row gate: only probe bands with enough texture.
         let mid = (y0 + y1) / 2;
-        if structure_fraction(cur, mid, 4) < 0.125 {
+        if structure_fraction(cur, mid, 4) >= 0.125 {
+            *active = true;
+            any_structured = true;
+        }
+    }
+    if !any_structured {
+        return (0, true);
+    }
+    let prev_sums = compute_row_sums(prev);
+    let cur_sums = compute_row_sums(cur);
+    let mut candidates = [0i32; 4];
+    let mut cand_len = 0usize;
+    for (b, &active) in band_active.iter().enumerate() {
+        if !active {
             continue;
         }
-        let c = match_offset(prev, cur, y0 + 2, y1 - 2, max_search, 3);
+        let y0 = b as i32 * band_h;
+        let y1 = if b == 3 { cur.h } else { y0 + band_h };
+        let c = match_offset(
+            prev,
+            cur,
+            &prev_sums,
+            &cur_sums,
+            y0 + 2,
+            y1 - 2,
+            max_search,
+            3,
+        );
         if c > 0 {
-            candidates.push(c);
+            candidates[cand_len] = c;
+            cand_len += 1;
         }
     }
-    resolve_vote(&candidates, prev_delta)
+    (resolve_vote(&candidates[..cand_len], prev_delta), false)
 }
 
 /// Returns true when the frame has no horizontal texture in any of the
@@ -731,5 +994,127 @@ mod tests {
             stride: prev.stride,
         };
         assert_eq!(detect_delta_with_hint(&prev, &cur, 40, 18), 18);
+    }
+
+    #[test]
+    fn detect_delta_and_blank_reports_blank_without_rescan() {
+        let stride = (64 * 3 + 3) & !3;
+        let blank_bits = vec![0xFFu8; stride * 100];
+        let blank = Frame {
+            bits: &blank_bits,
+            w: 64,
+            h: 100,
+            stride,
+        };
+        assert_eq!(detect_delta_and_blank(&blank, &blank, 40, 0), (0, true));
+
+        let prev = striped_frame(64, 120);
+        let mut cur_bits = vec![0u8; prev.stride * 100];
+        for y in 0..100 {
+            cur_bits[y * prev.stride..(y + 1) * prev.stride]
+                .copy_from_slice(&prev.bits[(y + 15) * prev.stride..(y + 16) * prev.stride]);
+        }
+        // Inject 1 differing pixel (caret blink) to verify row-feature pre-filter
+        // never rejects a valid noisy offset within budget.
+        cur_bits[10 * prev.stride] ^= 0xFF;
+        let cur = Frame {
+            bits: &cur_bits,
+            w: 64,
+            h: 100,
+            stride: prev.stride,
+        };
+        assert_eq!(detect_delta_and_blank(&prev, &cur, 40, 0), (15, false));
+    }
+
+    #[test]
+    fn chunked_accumulator_spans_chunks_and_caps_gracefully() {
+        let w = 4i32;
+        let stride = (w as usize * 3 + 3) & !3;
+        // Use a height cap spanning > 1 chunk (ACC_CHUNK_ROWS = 512).
+        let mut acc = ChunkedAccumulator::with_limits(w, stride, 200, 700, 1024 * 1024);
+        assert_eq!(acc.height(), 200);
+        assert_eq!(acc.chunk_count(), 1);
+
+        let mut frame0 = vec![0u8; stride * 200];
+        for y in 0..200 {
+            frame0[y * stride] = (y % 251) as u8;
+        }
+        acc.write_initial_frame(&frame0, stride, 200);
+
+        // Grow into chunk 2 (row 512..600).
+        assert!(!acc.grow_by(400));
+        assert_eq!(acc.height(), 600);
+        assert_eq!(acc.chunk_count(), 2);
+
+        let mut frame1 = vec![0u8; stride * 200];
+        for y in 0..200 {
+            frame1[y * stride] = ((y + 100) % 251) as u8;
+        }
+        acc.copy_block(
+            &frame1,
+            stride,
+            200,
+            StitchBlock {
+                dest_y: 500,
+                src_y: 0,
+                height: 100,
+            },
+        );
+
+        // Next grow exceeds max_height (700) -> caps cleanly and returns true.
+        assert!(acc.grow_by(300));
+        assert_eq!(acc.height(), 700);
+        assert!(acc.is_at_cap());
+
+        let packed = acc.into_packed_bgr();
+        assert_eq!(packed.len(), w as usize * 700 * 3);
+        // Verify row 50 (chunk 0) and row 520 (chunk 1) survived intact.
+        assert_eq!(packed[50 * w as usize * 3], 50);
+        assert_eq!(packed[520 * w as usize * 3], 120);
+    }
+
+    #[test]
+    fn chunked_accumulator_enforces_memory_byte_cap() {
+        let w = 100i32;
+        let stride = (w as usize * 3 + 3) & !3; // 300 bytes/row
+                                                // 30,000 bytes -> max 100 rows.
+        let mut acc = ChunkedAccumulator::with_limits(w, stride, 40, MAX_ACC_HEIGHT, 30_000);
+        assert_eq!(acc.max_height(), 100);
+        assert!(!acc.grow_by(30));
+        assert_eq!(acc.height(), 70);
+        assert!(acc.grow_by(100));
+        assert_eq!(acc.height(), 100);
+        assert!(acc.is_at_cap());
+    }
+
+    #[test]
+    #[ignore = "1080p scroll_engine micro-benchmark; run with cargo test --release -- --ignored --nocapture"]
+    fn bench_1080p_detect_delta() {
+        let (w, h) = (1920i32, 1080i32);
+        let prev = striped_frame(w, h + 120);
+        let mut cur_bits = vec![0u8; prev.stride * h as usize];
+        for y in 0..h as usize {
+            cur_bits[y * prev.stride..(y + 1) * prev.stride]
+                .copy_from_slice(&prev.bits[(y + 96) * prev.stride..(y + 97) * prev.stride]);
+        }
+        let cur = Frame {
+            bits: &cur_bits,
+            w,
+            h,
+            stride: prev.stride,
+        };
+        let t0 = std::time::Instant::now();
+        let mut found = 0;
+        for _ in 0..20 {
+            let (d, blank) = detect_delta_and_blank(&prev, &cur, 256, 96);
+            assert!(!blank);
+            found = d;
+        }
+        let dt = t0.elapsed();
+        assert_eq!(found, 96);
+        println!(
+            "1080p detect_delta_and_blank x20 (search=256): {dt:?} ({:?}/frame)",
+            dt / 20
+        );
     }
 }
