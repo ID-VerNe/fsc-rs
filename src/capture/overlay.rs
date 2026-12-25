@@ -217,7 +217,10 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
         // every metric is MulDiv'd by PixelsPerInch/96 (spec 01 §2.5).
         let dpi = screen_dpi();
         let font = crate::win32_gdi::create_dpi_font(dpi, 11, 400, b"Tahoma\0");
-        let (hint_font, _readout_font) = make_tips_fonts(dpi);
+        let (hint_font, readout_font) = make_tips_fonts(dpi);
+        if !readout_font.is_null() {
+            DeleteObject(readout_font as _);
+        }
 
         let mut ov = Box::new(Overlay {
             master_bits: master_bits as usize,

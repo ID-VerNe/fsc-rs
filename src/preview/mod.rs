@@ -11,7 +11,7 @@
 //! stall comes from. Here the capture is already an RGBA buffer, so the
 //! preview just wraps it in a DIB section and blits.
 
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::config::{IconSize, ProgramSettings};
@@ -139,25 +139,169 @@ use toolbar::{active_tier, toolbar_layout};
 // The live preview, reachable from the window procedure.
 //
 // The procedure is a C callback with no user data, so it needs a global;
-// a thread-local cell keeps that sound. Only the thread that owns the
-// window ever touches it.
+// a thread-local RefCell keeps that sound and dynamically prevents re-entrant
+// `&mut Preview` aliasing UB if a Win32 call re-enters `wnd_proc`.
 thread_local! {
-    static LIVE: Cell<Option<*mut Preview>> = const { Cell::new(None) };
+    static LIVE: RefCell<Option<*mut Preview>> = const { RefCell::new(None) };
+    static PENDING_ACTIONS: RefCell<Vec<DeferredAction>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Cross-thread "a preview is open" flag + target. Captures run on a worker
+/// Cross-thread "a preview is open" target HWND. Captures run on a worker
 /// thread, while the preview loop lives on whichever thread created it, so a
 /// thread-local alone cannot tell the shell that a new capture belongs in a
-/// tab. The pointer is only used to `PostMessage` to its window; the image is
-/// boxed and owned by that message.
-static OPEN_PREVIEW: AtomicPtr<Preview> = AtomicPtr::new(std::ptr::null_mut());
+/// tab. Storing only the `HWND` (never `*mut Preview`) guarantees no other
+/// thread ever dereferences `Preview` memory.
+static OPEN_PREVIEW: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
 const WM_APP_ADD_TAB: u32 = 0x8000 + 0x51;
+
+/// Win32 operations that can synchronously re-enter `wnd_proc` (or block in a
+/// nested modal loop). Queued while `&mut Preview` is borrowed inside
+/// `with_live` and executed immediately after the borrow ends.
+pub(super) enum DeferredAction {
+    DestroyWindow(HWND),
+    MessageBoxError {
+        hwnd: HWND,
+        text: String,
+    },
+    ApplyVis {
+        actions: Vec<Action>,
+        hwnd: HWND,
+        editor: Option<EditorHandle>,
+    },
+    ShowAndForeground(HWND),
+    PrintFile {
+        hwnd: HWND,
+        path: std::path::PathBuf,
+    },
+    SaveDialog {
+        hwnd: HWND,
+        all_tabs: bool,
+    },
+}
+
+pub(super) fn defer_action(action: DeferredAction) {
+    PENDING_ACTIONS.with(|q| q.borrow_mut().push(action));
+}
 
 fn with_live<R>(f: impl FnOnce(&mut Preview) -> R) -> Option<R> {
     LIVE.with(|c| {
-        let ptr = c.get()?;
+        let guard = c.try_borrow_mut().ok()?;
+        let ptr = (*guard)?;
         Some(f(unsafe { &mut *ptr }))
     })
+}
+
+fn with_live_dispatch<R>(f: impl FnOnce(&mut Preview) -> R) -> Option<R> {
+    let res = with_live(f);
+    drain_deferred_actions();
+    res
+}
+
+fn show_and_foreground(hwnd: HWND) {
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        if IsWindowVisible(hwnd) == FALSE {
+            ShowWindow(hwnd, SW_SHOW);
+        }
+        force_foreground(hwnd);
+    }
+}
+
+fn show_error_box(hwnd: HWND, text: &str) {
+    unsafe {
+        let msg = wide(text);
+        let caption = wide("FastStone Editor");
+        MessageBoxW(hwnd, msg.as_ptr(), caption.as_ptr(), MB_OK | MB_ICONERROR);
+    }
+}
+
+fn drain_deferred_actions() {
+    loop {
+        let batch: Vec<DeferredAction> = PENDING_ACTIONS.with(|q| {
+            let mut v = q.borrow_mut();
+            std::mem::take(&mut *v)
+        });
+        if batch.is_empty() {
+            break;
+        }
+        for action in batch {
+            match action {
+                DeferredAction::DestroyWindow(hwnd) => {
+                    OPEN_PREVIEW.store(std::ptr::null_mut(), Ordering::Release);
+                    if !hwnd.is_null() {
+                        unsafe { DestroyWindow(hwnd) };
+                    }
+                }
+                DeferredAction::MessageBoxError { hwnd, text } => {
+                    show_error_box(hwnd, &text);
+                }
+                DeferredAction::ApplyVis {
+                    actions,
+                    hwnd,
+                    editor,
+                } => {
+                    apply_actions(&actions, hwnd, &editor);
+                }
+                DeferredAction::ShowAndForeground(hwnd) => {
+                    show_and_foreground(hwnd);
+                }
+                DeferredAction::PrintFile { hwnd, path } => {
+                    render::execute_print_file(hwnd, path);
+                }
+                DeferredAction::SaveDialog { hwnd, all_tabs } => {
+                    if let Some(path) =
+                        crate::editor::filedialog::save_image("Screenshot.png", None, hwnd)
+                    {
+                        let save_res = with_live(|p| {
+                            if all_tabs {
+                                p.save_all_to_base(&path).map(|_| ())
+                            } else {
+                                p.save_to(&path)
+                            }
+                        });
+                        if matches!(save_res, Some(Err(_))) {
+                            show_error_box(hwnd, crate::i18n::t("err.save"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// RAII guard that clears `LIVE` and `OPEN_PREVIEW` on exit or panic.
+struct LiveSessionGuard;
+
+impl LiveSessionGuard {
+    fn enter(ptr: *mut Preview, hwnd: HWND) -> Self {
+        LIVE.with(|c| {
+            if let Ok(mut slot) = c.try_borrow_mut() {
+                *slot = Some(ptr);
+            }
+        });
+        if !hwnd.is_null() {
+            OPEN_PREVIEW.store(hwnd, Ordering::Release);
+        }
+        Self
+    }
+}
+
+impl Drop for LiveSessionGuard {
+    fn drop(&mut self) {
+        OPEN_PREVIEW.store(std::ptr::null_mut(), Ordering::Release);
+        LIVE.with(|c| {
+            if let Ok(mut slot) = c.try_borrow_mut() {
+                *slot = None;
+            }
+        });
+        PENDING_ACTIONS.with(|q| {
+            if let Ok(mut v) = q.try_borrow_mut() {
+                v.clear();
+            }
+        });
+    }
 }
 
 pub struct Preview {
@@ -324,8 +468,9 @@ impl Preview {
         }
     }
 
-    /// Show the window with `image` loaded.
-    pub fn open(&mut self, image: RgbaImage) {
+    /// Load `image` into the active (or new) tab and invalidate without
+    /// invoking synchronous window-activation calls.
+    fn load_open_image(&mut self, image: RgbaImage) -> HWND {
         unsafe {
             // A second capture into a live editor adds a tab rather than
             // replacing the first (spec 04 §11 Tabs).
@@ -355,12 +500,15 @@ impl Preview {
             self.zoom = 100.0;
             self.scroll = (0, 0);
             self.opened_at = Some(std::time::Instant::now());
-            if IsWindowVisible(self.hwnd) == FALSE {
-                ShowWindow(self.hwnd, SW_SHOW);
-            }
-            force_foreground(self.hwnd);
             self.invalidate();
+            self.hwnd
         }
+    }
+
+    /// Show the window with `image` loaded.
+    pub fn open(&mut self, image: RgbaImage) {
+        let hwnd = self.load_open_image(image);
+        show_and_foreground(hwnd);
     }
 
     /// Rewrite the DIB section from `image`, resizing it only when the
@@ -500,7 +648,11 @@ impl Preview {
         // The preview keeps its image and HWND; it is restored by `poll_draw`
         // when the page reports Accepted / Cancelled.
         let actions = self.vis.plan(WinEvent::DrawRequested);
-        apply_actions(&actions, self.hwnd, &self.editor);
+        defer_action(DeferredAction::ApplyVis {
+            actions,
+            hwnd: self.hwnd,
+            editor: self.editor.clone(),
+        });
         // Arm (or re-arm) the poll timer unconditionally. `SetTimer` with a
         // live id just resets it, and the tick is a mutex lock plus an empty
         // `try_recv` - but gating this on "the page may still owe us a reply"
@@ -539,14 +691,22 @@ impl Preview {
                     // Rule 4: the Draw page hides itself; the preview comes
                     // back showing the updated image, in the foreground.
                     let actions = self.vis.plan(WinEvent::DrawAccepted);
-                    apply_actions(&actions, self.hwnd, &self.editor);
+                    defer_action(DeferredAction::ApplyVis {
+                        actions,
+                        hwnd: self.hwnd,
+                        editor: self.editor.clone(),
+                    });
                 }
                 DrawResult::Cancelled => {
                     println!("[preview] draw cancelled; keeping the original");
                     // Rule 5: the page hides itself; the preview returns with
                     // the original pixels untouched, in the foreground.
                     let actions = self.vis.plan(WinEvent::DrawCancelled);
-                    apply_actions(&actions, self.hwnd, &self.editor);
+                    defer_action(DeferredAction::ApplyVis {
+                        actions,
+                        hwnd: self.hwnd,
+                        editor: self.editor.clone(),
+                    });
                 }
                 DrawResult::Saved(path) => {
                     self.consume_saved(path);
@@ -590,12 +750,9 @@ impl Preview {
     /// Service messages until the window closes.
     pub fn run(&mut self) {
         let on = tracing();
-        // Make the window procedure see this instance. `run_preview` also
-        // installs the pointer for the Box it owns; setting it here as well
-        // makes a directly constructed `Preview` (the --preview-test /
-        // --preview-demo harnesses) paint through the same path.
-        LIVE.with(|c| c.set(Some(self as *mut Preview)));
-        OPEN_PREVIEW.store(self as *mut Preview, Ordering::Release);
+        // Make the window procedure see this instance, and ensure `LIVE` and
+        // `OPEN_PREVIEW` are always cleared on exit or panic.
+        let _guard = LiveSessionGuard::enter(self as *mut Preview, self.hwnd);
         unsafe {
             ShowWindow(self.hwnd, SW_SHOW);
             let mut msg: MSG = std::mem::zeroed();
@@ -620,8 +777,6 @@ impl Preview {
                 }
             }
         }
-        LIVE.with(|c| c.set(None));
-        OPEN_PREVIEW.store(std::ptr::null_mut(), Ordering::Release);
     }
 
     pub fn hwnd(&self) -> HWND {
@@ -699,14 +854,17 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         // A capture finished while this editor was open: add it as a tab.
         WM_APP_ADD_TAB => {
             if let Some(image) = take_tab_payload(lp) {
-                let _ = with_live(|p| p.open(image));
+                let _ = with_live_dispatch(|p| {
+                    let hwnd = p.load_open_image(image);
+                    defer_action(DeferredAction::ShowAndForeground(hwnd));
+                });
             }
             0
         }
         WM_COMMAND => {
             let cmd = wp & 0xFFFF;
             if cmd != 0 {
-                let _ = with_live(|p| p.execute_command(cmd));
+                let _ = with_live_dispatch(|p| p.execute_command(cmd));
             }
             0
         }
@@ -726,7 +884,7 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                         let path = std::path::PathBuf::from(String::from_utf16_lossy(
                             &buf[..got as usize],
                         ));
-                        let _ = with_live(|p| {
+                        let _ = with_live_dispatch(|p| {
                             let _ = p.open_path_as_tab(&path);
                         });
                     }
@@ -738,7 +896,7 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         WM_LBUTTONDOWN => {
             let x = (lp & 0xFFFF) as i16 as i32;
             let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
-            let _ = with_live(|p| {
+            let _ = with_live_dispatch(|p| {
                 if y < TOOLBAR_H {
                     p.toolbar_click(x, y);
                 } else if y < TOOLBAR_H + TAB_H {
@@ -752,7 +910,7 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         WM_MOUSEMOVE => {
             let x = (lp & 0xFFFF) as i16 as i32;
             let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
-            let _ = with_live(|p| {
+            let _ = with_live_dispatch(|p| {
                 if p.is_dragging() {
                     p.update_selection(x, y);
                 }
@@ -760,7 +918,7 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             0
         }
         WM_LBUTTONUP => {
-            let _ = with_live(|p| {
+            let _ = with_live_dispatch(|p| {
                 if p.is_dragging() {
                     p.finish_selection();
                 }
@@ -770,7 +928,7 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         // TIMGFRAME.PopupMenu: full PopupMenu1 surface, presence-aware
         // enablement for image / selection / clipboard / tabs.
         WM_RBUTTONUP => {
-            let _ = with_live(|p| p.context_menu());
+            let _ = with_live_dispatch(|p| p.context_menu());
             0
         }
         WM_KEYDOWN => {
@@ -793,7 +951,7 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             const VK_ESCAPE_U8: u8 = 0x1B;
             const VK_DELETE_U8: u8 = 0x2E;
             const VK_TAB_U8: u8 = 0x09;
-            let handled = with_live(|p| match vk as u8 {
+            let handled = with_live_dispatch(|p| match vk as u8 {
                 b'Z' | b'z' if ctrl && shift => {
                     p.redo();
                     true
@@ -916,7 +1074,7 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 }
                 VK_ESCAPE_U8 => {
                     p.closed = true;
-                    unsafe { DestroyWindow(hwnd) };
+                    defer_action(DeferredAction::DestroyWindow(hwnd));
                     true
                 }
                 _ => false,
@@ -928,7 +1086,7 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         }
         WM_MOUSEWHEEL => {
             let delta = ((wp >> 16) & 0xFFFF) as i16 as f32;
-            let _ = with_live(|p| {
+            let _ = with_live_dispatch(|p| {
                 let factor = if delta > 0.0 { 1.25 } else { 0.8 };
                 let z = p.effective_zoom_percent();
                 p.zoom_to(z * factor);
@@ -937,18 +1095,19 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         }
         WM_TIMER => {
             if wp == POLL_TIMER {
-                let _ = with_live(|p| p.poll_draw());
+                let _ = with_live_dispatch(|p| p.poll_draw());
             }
             0
         }
         WM_SIZE => {
-            let _ = with_live(|p| p.invalidate());
+            let _ = with_live_dispatch(|p| p.invalidate());
             DefWindowProcA(hwnd, msg, wp, lp)
         }
         WM_DESTROY => {
             if tracing() {
                 trace(true, format_args!("WM_DESTROY hwnd={hwnd:?}"));
             }
+            OPEN_PREVIEW.store(std::ptr::null_mut(), Ordering::Release);
             let _ = with_live(|p| unsafe {
                 p.closed = true;
                 if !p.mem_dc.is_null() {
@@ -961,7 +1120,11 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 }
                 p.bits = std::ptr::null_mut();
             });
-            LIVE.with(|c| c.set(None));
+            LIVE.with(|c| {
+                if let Ok(mut slot) = c.try_borrow_mut() {
+                    *slot = None;
+                }
+            });
             // Issue #78: closing the preview must **not** post WM_QUIT to the
             // shell thread. The nested preview loop exits on the `closed`
             // flag; a leaked WM_QUIT would otherwise break the outer shell
@@ -1029,11 +1192,11 @@ pub fn is_open() -> bool {
 /// HWND of the live preview, if one is open. The shell uses this to hide the
 /// preview around a capture without owning the preview thread.
 pub fn hwnd() -> Option<HWND> {
-    let ptr = OPEN_PREVIEW.load(Ordering::Acquire);
-    if ptr.is_null() {
+    let raw = OPEN_PREVIEW.load(Ordering::Acquire);
+    if raw.is_null() {
         None
     } else {
-        Some(unsafe { (*ptr).hwnd })
+        Some(raw as HWND)
     }
 }
 
@@ -1053,11 +1216,11 @@ pub(super) fn take_tab_payload(lp: LPARAM) -> Option<RgbaImage> {
 /// Add a capture to the live preview as a new tab. Returns false when no
 /// preview is open, so the caller can fall back to `run_preview`.
 pub fn add_capture(image: RgbaImage) -> bool {
-    let ptr = OPEN_PREVIEW.load(Ordering::Acquire);
-    if ptr.is_null() {
+    let raw = OPEN_PREVIEW.load(Ordering::Acquire);
+    if raw.is_null() {
         return false;
     }
-    let hwnd = unsafe { (*ptr).hwnd };
+    let hwnd = raw as HWND;
     // E-P0-2: pass payload in `lParam` to match `WM_APP_ADD_TAB` in `dispatch()`.
     let payload = pack_tab_payload(image);
     let posted = unsafe { PostMessageW(hwnd, WM_APP_ADD_TAB, 0, payload) } != 0;
@@ -1077,14 +1240,67 @@ pub fn run_preview(
     if add_capture(image.clone()) {
         return None;
     }
-    let preview = Preview::new(settings, editor)?;
-    let boxed: Box<Preview> = Box::new(preview);
-    let ptr = Box::into_raw(boxed);
-    LIVE.with(|c| c.set(Some(ptr)));
-    unsafe {
-        (*ptr).open(image);
-        (*ptr).run();
+    let mut preview = Box::new(Preview::new(settings, editor)?);
+    let ptr: *mut Preview = &mut *preview;
+    let hwnd = preview.hwnd;
+    let guard = LiveSessionGuard::enter(ptr, hwnd);
+    preview.open(image);
+    preview.run();
+    drop(guard);
+    Some(*preview)
+}
+
+#[cfg(test)]
+mod safety_tests {
+    use super::*;
+
+    #[test]
+    fn live_session_guard_clears_open_preview_and_live_on_panic() {
+        let fake_hwnd = 0x1234usize as HWND;
+        let res = std::panic::catch_unwind(|| {
+            let _guard = LiveSessionGuard::enter(std::ptr::null_mut(), fake_hwnd);
+            assert!(is_open());
+            assert_eq!(hwnd(), Some(fake_hwnd));
+            panic!("simulated preview panic");
+        });
+        assert!(res.is_err());
+        assert!(!is_open(), "OPEN_PREVIEW must be cleared after panic");
+        assert_eq!(hwnd(), None);
     }
-    LIVE.with(|c| c.set(None));
-    Some(unsafe { *Box::from_raw(ptr) })
+
+    #[test]
+    fn with_live_rejects_reentrant_borrow_without_aliasing() {
+        let mut p = Preview {
+            hwnd: std::ptr::null_mut(),
+            image: None,
+            tabs: Vec::new(),
+            active_tab: 0,
+            sel: None,
+            sel_mode: SelMode::Rect,
+            drag_mode: DragMode::None,
+            freehand: Vec::new(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            hbmp: std::ptr::null_mut(),
+            mem_dc: std::ptr::null_mut(),
+            bits: std::ptr::null_mut(),
+            zoom: 100.0,
+            fit: true,
+            scroll: (0, 0),
+            settings: crate::config::ProgramSettings::default(),
+            draw_requested: false,
+            closed: false,
+            editor: None,
+            last_saved: None,
+            vis: VisState::new(),
+            opened_at: None,
+        };
+        let _guard = LiveSessionGuard::enter(&mut p as *mut Preview, std::ptr::null_mut());
+        let nested = with_live(|_outer| with_live(|_inner| 123usize));
+        assert_eq!(
+            nested,
+            Some(None),
+            "nested with_live must not alias &mut Preview"
+        );
+    }
 }

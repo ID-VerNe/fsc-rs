@@ -13,13 +13,112 @@ use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     SetClipboardData,
 };
-use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows_sys::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 
 /// CF_DIB: device-independent bitmap (BITMAPINFOHEADER + pixels).
 const CF_DIB: u32 = 8;
 /// CF_DIBV5: the V5 variant, also accepted on read.
 const CF_DIBV5: u32 = 17;
+/// Uncompressed RGB DIB compression value.
+const BI_RGB: u32 = 0;
+/// Bitfields DIB compression value.
+const BI_BITFIELDS: u32 = 3;
+/// Upper bound per dimension for decoded clipboard DIBs to prevent OOM/overflow.
+const MAX_DIB_DIM: usize = 32_768;
+
+/// RAII guard that always closes the Win32 clipboard on drop.
+struct ClipboardGuard;
+
+impl ClipboardGuard {
+    fn open(owner: HWND) -> Option<Self> {
+        if open_clipboard_with_retry(owner) {
+            Some(Self)
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for ClipboardGuard {
+    fn drop(&mut self) {
+        unsafe {
+            CloseClipboard();
+        }
+    }
+}
+
+/// RAII guard that always unlocks a `GlobalLock`ed handle on drop.
+struct GlobalLockGuard {
+    handle: HANDLE,
+    ptr: *mut u8,
+}
+
+impl GlobalLockGuard {
+    unsafe fn lock(handle: HANDLE) -> Option<Self> {
+        let ptr = GlobalLock(handle) as *mut u8;
+        if ptr.is_null() {
+            None
+        } else {
+            Some(Self { handle, ptr })
+        }
+    }
+
+    fn as_ptr(&self) -> *const u8 {
+        self.ptr as *const u8
+    }
+
+    fn as_mut_ptr(&self) -> *mut u8 {
+        self.ptr
+    }
+}
+
+impl Drop for GlobalLockGuard {
+    fn drop(&mut self) {
+        unsafe {
+            GlobalUnlock(self.handle);
+        }
+    }
+}
+
+/// RAII guard that frees an owned `HGLOBAL` unless ownership is transferred
+/// (e.g., to `SetClipboardData`).
+struct GlobalAllocGuard {
+    handle: HANDLE,
+}
+
+impl GlobalAllocGuard {
+    unsafe fn alloc(size: usize) -> Option<Self> {
+        let handle = GlobalAlloc(GMEM_MOVEABLE, size);
+        if handle.is_null() {
+            None
+        } else {
+            Some(Self { handle })
+        }
+    }
+
+    fn handle(&self) -> HANDLE {
+        self.handle
+    }
+
+    fn disarm(mut self) -> HANDLE {
+        let h = self.handle;
+        self.handle = std::ptr::null_mut();
+        h
+    }
+}
+
+impl Drop for GlobalAllocGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                GlobalFree(self.handle);
+            }
+        }
+    }
+}
 
 /// A BITMAPINFOHEADER, little-endian, as it appears in a CF_DIB block.
 #[repr(C, packed)]
@@ -83,52 +182,50 @@ pub fn open_clipboard_with_retry(owner: HWND) -> bool {
 pub fn set_image_with_owner(owner: HWND, rgba: &[u8], width: usize, height: usize) -> bool {
     let dib = encode_dib(rgba, width, height);
     unsafe {
-        let h = GlobalAlloc(GMEM_MOVEABLE, dib.len());
-        if h.is_null() {
+        let Some(alloc) = GlobalAllocGuard::alloc(dib.len()) else {
             eprintln!(
                 "[clipboard] GlobalAlloc({} bytes) failed, last_error={}",
                 dib.len(),
                 GetLastError()
             );
             return false;
+        };
+        {
+            let Some(lock) = GlobalLockGuard::lock(alloc.handle()) else {
+                eprintln!(
+                    "[clipboard] GlobalLock failed, last_error={}",
+                    GetLastError()
+                );
+                return false;
+            };
+            std::ptr::copy_nonoverlapping(dib.as_ptr(), lock.as_mut_ptr(), dib.len());
         }
-        let ptr = GlobalLock(h) as *mut u8;
-        if ptr.is_null() {
-            eprintln!(
-                "[clipboard] GlobalLock failed, last_error={}",
-                GetLastError()
-            );
-            GlobalFree(h);
-            return false;
-        }
-        std::ptr::copy_nonoverlapping(dib.as_ptr(), ptr, dib.len());
-        GlobalUnlock(h);
 
-        if !open_clipboard_with_retry(owner) {
+        let Some(_clipboard) = ClipboardGuard::open(owner) else {
             eprintln!(
                 "[clipboard] OpenClipboard(owner={owner:?}) failed after retries, last_error={}",
                 GetLastError()
             );
-            GlobalFree(h);
             return false;
-        }
+        };
         if EmptyClipboard() == 0 {
             eprintln!(
                 "[clipboard] EmptyClipboard failed, last_error={}",
                 GetLastError()
             );
         }
-        let stored = SetClipboardData(CF_DIB, h as HANDLE);
+        let stored = SetClipboardData(CF_DIB, alloc.handle());
         let ok = !stored.is_null();
-        if !ok {
+        if ok {
+            // Ownership transferred to the clipboard; do not free.
+            let _ = alloc.disarm();
+        } else {
             eprintln!(
                 "[clipboard] SetClipboardData(CF_DIB, {} bytes) failed, last_error={}",
                 dib.len(),
                 GetLastError()
             );
-            GlobalFree(h);
         }
-        CloseClipboard();
         ok
     }
 }
@@ -187,15 +284,9 @@ fn encode_dib(rgba: &[u8], width: usize, height: usize) -> Vec<u8> {
 /// Read a CF_DIB / CF_DIBV5 image from the clipboard, converted to
 /// top-down RGBA. Returns None when no bitmap is present.
 pub fn get_image() -> Option<ClipImage> {
-    unsafe {
-        let owner: HWND = std::ptr::null_mut();
-        if !open_clipboard_with_retry(owner) {
-            return None;
-        }
-        let img = get_image_inner();
-        CloseClipboard();
-        img
-    }
+    let owner: HWND = std::ptr::null_mut();
+    let _clipboard = ClipboardGuard::open(owner)?;
+    unsafe { get_image_inner() }
 }
 
 /// Decode a `CF_DIB` or `CF_DIBV5` memory block into top-down RGBA.
@@ -213,9 +304,13 @@ unsafe fn decode_dib_ptr(ptr: *const u8, max_len: Option<usize>) -> Option<ClipI
     if header_size < min_header {
         return None;
     }
+    // Only uncompressed BI_RGB (0) and BI_BITFIELDS (3) are supported;
+    // reject compressed formats such as BI_RLE8, BI_RLE4, BI_JPEG, BI_PNG.
+    if bi.bi_compression != BI_RGB && bi.bi_compression != BI_BITFIELDS {
+        return None;
+    }
     // For BITMAPINFOHEADER (40 bytes) with BI_BITFIELDS (3), three 4-byte
     // channel masks follow the header before the pixel data.
-    const BI_BITFIELDS: u32 = 3;
     let mask_bytes = if header_size == min_header && bi.bi_compression == BI_BITFIELDS {
         12
     } else {
@@ -226,17 +321,23 @@ unsafe fn decode_dib_ptr(ptr: *const u8, max_len: Option<usize>) -> Option<ClipI
     let height = bi.bi_height.unsigned_abs() as usize;
     let top_down = bi.bi_height < 0;
     let bpp = (bi.bi_bit_count / 8) as usize;
-    if width == 0 || height == 0 || (bpp != 4 && bpp != 3) {
+    if width == 0
+        || height == 0
+        || width > MAX_DIB_DIM
+        || height > MAX_DIB_DIM
+        || (bpp != 4 && bpp != 3)
+    {
         return None;
     }
-    let stride = (width.checked_mul(bpp)? + 3) & !3;
+    let stride = width.checked_mul(bpp)?.checked_add(3)? & !3;
     let payload_bytes = stride.checked_mul(height)?;
     if let Some(len) = max_len {
         if pixel_offset.checked_add(payload_bytes)? > len {
             return None;
         }
     }
-    let mut rgba = vec![0u8; width * height * 4];
+    let rgba_len = width.checked_mul(height)?.checked_mul(4)?;
+    let mut rgba = vec![0u8; rgba_len];
     let base = ptr.add(pixel_offset);
     for y in 0..height {
         let src_row = if top_down { y } else { height - 1 - y };
@@ -280,13 +381,12 @@ unsafe fn get_image_inner() -> Option<ClipImage> {
     if h.is_null() {
         return None;
     }
-    let ptr = GlobalLock(h as HANDLE) as *const u8;
-    if ptr.is_null() {
+    let size = GlobalSize(h as HANDLE);
+    if size == 0 {
         return None;
     }
-    let img = decode_dib_ptr(ptr, None);
-    GlobalUnlock(h as HANDLE);
-    img
+    let lock = GlobalLockGuard::lock(h as HANDLE)?;
+    decode_dib_ptr(lock.as_ptr(), Some(size))
 }
 
 /// Reinterpret a `BitmapInfoHeader` as bytes without pulling in a serde
@@ -393,5 +493,79 @@ mod tests {
             false
         }));
         assert_eq!(fail_calls, 4);
+    }
+
+    fn make_header(width: i32, height: i32, bit_count: u16, compression: u32) -> BitmapInfoHeader {
+        BitmapInfoHeader {
+            bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+            bi_width: width,
+            bi_height: height,
+            bi_planes: 1,
+            bi_bit_count: bit_count,
+            bi_compression: compression,
+            bi_size_image: 0,
+            bi_x_pels_per_meter: 0,
+            bi_y_pels_per_meter: 0,
+            bi_clr_used: 0,
+            bi_clr_important: 0,
+        }
+    }
+
+    #[test]
+    fn decode_dib_rejects_truncated_buffers() {
+        // Smaller than BITMAPINFOHEADER.
+        assert!(decode_dib(&[0u8; 16]).is_none());
+
+        // Valid 2x2 32bpp header, but missing the last pixel byte.
+        let full = encode_dib(&[0u8; 2 * 2 * 4], 2, 2);
+        assert!(decode_dib(&full[..full.len() - 1]).is_none());
+
+        // BI_BITFIELDS with 40-byte header requires 12 mask bytes + pixel payload.
+        let header = make_header(1, 1, 32, BI_BITFIELDS);
+        let mut dib = Vec::new();
+        dib.extend_from_slice(bytemuck_cast(&header));
+        dib.extend_from_slice(&[0u8; 12]); // masks only, missing 4 pixel bytes
+        assert!(decode_dib(&dib).is_none());
+
+        // Adding the 4 pixel bytes makes BI_BITFIELDS valid.
+        dib.extend_from_slice(&[10, 20, 30, 255]);
+        let img = decode_dib(&dib).expect("valid BI_BITFIELDS DIB");
+        assert_eq!(img.rgba, vec![30, 20, 10, 255]);
+    }
+
+    #[test]
+    fn decode_dib_rejects_unsupported_compression_formats() {
+        // BI_RLE8 (1), BI_RLE4 (2), BI_JPEG (4), BI_PNG (5) must all be rejected.
+        for compression in [1u32, 2, 4, 5, 99] {
+            let header = make_header(1, 1, 32, compression);
+            let mut dib = Vec::new();
+            dib.extend_from_slice(bytemuck_cast(&header));
+            dib.extend_from_slice(&[0u8; 64]);
+            assert!(
+                decode_dib(&dib).is_none(),
+                "compression {compression} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_dib_rejects_oversized_and_overflowing_dimensions() {
+        let cases = [
+            (MAX_DIB_DIM as i32 + 1, 1),
+            (1, MAX_DIB_DIM as i32 + 1),
+            (i32::MAX, 2),
+            (2, i32::MIN),
+            (65_536, 65_536),
+        ];
+        for (w, h) in cases {
+            let header = make_header(w, h, 32, BI_RGB);
+            let mut dib = Vec::new();
+            dib.extend_from_slice(bytemuck_cast(&header));
+            dib.extend_from_slice(&[0u8; 16]);
+            assert!(
+                decode_dib(&dib).is_none(),
+                "dimensions ({w}, {h}) must be rejected"
+            );
+        }
     }
 }

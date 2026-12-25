@@ -464,6 +464,7 @@ impl Preview {
             }
             let base = GlobalLock(handle) as *mut u8;
             if base.is_null() {
+                windows_sys::Win32::Foundation::GlobalFree(handle);
                 return false;
             }
             std::slice::from_raw_parts_mut(base, 40).copy_from_slice(&header);
@@ -522,7 +523,7 @@ impl Preview {
         }
         self.closed = true;
         if !self.hwnd.is_null() {
-            unsafe { DestroyWindow(self.hwnd) };
+            defer_action(DeferredAction::DestroyWindow(self.hwnd));
         }
     }
 
@@ -530,16 +531,10 @@ impl Preview {
     /// busy, or `SetClipboardData` rejected the handle). Show a readable
     /// status instead of closing the preview.
     pub(super) fn notify_copy_failed(&mut self) {
-        unsafe {
-            let msg = wide(crate::i18n::t("err.copy_failed"));
-            let caption = wide("FastStone Editor");
-            MessageBoxW(
-                self.hwnd,
-                msg.as_ptr(),
-                caption.as_ptr(),
-                MB_OK | MB_ICONERROR,
-            );
-        }
+        defer_action(DeferredAction::MessageBoxError {
+            hwnd: self.hwnd,
+            text: crate::i18n::t("err.copy_failed").to_string(),
+        });
     }
 
     /// Paste a `CF_DIB` or `CF_DIBV5` as a new tab. When the clipboard has no
@@ -560,14 +555,10 @@ impl Preview {
             };
             if handle.is_null() {
                 CloseClipboard();
-                let msg = wide(crate::i18n::t("err.clipboard_empty"));
-                let caption = wide("FastStone Editor");
-                MessageBoxW(
-                    self.hwnd,
-                    msg.as_ptr(),
-                    caption.as_ptr(),
-                    MB_OK | MB_ICONERROR,
-                );
+                defer_action(DeferredAction::MessageBoxError {
+                    hwnd: self.hwnd,
+                    text: crate::i18n::t("err.clipboard_empty").to_string(),
+                });
                 return;
             }
             let size = GlobalSize(handle);
@@ -585,14 +576,10 @@ impl Preview {
             CloseClipboard();
 
             let Some(img) = decoded else {
-                let msg = wide(crate::i18n::t("err.clipboard_format"));
-                let caption = wide("FastStone Editor");
-                MessageBoxW(
-                    self.hwnd,
-                    msg.as_ptr(),
-                    caption.as_ptr(),
-                    MB_OK | MB_ICONERROR,
-                );
+                defer_action(DeferredAction::MessageBoxError {
+                    hwnd: self.hwnd,
+                    text: crate::i18n::t("err.clipboard_format").to_string(),
+                });
                 return;
             };
             self.sync_active_tab();
@@ -612,58 +599,37 @@ impl Preview {
         let Some(img) = self.image.as_ref() else {
             return;
         };
-        let path = std::env::temp_dir().join("fsc-rs-print.png");
+        cleanup_stale_print_files(&std::env::temp_dir(), std::time::Duration::from_secs(300));
+        let path = unique_print_temp_path(&std::env::temp_dir());
         if img.save_png(&path).is_err() {
+            let _ = std::fs::remove_file(&path);
             return;
         }
-        let op = wide("print\0");
-        let file = wide(&format!("{}\0", path.display()));
-        let result = unsafe {
-            windows_sys::Win32::UI::Shell::ShellExecuteW(
-                self.hwnd,
-                op.as_ptr(),
-                file.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                1,
-            )
-        };
-        if result as isize <= 32 {
-            unsafe {
-                let msg = wide(crate::i18n::t("err.no_print_app"));
-                let caption = wide("FastStone Editor");
-                MessageBoxW(
-                    self.hwnd,
-                    msg.as_ptr(),
-                    caption.as_ptr(),
-                    MB_OK | MB_ICONERROR,
-                );
-            }
-        }
+        defer_action(DeferredAction::PrintFile {
+            hwnd: self.hwnd,
+            path,
+        });
     }
 
     /// Save through `FSC_RS_OUT` or the native save-as dialog.
     pub(super) fn save_png(&mut self) {
-        let target = std::env::var_os("FSC_RS_OUT")
+        let env_target = std::env::var_os("FSC_RS_OUT")
             .and_then(|s| s.into_string().ok())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .map(std::path::PathBuf::from)
-            .or_else(|| crate::editor::filedialog::save_image("Screenshot.png", None, self.hwnd));
-        let Some(path) = target else {
-            return;
-        };
-        if self.save_to(&path).is_err() {
-            unsafe {
-                let msg = wide(crate::i18n::t("err.save"));
-                let caption = wide("FastStone Editor");
-                MessageBoxW(
-                    self.hwnd,
-                    msg.as_ptr(),
-                    caption.as_ptr(),
-                    MB_OK | MB_ICONERROR,
-                );
+            .map(std::path::PathBuf::from);
+        if let Some(path) = env_target {
+            if self.save_to(&path).is_err() {
+                defer_action(DeferredAction::MessageBoxError {
+                    hwnd: self.hwnd,
+                    text: crate::i18n::t("err.save").to_string(),
+                });
             }
+        } else {
+            defer_action(DeferredAction::SaveDialog {
+                hwnd: self.hwnd,
+                all_tabs: false,
+            });
         }
     }
 
@@ -674,26 +640,23 @@ impl Preview {
             self.save_png();
             return;
         }
-        let target = std::env::var_os("FSC_RS_OUT")
+        let env_target = std::env::var_os("FSC_RS_OUT")
             .and_then(|s| s.into_string().ok())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .map(std::path::PathBuf::from)
-            .or_else(|| crate::editor::filedialog::save_image("Screenshot.png", None, self.hwnd));
-        let Some(base_path) = target else {
-            return;
-        };
-        if self.save_all_to_base(&base_path).is_err() {
-            unsafe {
-                let msg = wide(crate::i18n::t("err.save"));
-                let caption = wide("FastStone Editor");
-                MessageBoxW(
-                    self.hwnd,
-                    msg.as_ptr(),
-                    caption.as_ptr(),
-                    MB_OK | MB_ICONERROR,
-                );
+            .map(std::path::PathBuf::from);
+        if let Some(base_path) = env_target {
+            if self.save_all_to_base(&base_path).is_err() {
+                defer_action(DeferredAction::MessageBoxError {
+                    hwnd: self.hwnd,
+                    text: crate::i18n::t("err.save").to_string(),
+                });
             }
+        } else {
+            defer_action(DeferredAction::SaveDialog {
+                hwnd: self.hwnd,
+                all_tabs: true,
+            });
         }
     }
 
@@ -736,4 +699,111 @@ pub(super) unsafe fn make_dib(mem_dc: HDC, w: i32, h: i32) -> (HBITMAP, *mut u8)
     };
     SelectObject(mem_dc, hbmp as *mut std::ffi::c_void);
     (hbmp, bits)
+}
+
+const PRINT_TMP_PREFIX: &str = "fsc-rs-print-";
+static PRINT_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Build a unique print temporary file path in `dir` containing the process ID,
+/// a nanosecond UNIX timestamp, and a monotonic sequence counter.
+pub(super) fn unique_print_temp_path(dir: &std::path::Path) -> std::path::PathBuf {
+    let pid = std::process::id();
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = PRINT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    dir.join(format!("{PRINT_TMP_PREFIX}{pid}-{ts}-{seq}.png"))
+}
+
+/// Best-effort removal of stale `fsc-rs-print-*.png` files older than `max_age`.
+pub(super) fn cleanup_stale_print_files(dir: &std::path::Path, max_age: std::time::Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(PRINT_TMP_PREFIX) || !name_str.ends_with(".png") {
+            continue;
+        }
+        let is_stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .map(|age| age >= max_age)
+            .unwrap_or(false);
+        if is_stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Invoke the OS `print` verb on `path` outside `with_live`, removing `path`
+/// immediately on failure or after a short grace period on success so the
+/// asynchronous print handler has time to read it.
+pub(super) fn execute_print_file(hwnd: HWND, path: std::path::PathBuf) {
+    let op = wide("print");
+    let file = wide(&path.display().to_string());
+    let result = unsafe {
+        windows_sys::Win32::UI::Shell::ShellExecuteW(
+            hwnd,
+            op.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        )
+    };
+    if result as isize <= 32 {
+        let _ = std::fs::remove_file(&path);
+        show_error_box(hwnd, crate::i18n::t("err.no_print_app"));
+    } else {
+        let cleanup_path = path;
+        let _ = std::thread::Builder::new()
+            .name("fsc-print-cleanup".to_string())
+            .spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+                let _ = std::fs::remove_file(cleanup_path);
+            });
+    }
+}
+
+#[cfg(test)]
+mod render_tests {
+    use super::*;
+
+    #[test]
+    fn unique_print_temp_path_has_pid_prefix_and_is_distinct() {
+        let dir = std::env::temp_dir();
+        let p1 = unique_print_temp_path(&dir);
+        let p2 = unique_print_temp_path(&dir);
+        assert_ne!(p1, p2);
+        let name1 = p1.file_name().unwrap().to_str().unwrap();
+        let pid_prefix = format!("{PRINT_TMP_PREFIX}{}-", std::process::id());
+        assert!(name1.starts_with(&pid_prefix), "unexpected name: {name1}");
+        assert!(name1.ends_with(".png"));
+    }
+
+    #[test]
+    fn cleanup_stale_print_files_removes_matching_files_only() {
+        let dir =
+            std::env::temp_dir().join(format!("fsc_rs_print_cleanup_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let stale = unique_print_temp_path(&dir);
+        let unrelated = dir.join("keep-me.png");
+        std::fs::write(&stale, b"png").unwrap();
+        std::fs::write(&unrelated, b"keep").unwrap();
+
+        cleanup_stale_print_files(&dir, std::time::Duration::ZERO);
+        assert!(!stale.exists(), "stale print temp file should be removed");
+        assert!(unrelated.exists(), "unrelated file must be preserved");
+
+        let _ = std::fs::remove_file(&unrelated);
+        let _ = std::fs::remove_dir(&dir);
+    }
 }
