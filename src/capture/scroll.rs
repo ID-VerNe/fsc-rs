@@ -373,14 +373,6 @@ unsafe fn force_foreground(hwnd: HWND, d: DesktopRect) {
 
 // --- hover / rubber band ----------------------------------------------------
 
-/// Returns true if `hwnd` belongs to our own process (our overlay, main
-/// panel, hidden shell, etc.).
-unsafe fn is_own_process_window(hwnd: HWND) -> bool {
-    let mut pid: u32 = 0;
-    GetWindowThreadProcessId(hwnd, &mut pid);
-    pid != 0 && pid == std::process::id()
-}
-
 /// Clone `region` (screen coords) and offset it into overlay client coords
 /// (`(-desktop.left, -desktop.top)`) for negative-origin multi-monitor setups.
 unsafe fn clone_region_to_client(region: HRGN, desktop: DesktopRect) -> HRGN {
@@ -401,28 +393,9 @@ unsafe fn clone_region_to_client(region: HRGN, desktop: DesktopRect) -> HRGN {
 /// the overlay is still hidden: once shown, `WindowFromPoint` returns
 /// the overlay at every point. Cells with no window get None.
 unsafe fn build_grid(ov: &mut Overlay) {
-    let d = ov.desktop;
-    let cols = (d.width + GRID_TILE - 1) / GRID_TILE;
-    let rows = (d.height + GRID_TILE - 1) / GRID_TILE;
+    let (cols, grid) = hit::build_window_grid(ov.desktop, GRID_TILE, ov.hwnd);
     ov.grid_cols = cols;
-    ov.grid = vec![None; (cols * rows) as usize];
-    for ry in 0..rows {
-        for rx in 0..cols {
-            // Cell centre in screen coords.
-            let cx = d.left + rx * GRID_TILE + GRID_TILE / 2;
-            let cy = d.top + ry * GRID_TILE + GRID_TILE / 2;
-            let pt = POINT { x: cx, y: cy };
-            let hwnd = WindowFromPoint(pt);
-            if hwnd.is_null() || hwnd == ov.hwnd || is_own_process_window(hwnd) {
-                continue;
-            }
-            // Only keep windows with usable bounds (the pick gate).
-            let (rect, _) = hit::visible_bounds(hwnd);
-            if rect.right > rect.left && rect.bottom > rect.top {
-                ov.grid[(ry * cols + rx) as usize] = Some(hwnd);
-            }
-        }
-    }
+    ov.grid = grid;
 }
 
 /// Grid lookup: the window item whose cell contains the point. The

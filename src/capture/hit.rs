@@ -13,33 +13,45 @@
 //! §11.18 requires degrading to WindowFromPoint + GetWindowRect, which
 //! is exactly what we do unconditionally.
 
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, HRGN};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetWindowLongA, GetWindowRect, WindowFromPoint, GWL_EXSTYLE, GWL_STYLE, WS_DLGFRAME,
-    WS_EX_TOOLWINDOW,
+    GetWindowLongA, GetWindowRect, GetWindowThreadProcessId, WindowFromPoint, GWL_EXSTYLE,
+    GWL_STYLE, WS_DLGFRAME, WS_EX_TOOLWINDOW,
 };
+
+use crate::capture::freeze::DesktopRect;
 
 /// DWMWA_EXTENDED_FRAME_BOUNDS, loaded dynamically (dwmapi is always
 /// present on Vista+; the fallback keeps 3.0 builds working).
 type DwumGetAttrFn = unsafe extern "system" fn(HWND, i32, *mut std::ffi::c_void, u32) -> i32;
 
-fn dwm_extended_frame_bounds(hwnd: HWND, out: *mut RECT) -> bool {
-    unsafe {
+fn dwm_get_window_attribute() -> Option<DwumGetAttrFn> {
+    static DWM_GET_WINDOW_ATTRIBUTE: OnceLock<Option<DwumGetAttrFn>> = OnceLock::new();
+    *DWM_GET_WINDOW_ATTRIBUTE.get_or_init(|| unsafe {
         let lib = windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(
             b"dwmapi\0".as_ptr() as *const u8
         );
         if lib.is_null() {
-            return false;
+            return None;
         }
-        let p = match windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+        let p = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
             lib,
             b"DwmGetWindowAttribute\0".as_ptr() as *const u8,
-        ) {
-            Some(p) => p,
-            None => return false,
-        };
+        )?;
         let f: DwumGetAttrFn = std::mem::transmute(p);
+        Some(f)
+    })
+}
+
+fn dwm_extended_frame_bounds(hwnd: HWND, out: *mut RECT) -> bool {
+    let Some(f) = dwm_get_window_attribute() else {
+        return false;
+    };
+    unsafe {
         // DWMWA_EXTENDED_FRAME_BOUNDS = 9
         f(
             hwnd,
@@ -217,9 +229,104 @@ pub fn item_for(hwnd: HWND) -> Option<WindowItem> {
     }
 }
 
+/// Returns true if `hwnd` belongs to our own process (our overlay, main
+/// panel, hidden shell, etc.) so overlays skip only our own windows and
+/// never the user's active foreground window.
+pub unsafe fn is_own_process_window(hwnd: HWND) -> bool {
+    let mut pid: u32 = 0;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+    pid != 0 && pid == std::process::id()
+}
+
+/// Build a `tile`-spaced window grid over `desktop`, memoizing own-process
+/// and visible-bounds queries per `HWND` for the duration of this scan.
+///
+/// Returns `(cols, grid)` where `grid[(ry * cols + rx) as usize]` is
+/// `Some(hwnd)` when the window at that tile's centre is external (not null,
+/// not `skip_hwnd`, not owned by our process) and has non-empty visible bounds.
+pub fn build_window_grid_with<FPoint, FOwn, FBounds>(
+    desktop: DesktopRect,
+    tile: i32,
+    skip_hwnd: HWND,
+    mut window_from_point: FPoint,
+    mut is_own_process: FOwn,
+    mut visible_bounds_fn: FBounds,
+) -> (i32, Vec<Option<HWND>>)
+where
+    FPoint: FnMut(POINT) -> HWND,
+    FOwn: FnMut(HWND) -> bool,
+    FBounds: FnMut(HWND) -> (RECT, bool),
+{
+    if tile <= 0 || desktop.width <= 0 || desktop.height <= 0 {
+        return (0, Vec::new());
+    }
+    let cols = (desktop.width + tile - 1) / tile;
+    let rows = (desktop.height + tile - 1) / tile;
+    let mut grid = vec![None; (cols * rows) as usize];
+    // Scoped to a single build_grid scan so stale geometry never leaks across captures.
+    let mut cache: HashMap<HWND, Option<RECT>> = HashMap::new();
+    for ry in 0..rows {
+        for rx in 0..cols {
+            // Cell centre in screen coords.
+            let cx = desktop.left + rx * tile + tile / 2;
+            let cy = desktop.top + ry * tile + tile / 2;
+            let hwnd = window_from_point(POINT { x: cx, y: cy });
+            if hwnd.is_null() || hwnd == skip_hwnd {
+                continue;
+            }
+            let bounds = *cache.entry(hwnd).or_insert_with(|| {
+                if is_own_process(hwnd) {
+                    return None;
+                }
+                let (rect, _) = visible_bounds_fn(hwnd);
+                if rect.right > rect.left && rect.bottom > rect.top {
+                    Some(rect)
+                } else {
+                    None
+                }
+            });
+            if bounds.is_some() {
+                grid[(ry * cols + rx) as usize] = Some(hwnd);
+            }
+        }
+    }
+    (cols, grid)
+}
+
+/// Build the window grid over `desktop` while the overlay is still hidden:
+/// once shown, `WindowFromPoint` returns the overlay at every point.
+/// Cells with no usable external window get `None`.
+pub unsafe fn build_window_grid(
+    desktop: DesktopRect,
+    tile: i32,
+    skip_hwnd: HWND,
+) -> (i32, Vec<Option<HWND>>) {
+    build_window_grid_with(
+        desktop,
+        tile,
+        skip_hwnd,
+        |pt| WindowFromPoint(pt),
+        |hwnd| is_own_process_window(hwnd),
+        visible_bounds,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fake_hwnd(id: usize) -> HWND {
+        id as HWND
+    }
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
 
     /// A visible, titled window must produce an item with a sane rect.
     /// The desktop window is the most stable pick target.
@@ -251,5 +358,138 @@ mod tests {
     fn dwm_gate_requires_dlgframe() {
         let desk = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetDesktopWindow() };
         assert!(!use_dwm_bounds(desk));
+    }
+
+    #[test]
+    fn build_window_grid_caches_per_hwnd_and_matches_uncached() {
+        let desktop = DesktopRect {
+            left: -1920,
+            top: -100,
+            width: 320,
+            height: 192,
+        };
+        let tile = 32;
+        let skip_hwnd = fake_hwnd(1);
+        let own_hwnd = fake_hwnd(2);
+        let empty_hwnd = fake_hwnd(3);
+        let win_a = fake_hwnd(10);
+        let win_b = fake_hwnd(11);
+
+        let window_at = |pt: POINT| -> HWND {
+            let rx = (pt.x - desktop.left) / tile;
+            let ry = (pt.y - desktop.top) / tile;
+            match (rx, ry) {
+                (0, _) => std::ptr::null_mut(),
+                (1, _) => skip_hwnd,
+                (2, _) => own_hwnd,
+                (3, _) => empty_hwnd,
+                (x, _) if x < 7 => win_a,
+                _ => win_b,
+            }
+        };
+        let is_own = |hwnd: HWND| hwnd == own_hwnd;
+        let bounds_of = |hwnd: HWND| -> (RECT, bool) {
+            if hwnd == empty_hwnd {
+                (rect(10, 10, 10, 50), false)
+            } else {
+                (rect(0, 0, 200, 100), true)
+            }
+        };
+
+        // Uncached reference scan.
+        let expected_cols = (desktop.width + tile - 1) / tile;
+        let expected_rows = (desktop.height + tile - 1) / tile;
+        let mut expected_grid = vec![None; (expected_cols * expected_rows) as usize];
+        for ry in 0..expected_rows {
+            for rx in 0..expected_cols {
+                let pt = POINT {
+                    x: desktop.left + rx * tile + tile / 2,
+                    y: desktop.top + ry * tile + tile / 2,
+                };
+                let hwnd = window_at(pt);
+                if hwnd.is_null() || hwnd == skip_hwnd || is_own(hwnd) {
+                    continue;
+                }
+                let (r, _) = bounds_of(hwnd);
+                if r.right > r.left && r.bottom > r.top {
+                    expected_grid[(ry * expected_cols + rx) as usize] = Some(hwnd);
+                }
+            }
+        }
+
+        let mut own_calls: HashMap<HWND, usize> = HashMap::new();
+        let mut bounds_calls: HashMap<HWND, usize> = HashMap::new();
+        let (cols, grid) = build_window_grid_with(
+            desktop,
+            tile,
+            skip_hwnd,
+            window_at,
+            |hwnd| {
+                *own_calls.entry(hwnd).or_insert(0) += 1;
+                is_own(hwnd)
+            },
+            |hwnd| {
+                *bounds_calls.entry(hwnd).or_insert(0) += 1;
+                bounds_of(hwnd)
+            },
+        );
+
+        assert_eq!(cols, expected_cols);
+        assert_eq!(grid, expected_grid);
+
+        // Null and skip_hwnd are filtered before any per-HWND query.
+        assert!(!own_calls.contains_key(&std::ptr::null_mut()));
+        assert!(!own_calls.contains_key(&skip_hwnd));
+        assert!(!bounds_calls.contains_key(&std::ptr::null_mut()));
+        assert!(!bounds_calls.contains_key(&skip_hwnd));
+
+        // Own-process window is checked once and never queries visible_bounds.
+        assert_eq!(own_calls.get(&own_hwnd), Some(&1));
+        assert!(!bounds_calls.contains_key(&own_hwnd));
+
+        // Each unique external HWND (whether empty or valid bounds) is queried once.
+        for hwnd in [empty_hwnd, win_a, win_b] {
+            assert_eq!(own_calls.get(&hwnd), Some(&1));
+            assert_eq!(bounds_calls.get(&hwnd), Some(&1));
+        }
+    }
+
+    #[test]
+    fn build_window_grid_12000_tiles_reduces_lookups_to_unique_windows() {
+        let desktop = DesktopRect {
+            left: 0,
+            top: 0,
+            width: 7680,
+            height: 1600,
+        };
+        let tile = 32;
+        let skip_hwnd = fake_hwnd(1);
+        let windows: [HWND; 10] = std::array::from_fn(|i| fake_hwnd(100 + i));
+
+        let mut own_calls = 0usize;
+        let mut bounds_calls = 0usize;
+        let (cols, grid) = build_window_grid_with(
+            desktop,
+            tile,
+            skip_hwnd,
+            |pt| {
+                let band = ((pt.x / (desktop.width / 10)) as usize).min(windows.len() - 1);
+                windows[band]
+            },
+            |_| {
+                own_calls += 1;
+                false
+            },
+            |_| {
+                bounds_calls += 1;
+                (rect(0, 0, 768, 1600), true)
+            },
+        );
+
+        assert_eq!(cols, 240);
+        assert_eq!(grid.len(), 12_000);
+        assert_eq!(own_calls, 10);
+        assert_eq!(bounds_calls, 10);
+        assert!(grid.iter().all(|cell| cell.is_some()));
     }
 }
