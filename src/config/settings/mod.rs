@@ -502,8 +502,8 @@ define_settings! {
     filename_template_w: String => b"FilenameTemplateW",
     /// `TemplateListW` (String)
     template_list_w: String => b"TemplateListW",
-    /// `AutoSerial` (Int8)
-    auto_serial: i8 => b"AutoSerial",
+    /// `AutoSerial` (Int8 / Int16 / Int32)
+    auto_serial: u32 => b"AutoSerial",
     /// `AutoResetOnNewDay` (False)
     auto_reset_on_new_day: bool => b"AutoResetOnNewDay",
     /// `AutoSave` (False)

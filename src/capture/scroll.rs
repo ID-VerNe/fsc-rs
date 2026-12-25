@@ -26,26 +26,26 @@ use std::mem;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, EndPaint, FrameRgn,
-    GetDC, OffsetRgn, ReleaseDC, SelectObject, HDC, HRGN, PS_SOLID, SRCCOPY,
+    GetDC, ReleaseDC, SelectObject, HDC, PS_SOLID, SRCCOPY,
 };
-use windows_sys::Win32::System::SystemInformation::GetTickCount;
-use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     mouse_event, RegisterHotKey, UnregisterHotKey, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_WHEEL, VK_CONTROL, VK_ESCAPE, VK_SPACE,
+    MOUSEEVENTF_WHEEL, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN,
+    VK_RIGHT, VK_SPACE, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExA, DefWindowProcA, DestroyWindow, DispatchMessageA, GetCursorPos,
-    GetForegroundWindow, GetMessageA, GetWindowThreadProcessId, LoadCursorA, PeekMessageA,
-    RegisterClassExA, SetCursor, SetCursorPos, SetForegroundWindow, ShowWindow, TranslateMessage,
-    WindowFromPoint, HTTRANSPARENT, SW_HIDE, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN,
+    CreateWindowExA, DefWindowProcA, DestroyWindow, DispatchMessageA, GetCursorPos, GetMessageA,
+    LoadCursorA, PeekMessageA, RegisterClassExA, SetCursor, SetCursorPos, ShowWindow,
+    TranslateMessage, HTTRANSPARENT, SW_HIDE, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN,
     WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WNDCLASSEXA,
     WS_EX_TOPMOST, WS_POPUP,
 };
 
+use crate::capture::a11y::{self, StatusAnnouncer};
 use crate::capture::freeze::{DesktopRect, FrozenDesktop};
 use crate::capture::hit::{self, WindowItem};
 use crate::capture::overlay::CaptureResult;
+use crate::capture::overlay_win32::{clone_region_to_client, force_foreground, WindowGrid};
 use crate::capture::scroll_engine::{self as eng, Frame};
 use crate::capture::tips::{monitor_at, scale, screen_dpi};
 use crate::config::ProgramSettings;
@@ -59,18 +59,10 @@ const PANEL_W: i32 = 252;
 const PANEL_H: i32 = 103;
 const PANEL_COLOR: u32 = 0x9B6733;
 
-/// Window-grid tile size in px (spec 03 §3.4 grid index; the original's
-/// tile is DPI-scaled, we use a fixed 32 — fine enough for hover, coarse
-/// enough to build fast).
-const GRID_TILE: i32 = 32;
-
-const AUTO_LINES: [&str; 2] = ["Auto Scroll Mode", "Left click mouse"];
-const CUSTOM_LINES: [&str; 2] = ["Custom Scroll Mode", "Hold down CTRL key"];
-const CUSTOM_STEPS: [&str; 2] = [
-    "1. Select the scrollable region",
-    "2. Click on the down arrow on the scroll bar",
-];
-const RUN_TIP: &str = "Scrolling...  Press ESC key to stop manually.";
+const AUTO_LINE_KEYS: [&str; 2] = ["tips.scroll.auto.0", "tips.scroll.auto.1"];
+const CUSTOM_LINE_KEYS: [&str; 2] = ["tips.scroll.custom.0", "tips.scroll.custom.1"];
+const CUSTOM_STEP_KEYS: [&str; 2] = ["tips.scroll.step.0", "tips.scroll.step.1"];
+const RUN_TIP_KEY: &str = "tips.scroll.running";
 
 #[derive(PartialEq, Clone, Copy)]
 enum Mode {
@@ -100,11 +92,7 @@ struct Overlay {
     /// Precomputed window grid (spec 02 §4.1 / spec 03 §3.4). Built
     /// while the overlay is still hidden, because once it is shown
     /// `WindowFromPoint` returns the overlay itself at every point.
-    /// Cell index = `(y - top) / GRID_TILE * cols + (x - left) / GRID_TILE`.
-    /// Stores HWNDs only; the item record is rebuilt on lookup (cheap,
-    /// and hover only repaints when the hwnd changes).
-    grid: Vec<Option<HWND>>,
-    grid_cols: i32,
+    grid: WindowGrid,
     /// Rubber-band anchor / current corner in client coords (-1 = none).
     anchor: (i32, i32),
     corner: (i32, i32),
@@ -131,6 +119,10 @@ struct Overlay {
     atom_space: u16,
     /// Tip window shown during the run.
     tip_hwnd: HWND,
+    /// True when Custom mode was toggled on via `C` key (so Ctrl-up does not exit it).
+    custom_toggled: bool,
+    /// Hidden live-status child for screen-reader mode announcements (WCAG 4.1.3).
+    announcer: StatusAnnouncer,
     /// Per-session cache of DWM/Win32 window bounds and process-ID queries.
     query_cache: hit::WindowQueryCache,
 }
@@ -184,8 +176,7 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
             activated: false,
             mode: Mode::Auto,
             hovered: None,
-            grid: Vec::new(),
-            grid_cols: 0,
+            grid: WindowGrid::new(),
             anchor: (-1, -1),
             corner: (-1, -1),
             region: (-1, -1, -1, -1),
@@ -201,6 +192,8 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
             atom_esc: 0,
             atom_space: 0,
             tip_hwnd: std::ptr::null_mut(),
+            custom_toggled: false,
+            announcer: StatusAnnouncer::empty(),
             query_cache: hit::WindowQueryCache::new(),
         });
 
@@ -227,6 +220,7 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
 }
 
 unsafe fn destroy_resources(ov: &mut Overlay) {
+    ov.announcer.detach();
     if !ov.tips_font.is_null() {
         DeleteObject(ov.tips_font as _);
     }
@@ -285,12 +279,17 @@ fn create_and_run() -> bool {
             crate::capture::note_capture_failure("create scroll overlay window failed");
             return false;
         }
-        with(|o| o.hwnd = hwnd).expect("overlay missing");
+        with(|o| {
+            o.hwnd = hwnd;
+            o.announcer.attach(hwnd);
+        })
+        .expect("overlay missing");
 
         // Build the window grid while the overlay is still hidden
         // (spec 03 §3.4): once shown, WindowFromPoint returns us at
         // every point and hover would never highlight anything.
-        with(|o| build_grid(o)).expect("overlay missing");
+        with(|o| o.grid = WindowGrid::build(o.desktop, o.hwnd, &mut o.query_cache))
+            .expect("overlay missing");
 
         let cross = LoadCursorA(
             std::ptr::null_mut(),
@@ -305,7 +304,7 @@ fn create_and_run() -> bool {
         // attaching to the foreground thread's input queue (mirrors the
         // window/object overlay). A single SetForegroundWindow from a thread
         // that did not receive the last input event is a no-op.
-        force_foreground(hwnd, d);
+        force_foreground(hwnd, d, false, || with(|o| o.done).unwrap_or(false));
 
         with(|o| o.activated = true).expect("overlay missing");
 
@@ -336,101 +335,7 @@ fn create_and_run() -> bool {
     }
 }
 
-/// Poll `WindowFromPoint` at the overlay's corner until it returns us,
-/// attaching to the foreground thread's input queue so `SetForegroundWindow`
-/// can actually raise the overlay. Mirrors `window_overlay::force_foreground`.
-unsafe fn force_foreground(hwnd: HWND, d: DesktopRect) {
-    let fg = GetForegroundWindow();
-    let fg_tid = GetWindowThreadProcessId(fg, std::ptr::null_mut());
-    let my_tid = GetCurrentThreadId();
-    if fg_tid != 0 && fg_tid != my_tid {
-        AttachThreadInput(my_tid, fg_tid, 1);
-    }
-
-    let start = GetTickCount();
-    let mut msg = mem::zeroed();
-    loop {
-        if with(|o| o.done).unwrap_or(false) {
-            break;
-        }
-        let pt = POINT {
-            x: d.left + 5,
-            y: d.top + 5,
-        };
-        if WindowFromPoint(pt) == hwnd {
-            break;
-        }
-        if GetTickCount() - start > 1000 {
-            break;
-        }
-        if PeekMessageA(&mut msg, std::ptr::null_mut(), 0, 0, 1 /* PM_REMOVE */) != 0 {
-            TranslateMessage(&msg);
-            DispatchMessageA(&msg);
-        }
-    }
-    SetForegroundWindow(hwnd);
-
-    if fg_tid != 0 && fg_tid != my_tid {
-        AttachThreadInput(my_tid, fg_tid, 0);
-    }
-}
-
 // --- hover / rubber band ----------------------------------------------------
-
-/// Clone `region` (screen coords) and offset it into overlay client coords
-/// (`(-desktop.left, -desktop.top)`) for negative-origin multi-monitor setups.
-unsafe fn clone_region_to_client(region: HRGN, desktop: DesktopRect) -> HRGN {
-    let tmp = windows_sys::Win32::Graphics::Gdi::CreateRectRgn(0, 0, 0, 0);
-    windows_sys::Win32::Graphics::Gdi::CombineRgn(
-        tmp,
-        region,
-        std::ptr::null_mut(),
-        windows_sys::Win32::Graphics::Gdi::RGN_COPY,
-    );
-    if desktop.left != 0 || desktop.top != 0 {
-        OffsetRgn(tmp, -desktop.left, -desktop.top);
-    }
-    tmp
-}
-
-/// Build the window grid over the whole virtual desktop. Must run while
-/// the overlay is still hidden: once shown, `WindowFromPoint` returns
-/// the overlay at every point. Cells with no window get None.
-unsafe fn build_grid(ov: &mut Overlay) {
-    let d = ov.desktop;
-    let cols = (d.width + GRID_TILE - 1) / GRID_TILE;
-    let rows = (d.height + GRID_TILE - 1) / GRID_TILE;
-    ov.grid_cols = cols;
-    ov.grid = vec![None; (cols * rows) as usize];
-    for ry in 0..rows {
-        for rx in 0..cols {
-            // Cell centre in screen coords.
-            let cx = d.left + rx * GRID_TILE + GRID_TILE / 2;
-            let cy = d.top + ry * GRID_TILE + GRID_TILE / 2;
-            let pt = POINT { x: cx, y: cy };
-            let hwnd = WindowFromPoint(pt);
-            if hwnd.is_null() || hwnd == ov.hwnd || ov.query_cache.is_own_process(hwnd) {
-                continue;
-            }
-            // Only keep windows with usable bounds (the pick gate).
-            let (rect, _) = ov.query_cache.visible_bounds(hwnd);
-            if rect.right > rect.left && rect.bottom > rect.top {
-                ov.grid[(ry * cols + rx) as usize] = Some(hwnd);
-            }
-        }
-    }
-}
-
-/// Look up the precomputed grid cell's HWND at screen point `(sx, sy)`.
-fn grid_hwnd(ov: &Overlay, sx: i32, sy: i32) -> Option<HWND> {
-    let rx = (sx - ov.desktop.left) / GRID_TILE;
-    let ry = (sy - ov.desktop.top) / GRID_TILE;
-    if rx < 0 || ry < 0 || rx >= ov.grid_cols {
-        return None;
-    }
-    let idx = (ry * ov.grid_cols + rx) as usize;
-    ov.grid.get(idx).copied().flatten()
-}
 
 unsafe fn update_hover(ov: &mut Overlay, sx: i32, sy: i32) {
     if !ov.activated || ov.done {
@@ -440,7 +345,7 @@ unsafe fn update_hover(ov: &mut Overlay, sx: i32, sy: i32) {
     match ov.mode {
         Mode::Auto => {
             let prev = ov.hovered.as_ref().map(|i| i.hwnd);
-            let next_hwnd = grid_hwnd(ov, sx, sy);
+            let next_hwnd = ov.grid.hwnd_at(ov.desktop, sx, sy);
             if prev != next_hwnd {
                 let next = next_hwnd.and_then(|h| ov.query_cache.item_for(h));
                 drop(ov.hovered.take());
@@ -590,37 +495,39 @@ unsafe fn repaint_band(ov: &mut Overlay) {
 
 fn hint_lines(ov: &Overlay) -> Option<&'static [&'static str]> {
     match ov.mode {
-        Mode::Auto => Some(&AUTO_LINES),
-        Mode::Custom => Some(&CUSTOM_LINES),
-        Mode::Region => Some(&CUSTOM_STEPS),
+        Mode::Auto => Some(&AUTO_LINE_KEYS),
+        Mode::Custom => Some(&CUSTOM_LINE_KEYS),
+        Mode::Region => Some(&CUSTOM_STEP_KEYS),
     }
 }
 
 unsafe fn draw_hint_panel(
     ov: &Overlay,
     dc: windows_sys::Win32::Graphics::Gdi::HDC,
-    lines: &[&'static str],
+    line_keys: &[&'static str],
 ) {
     let (sx, sy) = ov.cursor;
     let mon = monitor_at(sx, sy);
     if mon.index < 0 {
         return;
     }
+    let pw = scale(PANEL_W, ov.dpi);
+    let ph = scale(PANEL_H, ov.dpi);
     let off = scale(50, ov.dpi);
     let mid_x = (mon.left + mon.right) / 2;
     let mid_y = (mon.top + mon.bottom) / 2;
     let mut lx = if sx < mid_x {
-        mon.right - PANEL_W - off
+        mon.right - pw - off
     } else {
         mon.left + off
     };
     let mut ly = if sy < mid_y {
-        mon.bottom - PANEL_H - off
+        mon.bottom - ph - off
     } else {
         mon.top + off
     };
-    lx = lx.clamp(mon.left, mon.right - PANEL_W);
-    ly = ly.clamp(mon.top, mon.bottom - PANEL_H);
+    lx = lx.clamp(mon.left, mon.right - pw);
+    ly = ly.clamp(mon.top, mon.bottom - ph);
     let px = lx - ov.desktop.left;
     let py = ly - ov.desktop.top;
 
@@ -628,8 +535,8 @@ unsafe fn draw_hint_panel(
     let rc = RECT {
         left: px,
         top: py,
-        right: px + PANEL_W,
-        bottom: py + PANEL_H,
+        right: px + pw,
+        bottom: py + ph,
     };
     windows_sys::Win32::Graphics::Gdi::FillRect(dc, &rc, brush);
     DeleteObject(brush as _);
@@ -638,14 +545,12 @@ unsafe fn draw_hint_panel(
     let old_text = windows_sys::Win32::Graphics::Gdi::SetTextColor(dc, 0x00FFFFFF);
     let old_bk = windows_sys::Win32::Graphics::Gdi::SetBkMode(dc, 1);
     let lh = scale(13, ov.dpi);
-    for (i, line) in lines.iter().enumerate() {
-        let bytes = line.as_bytes();
-        windows_sys::Win32::Graphics::Gdi::TextOutA(
+    for (i, key) in line_keys.iter().enumerate() {
+        crate::win32_gdi::text_out_w(
             dc,
             px + scale(10, ov.dpi),
             py + scale(6, ov.dpi) + i as i32 * lh,
-            bytes.as_ptr(),
-            bytes.len() as i32,
+            crate::i18n::t(key),
         );
     }
     windows_sys::Win32::Graphics::Gdi::SetBkMode(dc, old_bk);
@@ -899,19 +804,134 @@ unsafe fn define_region(ov: &mut Overlay, region: (i32, i32, i32, i32)) {
     ov.mode = Mode::Region;
     ov.anchor = (-1, -1);
     ov.corner = (-1, -1);
+    ov.announcer
+        .announce_immediate(&a11y::format_scroll_mode_status(
+            "Region defined",
+            Some("Move to scroll target and click or press Enter"),
+        ));
     repaint(ov);
 }
 
-unsafe fn handle_key_down(ov: &mut Overlay, vk: u16) -> bool {
-    if ov.done {
-        return false;
+enum KeyAction {
+    None,
+    Destroy,
+    StartLoop(StartLoopRequest),
+}
+
+unsafe fn confirm_region_target(ov: &Overlay, sx: i32, sy: i32) -> StartLoopRequest {
+    let (ax, ay) = eng::clamp_arrow(
+        sx,
+        sy,
+        (
+            ov.desktop.left,
+            ov.desktop.top,
+            ov.desktop.left + ov.desktop.width - 1,
+            ov.desktop.top + ov.desktop.height - 1,
+        ),
+    );
+    StartLoopRequest {
+        region: ov.region,
+        target: (ax, ay),
+        use_wheel: false,
     }
+}
+
+unsafe fn handle_key_down(ov: &mut Overlay, vk: u16) -> KeyAction {
+    if ov.done {
+        return KeyAction::None;
+    }
+    let (shift, ctrl) = a11y::current_modifiers();
     match vk {
+        VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END => {
+            if let Some((nx, ny)) = a11y::move_cursor_by_key(vk, shift, ctrl, ov.desktop) {
+                update_hover(ov, nx, ny);
+            }
+        }
+        0x43 => {
+            // 'C': toggle Custom scroll mode without holding Ctrl.
+            match ov.mode {
+                Mode::Auto => {
+                    ov.mode = Mode::Custom;
+                    ov.custom_toggled = true;
+                    ov.anchor = (-1, -1);
+                    ov.corner = (-1, -1);
+                    ov.announcer.announce_immediate(&a11y::format_scroll_mode_status(
+                        "Custom",
+                        Some("Press Enter or Space to set start corner"),
+                    ));
+                    repaint(ov);
+                }
+                Mode::Custom | Mode::Region => {
+                    ov.mode = Mode::Auto;
+                    ov.custom_toggled = false;
+                    ov.anchor = (-1, -1);
+                    ov.corner = (-1, -1);
+                    ov.announcer
+                        .announce_immediate(&a11y::format_scroll_mode_status("Auto", None));
+                    repaint(ov);
+                }
+            }
+        }
         VK_CONTROL => {
             // Enter custom mode (spec 02 §5.1).
             if ov.mode == Mode::Auto {
                 ov.mode = Mode::Custom;
+                ov.announcer.announce_immediate(&a11y::format_scroll_mode_status(
+                    "Custom",
+                    Some("Select scrollable region"),
+                ));
                 repaint(ov);
+            }
+        }
+        VK_RETURN | VK_SPACE => {
+            if !ov.activated {
+                return KeyAction::None;
+            }
+            let mut sp = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut sp);
+            match ov.mode {
+                Mode::Auto => {
+                    if let Some(req) = handle_left_up(ov, sp.x, sp.y) {
+                        ov.announcer.announce_immediate(&a11y::format_scroll_mode_status(
+                            "Starting auto scroll",
+                            None,
+                        ));
+                        return KeyAction::StartLoop(req);
+                    }
+                }
+                Mode::Custom => {
+                    let pt = (sp.x - ov.desktop.left, sp.y - ov.desktop.top);
+                    if ov.anchor.0 < 0 {
+                        ov.anchor = pt;
+                        ov.corner = pt;
+                        ov.announcer.announce_immediate(&a11y::format_scroll_mode_status(
+                            "Custom",
+                            Some("Start corner set. Move to opposite corner and press Enter or Space"),
+                        ));
+                        repaint(ov);
+                    } else {
+                        ov.corner = pt;
+                        let (al, at) = ov.anchor;
+                        let (bl, bt) = ov.corner;
+                        if (bl - al).abs() >= 2 && (bt - at).abs() >= 2 {
+                            let l = ov.desktop.left + al.min(bl);
+                            let t = ov.desktop.top + at.min(bt);
+                            let r = ov.desktop.left + al.max(bl);
+                            let b = ov.desktop.top + at.max(bt);
+                            define_region(ov, (l, t, r, b));
+                        } else {
+                            repaint(ov);
+                        }
+                    }
+                }
+                Mode::Region => {
+                    let req = confirm_region_target(ov, sp.x, sp.y);
+                    ov.announcer.announce_immediate(&a11y::format_scroll_mode_status(
+                        "Starting custom scroll",
+                        None,
+                    ));
+                    return KeyAction::StartLoop(req);
+                }
             }
         }
         VK_ESCAPE
@@ -920,11 +940,11 @@ unsafe fn handle_key_down(ov: &mut Overlay, vk: u16) -> bool {
             if !ov.stop_requested => {
                 ov.cancelled = true;
                 ov.done = true;
-                return true;
+                return KeyAction::Destroy;
             }
         _ => {}
     }
-    false
+    KeyAction::None
 }
 
 unsafe fn handle_key_up(ov: &mut Overlay, vk: u16) {
@@ -932,10 +952,12 @@ unsafe fn handle_key_up(ov: &mut Overlay, vk: u16) {
         return;
     }
     if vk == VK_CONTROL {
-        // Leave custom mode only while no anchor exists (spec 02 §11 S4:
-        // the CTRL-up gate is on anchor == -1).
-        if ov.mode == Mode::Custom && ov.anchor.0 < 0 {
+        // Leave custom mode only while no anchor exists and not explicitly
+        // toggled via `C` (spec 02 §11 S4: the CTRL-up gate is on anchor == -1).
+        if ov.mode == Mode::Custom && !ov.custom_toggled && ov.anchor.0 < 0 {
             ov.mode = Mode::Auto;
+            ov.announcer
+                .announce_immediate(&a11y::format_scroll_mode_status("Auto", None));
             repaint(ov);
         }
     }
@@ -1020,13 +1042,7 @@ unsafe fn create_tip_window(ov: &Overlay) -> HWND {
     // Size from the text metrics + padding (spec 02 §13).
     let hdc = GetDC(std::ptr::null_mut());
     let _ = SelectObject(hdc, ov.tips_font as _);
-    let mut sz = windows_sys::Win32::Foundation::SIZE { cx: 0, cy: 0 };
-    windows_sys::Win32::Graphics::Gdi::GetTextExtentPoint32A(
-        hdc,
-        RUN_TIP.as_ptr(),
-        RUN_TIP.len() as i32,
-        &mut sz,
-    );
+    let sz = crate::win32_gdi::measure_text_w(hdc, crate::i18n::t(RUN_TIP_KEY));
     ReleaseDC(std::ptr::null_mut(), hdc);
     let w = sz.cx + scale(10, ov.dpi);
     let h = sz.cy + scale(4, ov.dpi) + 1;
@@ -1084,13 +1100,11 @@ unsafe extern "system" fn tip_proc(
                 let old_font = SelectObject(dc, ov.tips_font as _);
                 let old_text = windows_sys::Win32::Graphics::Gdi::SetTextColor(dc, 0x00FFFFFF);
                 let old_bk = windows_sys::Win32::Graphics::Gdi::SetBkMode(dc, 1);
-                let bytes = RUN_TIP.as_bytes();
-                windows_sys::Win32::Graphics::Gdi::TextOutA(
+                crate::win32_gdi::text_out_w(
                     dc,
                     scale(5, ov.dpi),
                     scale(2, ov.dpi),
-                    bytes.as_ptr(),
-                    bytes.len() as i32,
+                    crate::i18n::t(RUN_TIP_KEY),
                 );
                 windows_sys::Win32::Graphics::Gdi::SetBkMode(dc, old_bk);
                 windows_sys::Win32::Graphics::Gdi::SetTextColor(dc, old_text);
@@ -1300,9 +1314,7 @@ unsafe fn run_loop_detached(
         // Stall accounting (spec 02 §9.2): blank frames relax stall limit to 20.
         let stall_limit = if is_blank { 20 } else { 5 };
         let mut cap_reached = false;
-        if delta < 1 {
-            stall += 1;
-        } else if eng::micro_stall(step_cnt, delta, max_d, 1, 2) {
+        if delta < 1 || eng::micro_stall(step_cnt, delta, max_d, 1, 2) {
             stall += 1;
         } else {
             stall = 0;
@@ -1374,6 +1386,7 @@ unsafe fn run_loop_detached(
         width: w,
         height: acc_h,
         pixels,
+        output_override: Default::default(),
     })
 }
 
@@ -1453,9 +1466,15 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_KEYDOWN => {
             let vk = wp as u16;
-            let destroy = with(|ov| handle_key_down(ov, vk)).unwrap_or(false);
-            if destroy {
-                DestroyWindow(hwnd);
+            let action = with(|ov| handle_key_down(ov, vk)).unwrap_or(KeyAction::None);
+            match action {
+                KeyAction::Destroy => {
+                    DestroyWindow(hwnd);
+                }
+                KeyAction::StartLoop(req) => {
+                    start_loop_detached(req);
+                }
+                KeyAction::None => {}
             }
             0
         }

@@ -1,5 +1,6 @@
 use crate::config::tpf0::{
-    as_bool, as_i16, as_i32, as_i8, as_ident, as_set, as_string, encode_string, Ident, Value,
+    as_bool, as_i16, as_i32, as_i8, as_ident, as_set, as_string, as_u32, encode_string, encode_u32,
+    Ident, Value,
 };
 
 /// Bidirectional property codec for a typed `ProgramSettings` field.
@@ -45,6 +46,16 @@ impl PropCodec for i32 {
 
     fn encode_prop(&self) -> Value {
         Value::Int32(*self)
+    }
+}
+
+impl PropCodec for u32 {
+    fn decode_prop(v: &Value) -> Option<Self> {
+        as_u32(v)
+    }
+
+    fn encode_prop(&self) -> Value {
+        encode_u32(*self)
     }
 }
 

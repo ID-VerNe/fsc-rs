@@ -17,17 +17,22 @@ use windows_sys::Win32::Graphics::Gdi::{
     PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_ESCAPE};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, VK_BACK, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN,
+    VK_RIGHT, VK_SPACE, VK_UP,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, LoadCursorW,
-    PostMessageW, RegisterClassExW, SetCursor, SetForegroundWindow, ShowWindow, TranslateMessage,
-    IDC_CROSS, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NULL, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WNDCLASSEXW,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+    LoadCursorW, PostMessageW, RegisterClassExW, SetCursor, SetForegroundWindow, ShowWindow,
+    TranslateMessage, CS_DBLCLKS, IDC_CROSS, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NULL, WM_PAINT,
+    WM_RBUTTONDOWN, WM_SETCURSOR, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
+use crate::capture::a11y::{self, StatusAnnouncer};
 use crate::capture::freeze::{DesktopRect, FrozenDesktop};
 use crate::capture::overlay::CaptureResult;
+use crate::capture::overlay_win32::{hiword_i16, loword_i16};
 use crate::config::ProgramSettings;
 use crate::win32_gdi::DibSection;
 
@@ -37,8 +42,160 @@ const OUTLINE_COLOR: u32 = 0x000000FF;
 const CLOSE_LINE_COLOR: u32 = 0x000080FF;
 /// Minimum squared pixel distance between consecutive recorded polygon vertices.
 const MIN_STEP_SQ: i32 = 4;
+/// Squared radius for closing a click-placed polygon by clicking near the first vertex.
+const CLOSE_SNAP_SQ: i32 = 64;
 /// Backdrop colour outside the polygon in BGR order (white).
 const BACKDROP_BGR: [u8; 3] = [255, 255, 255];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PolygonAction {
+    None,
+    Repaint,
+    VertexAdded(usize),
+    VertexRemoved(usize),
+    Accept,
+}
+
+/// Pure polygon input state machine supporting both continuous drag and
+/// single-click / keyboard vertex placement (WCAG 2.2 SC 2.1.1 / SC 2.5.1 / SC 2.5.7).
+#[derive(Debug, Default)]
+struct PolygonBuilder {
+    dragging: bool,
+    drag_moved: bool,
+    click_mode: bool,
+    press_pos: (i32, i32),
+    cursor: (i32, i32),
+    points: Vec<(i32, i32)>,
+}
+
+impl PolygonBuilder {
+    fn new(cursor: (i32, i32)) -> Self {
+        Self {
+            dragging: false,
+            drag_moved: false,
+            click_mode: false,
+            press_pos: cursor,
+            cursor,
+            points: Vec::with_capacity(256),
+        }
+    }
+
+    fn pointer_down(&mut self, x: i32, y: i32) {
+        self.cursor = (x, y);
+        self.press_pos = (x, y);
+        self.dragging = true;
+        self.drag_moved = false;
+        if !self.click_mode {
+            self.points.clear();
+            self.points.push((x, y));
+        }
+    }
+
+    fn pointer_move(&mut self, x: i32, y: i32) -> PolygonAction {
+        self.cursor = (x, y);
+        if self.dragging {
+            let pdx = x - self.press_pos.0;
+            let pdy = y - self.press_pos.1;
+            if !self.drag_moved && pdx * pdx + pdy * pdy >= MIN_STEP_SQ {
+                self.drag_moved = true;
+                if self.click_mode {
+                    // Transitioning from click-place to continuous drag starts a fresh path.
+                    self.click_mode = false;
+                    self.points.clear();
+                    self.points.push(self.press_pos);
+                }
+            }
+            if self.drag_moved {
+                let push = match self.points.last() {
+                    Some(&(lx, ly)) => {
+                        let dx = x - lx;
+                        let dy = y - ly;
+                        dx * dx + dy * dy >= MIN_STEP_SQ
+                    }
+                    None => true,
+                };
+                if push {
+                    self.points.push((x, y));
+                    return PolygonAction::Repaint;
+                }
+            }
+            PolygonAction::None
+        } else if self.click_mode && !self.points.is_empty() {
+            PolygonAction::Repaint
+        } else {
+            PolygonAction::None
+        }
+    }
+
+    fn pointer_up(&mut self, x: i32, y: i32) -> PolygonAction {
+        self.cursor = (x, y);
+        if !self.dragging {
+            return PolygonAction::None;
+        }
+        self.dragging = false;
+        if self.drag_moved {
+            self.drag_moved = false;
+            if self.points.last() != Some(&(x, y)) {
+                self.points.push((x, y));
+            }
+            return PolygonAction::Accept;
+        }
+        // Single-pointer click without drag: close if clicking near the first
+        // vertex with >= 3 vertices, otherwise place a new vertex.
+        if self.click_mode && self.points.len() >= 3 {
+            let (fx, fy) = self.points[0];
+            let dx = x - fx;
+            let dy = y - fy;
+            if dx * dx + dy * dy <= CLOSE_SNAP_SQ {
+                return PolygonAction::Accept;
+            }
+        }
+        self.click_mode = true;
+        if self.points.last() != Some(&(x, y)) {
+            self.points.push((x, y));
+        }
+        PolygonAction::VertexAdded(self.points.len())
+    }
+
+    fn double_click(&mut self) -> PolygonAction {
+        if self.points.len() >= 3 {
+            self.dragging = false;
+            PolygonAction::Accept
+        } else {
+            PolygonAction::None
+        }
+    }
+
+    fn place_vertex_at_cursor(&mut self) -> PolygonAction {
+        self.click_mode = true;
+        let pt = self.cursor;
+        if self.points.last() != Some(&pt) {
+            self.points.push(pt);
+            PolygonAction::VertexAdded(self.points.len())
+        } else {
+            PolygonAction::None
+        }
+    }
+
+    fn undo_vertex(&mut self) -> PolygonAction {
+        if self.points.pop().is_some() {
+            if self.points.is_empty() {
+                self.click_mode = false;
+            }
+            PolygonAction::VertexRemoved(self.points.len())
+        } else {
+            PolygonAction::None
+        }
+    }
+
+    fn confirm(&mut self) -> PolygonAction {
+        if self.points.len() >= 3 {
+            PolygonAction::Accept
+        } else {
+            PolygonAction::None
+        }
+    }
+}
 
 struct FreehandState {
     hwnd: HWND,
@@ -46,8 +203,8 @@ struct FreehandState {
     master: DibSection,
     work: DibSection,
     dpi: i32,
-    dragging: bool,
-    points: Vec<(i32, i32)>,
+    builder: PolygonBuilder,
+    announcer: StatusAnnouncer,
     result: Option<CaptureResult>,
     done: bool,
 }
@@ -200,11 +357,11 @@ pub fn crop_polygon_bgr(
     let mut xs: Vec<f64> = Vec::new();
     let row_bytes = w_usize * 3;
 
-    for row in 0..h_usize {
+    for (row, bucket) in buckets.iter().enumerate() {
         let sy = y0 + row as i32;
         active.retain(|e| sy < e.y_end);
-        if !buckets[row].is_empty() {
-            active.extend_from_slice(&buckets[row]);
+        if !bucket.is_empty() {
+            active.extend_from_slice(bucket);
         }
 
         let dst_row = row * row_bytes;
@@ -228,8 +385,7 @@ pub fn crop_polygon_bgr(
 
         let src_row = sy as usize * stride;
         let mut cursor = x0;
-        let mut pair = xs.chunks_exact(2);
-        for span in &mut pair {
+        for span in xs.as_chunks::<2>().0 {
             let s = scanline_col_bound(span[0], x0, x1);
             let e = scanline_col_bound(span[1], x0, x1);
             if s > cursor {
@@ -264,14 +420,6 @@ pub fn crop_polygon_bgr(
         }
     }
     Some((x0, y0, w, h, out))
-}
-
-fn loword_i16(lp: LPARAM) -> i32 {
-    (lp as usize & 0xFFFF) as u16 as i16 as i32
-}
-
-fn hiword_i16(lp: LPARAM) -> i32 {
-    ((lp as usize >> 16) & 0xFFFF) as u16 as i16 as i32
 }
 
 /// Entry point for Freehand Region capture.
@@ -311,7 +459,7 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
     let hinstance = unsafe { GetModuleHandleA(ptr::null()) };
     let wc = WNDCLASSEXW {
         cbSize: mem::size_of::<WNDCLASSEXW>() as u32,
-        style: 0,
+        style: CS_DBLCLKS,
         lpfnWndProc: Some(wnd_proc),
         cbClsExtra: 0,
         cbWndExtra: 0,
@@ -349,14 +497,27 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
         return None;
     }
 
+    let mut init_cur = POINT { x: 0, y: 0 };
+    unsafe {
+        GetCursorPos(&mut init_cur);
+    }
+    let init_local = (
+        (init_cur.x - desktop.left).clamp(0, desktop.width.saturating_sub(1).max(0)),
+        (init_cur.y - desktop.top).clamp(0, desktop.height.saturating_sub(1).max(0)),
+    );
+    let mut announcer = StatusAnnouncer::empty();
+    unsafe {
+        announcer.attach(hwnd);
+    }
+
     let state = Box::new(FreehandState {
         hwnd,
         desktop,
         master,
         work,
         dpi,
-        dragging: false,
-        points: Vec::with_capacity(256),
+        builder: PolygonBuilder::new(init_local),
+        announcer,
         result: None,
         done: false,
     });
@@ -387,6 +548,7 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
     }
 
     unsafe {
+        with_state(|st| st.announcer.detach());
         ReleaseCapture();
         DestroyWindow(hwnd);
     }
@@ -417,7 +579,7 @@ fn finish_accept(st: &mut FreehandState) {
         st.master.stride(),
         st.desktop.width,
         st.desktop.height,
-        &st.points,
+        &st.builder.points,
         BACKDROP_BGR,
     ) {
         st.result = Some(CaptureResult {
@@ -426,6 +588,7 @@ fn finish_accept(st: &mut FreehandState) {
             width: w,
             height: h,
             pixels,
+            output_override: Default::default(),
         });
     } else {
         st.result = None;
@@ -458,29 +621,30 @@ fn paint_overlay(st: &FreehandState) {
         );
 
         // Draw live freehand outline.
-        if st.points.len() >= 2 {
+        let pts = &st.builder.points;
+        if pts.len() >= 2 {
             let pen_w = if st.dpi >= 192 { 3 } else { 2 };
             let pen = CreatePen(PS_SOLID, pen_w, OUTLINE_COLOR);
             if !pen.is_null() {
                 let old_pen = SelectObject(st.work.dc(), pen as _);
-                let gdi_pts: Vec<POINT> = st.points.iter().map(|&(x, y)| POINT { x, y }).collect();
+                let gdi_pts: Vec<POINT> = pts.iter().map(|&(x, y)| POINT { x, y }).collect();
                 Polyline(st.work.dc(), gdi_pts.as_ptr(), gdi_pts.len() as i32);
                 SelectObject(st.work.dc(), old_pen);
                 DeleteObject(pen as _);
             }
             // Faint closing segment from last point back to first.
-            if st.points.len() >= 3 {
+            if pts.len() >= 3 {
                 let pen = CreatePen(PS_SOLID, 1, CLOSE_LINE_COLOR);
                 if !pen.is_null() {
                     let old_pen = SelectObject(st.work.dc(), pen as _);
                     let close_pts = [
                         POINT {
-                            x: st.points[st.points.len() - 1].0,
-                            y: st.points[st.points.len() - 1].1,
+                            x: pts[pts.len() - 1].0,
+                            y: pts[pts.len() - 1].1,
                         },
                         POINT {
-                            x: st.points[0].0,
-                            y: st.points[0].1,
+                            x: pts[0].0,
+                            y: pts[0].1,
                         },
                     ];
                     Polyline(st.work.dc(), close_pts.as_ptr(), 2);
@@ -489,10 +653,30 @@ fn paint_overlay(st: &FreehandState) {
                 }
             }
         }
+        // In click-place / keyboard mode, draw a live rubber-band segment from
+        // the last placed vertex to the current cursor.
+        if st.builder.click_mode {
+            if let Some(&(lx, ly)) = pts.last() {
+                let pen = CreatePen(PS_SOLID as i32, 1, CLOSE_LINE_COLOR);
+                if !pen.is_null() {
+                    let old_pen = SelectObject(st.work.dc(), pen as _);
+                    let seg = [
+                        POINT { x: lx, y: ly },
+                        POINT {
+                            x: st.builder.cursor.0,
+                            y: st.builder.cursor.1,
+                        },
+                    ];
+                    Polyline(st.work.dc(), seg.as_ptr(), 2);
+                    SelectObject(st.work.dc(), old_pen);
+                    DeleteObject(pen as _);
+                }
+            }
+        }
 
         // Draw compact hint banner at top-left of primary monitor area.
         let banner_h = crate::capture::tips::scale(24, st.dpi);
-        let banner_w = crate::capture::tips::scale(340, st.dpi);
+        let banner_w = crate::capture::tips::scale(520, st.dpi);
         let bg = CreateSolidBrush(0x00242424);
         if !bg.is_null() {
             let r = RECT {
@@ -512,8 +696,9 @@ fn paint_overlay(st: &FreehandState) {
         };
         SetBkMode(st.work.dc(), TRANSPARENT as i32);
         SetTextColor(st.work.dc(), 0x00FFFFFF);
-        let hint =
-            crate::i18n::wide_nul("Freehand: Drag to outline region | Esc / Right-click: Cancel");
+        let hint = crate::i18n::wide_nul(
+            "Freehand: Drag or Click/Space vertices | Backspace: Undo | Enter/DblClick: Capture | Esc: Cancel",
+        );
         TextOutW(
             st.work.dc(),
             20,
@@ -558,9 +743,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let x = loword_i16(lp);
             let y = hiword_i16(lp);
             with_state(|st| {
-                st.dragging = true;
-                st.points.clear();
-                st.points.push((x, y));
+                st.builder.pointer_down(x, y);
                 SetCapture(st.hwnd);
                 InvalidateRect(st.hwnd, ptr::null(), 0);
             });
@@ -570,19 +753,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let x = loword_i16(lp);
             let y = hiword_i16(lp);
             with_state(|st| {
-                if st.dragging {
-                    let push = match st.points.last() {
-                        Some(&(lx, ly)) => {
-                            let dx = x - lx;
-                            let dy = y - ly;
-                            dx * dx + dy * dy >= MIN_STEP_SQ
-                        }
-                        None => true,
-                    };
-                    if push {
-                        st.points.push((x, y));
-                        InvalidateRect(st.hwnd, ptr::null(), 0);
-                    }
+                if st.builder.pointer_move(x, y) == PolygonAction::Repaint {
+                    InvalidateRect(st.hwnd, ptr::null(), 0);
                 }
             });
             0
@@ -591,12 +763,27 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let x = loword_i16(lp);
             let y = hiword_i16(lp);
             with_state(|st| {
-                if st.dragging {
-                    st.dragging = false;
+                if st.builder.dragging {
                     ReleaseCapture();
-                    if st.points.last() != Some(&(x, y)) {
-                        st.points.push((x, y));
+                }
+                match st.builder.pointer_up(x, y) {
+                    PolygonAction::Accept => finish_accept(st),
+                    PolygonAction::VertexAdded(n) => {
+                        st.announcer
+                            .announce_immediate(&format!("Vertex {n} placed"));
+                        InvalidateRect(st.hwnd, ptr::null(), 0);
                     }
+                    PolygonAction::Repaint => {
+                        InvalidateRect(st.hwnd, ptr::null(), 0);
+                    }
+                    _ => {}
+                }
+            });
+            0
+        }
+        WM_LBUTTONDBLCLK => {
+            with_state(|st| {
+                if st.builder.double_click() == PolygonAction::Accept {
                     finish_accept(st);
                 }
             });
@@ -607,8 +794,48 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             0
         }
         WM_KEYDOWN => {
-            if wp as u16 == VK_ESCAPE {
-                with_state(finish_cancel);
+            let vk = wp as u16;
+            let (shift, ctrl) = a11y::current_modifiers();
+            match vk {
+                VK_ESCAPE => {
+                    with_state(finish_cancel);
+                }
+                VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END => {
+                    with_state(|st| {
+                        if let Some((nx, ny)) =
+                            a11y::move_cursor_by_key(vk, shift, ctrl, st.desktop)
+                        {
+                            st.builder.cursor = (nx - st.desktop.left, ny - st.desktop.top);
+                            InvalidateRect(st.hwnd, ptr::null(), 0);
+                        }
+                    });
+                }
+                VK_SPACE => {
+                    with_state(|st| {
+                        if let PolygonAction::VertexAdded(n) = st.builder.place_vertex_at_cursor() {
+                            st.announcer
+                                .announce_immediate(&format!("Vertex {n} placed"));
+                            InvalidateRect(st.hwnd, ptr::null(), 0);
+                        }
+                    });
+                }
+                VK_BACK => {
+                    with_state(|st| {
+                        if let PolygonAction::VertexRemoved(n) = st.builder.undo_vertex() {
+                            st.announcer
+                                .announce_immediate(&format!("Vertex removed ({n} remaining)"));
+                            InvalidateRect(st.hwnd, ptr::null(), 0);
+                        }
+                    });
+                }
+                VK_RETURN => {
+                    with_state(|st| {
+                        if st.builder.confirm() == PolygonAction::Accept {
+                            finish_accept(st);
+                        }
+                    });
+                }
+                _ => {}
             }
             0
         }
@@ -671,6 +898,53 @@ mod tests {
         // Pixel (6, 6) -> local (4, 4), centre (6.5, 6.5) is outside -> backdrop white.
         let br = (4 * 5 + 4) * 3;
         assert_eq!(&px[br..br + 3], &BACKDROP_BGR);
+    }
+
+    #[test]
+    fn polygon_builder_single_clicks_build_and_close_polygon() {
+        let mut b = PolygonBuilder::new((0, 0));
+        b.pointer_down(10, 10);
+        assert_eq!(b.pointer_up(10, 10), PolygonAction::VertexAdded(1));
+        assert!(b.click_mode);
+
+        b.pointer_down(50, 10);
+        assert_eq!(b.pointer_up(50, 10), PolygonAction::VertexAdded(2));
+
+        b.pointer_down(30, 50);
+        assert_eq!(b.pointer_up(30, 50), PolygonAction::VertexAdded(3));
+
+        // Clicking near the first vertex closes and accepts.
+        b.pointer_down(11, 11);
+        assert_eq!(b.pointer_up(11, 11), PolygonAction::Accept);
+        assert_eq!(b.points, vec![(10, 10), (50, 10), (30, 50)]);
+    }
+
+    #[test]
+    fn polygon_builder_keyboard_places_undoes_and_confirms() {
+        let mut b = PolygonBuilder::new((10, 10));
+        assert_eq!(b.place_vertex_at_cursor(), PolygonAction::VertexAdded(1));
+        b.cursor = (60, 10);
+        assert_eq!(b.place_vertex_at_cursor(), PolygonAction::VertexAdded(2));
+        assert_eq!(b.confirm(), PolygonAction::None); // < 3 vertices
+
+        b.cursor = (60, 60);
+        assert_eq!(b.place_vertex_at_cursor(), PolygonAction::VertexAdded(3));
+        assert_eq!(b.undo_vertex(), PolygonAction::VertexRemoved(2));
+
+        b.cursor = (30, 50);
+        assert_eq!(b.place_vertex_at_cursor(), PolygonAction::VertexAdded(3));
+        assert_eq!(b.confirm(), PolygonAction::Accept);
+        assert_eq!(b.points, vec![(10, 10), (60, 10), (30, 50)]);
+    }
+
+    #[test]
+    fn polygon_builder_continuous_drag_still_accepts_on_release() {
+        let mut b = PolygonBuilder::new((0, 0));
+        b.pointer_down(10, 10);
+        assert_eq!(b.pointer_move(30, 10), PolygonAction::Repaint);
+        assert_eq!(b.pointer_move(30, 30), PolygonAction::Repaint);
+        assert_eq!(b.pointer_up(10, 30), PolygonAction::Accept);
+        assert!(b.points.len() >= 4);
     }
 
     #[test]

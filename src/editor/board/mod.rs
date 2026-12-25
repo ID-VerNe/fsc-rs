@@ -53,17 +53,137 @@ pub struct TextEdit {
     pub object_id: u64,
     pub before: Box<DrawObject>,
     pub draft: String,
+    /// UTF-8 byte offset into `draft` (always clamped to a char boundary).
+    pub cursor: usize,
+}
+
+impl TextEdit {
+    /// Clamp `self.cursor` to a valid UTF-8 character boundary within `self.draft`.
+    pub fn clamped_cursor(&self) -> usize {
+        let mut pos = self.cursor.min(self.draft.len());
+        while pos > 0 && !self.draft.is_char_boundary(pos) {
+            pos -= 1;
+        }
+        pos
+    }
+
+    /// Insert `s` at the current cursor position and advance the cursor past it.
+    pub fn insert_str(&mut self, s: &str) -> bool {
+        if s.is_empty() {
+            return false;
+        }
+        let pos = self.clamped_cursor();
+        self.draft.insert_str(pos, s);
+        self.cursor = pos + s.len();
+        true
+    }
+
+    /// Insert a single character at the current cursor position and advance the cursor.
+    pub fn insert_char(&mut self, ch: char) {
+        let pos = self.clamped_cursor();
+        self.draft.insert(pos, ch);
+        self.cursor = pos + ch.len_utf8();
+    }
+
+    /// Delete the character immediately before the cursor.
+    pub fn backspace(&mut self) -> bool {
+        let pos = self.clamped_cursor();
+        if let Some((prev, _)) = self.draft[..pos].char_indices().next_back() {
+            self.draft.drain(prev..pos);
+            self.cursor = prev;
+            true
+        } else {
+            self.cursor = pos;
+            false
+        }
+    }
+
+    /// Delete the character immediately after the cursor.
+    pub fn delete_forward(&mut self) -> bool {
+        let pos = self.clamped_cursor();
+        if let Some(ch) = self.draft[pos..].chars().next() {
+            self.draft.drain(pos..pos + ch.len_utf8());
+            self.cursor = pos;
+            true
+        } else {
+            self.cursor = pos;
+            false
+        }
+    }
+
+    /// Move the cursor one Unicode scalar value to the left.
+    pub fn move_left(&mut self) -> bool {
+        let pos = self.clamped_cursor();
+        if let Some((prev, _)) = self.draft[..pos].char_indices().next_back() {
+            self.cursor = prev;
+            true
+        } else {
+            self.cursor = pos;
+            false
+        }
+    }
+
+    /// Move the cursor one Unicode scalar value to the right.
+    pub fn move_right(&mut self) -> bool {
+        let pos = self.clamped_cursor();
+        if let Some(ch) = self.draft[pos..].chars().next() {
+            self.cursor = pos + ch.len_utf8();
+            true
+        } else {
+            self.cursor = pos;
+            false
+        }
+    }
+
+    /// Move the cursor to the start of the current line.
+    pub fn move_home(&mut self) -> bool {
+        let pos = self.clamped_cursor();
+        let line_start = self.draft[..pos].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let changed = line_start != self.cursor;
+        self.cursor = line_start;
+        changed
+    }
+
+    /// Move the cursor to the end of the current line.
+    pub fn move_end(&mut self) -> bool {
+        let pos = self.clamped_cursor();
+        let line_end = self.draft[pos..]
+            .find('\n')
+            .map(|rel| pos + rel)
+            .unwrap_or(self.draft.len());
+        let changed = line_end != self.cursor;
+        self.cursor = line_end;
+        changed
+    }
+
+    /// Return `(line_idx, text_before_cursor_on_line, full_line_text)` for caret layout.
+    pub fn caret_line_context(&self) -> (usize, &str, &str) {
+        let pos = self.clamped_cursor();
+        let prefix = &self.draft[..pos];
+        let line_idx = prefix.bytes().filter(|&b| b == b'\n').count();
+        let line_start = prefix.rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let line_end = self.draft[pos..]
+            .find('\n')
+            .map(|rel| pos + rel)
+            .unwrap_or(self.draft.len());
+        (
+            line_idx,
+            &self.draft[line_start..pos],
+            &self.draft[line_start..line_end],
+        )
+    }
 }
 
 /// Drag threshold in screen px (spec 05 §3.2: "< 3 px movement is a click").
 pub const DRAG_THRESHOLD: f32 = 3.0;
 /// Handle visual box edge length in logical points. The host draws the same
 /// 7x7 box around each handle (host.rs `draw_canvas`); the hit region covers
-/// the whole box plus [`HANDLE_GRAB`] so the nine drawn points are all
-/// clickable instead of a fixed 5 px spot (issue #12).
+/// the whole box plus [`HANDLE_GRAB`] so every handle exposes at least a
+/// 24×24 logical px hit target (WCAG 2.2 SC 2.5.8).
 pub const HANDLE_BOX: f32 = 7.0;
-/// Extra grab margin beyond the drawn handle box, points.
-pub const HANDLE_GRAB: f32 = 1.0;
+/// Extra grab margin beyond the drawn handle box, logical points
+/// (`HANDLE_BOX / 2.0 + HANDLE_GRAB == 12.0` -> 24×24 logical px hit box).
+pub const HANDLE_GRAB: f32 = crate::dpi::MIN_HANDLE_TOL_F32 - HANDLE_BOX / 2.0;
 /// Object hit tolerance, screen px.
 pub const OBJECT_TOL: f32 = 4.0;
 
@@ -217,6 +337,14 @@ pub struct Board {
     press_local: Pos2,
     /// True while building a multi-point `PLine` or `Polygon` click-by-click.
     multipoint_active: bool,
+    /// First-click origin in image coordinates for non-drag two-click creation
+    /// of rectangular, ellipse, line, arrow, and text shapes (WCAG 2.2 SC 2.5.7).
+    two_click_origin: Option<Pos2>,
+    /// True after a plain click on a resize handle (click-to-grab resize mode).
+    handle_grab_active: bool,
+    /// Tracks whether an undo snapshot has already been pushed for the active
+    /// click-to-grab handle resize.
+    handle_grab_undo_pushed: bool,
     /// Optional Ctrl axis-lock for an in-flight Eraser stroke (spec 07 §6.3).
     eraser_axis_lock: Option<EraserAxisLock>,
 }
@@ -414,6 +542,9 @@ impl Board {
             pointer_held: false,
             press_local: Pos2::ZERO,
             multipoint_active: false,
+            two_click_origin: None,
+            handle_grab_active: false,
+            handle_grab_undo_pushed: false,
             eraser_axis_lock: None,
         }
     }
@@ -649,6 +780,9 @@ impl Board {
         self.text_edit = None;
         self.creating_index = None;
         self.multipoint_active = false;
+        self.two_click_origin = None;
+        self.handle_grab_active = false;
+        self.handle_grab_undo_pushed = false;
         self.eraser_axis_lock = None;
         self.stroke_dirty_bbox = None;
         self.state = State::Idle;
@@ -733,6 +867,9 @@ impl Board {
         self.text_edit = None;
         self.creating_index = None;
         self.multipoint_active = false;
+        self.two_click_origin = None;
+        self.handle_grab_active = false;
+        self.handle_grab_undo_pushed = false;
         self.eraser_axis_lock = None;
         self.stroke_dirty_bbox = None;
         self.state = State::Idle;
@@ -1086,7 +1223,7 @@ impl Board {
             _ => 8,
         };
         let mut c = raster::Canvas::from_rgba(self.pixel_w, self.pixel_h, std::mem::take(pixels));
-        c.blur_region(l, t, r, b, k, style.blur_style, style.blur_shape, None);
+        c.blur_region((l, t, r, b), k, style.blur_style, style.blur_shape, None);
         *pixels = c.data;
         self.bump_pixel_version();
         self.modified = true;

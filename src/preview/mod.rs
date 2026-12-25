@@ -36,17 +36,19 @@ use windows_sys::Win32::System::DataExchange::{
 use windows_sys::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
+use windows_sys::Win32::UI::Accessibility::NotifyWinEvent;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows_sys::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, AppendMenuW, CreatePopupMenu, CreateWindowExA, DestroyMenu, DestroyWindow,
     DispatchMessageA, GetClientRect, GetCursorPos, GetMessageA, GetSystemMetrics, IsWindowVisible,
-    LoadCursorA, MessageBoxW, PostMessageW, RegisterClassExA, SetForegroundWindow, SetTimer,
-    ShowWindow, TrackPopupMenu, TranslateMessage, UnregisterClassA, CS_HREDRAW, CS_VREDRAW,
-    IDC_ARROW, IDYES, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_YESNO, MF_CHECKED,
-    MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOW, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    WS_EX_ACCEPTFILES, WS_OVERLAPPEDWINDOW,
+    KillTimer, LoadCursorA, MessageBoxW, PostMessageW, RegisterClassExA, SetForegroundWindow,
+    SetTimer, ShowWindow, TrackPopupMenu, TranslateMessage, UnregisterClassA, CHILDID_SELF,
+    CS_HREDRAW, CS_VREDRAW, EVENT_OBJECT_LIVEREGIONCHANGED, IDC_ARROW, IDYES, MB_DEFBUTTON2,
+    MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_YESNO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
+    MSG, OBJID_CLIENT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOW, TPM_RETURNCMD, TPM_RIGHTBUTTON, WS_EX_ACCEPTFILES,
+    WS_OVERLAPPEDWINDOW,
 };
 
 use crate::editor::host::{EditorHandle, Result as DrawResult};
@@ -57,6 +59,9 @@ use crate::winvis::{force_foreground, Action, Role, VisState, WinEvent};
 /// something has to drain it; a timer is the cheapest thing that does.
 const POLL_MS: u32 = 30;
 const POLL_TIMER: usize = 1;
+/// Auto-clear interval for transient status bar feedback (e.g. copy status).
+const STATUS_CLEAR_MS: u32 = 3000;
+const STATUS_CLEAR_TIMER: usize = 2;
 
 /// Mat colour behind the image (`EditorBackgroundColor`, `0xC8C8C8` in
 /// `fsc.db`; spec 04 §5.2).
@@ -64,7 +69,7 @@ const MAT_COLOR: COLORREF = 0x00C8C8C8;
 /// Top action band ("ImgFrame.MainDock" in `TIMGFRAME.json`, simplified
 /// to the operations this shell implements) and bottom status strip.
 const TOOLBAR_H: i32 = 98;
-const TAB_H: i32 = 22;
+const TAB_H: i32 = crate::dpi::MIN_TARGET_PX;
 const STATUS_H: i32 = 20;
 const TOOLBAR_BG: COLORREF = 0x00F0F0F0;
 const TOOLBAR_EDGE: COLORREF = 0x00A0A0A0;
@@ -107,14 +112,8 @@ fn info_line(dims: &str) -> String {
 /// clamped by the *window size*, not by a fixed 100 px, so a saved
 /// `lastX` near the right edge cannot push most of the frame off-screen.
 fn clamp_geometry(
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    vx: i32,
-    vy: i32,
-    vw: i32,
-    vh: i32,
+    (x, y, w, h): (i32, i32, i32, i32),
+    (vx, vy, vw, vh): (i32, i32, i32, i32),
 ) -> (i32, i32, i32, i32) {
     let w = w.clamp(320, vw - 40);
     let h = h.clamp(240, vh - 80);
@@ -137,8 +136,10 @@ mod toolbar;
 
 use render::{make_dib, GdiCache};
 use selection::{DragMode, SelBox, SelMode, Tab};
+#[cfg(test)]
+use toolbar::toolbar_layout;
 pub use toolbar::toolbar_metrics;
-use toolbar::{active_tier, toolbar_layout};
+use toolbar::{active_tier, preview_tooltip_specs, tab_strip_layout, toolbar_layout_for_dpi};
 
 // The live preview, reachable from the window procedure.
 //
@@ -157,6 +158,9 @@ thread_local! {
 /// thread ever dereferences `Preview` memory.
 static OPEN_PREVIEW: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
 const WM_APP_ADD_TAB: u32 = 0x8000 + 0x51;
+/// Posted by the background save worker when a Preview save or Save All fails,
+/// so the preview UI thread displays `show_error_box(hwnd, t("err.save"))`.
+const WM_APP_SAVE_ERR: u32 = 0x8000 + 0x52;
 
 /// Result of evaluating a Preview window-close request (`Esc`, `WM_CLOSE`,
 /// menu/toolbar `Close`).
@@ -291,15 +295,40 @@ fn drain_deferred_actions() {
                     if let Some(path) =
                         crate::editor::filedialog::save_image("Screenshot.png", None, hwnd)
                     {
-                        let save_res = with_live(|p| {
-                            if all_tabs {
-                                p.save_all_to_base(&path).map(|_| ())
-                            } else {
-                                p.save_to(&path)
+                        let hwnd_raw = hwnd as usize;
+                        if all_tabs {
+                            let items = with_live(|p| p.snapshot_all_tab_saves(&path));
+                            match items {
+                                Some(items) if !items.is_empty() => {
+                                    crate::save_worker::submit_batch(items, None, move |res| {
+                                        if res.is_err() && hwnd_raw != 0 {
+                                            unsafe {
+                                                PostMessageW(
+                                                    hwnd_raw as HWND,
+                                                    WM_APP_SAVE_ERR,
+                                                    0,
+                                                    0,
+                                                );
+                                            }
+                                        }
+                                    });
+                                }
+                                Some(_) => show_error_box(hwnd, crate::i18n::t("err.save")),
+                                None => {}
                             }
-                        });
-                        if matches!(save_res, Some(Err(_))) {
-                            show_error_box(hwnd, crate::i18n::t("err.save"));
+                        } else {
+                            let image = with_live(|p| p.image.clone()).flatten();
+                            if let Some(image) = image {
+                                crate::save_worker::submit_single(image, path, None, move |res| {
+                                    if res.is_err() && hwnd_raw != 0 {
+                                        unsafe {
+                                            PostMessageW(hwnd_raw as HWND, WM_APP_SAVE_ERR, 0, 0);
+                                        }
+                                    }
+                                });
+                            } else {
+                                show_error_box(hwnd, crate::i18n::t("err.save"));
+                            }
                         }
                     }
                 }
@@ -439,8 +468,8 @@ pub struct Preview {
     hwnd: HWND,
     image: Option<Arc<RgbaImage>>,
     /// Multiple captures in one editor window (spec 04 §11 Tabs). `image`
-    /// is the active tab's pixels; the inactive tabs share immutable frames
-    /// via `Arc<RgbaImage>`.
+    /// is the active tab's pixels; inactive tabs share immutable frames via
+    /// `Arc<RgbaImage>`.
     tabs: Vec<Tab>,
     active_tab: usize,
     /// Current selection in image pixels, and the mode that created it.
@@ -481,9 +510,32 @@ pub struct Preview {
     /// First-frame latency probe (issue #73): armed in `open()`, consumed on
     /// the first `WM_PAINT` under `FSC_RS_TRACE`.
     opened_at: Option<std::time::Instant>,
+    /// Native Win32 tooltip host for toolbar buttons, tab close boxes, and `+`.
+    tooltip: crate::win32_tooltip::TooltipHost,
+    /// Last `(tier, lang, client_w, tab_count)` synced into `tooltip`.
+    tooltip_state: Option<(IconSize, crate::i18n::Lang, i32, usize)>,
+    /// Transient status message displayed in the bottom status bar and
+    /// announced to assistive technologies on copy success.
+    status_message: Option<String>,
 }
 
 impl Preview {
+    pub(super) fn dpi(&self) -> u32 {
+        crate::dpi::window_dpi(self.hwnd)
+    }
+
+    pub(super) fn toolbar_h(&self) -> i32 {
+        crate::dpi::scale_i32(TOOLBAR_H, self.dpi())
+    }
+
+    pub(super) fn tab_h(&self) -> i32 {
+        crate::dpi::scale_i32(TAB_H, self.dpi())
+    }
+
+    pub(super) fn status_h(&self) -> i32 {
+        crate::dpi::scale_i32(STATUS_H, self.dpi())
+    }
+
     pub fn new(settings: ProgramSettings, editor: Option<EditorHandle>) -> Option<Preview> {
         unsafe {
             let hinstance =
@@ -526,14 +578,13 @@ impl Preview {
             let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
             let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
             let (x, y, w, h) = clamp_geometry(
-                settings.last_x.unwrap_or(327) as i32,
-                settings.last_y.unwrap_or(191) as i32,
-                settings.last_width.unwrap_or(698) as i32,
-                settings.last_height.unwrap_or(478) as i32,
-                va,
-                vt,
-                vw.max(800),
-                vh.max(600),
+                (
+                    settings.last_x.unwrap_or(327) as i32,
+                    settings.last_y.unwrap_or(191) as i32,
+                    settings.last_width.unwrap_or(698) as i32,
+                    settings.last_height.unwrap_or(478) as i32,
+                ),
+                (va, vt, vw.max(800), vh.max(600)),
             );
 
             let style = WS_OVERLAPPEDWINDOW;
@@ -574,6 +625,7 @@ impl Preview {
             }
 
             toolbar::install_menu_bar(hwnd);
+            let tooltip = crate::win32_tooltip::TooltipHost::create(hwnd);
 
             let p = Preview {
                 hwnd,
@@ -601,6 +653,9 @@ impl Preview {
                 last_saved: None,
                 vis: VisState::new(),
                 opened_at: None,
+                tooltip,
+                tooltip_state: None,
+                status_message: None,
             };
             p.sync_menu_checks();
             Some(p)
@@ -611,7 +666,7 @@ impl Preview {
     /// invoking synchronous window-activation calls.
     fn load_open_image(&mut self, image: RgbaImage) -> HWND {
         unsafe {
-            let shared = Arc::new(image);
+            let image = Arc::new(image);
             // A second capture into a live editor adds a tab rather than
             // replacing the first (spec 04 §11 Tabs).
             if self.image.is_some() && !self.tabs.is_empty() {
@@ -619,13 +674,13 @@ impl Preview {
                 let n = self.tabs.len() + 1;
                 self.tabs.push(Tab::new(
                     crate::i18n::t("prev.tab_capture").replace("{n}", &n.to_string()),
-                    Arc::clone(&shared),
+                    Arc::clone(&image),
                 ));
                 self.active_tab = self.tabs.len() - 1;
             } else {
                 self.tabs = vec![Tab::new(
                     crate::i18n::t("prev.tab_capture").replace("{n}", "1"),
-                    Arc::clone(&shared),
+                    Arc::clone(&image),
                 )];
                 self.active_tab = 0;
             }
@@ -633,15 +688,60 @@ impl Preview {
             self.redo.clear();
             self.drag_mode = DragMode::None;
             self.sel = None;
-            self.image = Some(Arc::clone(&shared));
-            self.reload_dib(&shared);
+            self.reload_dib(&image);
+            self.image = Some(image);
             // Spec 04 §7: a freshly loaded image is shown fitted.
             self.fit = true;
             self.zoom = 100.0;
             self.scroll = (0, 0);
             self.opened_at = Some(std::time::Instant::now());
+            self.sync_tooltips();
             self.invalidate();
             self.hwnd
+        }
+    }
+
+    pub(super) fn sync_tooltips(&mut self) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        let client_w = unsafe {
+            let mut rc = RECT::default();
+            if GetClientRect(self.hwnd, &mut rc) == 0 {
+                return;
+            }
+            rc.right
+        };
+        let tier = active_tier();
+        let lang = crate::i18n::current();
+        let specs = preview_tooltip_specs(tier, client_w, self.tabs.len());
+        let entries: Vec<(u32, RECT, &str)> = specs
+            .into_iter()
+            .map(|(id, rect, key)| (id, rect, crate::i18n::tr(lang, key)))
+            .collect();
+        self.tooltip.sync(&entries);
+        self.tooltip_state = Some((tier, lang, client_w, self.tabs.len()));
+    }
+
+    pub(super) fn sync_tooltips_if_needed(&mut self) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        let client_w = unsafe {
+            let mut rc = RECT::default();
+            if GetClientRect(self.hwnd, &mut rc) == 0 {
+                return;
+            }
+            rc.right
+        };
+        let state = (
+            active_tier(),
+            crate::i18n::current(),
+            client_w,
+            self.tabs.len(),
+        );
+        if self.tooltip_state != Some(state) {
+            self.sync_tooltips();
         }
     }
 
@@ -767,7 +867,8 @@ impl Preview {
 
     pub(super) fn focus_zone_counts(&self) -> [usize; 3] {
         let cw = self.client_width();
-        let tb_count = toolbar_layout(active_tier(), cw, &Self::toolbar_buttons()).len();
+        let tb_count =
+            toolbar_layout_for_dpi(active_tier(), cw, &Self::toolbar_buttons(), self.dpi()).len();
         let tab_count = tab_focus_items(self.tabs.len(), cw).len();
         [tb_count, tab_count, 1]
     }
@@ -809,7 +910,8 @@ impl Preview {
         let cw = self.client_width();
         match self.focus.zone() {
             PreviewZone::Toolbar => {
-                let layout = toolbar_layout(active_tier(), cw, &Self::toolbar_buttons());
+                let layout =
+                    toolbar_layout_for_dpi(active_tier(), cw, &Self::toolbar_buttons(), self.dpi());
                 let idx = self.focus.index_for(PreviewZone::Toolbar);
                 if let Some(tr) = layout.get(idx) {
                     let anchor = self.client_point_to_screen(POINT {
@@ -947,12 +1049,12 @@ impl Preview {
                     self.resize_menu();
                     return true;
                 }
+                b'C' | b'c' if shift => {
+                    self.copy_with_feedback(true);
+                    return true;
+                }
                 b'C' | b'c' => {
-                    let copied = self.copy_image_or_selection(false);
-                    if !copied {
-                        self.notify_copy_failed();
-                    }
-                    self.request_close_after_copy(copied);
+                    self.copy_with_feedback(false);
                     return true;
                 }
                 b'X' | b'x' => {
@@ -988,30 +1090,42 @@ impl Preview {
             return true;
         }
 
-        if !ctrl && !alt {
+        if !alt {
             match vk {
-                VK_DELETE_U32 => {
+                VK_DELETE_U32 if !ctrl => {
                     self.delete_selection();
                     return true;
                 }
-                VK_LEFT_U32 => {
-                    self.scroll_by(-20, 0);
+                VK_LEFT_U32 | VK_RIGHT_U32 | VK_UP_U32 | VK_DOWN_U32 => {
+                    let (dx, dy) = match vk {
+                        VK_LEFT_U32 => (-1, 0),
+                        VK_RIGHT_U32 => (1, 0),
+                        VK_UP_U32 => (0, -1),
+                        _ => (0, 1),
+                    };
+                    if self.sel.is_some() && self.sel_mode != SelMode::Pan {
+                        let step = if ctrl { 10 } else { 1 };
+                        if shift {
+                            self.resize_selection_by(dx * step, dy * step);
+                        } else {
+                            self.nudge_selection(dx * step, dy * step);
+                        }
+                    } else {
+                        let pan_step = if ctrl {
+                            100
+                        } else if shift {
+                            50
+                        } else {
+                            20
+                        };
+                        self.scroll_by(dx * pan_step, dy * pan_step);
+                    }
                     return true;
                 }
-                VK_RIGHT_U32 => {
-                    self.scroll_by(20, 0);
-                    return true;
-                }
-                VK_UP_U32 => {
-                    self.scroll_by(0, -20);
-                    return true;
-                }
-                VK_DOWN_U32 => {
-                    self.scroll_by(0, 20);
-                    return true;
-                }
-                VK_ESCAPE_U32 => {
-                    self.request_close_window();
+                VK_ESCAPE_U32 if !ctrl => {
+                    if !self.cancel_active_interaction() {
+                        self.request_close_window();
+                    }
                     return true;
                 }
                 _ => {}
@@ -1132,7 +1246,7 @@ impl Preview {
             eprintln!("[preview] D pressed but no Draw page was spawned");
             return;
         };
-        let Some(image) = self.image.as_ref().map(|img| (**img).clone()) else {
+        let Some(image) = self.image.as_deref().cloned() else {
             eprintln!("[preview] D pressed with no image loaded");
             return;
         };
@@ -1230,9 +1344,9 @@ impl Preview {
     /// draw-accepted path so both reset fit/zoom identically.
     fn reload_image(&mut self, image: RgbaImage) {
         unsafe {
-            let shared = Arc::new(image);
-            self.image = Some(Arc::clone(&shared));
-            self.reload_dib(&shared);
+            let image = Arc::new(image);
+            self.reload_dib(&image);
+            self.image = Some(image);
             self.sync_active_tab();
             self.fit = true;
             self.zoom = 100.0;
@@ -1320,6 +1434,7 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             let hdc = windows_sys::Win32::Graphics::Gdi::BeginPaint(hwnd, &mut ps);
             if !hdc.is_null() {
                 let _ = with_live(|p| unsafe {
+                    p.sync_tooltips_if_needed();
                     p.paint(hdc, &ps.rcPaint);
                     if let Some(t0) = p.opened_at.take() {
                         if std::env::var_os("FSC_RS_TRACE").is_some() {
@@ -1351,6 +1466,12 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     defer_action(DeferredAction::ShowAndForeground(hwnd));
                 });
             }
+            0
+        }
+        // A background save or Save All failed on the save worker: report it
+        // on the preview UI thread.
+        WM_APP_SAVE_ERR => {
+            show_error_box(hwnd, crate::i18n::t("err.save"));
             0
         }
         WM_COMMAND => {
@@ -1389,11 +1510,18 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             let x = (lp & 0xFFFF) as i16 as i32;
             let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
             let _ = with_live_dispatch(|p| {
-                if y < TOOLBAR_H {
+                let tb_h = p.toolbar_h();
+                let tab_h = p.tab_h();
+                if y < tb_h {
                     p.focus.set_zone(PreviewZone::Toolbar);
                     if let Some(hit_idx) = Preview::toolbar_hit(x, y) {
                         let cw = p.client_width();
-                        let layout = toolbar_layout(active_tier(), cw, &Preview::toolbar_buttons());
+                        let layout = toolbar_layout_for_dpi(
+                            active_tier(),
+                            cw,
+                            &Preview::toolbar_buttons(),
+                            p.dpi(),
+                        );
                         if let Some(pos) = layout.iter().position(|r| r.idx == hit_idx) {
                             if let Some(list) = p.focus.list_mut(PreviewZone::Toolbar) {
                                 list.set(pos, layout.len());
@@ -1401,7 +1529,7 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                         }
                     }
                     p.toolbar_click(x, y);
-                } else if y < TOOLBAR_H + TAB_H {
+                } else if y < tb_h + tab_h {
                     p.focus.set_zone(PreviewZone::Tabs);
                     p.tab_click(x, y);
                 } else {
@@ -1410,6 +1538,23 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     p.start_selection(x, y);
                 }
             });
+            0
+        }
+        WM_DPICHANGED => {
+            let suggested = lp as *const RECT;
+            if !suggested.is_null() {
+                let r = *suggested;
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            let _ = with_live_dispatch(|p| p.invalidate());
             0
         }
         WM_MOUSEMOVE => {
@@ -1495,11 +1640,16 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         WM_TIMER => {
             if wp == POLL_TIMER {
                 let _ = with_live_dispatch(|p| p.poll_draw());
+            } else if wp == STATUS_CLEAR_TIMER {
+                let _ = with_live_dispatch(|p| p.clear_status_message());
             }
             0
         }
         WM_SIZE => {
-            let _ = with_live_dispatch(|p| p.invalidate());
+            let _ = with_live_dispatch(|p| {
+                p.sync_tooltips();
+                p.invalidate();
+            });
             DefWindowProcA(hwnd, msg, wp, lp)
         }
         WM_CLOSE => {
@@ -1513,8 +1663,14 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 trace(true, format_args!("WM_DESTROY hwnd={hwnd:?}"));
             }
             OPEN_PREVIEW.store(std::ptr::null_mut(), Ordering::Release);
+            if !hwnd.is_null() {
+                KillTimer(hwnd, STATUS_CLEAR_TIMER);
+            }
             let _ = with_live(|p| unsafe {
                 p.closed = true;
+                p.tooltip.destroy();
+                p.tooltip_state = None;
+                p.status_message = None;
                 if !p.mem_dc.is_null() {
                     DeleteDC(p.mem_dc);
                     p.mem_dc = std::ptr::null_mut();
@@ -1702,6 +1858,9 @@ mod safety_tests {
             last_saved: None,
             vis: VisState::new(),
             opened_at: None,
+            tooltip: crate::win32_tooltip::TooltipHost::empty(),
+            tooltip_state: None,
+            status_message: None,
         };
         let _guard = LiveSessionGuard::enter(&mut p as *mut Preview, std::ptr::null_mut());
         let nested = with_live(|_outer| with_live(|_inner| 123usize));

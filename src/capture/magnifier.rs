@@ -377,10 +377,14 @@ fn move_cursor_clamped(dx: i32, dy: i32) {
     });
 }
 
-/// Keyboard handling (spec 01 §5.6): arrows pan the cursor (50 px, or 1 px
-/// with `MagnifierPixelMove`), PageUp/PageDown jump 500 px in Y, Home/End
-/// jump 100000 px in X (clamped to the monitor), Esc closes. Returns true
-/// when the key was consumed.
+/// Keyboard handling (spec 01 §5.6 + WCAG 2.2 SC 2.1.1):
+/// - Enter/Space toggles activation
+/// - Plus/Minus adjusts zoom
+/// - Arrows pan the cursor (1 px / Shift 10 px / Ctrl 50 px, or `pixel_move` default)
+/// - PageUp/PageDown jump 500 px in Y, Home/End jump to desktop edges
+/// - Esc closes
+/// Returns true when the key was consumed so navigation/zoom keys never trigger
+/// the close-on-other-key path.
 fn handle_key(vk: i32) -> bool {
     match vk {
         0x1B => {
@@ -388,15 +392,47 @@ fn handle_key(vk: i32) -> bool {
             close();
             true
         }
+        0x0D | 0x20 => {
+            // Enter / Space: toggle magnifier activation.
+            let active = with(|m| m.active).unwrap_or(false);
+            set_active(!active);
+            true
+        }
+        0xBB | 0x6B => {
+            // VK_OEM_PLUS / VK_ADD: zoom in.
+            with(|m| {
+                m.zoom = step_zoom(m.zoom, 120);
+                if m.active {
+                    repaint(m);
+                }
+            });
+            true
+        }
+        0xBD | 0x6D => {
+            // VK_OEM_MINUS / VK_SUBTRACT: zoom out.
+            with(|m| {
+                m.zoom = step_zoom(m.zoom, -120);
+                if m.active {
+                    repaint(m);
+                }
+            });
+            true
+        }
         0x25..=0x28 => {
-            // arrows
-            let step = with(|m| if m.pixel_move { 1 } else { 50 }).unwrap_or(50);
+            // Arrows: 1 px default, Shift+Arrow 10 px, Ctrl+Arrow 50 px.
+            let (shift, ctrl) = crate::capture::a11y::current_modifiers();
+            let step = crate::capture::a11y::step_for_modifiers(shift, ctrl);
             match vk {
                 0x25 => move_cursor_clamped(-step, 0),
                 0x26 => move_cursor_clamped(0, -step),
                 0x27 => move_cursor_clamped(step, 0),
                 _ => move_cursor_clamped(0, step),
             }
+            with(|m| {
+                if m.active {
+                    repaint(m);
+                }
+            });
             true
         }
         0x21 => {
@@ -738,14 +774,19 @@ unsafe extern "system" fn keyboard_ll_proc(code: i32, wp: WPARAM, lp: LPARAM) ->
             // WM_KEYUP is 0x0101; the LL hook passes the same codes.
             let up = wp as u32 == 0x0101;
             if !up {
+                // Pass screen-reader / OS modifier chords and pure modifier
+                // keys (including L/R Shift, Ctrl, Alt, Win) straight through.
+                if crate::capture::a11y::is_modifier_vk(vk as u16)
+                    || crate::capture::a11y::has_screen_reader_or_os_modifier()
+                {
+                    return unsafe { CallNextHookEx(mem::zeroed(), code, wp, lp) };
+                }
                 if handle_key(vk) {
                     return 1; // swallowed
                 }
                 // Any other key closes the magnifier when it is open.
                 let active = with(|m| m.active).unwrap_or(false);
-                if active && vk != VK_CONTROL as i32 && vk != VK_MENU as i32 && vk != 0x10
-                // Shift
-                {
+                if active {
                     close();
                     return 1;
                 }
@@ -858,8 +899,10 @@ mod tests {
 
     #[test]
     fn zoom_index_out_of_range_falls_back_to_default() {
-        let mut s = ProgramSettings::default();
-        s.magnifier_size = Some(9); // the fsc.db default
+        let mut s = ProgramSettings {
+            magnifier_size: Some(9), // the fsc.db default
+            ..Default::default()
+        };
         let (zoom, _, _, _, _, _, _, _) = settings_for(&s);
         assert_eq!(zoom, DEFAULT_ZOOM);
         s.magnifier_size = Some(4);

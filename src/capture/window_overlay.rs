@@ -27,41 +27,42 @@ use windows_sys::Win32::Graphics::Gdi::{
     PS_SOLID, SRCCOPY,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_CONTROL, VK_ESCAPE, VK_F1, VK_RETURN, VK_SHIFT, VK_SPACE,
+    GetKeyState, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_HOME, VK_LEFT, VK_NEXT,
+    VK_OEM_4, VK_OEM_6, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExA, DefWindowProcA, DestroyWindow, GetAncestor, GetCursorPos, GetDesktopWindow,
-    KillTimer, LoadCursorA, RegisterClassExA, SetCursor, SetForegroundWindow, SetTimer,
-    TranslateMessage, WindowFromPoint, GA_PARENT, GA_ROOT, WM_CLOSE, WM_DESTROY, WM_KEYDOWN,
-    WM_KEYUP, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WM_USER,
-    WNDCLASSEXA, WS_EX_TOPMOST, WS_POPUP,
+    KillTimer, LoadCursorA, RegisterClassExA, SetCursor, SetCursorPos, SetForegroundWindow,
+    SetTimer, TranslateMessage, WindowFromPoint, GA_PARENT, GA_ROOT, WM_CLOSE, WM_DESTROY,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP,
+    WM_TIMER, WM_USER, WNDCLASSEXA, WS_EX_TOPMOST, WS_POPUP,
 };
 
+use crate::capture::a11y::{self, StatusAnnouncer};
 use crate::capture::freeze::{DesktopRect, FrozenDesktop};
 use crate::capture::hit::{self, WindowItem};
 use crate::capture::overlay::CaptureResult;
+use crate::capture::overlay_win32::{clone_region_to_client, force_foreground, WindowGrid};
 use crate::capture::tips::{monitor_at, scale, screen_dpi};
 use crate::config::ProgramSettings;
 
 const WM_FSC_REFRESH: u32 = WM_USER + 1;
 
-/// Tips panel geometry (spec 03 §2.1: 252x103, steel blue RGB(51,103,155)).
-const PANEL_W: i32 = 252;
-const PANEL_H: i32 = 103;
+/// Tips panel geometry (expanded slightly to list keyboard bindings).
+const PANEL_W: i32 = 290;
+const PANEL_H: i32 = 132;
 /// Panel backdrop colour, DFM `Color 10184499` = $009B6733 -> RGB(51,103,155).
 const PANEL_COLOR: u32 = 0x9B6733;
 
-/// Window-grid tile size in px (spec 03 §3.4 grid index; the original's
-/// tile is DPI-scaled, we use a fixed 32 — fine enough for hover, coarse
-/// enough to build fast).
-const GRID_TILE: i32 = 32;
-
-const TIPS_LINES: [&str; 5] = [
-    "- F1 key to hide / show this window",
-    "- Click with left mouse button to select",
-    "- [CTRL + Click] to make multiple selections",
-    "- SHIFT key to see captured region",
-    "- ENTER key to accept, ESC key to cancel",
+const TIPS_LINE_KEYS: [&str; 8] = [
+    "tips.window.0",
+    "tips.window.1",
+    "tips.window.2",
+    "tips.window.3",
+    "tips.window.4",
+    "tips.window.5",
+    "tips.window.6",
+    "tips.window.7",
 ];
 
 /// Info panel placeholder (spec 03 §2.1 PaintPanel1 / appendix 2: the
@@ -108,11 +109,8 @@ struct Overlay {
     /// Precomputed window grid (spec 03 §3.4). Built while the overlay
     /// is still hidden, because once it is shown `WindowFromPoint`
     /// returns the overlay itself at every point and hover would never
-    /// highlight anything. Cell index = `(y - top) / GRID_TILE * cols +
-    /// (x - left) / GRID_TILE`. Stores HWNDs only; the item record is
-    /// rebuilt on lookup (cheap, and hover only repaints on change).
-    grid: Vec<Option<windows_sys::Win32::Foundation::HWND>>,
-    grid_cols: i32,
+    /// highlight anything.
+    grid: WindowGrid,
     /// Marked set for multi-select (spec 03 §5).
     marked: Vec<WindowItem>,
     multi: bool,
@@ -131,6 +129,8 @@ struct Overlay {
     cursor: (i32, i32),
     /// Backdrop colour resolved once from settings (spec 03 §8.1).
     backdrop: u32,
+    /// Hidden live-status child for screen-reader announcements (WCAG 4.1.3).
+    announcer: StatusAnnouncer,
     /// Per-session cache of DWM/Win32 window bounds and process-ID queries.
     query_cache: hit::WindowQueryCache,
 }
@@ -189,8 +189,7 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
             hovered: None,
             hover_base: None,
             hover_depth: 0,
-            grid: Vec::new(),
-            grid_cols: 0,
+            grid: WindowGrid::new(),
             marked: Vec::new(),
             multi: false,
             shift_preview: false,
@@ -203,6 +202,7 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
             refresh_pending: false,
             cursor: (-1, -1),
             backdrop: backdrop_color(settings),
+            announcer: StatusAnnouncer::empty(),
             query_cache: hit::WindowQueryCache::new(),
         });
 
@@ -237,6 +237,7 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
 }
 
 unsafe fn destroy_resources(ov: &mut Overlay) {
+    ov.announcer.detach();
     if !ov.tips_font.is_null() {
         DeleteObject(ov.tips_font as _);
     }
@@ -268,7 +269,7 @@ fn create_and_run() -> bool {
             hCursor: std::ptr::null_mut(),
             hbrBackground: std::ptr::null_mut(),
             lpszMenuName: std::ptr::null(),
-            lpszClassName: class_name.as_ptr() as *const u8,
+            lpszClassName: class_name.as_ptr(),
             hIconSm: std::ptr::null_mut(),
         };
         if RegisterClassExA(&wc) == 0 && windows_sys::Win32::Foundation::GetLastError() != 1410 {
@@ -279,8 +280,8 @@ fn create_and_run() -> bool {
         let d = with(|o| o.desktop).expect("overlay missing");
         let hwnd = CreateWindowExA(
             WS_EX_TOPMOST,
-            class_name.as_ptr() as *const u8,
-            b"FSCaptureWindow\0".as_ptr() as *const u8,
+            class_name.as_ptr(),
+            c"FSCaptureWindow".as_ptr().cast(),
             WS_POPUP,
             d.left,
             d.top,
@@ -295,12 +296,17 @@ fn create_and_run() -> bool {
             crate::capture::note_capture_failure("create overlay window failed");
             return false;
         }
-        with(|o| o.hwnd = hwnd).expect("overlay missing");
+        with(|o| {
+            o.hwnd = hwnd;
+            o.announcer.attach(hwnd);
+        })
+        .expect("overlay missing");
 
         // Build the window grid while the overlay is still hidden
         // (spec 03 §3.4): once shown, WindowFromPoint returns us at
         // every point and hover would never highlight anything.
-        with(|o| build_grid(o)).expect("overlay missing");
+        with(|o| o.grid = WindowGrid::build(o.desktop, o.hwnd, &mut o.query_cache))
+            .expect("overlay missing");
 
         // Hand cursor over the overlay (spec 03 §12: crHandPoint).
         let hand = LoadCursorA(
@@ -318,7 +324,7 @@ fn create_and_run() -> bool {
         windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
         // Force foreground by polling (spec 03 §2.2 FormActivate: verify
         // WindowFromPoint(Left+5, Top+5) is us).
-        force_foreground(hwnd, d);
+        force_foreground(hwnd, d, false, || with(|o| o.done).unwrap_or(false));
 
         with(|o| o.activated = true).expect("overlay missing");
 
@@ -366,122 +372,7 @@ fn create_and_run() -> bool {
     }
 }
 
-/// Poll WindowFromPoint at the overlay's corner until it returns us.
-unsafe fn force_foreground(hwnd: HWND, d: DesktopRect) {
-    // SetForegroundWindow from a thread that did not receive the last
-    // input event is a no-op unless the caller is attached to the
-    // foreground thread's input queue. Attach to the shell's own thread
-    // (the overlay is created inside its WM_HOTKEY dispatch, so it is
-    // foreground by construction at this point).
-    let fg = windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
-    let fg_tid = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
-        fg,
-        std::ptr::null_mut(),
-    );
-    let my_tid = windows_sys::Win32::System::Threading::GetCurrentThreadId();
-    if fg_tid != 0 && fg_tid != my_tid {
-        windows_sys::Win32::System::Threading::AttachThreadInput(my_tid, fg_tid, 1);
-    }
-
-    let start = windows_sys::Win32::System::SystemInformation::GetTickCount();
-    let mut msg = mem::zeroed();
-    loop {
-        if with(|o| o.done).unwrap_or(false) {
-            break;
-        }
-        let pt = POINT {
-            x: d.left + 5,
-            y: d.top + 5,
-        };
-        if WindowFromPoint(pt) == hwnd {
-            break;
-        }
-        if windows_sys::Win32::System::SystemInformation::GetTickCount() - start > 1000 {
-            break;
-        }
-        if windows_sys::Win32::UI::WindowsAndMessaging::PeekMessageA(
-            &mut msg,
-            std::ptr::null_mut(),
-            0,
-            0,
-            1, /* PM_REMOVE */
-        ) != 0
-        {
-            TranslateMessage(&msg);
-            windows_sys::Win32::UI::WindowsAndMessaging::DispatchMessageA(&msg);
-        }
-    }
-    SetForegroundWindow(hwnd);
-
-    if fg_tid != 0 && fg_tid != my_tid {
-        windows_sys::Win32::System::Threading::AttachThreadInput(my_tid, fg_tid, 0);
-    }
-}
-
 // --- hover / pick ---------------------------------------------------------
-
-/// Clone `region` (screen coords) and offset it into overlay client coords
-/// (`(-desktop.left, -desktop.top)`) for negative-origin multi-monitor setups.
-unsafe fn clone_region_to_client(region: HRGN, desktop: DesktopRect) -> HRGN {
-    let tmp = windows_sys::Win32::Graphics::Gdi::CreateRectRgn(0, 0, 0, 0);
-    windows_sys::Win32::Graphics::Gdi::CombineRgn(
-        tmp,
-        region,
-        std::ptr::null_mut(),
-        windows_sys::Win32::Graphics::Gdi::RGN_COPY,
-    );
-    if desktop.left != 0 || desktop.top != 0 {
-        OffsetRgn(tmp, -desktop.left, -desktop.top);
-    }
-    tmp
-}
-
-/// Build the window grid over the whole virtual desktop. Must run while
-/// the overlay is still hidden: once shown, `WindowFromPoint` returns
-/// the overlay at every point. Cells with no window get None.
-unsafe fn build_grid(ov: &mut Overlay) {
-    let d = ov.desktop;
-    let cols = (d.width + GRID_TILE - 1) / GRID_TILE;
-    let rows = (d.height + GRID_TILE - 1) / GRID_TILE;
-    ov.grid_cols = cols;
-    ov.grid = vec![None; (cols * rows) as usize];
-    for ry in 0..rows {
-        for rx in 0..cols {
-            // Cell centre in screen coords.
-            let cx = d.left + rx * GRID_TILE + GRID_TILE / 2;
-            let cy = d.top + ry * GRID_TILE + GRID_TILE / 2;
-            let pt = POINT { x: cx, y: cy };
-            let hwnd = WindowFromPoint(pt);
-            if hwnd.is_null() || hwnd == ov.hwnd || ov.query_cache.is_own_process(hwnd) {
-                continue;
-            }
-            // Only keep windows with usable bounds (the pick gate).
-            let (rect, _) = ov.query_cache.visible_bounds(hwnd);
-            if rect.right > rect.left && rect.bottom > rect.top {
-                ov.grid[(ry * cols + rx) as usize] = Some(hwnd);
-            }
-        }
-    }
-}
-
-/// Resolve the object under a screen point via the precomputed grid
-/// (spec 03 §3.4: the original maps a point to an item via the grid +
-/// neighbour propagation; we take the cell's hwnd directly — the tile is
-/// small enough that a point near a cell edge still resolves to the
-/// window it is visually over in almost all cases). Returns None when
-/// the cell holds no window (the desktop wallpaper counts: the grid
-/// keeps the desktop window, whose rect is the whole virtual screen —
-/// the original captures it too, so we keep it).
-unsafe fn pick_object(ov: &mut Overlay, sx: i32, sy: i32) -> Option<WindowItem> {
-    let rx = (sx - ov.desktop.left) / GRID_TILE;
-    let ry = (sy - ov.desktop.top) / GRID_TILE;
-    if rx < 0 || ry < 0 || rx >= ov.grid_cols {
-        return None;
-    }
-    let idx = (ry * ov.grid_cols + rx) as usize;
-    let hwnd = ov.grid.get(idx).copied().flatten()?;
-    ov.query_cache.item_for(hwnd)
-}
 
 /// Collect the parent chain starting at `start` up to its top-level root
 /// window (`GA_ROOT`). Stops before the desktop window, our own windows, or
@@ -523,6 +414,42 @@ fn clamp_depth_step(current: usize, max_depth: usize, delta: i32) -> usize {
     }
 }
 
+/// Map parent-escalation keys (`PageUp`/`[` -> +1, `PageDown`/`]` -> -1) to the
+/// same signed delta used by `WM_MOUSEWHEEL`.
+fn depth_delta_for_key(vk: u16) -> Option<i32> {
+    if vk == VK_PRIOR || vk == VK_OEM_4 {
+        Some(1)
+    } else if vk == VK_NEXT || vk == VK_OEM_6 {
+        Some(-1)
+    } else {
+        None
+    }
+}
+
+/// Deduplicate non-empty window handles in grid scan order for Tab cycling.
+fn unique_grid_targets<T: Copy + PartialEq>(grid: &[Option<T>]) -> Vec<T> {
+    let mut out = Vec::new();
+    for item in grid.iter().flatten() {
+        if !out.contains(item) {
+            out.push(*item);
+        }
+    }
+    out
+}
+
+/// Compute the next index when cycling through `len` targets with Tab / Shift+Tab.
+fn next_cycle_index(len: usize, current: Option<usize>, backward: bool) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    Some(match (current, backward) {
+        (None, false) => 0,
+        (None, true) => len - 1,
+        (Some(idx), false) => (idx + 1) % len,
+        (Some(idx), true) => (idx + len - 1) % len,
+    })
+}
+
 /// Update the hovered item at a screen position (spec 03 §4
 /// PaintBox1MouseMove). Resets the wheel-escalated parent depth only when the
 /// underlying grid hit changes.
@@ -534,14 +461,7 @@ unsafe fn update_hover(ov: &mut Overlay, sx: i32, sy: i32) {
     if ov.shift_preview {
         return;
     }
-    let rx = (sx - ov.desktop.left) / GRID_TILE;
-    let ry = (sy - ov.desktop.top) / GRID_TILE;
-    let base_hwnd = if rx >= 0 && ry >= 0 && rx < ov.grid_cols {
-        let idx = (ry * ov.grid_cols + rx) as usize;
-        ov.grid.get(idx).copied().flatten()
-    } else {
-        None
-    };
+    let base_hwnd = ov.grid.hwnd_at(ov.desktop, sx, sy);
 
     if base_hwnd == ov.hover_base {
         ov.cursor = (sx, sy);
@@ -554,37 +474,110 @@ unsafe fn update_hover(ov: &mut Overlay, sx: i32, sy: i32) {
     ov.hover_depth = 0;
     ov.hovered = next;
     ov.cursor = (sx, sy);
+    if let Some(item) = ov.hovered.as_ref() {
+        let title = a11y::window_title(item.hwnd);
+        ov.announcer.announce(&title);
+    }
     // Panel follows the cursor's monitor, on the side opposite the
     // cursor (spec 03 §4 FUN_006b21c8).
     place_panel(ov, sx, sy);
     repaint(ov);
 }
 
-/// Step up/down the parent window chain on mouse wheel so users can expand a
-/// child-control pick (e.g. Explorer's file list) up to the full window.
-unsafe fn handle_wheel(ov: &mut Overlay, delta: i32) {
+/// Step up/down the parent window chain so users can expand a child-control
+/// pick (e.g. Explorer's file list) up to the full window via mouse wheel or
+/// keyboard (`PageUp`/`PageDown` or `[`/`]`).
+unsafe fn step_hover_depth(ov: &mut Overlay, delta: i32, immediate_announce: bool) -> bool {
     if !ov.activated || ov.done || ov.shift_preview {
-        return;
+        return false;
     }
     let Some(base) = ov.hover_base else {
-        return;
+        return false;
     };
     let chain = ancestor_chain(&mut ov.query_cache, base);
     if chain.len() <= 1 {
-        return;
+        return false;
     }
     let max_depth = chain.len() - 1;
     let next_depth = clamp_depth_step(ov.hover_depth, max_depth, delta);
     if next_depth == ov.hover_depth {
-        return;
+        return false;
     }
     let target = chain[next_depth];
     let Some(item) = ov.query_cache.item_for(target) else {
-        return;
+        return false;
     };
+    let title = a11y::window_title(target);
+    let msg = a11y::format_window_depth_status(next_depth, chain.len(), &title);
     drop(ov.hovered.take());
     ov.hover_depth = next_depth;
     ov.hovered = Some(item);
+    if immediate_announce {
+        ov.announcer.announce_immediate(&msg);
+    } else {
+        ov.announcer.announce(&msg);
+    }
+    repaint(ov);
+    true
+}
+
+/// Step up/down the parent window chain on mouse wheel.
+unsafe fn handle_wheel(ov: &mut Overlay, delta: i32) {
+    step_hover_depth(ov, delta, false);
+}
+
+/// Cycle hovered window target across unique entries in `ov.grid` (Tab / Shift+Tab).
+unsafe fn cycle_hover_target(ov: &mut Overlay, backward: bool) {
+    if !ov.activated || ov.done {
+        return;
+    }
+    let targets = ov.grid.unique_targets();
+    let cur = ov
+        .hover_base
+        .and_then(|h| targets.iter().position(|t| *t == h));
+    let Some(next_idx) = next_cycle_index(targets.len(), cur, backward) else {
+        return;
+    };
+    let target = targets[next_idx];
+    let Some(item) = ov.query_cache.item_for(target) else {
+        return;
+    };
+    let cx = (item.rect.left + item.rect.right) / 2;
+    let cy = (item.rect.top + item.rect.bottom) / 2;
+    let (nx, ny) = a11y::clamp_point_to_desktop(cx, cy, ov.desktop);
+    let title = a11y::window_title(target);
+    drop(ov.hovered.take());
+    ov.hover_base = Some(target);
+    ov.hover_depth = 0;
+    ov.hovered = Some(item);
+    ov.cursor = (nx, ny);
+    SetCursorPos(nx, ny);
+    ov.announcer.announce_immediate(&format!(
+        "Target {} of {}: {title}",
+        next_idx + 1,
+        targets.len()
+    ));
+    place_panel(ov, nx, ny);
+    repaint(ov);
+}
+
+/// Mark the currently hovered (possibly parent-escalated) window for multi-select.
+unsafe fn mark_hovered_target(ov: &mut Overlay) {
+    if !ov.activated || ov.done || ov.shift_preview {
+        return;
+    }
+    let Some(hwnd) = ov.hovered.as_ref().map(|h| h.hwnd) else {
+        return;
+    };
+    if !ov.marked.iter().any(|m| m.hwnd == hwnd) {
+        if let Some(item) = ov.query_cache.item_for(hwnd) {
+            ov.marked.push(item);
+            ov.multi = true;
+            let title = a11y::window_title(hwnd);
+            ov.announcer
+                .announce_immediate(&format!("Marked {title} ({} selected)", ov.marked.len()));
+        }
+    }
     repaint(ov);
 }
 
@@ -596,22 +589,24 @@ unsafe fn place_panel(ov: &mut Overlay, sx: i32, sy: i32) {
         return;
     }
     let mon = monitor_at(sx, sy);
+    let pw = scale(PANEL_W, ov.dpi);
+    let ph = scale(PANEL_H, ov.dpi);
     let off = scale(50, ov.dpi);
     let mid_x = (mon.left + mon.right) / 2;
     let mid_y = (mon.top + mon.bottom) / 2;
     // Opposite side of the cursor within the monitor.
     let mut lx = if sx < mid_x {
-        mon.right - PANEL_W - off
+        mon.right - pw - off
     } else {
         mon.left + off
     };
     let mut ly = if sy < mid_y {
-        mon.bottom - PANEL_H - off
+        mon.bottom - ph - off
     } else {
         mon.top + off
     };
-    lx = lx.clamp(mon.left, mon.right - PANEL_W);
-    ly = ly.clamp(mon.top, mon.bottom - PANEL_H);
+    lx = lx.clamp(mon.left, mon.right - pw);
+    ly = ly.clamp(mon.top, mon.bottom - ph);
     ov.panel_rect = Some((lx - ov.desktop.left, ly - ov.desktop.top));
 }
 
@@ -729,47 +724,52 @@ unsafe fn blit_region_clipped(ov: &Overlay, dc: HDC, region: HRGN, rect: RECT, r
 
 /// Draw the steel-blue tips/info panel (spec 03 §2.1).
 unsafe fn draw_panel(ov: &Overlay, dc: HDC, px: i32, py: i32) {
+    let pw = scale(PANEL_W, ov.dpi);
+    let ph = scale(PANEL_H, ov.dpi);
     let brush = CreateSolidBrush(PANEL_COLOR);
     let rc = RECT {
         left: px,
         top: py,
-        right: px + PANEL_W,
-        bottom: py + PANEL_H,
+        right: px + pw,
+        bottom: py + ph,
     };
     windows_sys::Win32::Graphics::Gdi::FillRect(dc, &rc, brush);
     // Lowered bevel: dark top/left, light bottom/right (2 px, DFM bevels).
     let dark = CreatePen(PS_SOLID, 2, 0x00333333);
     let light = CreatePen(PS_SOLID, 2, 0x00FFFFFF);
     let old_pen = SelectObject(dc, dark as _);
-    windows_sys::Win32::Graphics::Gdi::MoveToEx(dc, px, py + PANEL_H - 1, std::ptr::null_mut());
+    windows_sys::Win32::Graphics::Gdi::MoveToEx(dc, px, py + ph - 1, std::ptr::null_mut());
     windows_sys::Win32::Graphics::Gdi::LineTo(dc, px, py);
-    windows_sys::Win32::Graphics::Gdi::LineTo(dc, px + PANEL_W - 1, py);
+    windows_sys::Win32::Graphics::Gdi::LineTo(dc, px + pw - 1, py);
     SelectObject(dc, light as _);
-    windows_sys::Win32::Graphics::Gdi::MoveToEx(dc, px + PANEL_W - 1, py, std::ptr::null_mut());
-    windows_sys::Win32::Graphics::Gdi::LineTo(dc, px + PANEL_W - 1, py + PANEL_H - 1);
-    windows_sys::Win32::Graphics::Gdi::LineTo(dc, px, py + PANEL_H - 1);
+    windows_sys::Win32::Graphics::Gdi::MoveToEx(dc, px + pw - 1, py, std::ptr::null_mut());
+    windows_sys::Win32::Graphics::Gdi::LineTo(dc, px + pw - 1, py + ph - 1);
+    windows_sys::Win32::Graphics::Gdi::LineTo(dc, px, py + ph - 1);
     SelectObject(dc, old_pen);
     DeleteObject(dark as _);
     DeleteObject(light as _);
     DeleteObject(brush as _);
 
-    let lines = match ov.panel {
-        Panel::Tips => &TIPS_LINES,
-        Panel::Info => &INFO_LINES,
+    let (lines, localized) = match ov.panel {
+        Panel::Tips => (&TIPS_LINE_KEYS[..], true),
+        Panel::Info => (&INFO_LINES[..], false),
         Panel::None => return,
     };
     let old_font = SelectObject(dc, ov.tips_font as _);
     let old_text = windows_sys::Win32::Graphics::Gdi::SetTextColor(dc, 0x00FFFFFF); // clWhite
     let old_bk = windows_sys::Win32::Graphics::Gdi::SetBkMode(dc, 1 /* TRANSPARENT */);
     let lh = scale(13, ov.dpi);
-    for (i, line) in lines.iter().enumerate() {
-        let bytes = line.as_bytes();
-        windows_sys::Win32::Graphics::Gdi::TextOutA(
+    for (i, &entry) in lines.iter().enumerate() {
+        let text = if localized {
+            crate::i18n::t(entry)
+        } else {
+            entry
+        };
+        crate::win32_gdi::text_out_w(
             dc,
             px + scale(10, ov.dpi),
             py + scale(6, ov.dpi) + i as i32 * lh,
-            bytes.as_ptr() as *const u8,
-            bytes.len() as i32,
+            text,
         );
     }
     windows_sys::Win32::Graphics::Gdi::SetBkMode(dc, old_bk);
@@ -968,6 +968,7 @@ unsafe fn accept_single(ov: &mut Overlay, backdrop: u32) {
             width: clamped.width(),
             height: clamped.height(),
             pixels,
+            output_override: Default::default(),
         });
         return;
     }
@@ -1067,6 +1068,7 @@ unsafe fn accept_single(ov: &mut Overlay, backdrop: u32) {
         width: layout.width,
         height: layout.height,
         pixels,
+        output_override: Default::default(),
     });
 }
 
@@ -1140,8 +1142,7 @@ pub fn capture_at(pt: POINT, hwnd: HWND, settings: &ProgramSettings) -> Option<C
                 hovered: Some(item),
                 hover_base: None,
                 hover_depth: 0,
-                grid: Vec::new(),
-                grid_cols: 0,
+                grid: WindowGrid::new(),
                 marked: Vec::new(),
                 multi: false,
                 shift_preview: false,
@@ -1154,6 +1155,7 @@ pub fn capture_at(pt: POINT, hwnd: HWND, settings: &ProgramSettings) -> Option<C
                 refresh_pending: false,
                 cursor: (-1, -1),
                 backdrop,
+                announcer: StatusAnnouncer::empty(),
                 query_cache: hit::WindowQueryCache::new(),
             };
             accept_single(&mut stub, backdrop);
@@ -1297,6 +1299,7 @@ unsafe fn accept_multi(ov: &mut Overlay) {
         width: layout.width,
         height: layout.height,
         pixels,
+        output_override: Default::default(),
     });
 }
 
@@ -1411,7 +1414,7 @@ unsafe fn handle_left_up(ov: &mut Overlay, sx: i32, sy: i32) -> bool {
     // Ctrl held: mark the hovered window (add without accepting).
     let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
     if ctrl {
-        if let Some(item) = pick_object(ov, sx, sy) {
+        if let Some(item) = ov.grid.pick_object(ov.desktop, sx, sy, &mut ov.query_cache) {
             // Skip if already marked (toggle would need the original's
             // exact semantics; the spec says mark-only, no unmark).
             if !ov.marked.iter().any(|m| m.hwnd == item.hwnd) {
@@ -1430,7 +1433,7 @@ unsafe fn handle_left_up(ov: &mut Overlay, sx: i32, sy: i32) -> bool {
     }
     // Multi-select active: a plain click adds the clicked window and
     // accepts immediately (spec 03 §12).
-    if let Some(item) = pick_object(ov, sx, sy) {
+    if let Some(item) = ov.grid.pick_object(ov.desktop, sx, sy, &mut ov.query_cache) {
         if !ov.marked.iter().any(|m| m.hwnd == item.hwnd) {
             ov.marked.push(item);
         }
@@ -1444,7 +1447,42 @@ unsafe fn handle_key_down(ov: &mut Overlay, vk: u16) -> bool {
     if ov.done {
         return false;
     }
+    let (shift, ctrl) = a11y::current_modifiers();
+
+    // Parent window escalation via PageUp/PageDown or '['/']'.
+    if let Some(delta) = depth_delta_for_key(vk) {
+        step_hover_depth(ov, delta, true);
+        return false;
+    }
+
+    // Cancel Shift-hold preview if Shift is being used as a modifier for
+    // Shift+Tab or Shift+Arrow cursor stepping.
+    let is_nav = matches!(
+        vk,
+        VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END | VK_TAB
+    );
+    if is_nav && ov.shift_preview {
+        ov.shift_preview = false;
+        ov.panel = ov.panel_before_shift;
+    }
+
     match vk {
+        VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END => {
+            if let Some((nx, ny)) = a11y::move_cursor_by_key(vk, shift, ctrl, ov.desktop) {
+                update_hover(ov, nx, ny);
+            }
+        }
+        VK_TAB => {
+            cycle_hover_target(ov, shift);
+        }
+        0x4D => {
+            // 'M': mark hovered target for multi-select.
+            mark_hovered_target(ov);
+        }
+        VK_SPACE if ctrl => {
+            // Ctrl+Space: mark hovered target for multi-select.
+            mark_hovered_target(ov);
+        }
         VK_RETURN | VK_SPACE => {
             if ov.shift_preview {
                 return false;
@@ -1503,6 +1541,37 @@ unsafe fn handle_key_up(ov: &mut Overlay, vk: u16) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clamp_depth_step_matches_wheel_and_keyboard_bounds() {
+        assert_eq!(clamp_depth_step(0, 3, 120), 1);
+        assert_eq!(clamp_depth_step(2, 3, 1), 3);
+        assert_eq!(clamp_depth_step(3, 3, 1), 3);
+        assert_eq!(clamp_depth_step(3, 3, -120), 2);
+        assert_eq!(clamp_depth_step(0, 3, -1), 0);
+        assert_eq!(clamp_depth_step(5, 2, 0), 2);
+    }
+
+    #[test]
+    fn depth_delta_for_key_maps_page_and_bracket_keys() {
+        assert_eq!(depth_delta_for_key(VK_PRIOR), Some(1));
+        assert_eq!(depth_delta_for_key(VK_OEM_4), Some(1));
+        assert_eq!(depth_delta_for_key(VK_NEXT), Some(-1));
+        assert_eq!(depth_delta_for_key(VK_OEM_6), Some(-1));
+        assert_eq!(depth_delta_for_key(VK_RETURN), None);
+    }
+
+    #[test]
+    fn unique_grid_targets_preserves_order_and_cycles_both_directions() {
+        let grid = [None, Some(10), Some(20), Some(10), None, Some(30)];
+        let targets = unique_grid_targets(&grid);
+        assert_eq!(targets, vec![10, 20, 30]);
+        assert_eq!(next_cycle_index(targets.len(), None, false), Some(0));
+        assert_eq!(next_cycle_index(targets.len(), None, true), Some(2));
+        assert_eq!(next_cycle_index(targets.len(), Some(2), false), Some(0));
+        assert_eq!(next_cycle_index(targets.len(), Some(0), true), Some(2));
+        assert_eq!(next_cycle_index(0, None, false), None);
+    }
 
     #[test]
     fn dib_copy_layout_aligns_stride_and_rejects_non_positive() {

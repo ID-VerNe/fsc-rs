@@ -18,7 +18,9 @@ windows-sys = { version = "0.101", features = [
     "Win32_System_Memory",
     "Win32_System_SystemInformation",
     "Win32_UI_Shell",
+    "Win32_UI_Controls",
     "Win32_UI_Controls_Dialogs",
+    "Win32_UI_Accessibility",
 ] }
 
 # PNG encode/decode plus the read-only formats offered by the Open dialog.
@@ -31,7 +33,7 @@ image = { version = "0.25", default-features = false, features = [
 ] }
 
 # Editor page (TTextBoard equivalent) is drawn with egui inside an eframe window.
-eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow"] }
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "glow"] }
 egui = "0.38"
 
 # eframe pulls winit in; this dependency exists for exactly one call,

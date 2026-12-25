@@ -18,9 +18,9 @@ use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExA, DefWindowProcA, DestroyWindow, DispatchMessageA, GetMessageA, MessageBoxW,
-    RegisterClassExA, SetForegroundWindow, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
-    MB_ICONWARNING, MB_OK, SW_HIDE, SW_SHOW, WM_DESTROY, WM_HOTKEY, WM_TIMER, WNDCLASSEXA,
-    WS_EX_NOACTIVATE, WS_POPUP,
+    PostMessageW, RegisterClassExA, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
+    MB_ICONERROR, MB_ICONWARNING, MB_OK, SW_HIDE, SW_SHOW, WM_DESTROY, WM_HOTKEY, WM_TIMER,
+    WNDCLASSEXA, WS_EX_NOACTIVATE, WS_POPUP,
 };
 
 use crate::config::{IconSize, ProgramSettings, SingleKeyShortcutMode};
@@ -36,27 +36,21 @@ mod output;
 mod tests;
 mod tray;
 
-#[allow(unused_imports)]
-pub use hotkeys::{
-    MODE_ACTIVE_WINDOW, MODE_CROSSHAIR, MODE_FIXED_REGION, MODE_FOCUS, MODE_FREEHAND,
-    MODE_FULL_SCREEN, MODE_MAGNIFIER, MODE_PASTE_CLIPBOARD, MODE_PICKER, MODE_RECTANGLE,
-    MODE_REPEAT, MODE_RULER, MODE_SCROLLING, MODE_SETTINGS, MODE_WINDOW_OBJECT,
-};
-#[allow(unused_imports)]
-pub use tray::{TrayIconSink, WM_USER_FSC_PANEL};
+#[cfg(test)]
+pub use hotkeys::MODE_MAGNIFIER;
+pub use hotkeys::{MODE_RECTANGLE, MODE_SCROLLING, MODE_WINDOW_OBJECT};
+pub use tray::WM_USER_FSC_PANEL;
 
 pub(crate) use dispatch::dispatch_mode;
 pub(crate) use hotkeys::{combo_label, decode_slots, resolve_hotkey, Slot};
-#[allow(unused_imports)]
-pub(crate) use menu::{delay_menu_index, delay_secs_from_menu_index, CaptureDest};
-#[allow(unused_imports)]
-pub(crate) use output::{auto_save_extension, expand_filename_template, LocalDateTime};
+#[cfg(test)]
+pub(crate) use output::auto_save_extension;
 
 use dispatch::run_panel_command;
 use hotkeys::{
     build_conflict_report, mode_key, readiness_marker, register_hotkey_slots, HOTKEY_SLOTS,
 };
-use menu::{tray_menu, TRAY_ICON_BASE, TRAY_LANG_BASE};
+use menu::{tray_menu, CaptureDest, TRAY_ICON_BASE, TRAY_LANG_BASE};
 use output::poll_direct_draw;
 use tray::{
     add_tray, apply_icon_size_change, decode_tray_event, refresh_tray_tooltip,
@@ -239,6 +233,8 @@ pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(),
             break;
         }
     }
+    crate::save_worker::drain_and_shutdown();
+    drain_shell_save_events();
     SHELL.with(|c| {
         *c.borrow_mut() = None;
     });
@@ -251,6 +247,74 @@ pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(),
 
 /// Timer id for polling direct-to-Draw completion in the shell message loop.
 pub(super) const DRAW_POLL_TIMER: usize = 0x5101;
+/// Custom window message posted by the background save worker when a shell
+/// `AutoSave` or `File` save finishes.
+pub(super) const WM_APP_SAVE_DONE: u32 = 0x8003;
+
+pub(super) struct ShellSaveEvent {
+    pub(super) is_auto_save: bool,
+    pub(super) chosen_serial: Option<u32>,
+    pub(super) result: std::io::Result<PathBuf>,
+}
+
+static SHELL_SAVE_EVENTS: Mutex<std::collections::VecDeque<ShellSaveEvent>> =
+    Mutex::new(std::collections::VecDeque::new());
+
+pub(super) fn post_shell_save_event(hwnd_raw: usize, event: ShellSaveEvent) {
+    if let Ok(mut q) = SHELL_SAVE_EVENTS.lock() {
+        q.push_back(event);
+    }
+    if hwnd_raw != 0 {
+        unsafe {
+            PostMessageW(hwnd_raw as HWND, WM_APP_SAVE_DONE, 0, 0);
+        }
+    }
+}
+
+pub(super) fn drain_shell_save_events() {
+    let events: Vec<ShellSaveEvent> = match SHELL_SAVE_EVENTS.lock() {
+        Ok(mut q) => q.drain(..).collect(),
+        Err(_) => return,
+    };
+    let mut errors: Vec<String> = Vec::new();
+    if !events.is_empty() {
+        SHELL.with(|c| {
+            let mut b = c.borrow_mut();
+            for ev in events {
+                match ev.result {
+                    Ok(path) => {
+                        if ev.is_auto_save {
+                            println!("[output] auto-saved to {}", path.display());
+                        } else {
+                            println!("[output] saved to {}", path.display());
+                        }
+                        if let Some(st) = b.as_mut() {
+                            if let Some(serial) = ev.chosen_serial {
+                                let cur = st.settings.auto_serial.unwrap_or(0);
+                                st.settings.auto_serial = Some(serial.max(cur));
+                            }
+                            let db = st.db_path.clone();
+                            record_last_saved_path(&path, &mut st.settings, Some(&db));
+                        } else if let Ok(mut g) = LAST_SAVED_PATH.lock() {
+                            *g = Some(path);
+                        }
+                    }
+                    Err(e) => {
+                        if ev.is_auto_save {
+                            eprintln!("[output] auto-save failed: {e}");
+                        } else {
+                            eprintln!("[output] save failed: {e}");
+                        }
+                        errors.push(format!("{}\n{e}", crate::i18n::t("err.save")));
+                    }
+                }
+            }
+        });
+    }
+    for msg in errors {
+        show_messagebox(&msg, MB_ICONERROR);
+    }
+}
 
 pub(super) static CAPTURE_DEST: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 pub(super) static DELAY_SECS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
@@ -343,6 +407,8 @@ fn request_shell_exit() {
             DestroyWindow(prev_hwnd);
         }
     }
+    crate::save_worker::drain_and_shutdown();
+    drain_shell_save_events();
 }
 
 struct DispatchGuard;
@@ -396,6 +462,10 @@ pub(super) fn reacquire_dispatch_after_preview(vis: &mut VisState) {
 
 fn handle_shell_message(msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
     match msg {
+        WM_APP_SAVE_DONE => {
+            drain_shell_save_events();
+            true
+        }
         WM_TIMER if wp == DRAW_POLL_TIMER => {
             let snapshot = SHELL.with(|c| {
                 let mut b = c.borrow_mut();
@@ -494,12 +564,7 @@ fn handle_shell_message(msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
                     // restores and focuses the capture panel.
                     let panel = SHELL.with(|c| c.borrow().as_ref().map(|s| s.panel));
                     if let Some(panel) = panel {
-                        if !panel.is_null() {
-                            unsafe {
-                                ShowWindow(panel, SW_SHOW);
-                                SetForegroundWindow(panel);
-                            }
-                        }
+                        crate::main_panel::reveal_and_focus(panel);
                     }
                 }
                 Some(TrayAction::ContextMenu { anchor }) => {

@@ -66,6 +66,7 @@ pub enum Cmd {
     SetIconSize { tier: IconSize },
     /// Internal completion notification posted by a background save worker
     /// thread back onto the page's command channel.
+    #[cfg_attr(not(test), allow(dead_code))]
     SaveFinished { path: PathBuf, ok: bool },
 }
 
@@ -91,28 +92,36 @@ pub enum Result {
 pub struct EditorHandle {
     tx: Sender<Cmd>,
     out: std::sync::Arc<std::sync::Mutex<Receiver<Result>>>,
+    ctx: std::sync::Arc<std::sync::OnceLock<egui::Context>>,
 }
 
 impl EditorHandle {
+    fn send(&self, cmd: Cmd) {
+        if self.tx.send(cmd).is_ok() {
+            if let Some(ctx) = self.ctx.get() {
+                ctx.request_repaint();
+            }
+        }
+    }
     pub fn open(&self, image: RgbaImage) {
-        let _ = self.tx.send(Cmd::Open {
+        self.send(Cmd::Open {
             image,
             t: Instant::now(),
         });
     }
     pub fn close(&self) {
-        let _ = self.tx.send(Cmd::Close);
+        self.send(Cmd::Close);
     }
     /// Show + focus the page without swapping its image.
     pub fn raise(&self) {
-        let _ = self.tx.send(Cmd::Raise);
+        self.send(Cmd::Raise);
     }
     pub fn save(&self, path: PathBuf) {
-        let _ = self.tx.send(Cmd::Save { path });
+        self.send(Cmd::Save { path });
     }
     /// Push a new icon tier to the page; it takes effect on the next frame.
     pub fn set_icon_size(&self, tier: IconSize) {
-        let _ = self.tx.send(Cmd::SetIconSize { tier });
+        self.send(Cmd::SetIconSize { tier });
     }
     /// Drain whatever the page has reported. Non-blocking.
     pub fn poll(&self) -> Vec<Result> {
@@ -138,6 +147,7 @@ pub fn spawn(theme: Theme, icon: IconSize) -> Option<EditorHandle> {
     let handle = EditorHandle {
         tx,
         out: std::sync::Arc::new(std::sync::Mutex::new(out_rx)),
+        ctx: std::sync::Arc::new(std::sync::OnceLock::new()),
     };
     // A clone goes to the page thread so the in-page 另存为… button can issue
     // the same `Save` command the shell side sends through `EditorHandle::save`.
@@ -227,6 +237,7 @@ struct Page {
     base: Option<RgbaImage>,
     base_tex: Option<egui::TextureHandle>,
     annot_tex: Option<egui::TextureHandle>,
+    chess_tex: Option<egui::TextureHandle>,
     font: Option<ab_glyph::FontArc>,
     /// Wall clock of the frame that serviced `Open`, for the D-to-first-paint
     /// measurement.
@@ -298,6 +309,14 @@ struct Page {
     last_lang: crate::i18n::Lang,
     /// In-page object clipboard for Ctrl+C / Ctrl+X / Ctrl+V.
     object_clipboard: Vec<model::DrawObject>,
+    /// Completion channel for background save worker jobs.
+    save_tx: Sender<std::result::Result<PathBuf, ()>>,
+    save_rx: Receiver<std::result::Result<PathBuf, ()>>,
+    /// Whether an egui widget held keyboard focus at the end of the previous
+    /// frame. Needed because `egui::Memory::begin_pass` clears focus on `Esc`
+    /// before `page_ui` runs, so checking `egui_wants_keyboard_input()` alone
+    /// would miss that `Esc` was cancelling an active `DragValue`/`TextEdit`.
+    widget_had_focus: bool,
     /// Space/middle-button pan drag is in progress (keeps panning alive when
     /// the pointer leaves the canvas mid-drag).
     panning: bool,
@@ -390,7 +409,9 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Result>, handle: EditorHandle, theme: Theme
     let result = eframe::run_native(
         crate::i18n::t("tb.draw"),
         options,
-        Box::new(move |_cc| {
+        Box::new(move |cc| {
+            let _ = handle.ctx.set(cc.egui_ctx.clone());
+            let (save_tx, save_rx) = mpsc::channel();
             let page = Page {
                 rx,
                 tx,
@@ -399,6 +420,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Result>, handle: EditorHandle, theme: Theme
                 base: None,
                 base_tex: None,
                 annot_tex: None,
+                chess_tex: None,
                 font: raster::default_font(),
                 opened_at: None,
                 reported_first_paint: false,
@@ -425,6 +447,9 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Result>, handle: EditorHandle, theme: Theme
                 show_shadow: false,
                 last_lang: crate::i18n::current(),
                 object_clipboard: Vec::new(),
+                save_tx,
+                save_rx,
+                widget_had_focus: false,
                 panning: false,
                 session_dirty: SessionDirty::default(),
                 confirm_discard: false,
@@ -442,6 +467,7 @@ impl Page {
     // --- shell channel ---------------------------------------------------
 
     fn drain(&mut self, ctx: &egui::Context) {
+        self.poll_save_results();
         while let Ok(cmd) = self.rx.try_recv() {
             match cmd {
                 Cmd::Open { image, t } => {
@@ -488,7 +514,7 @@ impl Page {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 Cmd::Save { path } => {
-                    let _ = self.service_save_async(path, Some(ctx.clone()));
+                    self.service_save(path, ctx);
                 }
                 Cmd::SetIconSize { tier } => {
                     self.icon_size = tier;
@@ -513,10 +539,61 @@ impl Page {
         }
     }
 
-    /// Flatten the current board and offload encoding/atomic write onto a
-    /// background worker thread so large PNG/JPEG/GIF saves do not block the
-    /// Draw UI thread. Posts `Cmd::SaveFinished` back onto the page channel and
-    /// calls `ctx.request_repaint()` when done.
+    /// Apply a completed background (or synchronous `FSC_RS_OUT`) save result
+    /// on the egui UI thread.
+    fn apply_save_outcome(&mut self, outcome: std::result::Result<PathBuf, ()>) {
+        match outcome {
+            Ok(path) => self.complete_save(path, true),
+            Err(()) => {
+                self.status = crate::i18n::t("err.save").into();
+            }
+        }
+    }
+
+    /// Poll completed background save results without blocking the egui frame.
+    fn poll_save_results(&mut self) {
+        while let Ok(outcome) = self.save_rx.try_recv() {
+            self.apply_save_outcome(outcome);
+        }
+    }
+
+    /// Flatten the current board on the UI thread and offload encoding and
+    /// disk I/O to the background save worker. When `FSC_RS_OUT` is set
+    /// (harness / e2e override), waits for the worker job synchronously so
+    /// automated tests observe the written file immediately.
+    fn service_save(&mut self, path: PathBuf, ctx: &egui::Context) {
+        let Some((pixels, w, h)) = self.flatten_current() else {
+            self.status = "nothing to save".into();
+            return;
+        };
+        let img = match RgbaImage::from_raw(w as usize, h as usize, pixels) {
+            Some(img) => img,
+            None => {
+                self.status = "flatten produced a bad buffer".into();
+                return;
+            }
+        };
+        let sync_harness = env_override(
+            std::env::var_os("FSC_RS_OUT")
+                .and_then(|s| s.into_string().ok())
+                .as_deref(),
+        )
+        .is_some();
+        let img_arc = std::sync::Arc::new(img);
+        if sync_harness {
+            let res = crate::save_worker::submit_single_and_wait(img_arc, path, None);
+            self.apply_save_outcome(res.map_err(|_| ()));
+        } else {
+            let save_tx = self.save_tx.clone();
+            let repaint_ctx = ctx.clone();
+            crate::save_worker::submit_single(img_arc, path, None, move |res| {
+                let _ = save_tx.send(res.map_err(|_| ()));
+                repaint_ctx.request_repaint();
+            });
+        }
+    }
+
+    #[cfg(test)]
     fn service_save_async(
         &mut self,
         path: PathBuf,
@@ -898,28 +975,17 @@ impl Page {
         // (`EditorChessBoard`). A black mat made the image boundary and
         // empty space indistinguishable.
         if self.theme.chess {
-            let cell = 8.0;
-            let light = Color32::from_rgb(0xE8, 0xE8, 0xE8);
-            let dark = Color32::from_rgb(0xB4, 0xB4, 0xB4);
-            painter.rect_filled(rect, 0.0, light);
-            let mut y = rect.min.y;
-            let mut row = 0;
-            while y < rect.max.y {
-                let mut x = rect.min.x + if row % 2 == 0 { 0.0 } else { cell };
-                while x < rect.max.x {
-                    painter.rect_filled(
-                        Rect::from_min_size(
-                            egui::pos2(x, y),
-                            egui::vec2(cell.min(rect.max.x - x), cell.min(rect.max.y - y)),
-                        ),
-                        0.0,
-                        dark,
-                    );
-                    x += cell * 2.0;
-                }
-                y += cell;
-                row += 1;
-            }
+            let tex = self.chess_tex.get_or_insert_with(|| {
+                let dark = Color32::from_rgb(0xB4, 0xB4, 0xB4);
+                let light = Color32::from_rgb(0xE8, 0xE8, 0xE8);
+                let img = ColorImage::new([2, 2], vec![dark, light, light, dark]);
+                ctx.load_texture("chessboard", img, TextureOptions::NEAREST_REPEAT)
+            });
+            let uv = Rect::from_min_max(
+                egui::pos2(0.0, 0.0),
+                egui::pos2(rect.width() / 16.0, rect.height() / 16.0),
+            );
+            painter.image(tex.id(), rect, uv, Color32::WHITE);
         } else {
             painter.rect_filled(rect, 0.0, self.theme.mat);
         }
@@ -1075,22 +1141,33 @@ impl Page {
                 } else {
                     font_px * 1.2
                 };
-                let lines: Vec<&str> = edit.draft.split('\n').collect();
-                let line_idx = lines.len().saturating_sub(1);
-                let last_line = lines.last().copied().unwrap_or("");
-                let last_w = ui.fonts_mut(|f| {
+                let (line_idx, before_cursor, full_line) = edit.caret_line_context();
+                let before_w = ui.fonts_mut(|f| {
                     f.layout_no_wrap(
-                        last_line.to_owned(),
+                        before_cursor.to_owned(),
                         egui::FontId::proportional(font_px),
                         Color32::WHITE,
                     )
                     .size()
                     .x
                 });
+                let full_w = if before_cursor.len() == full_line.len() {
+                    before_w
+                } else {
+                    ui.fonts_mut(|f| {
+                        f.layout_no_wrap(
+                            full_line.to_owned(),
+                            egui::FontId::proportional(font_px),
+                            Color32::WHITE,
+                        )
+                        .size()
+                        .x
+                    })
+                };
                 let caret_x = match obj.text.align {
-                    model::Align::Left => sr.min.x + pad + last_w,
-                    model::Align::Center => sr.center().x + last_w * 0.5,
-                    model::Align::Right => sr.max.x - pad,
+                    model::Align::Left => sr.min.x + pad + before_w,
+                    model::Align::Center => sr.center().x - full_w * 0.5 + before_w,
+                    model::Align::Right => sr.max.x - pad - full_w + before_w,
                 }
                 .clamp(sr.min.x + 2.0, (sr.max.x - 2.0).max(sr.min.x + 2.0));
                 let caret_y = sr.min.y + pad + (line_idx as f32) * line_h;
@@ -1236,11 +1313,39 @@ const PALETTE_NAMES: [&str; 19] = [
     "teal",
 ];
 
+pub(super) const PALETTE_KEYS: [&str; 19] = [
+    "pal.black",
+    "pal.white",
+    "pal.red",
+    "pal.green",
+    "pal.blue",
+    "pal.yellow",
+    "pal.cyan",
+    "pal.magenta",
+    "pal.gray",
+    "pal.dark_gray",
+    "pal.light_red",
+    "pal.light_green",
+    "pal.light_blue",
+    "pal.orange",
+    "pal.purple",
+    "pal.brown",
+    "pal.gold",
+    "pal.silver",
+    "pal.teal",
+];
+
 /// A colour swatch. `name` labels the swatch in the `FSC_RS_TRACE` log
-/// ("" = unlabelled, as before); palette entries are always traced with
+/// ("" = unlabelled, as before); `accessible_label` provides the localized
+/// name exposed via AccessKit. Palette entries are always traced with
 /// their colour name, so a harness can click e.g. `pal red` after opening
 /// the `opt pen color` swatch.
-fn color_swatch(ui: &mut egui::Ui, color: &mut Color32, name: &str) -> egui::Response {
+fn color_swatch(
+    ui: &mut egui::Ui,
+    color: &mut Color32,
+    name: &str,
+    accessible_label: &str,
+) -> egui::Response {
     // 32x24 (issue #2 2-level: 24x18 was too small to hit reliably) with
     // the RGB value as a hover tooltip, so the swatch carries its own
     // colour identity instead of relying on memory.
@@ -1253,6 +1358,9 @@ fn color_swatch(ui: &mut egui::Ui, color: &mut Color32, name: &str) -> egui::Res
         egui::Stroke::new(1.0, Color32::GRAY),
         egui::StrokeKind::Middle,
     );
+    if resp.has_focus() {
+        host_ui::draw_focus_ring(painter, rect, 2.0);
+    }
     // The RGB value as a hover tooltip, so the swatch carries its own
     // colour identity instead of relying on memory. Placement goes through
     // the shared `widget_tooltip` strategy (above, edge-flip, horizontal
@@ -1264,12 +1372,21 @@ fn color_swatch(ui: &mut egui::Ui, color: &mut Color32, name: &str) -> egui::Res
         color.g(),
         color.b()
     );
-    host_ui::widget_tooltip(ui, &resp, &tip, rect);
+    resp.widget_info(|| {
+        let mut info =
+            egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), accessible_label);
+        info.current_text_value = Some(tip.clone());
+        info
+    });
+    if resp.hovered() {
+        host_ui::widget_tooltip(ui, &resp, &tip, rect);
+    }
     // Palette popup anchored to the swatch; clicking a swatch in the
     // palette closes it (PopupCloseBehavior::Selection closes on any
     // interaction outside, and we also close explicitly on pick).
     let popup = egui::Popup::from_toggle_button_response(&resp);
-    let trace = std::env::var_os("FSC_RS_TRACE").is_some();
+    static TRACE_SWATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let trace = *TRACE_SWATCH.get_or_init(|| std::env::var_os("FSC_RS_TRACE").is_some());
     // Only the swatch itself is traced under `FSC_RS_TRACE`; palette
     // entries are traced when their popup opens (see below), so a harness
     // can address `pal red` after clicking the named swatch.
@@ -1282,7 +1399,8 @@ fn color_swatch(ui: &mut egui::Ui, color: &mut Color32, name: &str) -> egui::Res
     popup.show(|ui| {
         ui.horizontal_wrapped(|ui| {
             for (i, c) in PALETTE.iter().enumerate() {
-                let (r, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
+                let (r, swatch_resp) =
+                    ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
                 ui.painter().rect_filled(r, 2.0, *c);
                 ui.painter().rect_stroke(
                     r,
@@ -1290,27 +1408,50 @@ fn color_swatch(ui: &mut egui::Ui, color: &mut Color32, name: &str) -> egui::Res
                     egui::Stroke::new(1.0, Color32::GRAY),
                     egui::StrokeKind::Middle,
                 );
+                if swatch_resp.has_focus() {
+                    host_ui::draw_focus_ring(ui.painter(), r, 2.0);
+                }
                 if trace {
                     eprintln!(
                         "[draw] pal {} {:.2} {:.2} {:.2} {:.2}",
                         PALETTE_NAMES[i], r.min.x, r.min.y, r.max.x, r.max.y
                     );
                 }
-                // `resp.clicked()` needs the pointer to have been hovering
-                // the swatch, but a popup opened this very frame has no
-                // hover history yet — the first click would be lost. Test
-                // the click position against the rect instead.
-                let clicked_here = ui.input(|i| {
-                    i.pointer
-                        .button_released(egui::PointerButton::Primary)
-                        .then(|| i.pointer.interact_pos())
-                        .flatten()
-                        .is_some_and(|p| r.contains(p))
-                });
+                // `resp.clicked()` handles standard clicks and AccessKit / UIA
+                // Invoke actions; the pointer release fallback handles a click
+                // on the very first frame the popup opens before hover history
+                // exists.
+                let clicked_here = swatch_resp.clicked()
+                    || ui.input(|i| {
+                        i.pointer
+                            .button_released(egui::PointerButton::Primary)
+                            .then(|| i.pointer.interact_pos())
+                            .flatten()
+                            .is_some_and(|p| r.contains(p))
+                    });
                 if clicked_here {
                     *color = *c;
                     ui.close();
                 }
+                let pal_name = crate::i18n::t(PALETTE_KEYS[i]);
+                let pal_rgb = format!(
+                    "{}({}, {}, {})",
+                    crate::i18n::t("fld.rgb"),
+                    c.r(),
+                    c.g(),
+                    c.b()
+                );
+                let selected = *color == *c;
+                swatch_resp.widget_info(|| {
+                    let mut info = egui::WidgetInfo::selected(
+                        egui::Role::Button,
+                        ui.is_enabled(),
+                        selected,
+                        pal_name,
+                    );
+                    info.current_text_value = Some(pal_rgb.clone());
+                    info
+                });
             }
         });
         // Inline editor (spec 07 §13: the fly-out carries a 19-swatch
@@ -1514,6 +1655,7 @@ mod tests {
         let handle = EditorHandle {
             tx,
             out: Arc::new(Mutex::new(out_rx)),
+            ctx: Arc::new(std::sync::OnceLock::new()),
         };
 
         // `save` issues the `Cmd::Save` command on the inbound channel.
@@ -1612,6 +1754,7 @@ mod tests {
         let handle = EditorHandle {
             tx,
             out: Arc::new(Mutex::new(out_rx)),
+            ctx: Arc::new(std::sync::OnceLock::new()),
         };
 
         // `set_icon_size` pushes the tier over the inbound channel; the page
@@ -1635,8 +1778,25 @@ mod tests {
         let _ = super::host_ui::take_tooltip_calls();
         let ctx = egui::Context::default();
         let mut color = egui::Color32::from_rgb(12, 34, 56);
+        let mut swatch_rect = egui::Rect::NOTHING;
+        // Pass 1: lay out the swatch without hovering; tooltip must be skipped.
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            super::color_swatch(ui, &mut color, "test");
+            swatch_rect =
+                super::color_swatch(ui, &mut color, "test", crate::i18n::t("fld.color")).rect;
+        });
+        out.textures_delta.clear();
+        assert!(
+            super::host_ui::take_tooltip_calls().is_empty(),
+            "unhovered color_swatch must not run widget_tooltip"
+        );
+
+        // Pass 2: hover the swatch centre; tooltip must route through widget_tooltip.
+        let hover_input = egui::RawInput {
+            events: vec![egui::Event::PointerMoved(swatch_rect.center())],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(hover_input, |ui| {
+            super::color_swatch(ui, &mut color, "test", crate::i18n::t("fld.color"));
         });
         out.textures_delta.clear();
         let calls = super::host_ui::take_tooltip_calls();
@@ -1658,6 +1818,7 @@ mod tests {
         let handle = EditorHandle {
             tx,
             out: std::sync::Arc::new(std::sync::Mutex::new(rrx)),
+            ctx: std::sync::Arc::new(std::sync::OnceLock::new()),
         };
         let mut status = String::new();
 
@@ -1674,9 +1835,11 @@ mod tests {
     fn test_page_with_base(w: usize, h: usize) -> Page {
         let (tx, rx) = std::sync::mpsc::channel();
         let (out_tx, out_rx) = std::sync::mpsc::channel();
+        let (save_tx, save_rx) = std::sync::mpsc::channel();
         let handle = EditorHandle {
             tx,
             out: std::sync::Arc::new(std::sync::Mutex::new(out_rx)),
+            ctx: std::sync::Arc::new(std::sync::OnceLock::new()),
         };
         let mut img = RgbaImage::new(w, h);
         img.data.fill(200);
@@ -1698,6 +1861,7 @@ mod tests {
             base: Some(img),
             base_tex: None,
             annot_tex: None,
+            chess_tex: None,
             font,
             opened_at: None,
             reported_first_paint: false,
@@ -1724,6 +1888,9 @@ mod tests {
             show_shadow: false,
             last_lang: crate::i18n::current(),
             object_clipboard: Vec::new(),
+            save_tx,
+            save_rx,
+            widget_had_focus: false,
             panning: false,
             session_dirty: SessionDirty::default(),
             confirm_discard: false,
@@ -1792,6 +1959,87 @@ mod tests {
             page.base_tex.as_ref().map(|t| t.id()),
             base_id_1,
             "pixel edit must trigger a fresh base texture upload"
+        );
+    }
+
+    #[test]
+    fn editor_handle_send_wakes_bound_context() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (_out_tx, out_rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        // Warm up 3 passes so a fresh egui::Context settles to idle.
+        for t in [1.0, 2.0, 3.0] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(t),
+                    ..Default::default()
+                },
+                |_ui| {},
+            );
+            out.textures_delta.clear();
+        }
+        assert!(!ctx.has_requested_repaint());
+
+        let ctx_lock = std::sync::Arc::new(std::sync::OnceLock::new());
+        let _ = ctx_lock.set(ctx.clone());
+        let handle = EditorHandle {
+            tx,
+            out: std::sync::Arc::new(std::sync::Mutex::new(out_rx)),
+            ctx: ctx_lock,
+        };
+
+        handle.raise();
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Raise)));
+        assert!(
+            ctx.has_requested_repaint(),
+            "sending a command must wake the bound egui::Context"
+        );
+    }
+
+    #[test]
+    fn draw_canvas_chessboard_emits_single_textured_mesh() {
+        let ctx = egui::Context::default();
+        let mut page = test_page_with_base(32, 24);
+        page.theme.chess = true;
+        // Drop base so draw_canvas paints only the chessboard background and
+        // returns before drawing the image/border.
+        page.base = None;
+        page.board.pixels = None;
+
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1600.0, 960.0));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            page.draw_canvas(ui, &ctx, rect);
+        });
+        out.textures_delta.clear();
+
+        let chess_id = page
+            .chess_tex
+            .as_ref()
+            .expect("chess_tex must be lazily initialized")
+            .id();
+        let mut chess_meshes = 0usize;
+        let mut total_shapes = 0usize;
+        for clipped in &out.shapes {
+            total_shapes += 1;
+            if let egui::Shape::Mesh(mesh) = &clipped.shape {
+                if mesh.texture_id == chess_id {
+                    chess_meshes += 1;
+                    assert_eq!(mesh.vertices.len(), 4, "single tiled quad has 4 vertices");
+                    assert_eq!(mesh.indices.len(), 6, "single tiled quad has 2 triangles");
+                    let max_u = mesh.vertices.iter().map(|v| v.uv.x).fold(0.0f32, f32::max);
+                    let max_v = mesh.vertices.iter().map(|v| v.uv.y).fold(0.0f32, f32::max);
+                    assert!((max_u - rect.width() / 16.0).abs() < 1e-3);
+                    assert!((max_v - rect.height() / 16.0).abs() < 1e-3);
+                }
+            }
+        }
+        assert_eq!(
+            chess_meshes, 1,
+            "chessboard must emit exactly one textured mesh"
+        );
+        assert!(
+            total_shapes <= 2,
+            "chessboard must not emit O(W * H) quads, got {total_shapes} shapes"
         );
     }
 

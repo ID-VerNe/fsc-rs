@@ -11,6 +11,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 pub(super) const BS_PUSHBUTTON: u32 = 0x0000_0000;
 pub(super) const BS_DEFPUSHBUTTON: u32 = 0x0000_0001;
 pub(super) const BS_AUTOCHECKBOX: u32 = 0x0000_0003;
+pub(super) const BS_GROUPBOX: u32 = 0x0000_0007;
 pub(super) const CBS_DROPDOWNLIST: u32 = 0x0000_0003;
 pub(super) const ES_AUTOHSCROLL: u32 = 0x0000_0080;
 pub(super) const ES_NUMBER: u32 = 0x0000_2000;
@@ -30,12 +31,10 @@ pub(super) const LB_GETCURSEL: u32 = 0x0188;
 pub(super) const LBN_SELCHANGE: u16 = 1;
 
 // Control IDs
-pub(super) const ID_TAB_CAPTURE: usize = 1001;
-pub(super) const ID_TAB_OUTPUT: usize = 1002;
-pub(super) const ID_TAB_GENERAL: usize = 1003;
-pub(super) const ID_TAB_HOTKEYS: usize = 1004;
+pub(super) const ID_TAB_CTRL: usize = 1000;
 pub(super) const ID_OK: usize = 1010;
 pub(super) const ID_CANCEL: usize = 1011;
+pub(super) const ID_ERROR_LABEL: usize = 1012;
 
 pub(super) const ID_HK_LIST: usize = 2001;
 pub(super) const ID_HK_APPLY: usize = 2002;
@@ -46,10 +45,7 @@ pub(super) unsafe fn create_ctrl(
     class: &str,
     text: &str,
     style: u32,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
+    (x, y, w, h): (i32, i32, i32, i32),
     id: usize,
     font: HFONT,
 ) -> HWND {

@@ -11,10 +11,12 @@ mod image;
 mod main_panel;
 mod preview;
 mod probe;
+mod save_worker;
 pub mod settings_dialog;
 mod shell;
 mod ui_focus;
 mod win32_gdi;
+mod win32_tooltip;
 mod winvis;
 
 use std::panic::PanicHookInfo;
