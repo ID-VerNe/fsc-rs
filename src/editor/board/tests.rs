@@ -704,12 +704,14 @@ fn shadow_blur_softens_the_edge() {
 fn marker_tool_creates_a_translucent_highlighter_block() {
     let mut b = Board::new();
     b.tool = Tool::Marker;
-    b.set_template(Tool::Marker, &{
-        let mut s = Style::default();
-        s.fill = Some(egui::Color32::YELLOW);
-        s.transparency = 50;
-        s
-    });
+    b.set_template(
+        Tool::Marker,
+        &Style {
+            fill: Some(egui::Color32::YELLOW),
+            transparency: 50,
+            ..Default::default()
+        },
+    );
     b.on_pointer_down(egui::pos2(2.0, 2.0), false);
     b.on_pointer_drag(egui::pos2(18.0, 18.0));
     b.on_pointer_up(egui::pos2(18.0, 18.0));
@@ -729,12 +731,14 @@ fn marker_tool_creates_a_translucent_highlighter_block() {
 fn line_marker_tool_creates_a_stroke() {
     let mut b = Board::new();
     b.tool = Tool::LMarker;
-    b.set_template(Tool::LMarker, &{
-        let mut s = Style::default();
-        s.pen_color = egui::Color32::BLUE;
-        s.pen_width = 6.0;
-        s
-    });
+    b.set_template(
+        Tool::LMarker,
+        &Style {
+            pen_color: egui::Color32::BLUE,
+            pen_width: 6.0,
+            ..Default::default()
+        },
+    );
     b.on_pointer_down(egui::pos2(2.0, 10.0), false);
     b.on_pointer_drag(egui::pos2(18.0, 10.0));
     b.on_pointer_up(egui::pos2(18.0, 10.0));
@@ -1082,9 +1086,11 @@ fn zoom_by_is_continuous_and_scroll_stays_in_bounds() {
 #[test]
 fn new_shape_clones_the_tool_template() {
     let mut b = Board::new();
-    let mut s = Style::default();
-    s.pen_color = egui::Color32::from_rgb(0, 0, 255);
-    s.pen_width = 7.0;
+    let s = Style {
+        pen_color: egui::Color32::from_rgb(0, 0, 255),
+        pen_width: 7.0,
+        ..Default::default()
+    };
     b.set_template(Tool::Rectangle1, &s);
     b.tool = Tool::Rectangle1;
     b.on_pointer_down(egui::pos2(0.0, 0.0), false);
@@ -1100,8 +1106,10 @@ fn new_shape_clones_the_tool_template() {
 #[test]
 fn templates_are_per_tool() {
     let mut b = Board::new();
-    let mut s = Style::default();
-    s.pen_width = 9.0;
+    let s = Style {
+        pen_width: 9.0,
+        ..Default::default()
+    };
     b.set_template(Tool::Rectangle2, &s);
     assert_eq!(b.template(Tool::Rectangle2).pen_width, 9.0);
     // A different tool keeps the default.
@@ -1121,9 +1129,11 @@ fn option_style_returns_selected_object_style_for_any_tool() {
     b.selected = vec![0];
     // A non-shape, non-line tool: Pencil (Polyline).
     b.tool = Tool::Polyline;
-    let mut s = Style::default();
-    s.fill = Some(egui::Color32::from_rgb(0, 128, 255));
-    s.outline_width = 3;
+    let s = Style {
+        fill: Some(egui::Color32::from_rgb(0, 128, 255)),
+        outline_width: 3,
+        ..Default::default()
+    };
     b.apply_option(&s);
     // The write landed on the selected object even though the armed
     // tool is not a shape tool.
@@ -1142,8 +1152,10 @@ fn apply_option_writes_selection_and_template() {
     b.objects.push(rect_obj(20.0, 20.0, 30.0, 30.0));
     b.selected = vec![0, 1];
     b.tool = Tool::Rectangle1;
-    let mut s = Style::default();
-    s.pen_color = egui::Color32::from_rgb(0, 255, 0);
+    let s = Style {
+        pen_color: egui::Color32::from_rgb(0, 255, 0),
+        ..Default::default()
+    };
     b.apply_option(&s);
     assert_eq!(b.objects[0].style.pen_color, s.pen_color);
     assert_eq!(b.objects[1].style.pen_color, s.pen_color);
@@ -1156,8 +1168,10 @@ fn apply_option_writes_selection_and_template() {
 fn apply_option_without_selection_only_writes_template() {
     let mut b = Board::new();
     b.tool = Tool::Ellipse2;
-    let mut s = Style::default();
-    s.transparency = 40;
+    let s = Style {
+        transparency: 40,
+        ..Default::default()
+    };
     b.apply_option(&s);
     assert_eq!(b.template(Tool::Ellipse2).transparency, 40);
     // Nothing to undo: no objects were touched.
@@ -1212,10 +1226,12 @@ fn text_obj(kind: Kind) -> DrawObject {
 #[test]
 fn new_text_object_clones_the_text_template() {
     let mut b = Board::new();
-    let mut ts = TextSpec::default();
-    ts.color = egui::Color32::from_rgb(0, 0, 255);
-    ts.size = 24.0;
-    ts.bg = true;
+    let ts = TextSpec {
+        color: egui::Color32::from_rgb(0, 0, 255),
+        size: 24.0,
+        bg: true,
+        ..Default::default()
+    };
     b.set_text_template(Tool::TextRectBox, &ts);
     b.tool = Tool::TextRectBox;
     b.on_pointer_down(egui::pos2(0.0, 0.0), false);
@@ -1253,9 +1269,11 @@ fn apply_text_option_writes_selection_and_template() {
     b.objects.push(text_obj(Kind::Text));
     b.selected = vec![0, 1];
     b.tool = Tool::Text;
-    let mut ts = TextSpec::default();
-    ts.color = egui::Color32::from_rgb(0, 255, 0);
-    ts.line_spacing = 4.0;
+    let ts = TextSpec {
+        color: egui::Color32::from_rgb(0, 255, 0),
+        line_spacing: 4.0,
+        ..Default::default()
+    };
     b.apply_text_option(&ts);
     assert_eq!(b.objects[0].text.color, ts.color);
     assert_eq!(b.objects[1].text.color, ts.color);
@@ -1289,8 +1307,10 @@ fn apply_text_option_ignores_non_text_objects() {
     b.objects.push(rect_obj(0.0, 0.0, 10.0, 10.0)); // not text
     b.selected = vec![0];
     b.tool = Tool::Text;
-    let mut ts = TextSpec::default();
-    ts.color = egui::Color32::from_rgb(9, 9, 9);
+    let ts = TextSpec {
+        color: egui::Color32::from_rgb(9, 9, 9),
+        ..Default::default()
+    };
     b.apply_text_option(&ts);
     // The rectangle's style is untouched; only the template changed.
     assert_eq!(b.objects[0].style.pen_color, Style::default().pen_color);
@@ -1382,10 +1402,12 @@ fn renumber_all_clamps_to_99() {
 #[test]
 fn new_number_clones_the_badge_template() {
     let mut b = Board::new();
-    let mut bs = BadgeSpec::default();
-    bs.round = false;
-    bs.size_level = 2;
-    bs.font = egui::Color32::from_rgb(255, 0, 0);
+    let bs = BadgeSpec {
+        round: false,
+        size_level: 2,
+        font: egui::Color32::from_rgb(255, 0, 0),
+        ..Default::default()
+    };
     b.set_badge_template(Tool::Number, &bs);
     place_number(&mut b, egui::pos2(10.0, 10.0));
     assert!(!b.objects[0].badge.round);
@@ -1738,7 +1760,7 @@ fn blur_region_shape_oval_leaves_corners() {
         }
     }
     let mut c = raster::Canvas::from_rgba(12, 12, data);
-    c.blur_region(0, 0, 11, 11, 4, true, 2, None);
+    c.blur_region((0, 0, 11, 11), 4, true, 2, None);
     let corner = c.data[0];
     assert_eq!(corner, 0, "oval shape must leave the corner alone");
     let centre = c.data[(6 * 12 + 6) * 4];
@@ -1761,7 +1783,7 @@ fn blur_strength_maps_to_kernel_widths() {
     for alpha in c.data.chunks_mut(4) {
         alpha[3] = 255;
     }
-    c.blur_region(0, 0, 7, 7, 2, true, 0, None);
+    c.blur_region((0, 0, 7, 7), 2, true, 0, None);
     let nb = c.data[(4 * 8 + 3) * 4];
     assert!(nb > 0, "neighbour must pick up the dot's light, got {}", nb);
 }
@@ -2645,7 +2667,14 @@ fn resize_handle_flips_smoothly_when_dragging_past_opposite_edge() {
 #[test]
 fn rounded_rect_stroke_cuts_corners() {
     let mut c = Canvas::new(30, 30);
-    c.stroke_rect(2, 2, 27, 27, [255, 0, 0, 255], 1.0, 1.0, &[], 8.0, false);
+    c.stroke_rect(
+        (2, 2, 27, 27),
+        [255, 0, 0, 255],
+        1.0,
+        (1.0, &[]),
+        8.0,
+        false,
+    );
     // Sharp corner (2, 2) must remain unpainted because of the 8px radius.
     assert_eq!(c.data[(2 * 30 + 2) * 4 + 3], 0);
     // Mid-top edge (15, 2) must be painted.

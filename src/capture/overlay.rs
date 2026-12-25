@@ -348,7 +348,7 @@ fn create_and_run_overlay(t_start: std::time::Instant) -> bool {
             hCursor: std::ptr::null_mut(),
             hbrBackground: std::ptr::null_mut(),
             lpszMenuName: std::ptr::null(),
-            lpszClassName: class_name.as_ptr() as *const u8,
+            lpszClassName: class_name.as_ptr(),
             hIconSm: std::ptr::null_mut(),
         };
         if RegisterClassExA(&wc) == 0 && windows_sys::Win32::Foundation::GetLastError() != 1410 {
@@ -359,8 +359,8 @@ fn create_and_run_overlay(t_start: std::time::Instant) -> bool {
         let d = with_overlay(|o| o.desktop).expect("overlay missing");
         let hwnd = CreateWindowExA(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-            class_name.as_ptr() as *const u8,
-            b"FSCaptureRect\0".as_ptr() as *const u8,
+            class_name.as_ptr(),
+            c"FSCaptureRect".as_ptr().cast(),
             WS_POPUP,
             d.left,
             d.top,
@@ -1080,7 +1080,7 @@ unsafe fn draw_size_label(ov: &mut Overlay) {
     let mut sz = windows_sys::Win32::Foundation::SIZE { cx: 0, cy: 0 };
     windows_sys::Win32::Graphics::Gdi::GetTextExtentPoint32A(
         dc,
-        bytes.as_ptr() as *const u8,
+        bytes.as_ptr(),
         bytes.len() as i32,
         &mut sz,
     );
@@ -1118,13 +1118,7 @@ unsafe fn draw_size_label(ov: &mut Overlay) {
     // Text in dark blue.
     let old_text = windows_sys::Win32::Graphics::Gdi::SetTextColor(dc, 0x4D1100u32);
     let old_bk = windows_sys::Win32::Graphics::Gdi::SetBkMode(dc, 2 /* OPAQUE */);
-    windows_sys::Win32::Graphics::Gdi::TextOutA(
-        dc,
-        lx,
-        ly,
-        bytes.as_ptr() as *const u8,
-        bytes.len() as i32,
-    );
+    windows_sys::Win32::Graphics::Gdi::TextOutA(dc, lx, ly, bytes.as_ptr(), bytes.len() as i32);
     windows_sys::Win32::Graphics::Gdi::SetBkMode(dc, old_bk);
     windows_sys::Win32::Graphics::Gdi::SetTextColor(dc, old_text);
 

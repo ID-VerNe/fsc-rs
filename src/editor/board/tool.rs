@@ -104,6 +104,7 @@ impl Tool {
     pub const COUNT: usize = 23;
 
     /// The 22 persisted tool ids, in `LastDrawTool` order.
+    #[cfg(test)]
     pub const ALL: [Tool; 22] = [
         Tool::SelectImage,
         Tool::Text,
@@ -129,11 +130,13 @@ impl Tool {
         Tool::Polygon,
     ];
 
+    #[cfg(test)]
     pub fn setting_id(self) -> u32 {
         self as u32
     }
 
     /// Out-of-range falls back to Select (spec 05 §12).
+    #[cfg(test)]
     pub fn from_setting_id(id: u32) -> Tool {
         Tool::ALL
             .iter()

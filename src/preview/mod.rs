@@ -104,14 +104,8 @@ fn info_line(dims: &str) -> String {
 /// clamped by the *window size*, not by a fixed 100 px, so a saved
 /// `lastX` near the right edge cannot push most of the frame off-screen.
 fn clamp_geometry(
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    vx: i32,
-    vy: i32,
-    vw: i32,
-    vh: i32,
+    (x, y, w, h): (i32, i32, i32, i32),
+    (vx, vy, vw, vh): (i32, i32, i32, i32),
 ) -> (i32, i32, i32, i32) {
     let w = w.clamp(320, vw - 40);
     let h = h.clamp(240, vh - 80);
@@ -395,14 +389,13 @@ impl Preview {
             let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
             let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
             let (x, y, w, h) = clamp_geometry(
-                settings.last_x.unwrap_or(327) as i32,
-                settings.last_y.unwrap_or(191) as i32,
-                settings.last_width.unwrap_or(698) as i32,
-                settings.last_height.unwrap_or(478) as i32,
-                va,
-                vt,
-                vw.max(800),
-                vh.max(600),
+                (
+                    settings.last_x.unwrap_or(327) as i32,
+                    settings.last_y.unwrap_or(191) as i32,
+                    settings.last_width.unwrap_or(698) as i32,
+                    settings.last_height.unwrap_or(478) as i32,
+                ),
+                (va, vt, vw.max(800), vh.max(600)),
             );
 
             let style = WS_OVERLAPPEDWINDOW;

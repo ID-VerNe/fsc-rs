@@ -125,6 +125,7 @@ impl Board {
     }
 
     /// Explicitly enable or disable Eraser axis-lock (spec 07 §6.3, `Ctrl`).
+    #[cfg(test)]
     pub fn set_eraser_axis_lock(&mut self, locked: bool) {
         if locked {
             if self.eraser_axis_lock.is_none() {

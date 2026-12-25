@@ -200,11 +200,11 @@ pub fn crop_polygon_bgr(
     let mut xs: Vec<f64> = Vec::new();
     let row_bytes = w_usize * 3;
 
-    for row in 0..h_usize {
+    for (row, bucket) in buckets.iter().enumerate() {
         let sy = y0 + row as i32;
         active.retain(|e| sy < e.y_end);
-        if !buckets[row].is_empty() {
-            active.extend_from_slice(&buckets[row]);
+        if !bucket.is_empty() {
+            active.extend_from_slice(bucket);
         }
 
         let dst_row = row * row_bytes;
@@ -228,8 +228,7 @@ pub fn crop_polygon_bgr(
 
         let src_row = sy as usize * stride;
         let mut cursor = x0;
-        let mut pair = xs.chunks_exact(2);
-        for span in &mut pair {
+        for span in xs.as_chunks::<2>().0 {
             let s = scanline_col_bound(span[0], x0, x1);
             let e = scanline_col_bound(span[1], x0, x1);
             if s > cursor {

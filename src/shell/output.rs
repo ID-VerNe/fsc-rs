@@ -765,7 +765,13 @@ fn print_image(img: &crate::image::RgbaImage, owner: HWND) -> Result<(), String>
 
         // Top-down 32-bit BGRA for StretchDIBits.
         let mut bgra = vec![0u8; img.width * img.height * 4];
-        for (src, dst) in img.data.chunks_exact(4).zip(bgra.chunks_exact_mut(4)) {
+        for (src, dst) in img
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(bgra.as_chunks_mut::<4>().0.iter_mut())
+        {
             dst[0] = src[2];
             dst[1] = src[1];
             dst[2] = src[0];
@@ -788,7 +794,7 @@ fn print_image(img: &crate::image::RgbaImage, owner: HWND) -> Result<(), String>
             bmiColors: [mem::zeroed()],
         };
 
-        SetStretchBltMode(hdc, HALFTONE as i32);
+        SetStretchBltMode(hdc, HALFTONE);
         let lines = StretchDIBits(
             hdc,
             dst_x,
@@ -817,7 +823,7 @@ fn print_image(img: &crate::image::RgbaImage, owner: HWND) -> Result<(), String>
 /// DIB BGR -> RGBA.
 fn bgr_to_rgba(r: &crate::capture::overlay::CaptureResult) -> crate::image::RgbaImage {
     let mut out = crate::image::RgbaImage::new(r.width as usize, r.height as usize);
-    for (i, px) in r.pixels.chunks_exact(3).enumerate() {
+    for (i, px) in r.pixels.as_chunks::<3>().0.iter().enumerate() {
         let o = i * 4;
         out.data[o] = px[2];
         out.data[o + 1] = px[1];

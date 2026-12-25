@@ -467,8 +467,7 @@ fn handle_capture_result(
     settings: &mut ProgramSettings,
     db_path: Option<&Path>,
     editor: &Option<EditorHandle>,
-    shell_hwnd: HWND,
-    panel: HWND,
+    (shell_hwnd, panel): (HWND, HWND),
     vis: &mut VisState,
 ) {
     match result {
@@ -567,8 +566,7 @@ pub(crate) fn dispatch_mode(
                 settings,
                 db_path,
                 editor,
-                shell_hwnd,
-                panel,
+                (shell_hwnd, panel),
                 vis,
             );
         }
@@ -587,8 +585,7 @@ pub(crate) fn dispatch_mode(
                 settings,
                 db_path,
                 editor,
-                shell_hwnd,
-                panel,
+                (shell_hwnd, panel),
                 vis,
             );
         }
@@ -607,8 +604,7 @@ pub(crate) fn dispatch_mode(
                 settings,
                 db_path,
                 editor,
-                shell_hwnd,
-                panel,
+                (shell_hwnd, panel),
                 vis,
             );
         }
@@ -627,8 +623,7 @@ pub(crate) fn dispatch_mode(
                 settings,
                 db_path,
                 editor,
-                shell_hwnd,
-                panel,
+                (shell_hwnd, panel),
                 vis,
             );
         }
@@ -647,8 +642,7 @@ pub(crate) fn dispatch_mode(
                 settings,
                 db_path,
                 editor,
-                shell_hwnd,
-                panel,
+                (shell_hwnd, panel),
                 vis,
             );
         }
@@ -679,8 +673,7 @@ pub(crate) fn dispatch_mode(
                 settings,
                 db_path,
                 editor,
-                shell_hwnd,
-                panel,
+                (shell_hwnd, panel),
                 vis,
             );
         }
