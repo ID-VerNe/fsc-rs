@@ -1142,3 +1142,35 @@ fn escape_with_active_tool_cancels_tool_without_opening_close_prompt() {
     );
     assert!(page.visible);
 }
+
+#[test]
+fn idle_visible_draw_editor_schedules_no_polling_repaints() {
+    // Visible + idle: 0 Hz on-demand (no periodic timer).
+    assert_eq!(
+        decide_repaint_schedule(true, false, false, false),
+        RepaintSchedule::OnDemand
+    );
+
+    // Visible + any active work (dirty layer, pointer drag, first paint): immediate.
+    assert_eq!(
+        decide_repaint_schedule(true, true, false, false),
+        RepaintSchedule::Immediate
+    );
+    assert_eq!(
+        decide_repaint_schedule(true, false, true, false),
+        RepaintSchedule::Immediate
+    );
+    assert_eq!(
+        decide_repaint_schedule(true, false, false, true),
+        RepaintSchedule::Immediate
+    );
+
+    // Hidden: low-frequency fallback timer (strictly slower than the old 80ms / 12.5 Hz poll).
+    match decide_repaint_schedule(false, false, false, false) {
+        RepaintSchedule::After(d) => {
+            assert_eq!(d, std::time::Duration::from_millis(HIDDEN_POLL_MS));
+            assert!(d >= std::time::Duration::from_millis(200));
+        }
+        other => panic!("expected After(..), got {other:?}"),
+    }
+}

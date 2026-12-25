@@ -257,6 +257,7 @@ impl Page {
         );
         if save_as_resp.clicked() {
             self.request_save();
+            col.ctx().request_repaint();
         }
         col.add_space(4.0);
         let copy_clip_resp = col.add_sized(
