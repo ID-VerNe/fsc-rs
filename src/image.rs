@@ -99,19 +99,25 @@ impl RgbaImage {
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad RGBA size"))
     }
 
-    /// Save as PNG explicitly.
+    /// Save as PNG explicitly using atomic temp-file replacement.
     pub fn save_png(&self, path: &std::path::Path) -> std::io::Result<()> {
         let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
             ImageBuffer::from_raw(self.width as u32, self.height as u32, self.data.clone())
                 .ok_or_else(|| {
                     std::io::Error::new(std::io::ErrorKind::InvalidInput, "zero-sized image")
                 })?;
-        img.save_with_format(path, image::ImageFormat::Png)
-            .map_err(|e| std::io::Error::other(e.to_string()))
+        crate::config::atomic_write_with(path, |file| {
+            use std::io::Write;
+            let mut writer = std::io::BufWriter::new(file);
+            img.write_to(&mut writer, image::ImageFormat::Png)
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            writer.flush()
+        })
     }
 
-    /// Save dispatching format by file extension (PNG, JPEG, BMP, GIF, TIFF).
-    /// Unknown or missing extensions default to PNG.
+    /// Save dispatching format by file extension (PNG, JPEG, BMP, GIF, TIFF)
+    /// using atomic temp-file replacement. Unknown or missing extensions
+    /// default to PNG.
     pub fn save_auto(&self, path: &std::path::Path) -> std::io::Result<()> {
         let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
             ImageBuffer::from_raw(self.width as u32, self.height as u32, self.data.clone())
@@ -122,25 +128,28 @@ impl RgbaImage {
             .extension()
             .and_then(|e| e.to_str())
             .map(|s| s.to_ascii_lowercase());
-        let res = match ext.as_deref() {
-            Some("jpg" | "jpeg") => {
-                let rgb = image::DynamicImage::ImageRgba8(img).to_rgb8();
-                rgb.save_with_format(path, image::ImageFormat::Jpeg)
-            }
-            Some("bmp") => {
-                let rgb = image::DynamicImage::ImageRgba8(img).to_rgb8();
-                rgb.save_with_format(path, image::ImageFormat::Bmp)
-            }
-            Some("gif") => {
-                let file = std::fs::File::create(path)?;
-                let mut writer = std::io::BufWriter::new(file);
-                let mut enc = image::codecs::gif::GifEncoder::new_with_speed(&mut writer, 30);
-                enc.encode_frame(image::Frame::new(img))
-            }
-            Some("tif" | "tiff") => img.save_with_format(path, image::ImageFormat::Tiff),
-            _ => img.save_with_format(path, image::ImageFormat::Png),
-        };
-        res.map_err(|e| std::io::Error::other(e.to_string()))
+        crate::config::atomic_write_with(path, |file| {
+            use std::io::Write;
+            let mut writer = std::io::BufWriter::new(file);
+            let res = match ext.as_deref() {
+                Some("jpg" | "jpeg") => {
+                    let rgb = image::DynamicImage::ImageRgba8(img).to_rgb8();
+                    rgb.write_to(&mut writer, image::ImageFormat::Jpeg)
+                }
+                Some("bmp") => {
+                    let rgb = image::DynamicImage::ImageRgba8(img).to_rgb8();
+                    rgb.write_to(&mut writer, image::ImageFormat::Bmp)
+                }
+                Some("gif") => {
+                    let mut enc = image::codecs::gif::GifEncoder::new_with_speed(&mut writer, 30);
+                    enc.encode_frame(image::Frame::new(img))
+                }
+                Some("tif" | "tiff") => img.write_to(&mut writer, image::ImageFormat::Tiff),
+                _ => img.write_to(&mut writer, image::ImageFormat::Png),
+            };
+            res.map_err(|e| std::io::Error::other(e.to_string()))?;
+            writer.flush()
+        })
     }
 }
 
@@ -150,21 +159,28 @@ impl RgbaImage {
 /// `stride` is the DIB's row stride in bytes, which GDI pads to a
 /// 4-byte boundary — reading `width * 3` per row is the classic way to get
 /// a diagonally-skewed screenshot.
-pub fn dib24_to_rgba(bits: *const u8, width: usize, height: usize, stride: usize) -> RgbaImage {
+///
+/// # Safety
+/// - `bits` must be non-null and valid for reads of at least `height * stride`
+///   bytes when `height > 0` and `width > 0`.
+/// - `stride` must be at least `width * 3`, and `height * stride` must not
+///   overflow `isize`.
+pub unsafe fn dib24_to_rgba(
+    bits: *const u8,
+    width: usize,
+    height: usize,
+    stride: usize,
+) -> RgbaImage {
     let mut out = RgbaImage::new(width, height);
     for y in 0..height {
         // biHeight < 0 means bottom-up, so row 0 of the output is the last
         // row of the DIB.
-        let src_row = if stride == width * 3 {
-            height - 1 - y
-        } else {
-            height - 1 - y
-        };
-        let src = unsafe { std::slice::from_raw_parts(bits.add(src_row * stride), width * 3) };
+        let src_row = height - 1 - y;
+        let src = std::slice::from_raw_parts(bits.add(src_row * stride), width * 3);
         for x in 0..width {
-            let b = src[x * 3] as u8;
-            let g = src[x * 3 + 1] as u8;
-            let r = src[x * 3 + 2] as u8;
+            let b = src[x * 3];
+            let g = src[x * 3 + 1];
+            let r = src[x * 3 + 2];
             let i = out.idx(x, y);
             out.data[i] = r;
             out.data[i + 1] = g;
@@ -215,7 +231,7 @@ mod tests {
         dib[stride + 1] = 255;
         dib[stride + 2] = 0;
 
-        let img = dib24_to_rgba(dib.as_ptr(), w, h, stride);
+        let img = unsafe { dib24_to_rgba(dib.as_ptr(), w, h, stride) };
         assert_eq!(
             img.get_rgb(0, 0),
             [0, 255, 0],

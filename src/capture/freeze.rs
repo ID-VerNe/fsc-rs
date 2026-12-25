@@ -296,63 +296,11 @@ impl FrozenDesktop {
                         rop,
                     );
                 } else {
-                    // Per-monitor blits, one thread per monitor. A single
-                    // 7680x1600 BitBlt through a virtual display adapter is
-                    // ~130 ms of software rasterisation; splitting it across
-                    // the monitors lets the driver pipeline the work.
-                    if mons.len() > 1 {
-                        // Each worker gets its own screen DC; the destination
-                        // regions are disjoint monitor rectangles, so they
-                        // never contend for the same DIB pixels.
-                        let mut handles = Vec::with_capacity(mons.len());
-                        for m in &mons {
-                            let mem_dc = mem_dc as usize;
-                            let m = *m;
-                            handles.push((
-                                m,
-                                std::thread::spawn(move || {
-                                    let mem_dc = mem_dc as HDC;
-                                    let hdc = GetDC(std::ptr::null_mut());
-                                    if hdc.is_null() {
-                                        return false;
-                                    }
-                                    let ok = BitBlt(
-                                        mem_dc, m.dst_x, m.dst_y, m.w, m.h, hdc, m.src_x, m.src_y,
-                                        rop,
-                                    ) != 0;
-                                    ReleaseDC(std::ptr::null_mut(), hdc);
-                                    ok
-                                }),
-                            ));
-                        }
-                        // An unchecked BitBlt failure leaves the monitor's
-                        // region at the DIB's zero-initialised black: a
-                        // silently all-black capture that looks like a
-                        // rendering bug but is not one. Retry the failed
-                        // rects once on the calling thread.
-                        let mut retry: Vec<MonitorRect> = Vec::new();
-                        for (m, h) in handles {
-                            if !h.join().unwrap_or(false) {
-                                retry.push(m);
-                            }
-                        }
-                        for m in &retry {
-                            eprintln!("[freeze] BitBlt failed for {m:?}; retrying");
-                            let _ = BitBlt(
-                                mem_dc,
-                                m.dst_x,
-                                m.dst_y,
-                                m.w,
-                                m.h,
-                                hdc_desktop,
-                                m.src_x,
-                                m.src_y,
-                                rop,
-                            );
-                        }
-                    } else {
-                        let m = mons[0];
-                        BitBlt(
+                    // Per-monitor blits performed sequentially on the calling
+                    // thread so `mem_dc` is never shared concurrently across
+                    // threads (GDI HDCs are not thread-safe for concurrent BitBlt).
+                    for m in &mons {
+                        let ok = BitBlt(
                             mem_dc,
                             m.dst_x,
                             m.dst_y,
@@ -362,7 +310,18 @@ impl FrozenDesktop {
                             m.src_x,
                             m.src_y,
                             rop,
-                        );
+                        ) != 0;
+                        if !ok {
+                            eprintln!("[freeze] BitBlt failed for {m:?}; retrying");
+                            let hdc_retry = GetDC(std::ptr::null_mut());
+                            if !hdc_retry.is_null() {
+                                let _ = BitBlt(
+                                    mem_dc, m.dst_x, m.dst_y, m.w, m.h, hdc_retry, m.src_x,
+                                    m.src_y, rop,
+                                );
+                                ReleaseDC(std::ptr::null_mut(), hdc_retry);
+                            }
+                        }
                     }
                 }
                 ReleaseDC(desktop_hwnd, hdc_desktop);

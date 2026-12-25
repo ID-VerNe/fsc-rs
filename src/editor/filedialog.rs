@@ -29,6 +29,24 @@ fn null_if_empty(v: &[u16]) -> *const u16 {
     }
 }
 
+/// Wide-char buffer size for `OPENFILENAMEW::lpstrFile` (4096 UTF-16 code units,
+/// well above legacy `MAX_PATH = 260` so long paths do not fail or truncate).
+const FILE_BUF_LEN: usize = 4096;
+
+/// Allocate a zero-initialized `FILE_BUF_LEN` wide buffer pre-populated with
+/// `default_name`, always preserving at least one trailing NUL terminator.
+fn init_file_buf(default_name: &str) -> Vec<u16> {
+    let mut file_buf = vec![0u16; FILE_BUF_LEN];
+    for (dst, src) in file_buf[..FILE_BUF_LEN - 1]
+        .iter_mut()
+        .zip(OsStr::new(default_name).encode_wide())
+    {
+        *dst = src;
+    }
+    file_buf[FILE_BUF_LEN - 1] = 0;
+    file_buf
+}
+
 /// The image filter shown in the dialog. The original uses ImageEn's own
 /// filter string, which covers the formats ImageEn can read; PNG is the
 /// only one this build can decode (see `Cargo.toml`), so the filter lists
@@ -50,7 +68,7 @@ pub fn open_image(initial_dir: Option<&Path>, owner: HWND) -> Option<PathBuf> {
                 .collect()
         })
         .unwrap_or_default();
-    let mut file_buf = vec![0u16; 260];
+    let mut file_buf = vec![0u16; FILE_BUF_LEN];
     let mut ofn = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: owner,
@@ -109,13 +127,7 @@ pub fn save_image(default_name: &str, initial_dir: Option<&Path>, owner: HWND) -
                 .collect()
         })
         .unwrap_or_default();
-    let mut file_buf = vec![0u16; 260];
-    for (dst, src) in file_buf
-        .iter_mut()
-        .zip(OsStr::new(default_name).encode_wide())
-    {
-        *dst = src;
-    }
+    let mut file_buf = init_file_buf(default_name);
     let mut ofn = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: owner,
@@ -195,5 +207,21 @@ mod tests {
             apply_filter_extension(PathBuf::from("shot.jpeg"), 1),
             PathBuf::from("shot.jpeg")
         );
+    }
+
+    #[test]
+    fn init_file_buf_is_4096_and_guarantees_trailing_nul() {
+        let buf = init_file_buf("Screenshot.png");
+        assert_eq!(buf.len(), FILE_BUF_LEN);
+        assert_eq!(*buf.last().unwrap(), 0);
+        let end = buf.iter().position(|&c| c == 0).unwrap();
+        assert_eq!(OsString::from_wide(&buf[..end]), "Screenshot.png");
+
+        let long_name = "a".repeat(FILE_BUF_LEN + 500);
+        let long_buf = init_file_buf(&long_name);
+        assert_eq!(long_buf.len(), FILE_BUF_LEN);
+        assert_eq!(*long_buf.last().unwrap(), 0);
+        let long_end = long_buf.iter().position(|&c| c == 0).unwrap();
+        assert_eq!(long_end, FILE_BUF_LEN - 1);
     }
 }
