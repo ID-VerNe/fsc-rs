@@ -8,7 +8,6 @@ on:
 
 permissions:
   contents: read
-  actions: read
 
 # PIPE-CI-001: 门禁至少包含 lint（clippy）与测试两类步骤。
 # job 名固定为 `build`，供分支保护 required check 引用（PIPE-CI-003）。
@@ -16,6 +15,9 @@ jobs:
   build:
     name: build
     runs-on: windows-latest
+    permissions:
+      contents: read
+      actions: read
     steps:
       - name: checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
