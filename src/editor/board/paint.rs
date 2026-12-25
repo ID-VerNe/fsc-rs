@@ -1395,38 +1395,40 @@ fn paint_magnifier(canvas: &mut Canvas, o: &DrawObject, alpha: f32, base: Option
     let cy = (ti + bi) as f32 / 2.0;
     let sw = (ri - li) as f32 / zoom;
     let sh = (bi - ti) as f32 / zoom;
-    let sx0 = cx - sw / 2.0;
-    let sy0 = cy - sh / 2.0;
-    let sx1 = cx + sw / 2.0;
-    let sy1 = cy + sh / 2.0;
-    let max_x = canvas.width as i64 - 1;
-    let max_y = canvas.height as i64 - 1;
-    let sl = (sx0.floor() as i64).clamp(0, max_x);
-    let st = (sy0.floor() as i64).clamp(0, max_y);
-    let sr = ((sx0 + (sx1 - sx0).max(1.0)).ceil() as i64).clamp(sl, max_x);
-    let sb = ((sy0 + (sy1 - sy0).max(1.0)).ceil() as i64).clamp(st, max_y);
-    let region = if let Some(b) = base.filter(|b| b.len() == canvas.data.len()) {
-        composite_region_over_base(canvas, b, sl, st, sr, sb)
-    } else {
-        copy_region(canvas, sl, st, sr, sb)
-    };
-    if let Some((rl, rt, rw, rh, src)) = region {
-        canvas.blit_region_shaped(
-            li,
-            ti,
-            ri,
-            bi,
-            &src,
-            rw,
-            rh,
-            sx0 - rl as f32,
-            sy0 - rt as f32,
-            sx1 - rl as f32,
-            sy1 - rt as f32,
-            alpha,
-            8.0,
-            *oval,
-        );
+    if alpha > 0.0 {
+        let sx0 = cx - sw / 2.0;
+        let sy0 = cy - sh / 2.0;
+        let sx1 = cx + sw / 2.0;
+        let sy1 = cy + sh / 2.0;
+        let max_x = canvas.width as i64 - 1;
+        let max_y = canvas.height as i64 - 1;
+        let sl = (sx0.floor() as i64).clamp(0, max_x);
+        let st = (sy0.floor() as i64).clamp(0, max_y);
+        let sr = ((sx0 + (sx1 - sx0).max(1.0)).ceil() as i64).clamp(sl, max_x);
+        let sb = ((sy0 + (sy1 - sy0).max(1.0)).ceil() as i64).clamp(st, max_y);
+        let region = if let Some(b) = base.filter(|b| b.len() == canvas.data.len()) {
+            composite_region_over_base(canvas, b, sl, st, sr, sb)
+        } else {
+            copy_region(canvas, sl, st, sr, sb)
+        };
+        if let Some((rl, rt, rw, rh, src)) = region {
+            canvas.blit_region_shaped(
+                li,
+                ti,
+                ri,
+                bi,
+                &src,
+                rw,
+                rh,
+                sx0 - rl as f32,
+                sy0 - rt as f32,
+                sx1 - rl as f32,
+                sy1 - rt as f32,
+                alpha,
+                8.0,
+                *oval,
+            );
+        }
     }
     let ring = [
         o.style.pen_color.r(),
