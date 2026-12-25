@@ -662,31 +662,150 @@ unsafe fn draw_hint_panel(
     SelectObject(dc, old_font);
 }
 
-// --- stop hotkeys (spec 02 §5.4) --------------------------------------------
+// --- stop hotkeys & RAII capture guard (spec 02 §5.4 / §10.3) ----------------
 
-unsafe fn register_stop_hotkeys(ov: &mut Overlay) {
-    let esc_atom =
-        windows_sys::Win32::System::DataExchange::GlobalAddAtomA(ATOM_ESC.as_ptr() as *const u8);
-    if esc_atom != 0 && RegisterHotKey(ov.hwnd, esc_atom as i32, 0, VK_ESCAPE as u32) != 0 {
-        ov.atom_esc = esc_atom;
+/// Defensive upper bound on `ShowCursor(0)` calls when driving the Win32
+/// display counter negative.
+const MAX_CURSOR_HIDE_ITERS: u32 = 64;
+
+/// Platform hook for `ScrollCaptureGuard`, injectable in unit tests.
+trait ScrollCaptureOps {
+    fn clip_cursor(&mut self, rect: Option<RECT>);
+    /// Call `ShowCursor(show)` and return the resulting display counter.
+    fn show_cursor(&mut self, show: bool) -> i32;
+    /// Register a global stop hotkey for `vk`, returning the atom id (0 on failure).
+    fn register_hotkey(&mut self, hwnd: HWND, atom_name: &'static str, vk: u32) -> u16;
+    /// Unregister a previously registered stop hotkey and delete its atom.
+    fn unregister_hotkey(&mut self, hwnd: HWND, atom: u16);
+}
+
+struct Win32ScrollOps;
+
+impl ScrollCaptureOps for Win32ScrollOps {
+    fn clip_cursor(&mut self, rect: Option<RECT>) {
+        unsafe {
+            match rect {
+                Some(rc) => {
+                    windows_sys::Win32::UI::WindowsAndMessaging::ClipCursor(&rc);
+                }
+                None => {
+                    windows_sys::Win32::UI::WindowsAndMessaging::ClipCursor(std::ptr::null());
+                }
+            }
+        }
     }
-    let space_atom =
-        windows_sys::Win32::System::DataExchange::GlobalAddAtomA(ATOM_SPACE.as_ptr() as *const u8);
-    if space_atom != 0 && RegisterHotKey(ov.hwnd, space_atom as i32, 0, VK_SPACE as u32) != 0 {
-        ov.atom_space = space_atom;
+
+    fn show_cursor(&mut self, show: bool) -> i32 {
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::ShowCursor(i32::from(show)) }
+    }
+
+    fn register_hotkey(&mut self, hwnd: HWND, atom_name: &'static str, vk: u32) -> u16 {
+        unsafe {
+            let atom = windows_sys::Win32::System::DataExchange::GlobalAddAtomA(atom_name.as_ptr());
+            if atom == 0 {
+                return 0;
+            }
+            if RegisterHotKey(hwnd, atom as i32, 0, vk) == 0 {
+                windows_sys::Win32::System::DataExchange::GlobalDeleteAtom(atom);
+                return 0;
+            }
+            atom
+        }
+    }
+
+    fn unregister_hotkey(&mut self, hwnd: HWND, atom: u16) {
+        if atom == 0 {
+            return;
+        }
+        unsafe {
+            UnregisterHotKey(hwnd, atom as i32);
+            windows_sys::Win32::System::DataExchange::GlobalDeleteAtom(atom);
+        }
     }
 }
 
-unsafe fn unregister_stop_hotkeys(ov: &mut Overlay) {
-    if ov.atom_esc != 0 {
-        UnregisterHotKey(ov.hwnd, ov.atom_esc as i32);
-        windows_sys::Win32::System::DataExchange::GlobalDeleteAtom(ov.atom_esc);
-        ov.atom_esc = 0;
+/// RAII guard for the scrolling capture run's global input/cursor state.
+///
+/// Acquires cursor clipping (`ClipCursor`), global ESC/SPACE stop hotkeys
+/// (`RegisterHotKey`), and hides the system cursor (`ShowCursor(0)`). On drop
+/// (normal exit, early return, or panic unwind), it reliably restores
+/// `ClipCursor(null)`, balances every `ShowCursor(0)` call with `ShowCursor(1)`,
+/// and unregisters all registered stop hotkeys.
+struct ScrollCaptureGuard<O: ScrollCaptureOps = Win32ScrollOps> {
+    ops: O,
+    hwnd: HWND,
+    clipped: bool,
+    cursor_hide_count: u32,
+    atom_esc: u16,
+    atom_space: u16,
+}
+
+impl ScrollCaptureGuard<Win32ScrollOps> {
+    fn acquire(hwnd: HWND, clip: RECT) -> Self {
+        Self::acquire_with(Win32ScrollOps, hwnd, clip)
     }
-    if ov.atom_space != 0 {
-        UnregisterHotKey(ov.hwnd, ov.atom_space as i32);
-        windows_sys::Win32::System::DataExchange::GlobalDeleteAtom(ov.atom_space);
-        ov.atom_space = 0;
+}
+
+impl<O: ScrollCaptureOps> ScrollCaptureGuard<O> {
+    fn acquire_with(ops: O, hwnd: HWND, clip: RECT) -> Self {
+        // Construct the guard first so any panic partway through acquisition
+        // still unwinds and cleans up resources already acquired.
+        let mut guard = Self {
+            ops,
+            hwnd,
+            clipped: false,
+            cursor_hide_count: 0,
+            atom_esc: 0,
+            atom_space: 0,
+        };
+
+        guard.ops.clip_cursor(Some(clip));
+        guard.clipped = true;
+
+        guard.atom_esc = guard.ops.register_hotkey(hwnd, ATOM_ESC, VK_ESCAPE as u32);
+        guard.atom_space = guard.ops.register_hotkey(hwnd, ATOM_SPACE, VK_SPACE as u32);
+
+        // Hide the system cursor for the whole run: drive the ShowCursor
+        // counter negative (App+0x81c := 0 in the original), counting each
+        // call so Drop balances every ShowCursor(0) with ShowCursor(1).
+        loop {
+            let count = guard.ops.show_cursor(false);
+            guard.cursor_hide_count += 1;
+            if count < 0 || guard.cursor_hide_count >= MAX_CURSOR_HIDE_ITERS {
+                break;
+            }
+        }
+
+        guard
+    }
+
+    fn atom_esc(&self) -> u16 {
+        self.atom_esc
+    }
+
+    fn atom_space(&self) -> u16 {
+        self.atom_space
+    }
+}
+
+impl<O: ScrollCaptureOps> Drop for ScrollCaptureGuard<O> {
+    fn drop(&mut self) {
+        if self.clipped {
+            self.ops.clip_cursor(None);
+            self.clipped = false;
+        }
+        for _ in 0..self.cursor_hide_count {
+            self.ops.show_cursor(true);
+        }
+        self.cursor_hide_count = 0;
+        if self.atom_esc != 0 {
+            self.ops.unregister_hotkey(self.hwnd, self.atom_esc);
+            self.atom_esc = 0;
+        }
+        if self.atom_space != 0 {
+            self.ops.unregister_hotkey(self.hwnd, self.atom_space);
+            self.atom_space = 0;
+        }
     }
 }
 
@@ -839,46 +958,44 @@ unsafe fn handle_key_up(ov: &mut Overlay, vk: u16) {
 /// finish the overlay is destroyed and the result handed back (D2
 /// decision: auto-close into preview).
 unsafe fn start_loop_detached(req: StartLoopRequest) {
-    let Some((hwnd, delay_ms, tip_hwnd)) = with(|ov| {
+    let Some((hwnd, delay_ms)) = with(|ov| {
         ov.region = req.region;
         ov.arrow = req.target;
         ov.stop_requested = false;
-
-        // Spec 02 §5.3: hide, clip, register hotkeys, hide the cursor.
-        ShowWindow(ov.hwnd, SW_HIDE);
-        let (cx, cy, cx2, cy2) = eng::clip_rect(req.target.0, req.target.1);
-        let clip = RECT {
-            left: cx,
-            top: cy,
-            right: cx2,
-            bottom: cy2,
-        };
-        windows_sys::Win32::UI::WindowsAndMessaging::ClipCursor(&clip);
-        register_stop_hotkeys(ov);
-        // Hide the system cursor for the whole run: drive the ShowCursor
-        // counter negative (App+0x81c := 0 in the original).
-        while windows_sys::Win32::UI::WindowsAndMessaging::ShowCursor(0) >= 0 {
-            // Keep hiding until the counter goes negative.
-        }
-        // The tip window (spec 02 §13): a small topmost window with the
-        // "Scrolling..." caption, re-asserted after every batch.
-        ov.tip_hwnd = create_tip_window(ov);
-        (ov.hwnd, ov.delay_ms, ov.tip_hwnd)
+        (ov.hwnd, ov.delay_ms)
     }) else {
         return;
     };
 
+    // Spec 02 §5.3: hide overlay, clip cursor, register stop hotkeys, hide cursor.
+    ShowWindow(hwnd, SW_HIDE);
+    let (cx, cy, cx2, cy2) = eng::clip_rect(req.target.0, req.target.1);
+    let clip = RECT {
+        left: cx,
+        top: cy,
+        right: cx2,
+        bottom: cy2,
+    };
+    let guard = ScrollCaptureGuard::acquire(hwnd, clip);
+    let tip_hwnd = with(|ov| {
+        ov.atom_esc = guard.atom_esc();
+        ov.atom_space = guard.atom_space();
+        // The tip window (spec 02 §13): a small topmost window with the
+        // "Scrolling..." caption, re-asserted after every batch.
+        ov.tip_hwnd = create_tip_window(ov);
+        ov.tip_hwnd
+    })
+    .unwrap_or(std::ptr::null_mut());
+
     let result = run_loop_detached(req, delay_ms, tip_hwnd);
 
-    // Epilogue (spec 02 §10.3): release the clip, restore the cursor,
-    // unregister the hotkeys, destroy the tip window. ShowCursor(FALSE)
-    // drove the counter negative; bring it back up to >= 0.
-    windows_sys::Win32::UI::WindowsAndMessaging::ClipCursor(std::ptr::null());
-    while windows_sys::Win32::UI::WindowsAndMessaging::ShowCursor(1) < 0 {
-        // Keep showing until the counter is no longer negative.
-    }
+    // Epilogue (spec 02 §10.3): dropping `guard` releases the cursor clip,
+    // restores cursor visibility, and unregisters the stop hotkeys (and does
+    // so even if `run_loop_detached` returns early or panics).
+    drop(guard);
     with(|ov| {
-        unregister_stop_hotkeys(ov);
+        ov.atom_esc = 0;
+        ov.atom_space = 0;
         ov.tip_hwnd = std::ptr::null_mut();
         ov.result = result;
         ov.done = true;
@@ -1382,5 +1499,182 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         _ => DefWindowProcA(hwnd, msg, wp, lp),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::panic::AssertUnwindSafe;
+    use std::rc::Rc;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct MockScrollState {
+        clip: Option<RECT>,
+        clip_release_calls: u32,
+        cursor_counter: i32,
+        hide_calls: u32,
+        show_calls: u32,
+        next_atom: u16,
+        fail_space_hotkey: bool,
+        panic_on_hide_call: Option<u32>,
+        registered_hotkeys: Vec<(u16, u32)>,
+        unregistered_hotkeys: Vec<u16>,
+    }
+
+    struct MockScrollOps(Rc<RefCell<MockScrollState>>);
+
+    impl ScrollCaptureOps for MockScrollOps {
+        fn clip_cursor(&mut self, rect: Option<RECT>) {
+            let mut st = self.0.borrow_mut();
+            st.clip = rect;
+            if rect.is_none() {
+                st.clip_release_calls += 1;
+            }
+        }
+
+        fn show_cursor(&mut self, show: bool) -> i32 {
+            let mut st = self.0.borrow_mut();
+            if show {
+                st.show_calls += 1;
+                st.cursor_counter += 1;
+            } else {
+                if st.panic_on_hide_call == Some(st.hide_calls) {
+                    drop(st);
+                    panic!("simulated ShowCursor(0) panic");
+                }
+                st.hide_calls += 1;
+                st.cursor_counter -= 1;
+            }
+            st.cursor_counter
+        }
+
+        fn register_hotkey(&mut self, _hwnd: HWND, _atom_name: &'static str, vk: u32) -> u16 {
+            let mut st = self.0.borrow_mut();
+            if st.fail_space_hotkey && vk == VK_SPACE as u32 {
+                return 0;
+            }
+            st.next_atom = st.next_atom.wrapping_add(1).max(1);
+            let atom = st.next_atom;
+            st.registered_hotkeys.push((atom, vk));
+            atom
+        }
+
+        fn unregister_hotkey(&mut self, _hwnd: HWND, atom: u16) {
+            let mut st = self.0.borrow_mut();
+            st.unregistered_hotkeys.push(atom);
+        }
+    }
+
+    fn sample_clip() -> RECT {
+        RECT {
+            left: 99,
+            top: 199,
+            right: 102,
+            bottom: 202,
+        }
+    }
+
+    #[test]
+    fn scroll_capture_guard_restores_clip_cursor_and_hotkeys_on_normal_drop() {
+        let state = Rc::new(RefCell::new(MockScrollState {
+            cursor_counter: 2,
+            ..Default::default()
+        }));
+
+        {
+            let guard = ScrollCaptureGuard::acquire_with(
+                MockScrollOps(Rc::clone(&state)),
+                std::ptr::null_mut(),
+                sample_clip(),
+            );
+            let st = state.borrow();
+            assert!(st.clip.is_some());
+            assert_eq!(st.cursor_counter, -1);
+            assert_eq!(st.hide_calls, 3);
+            assert_eq!(st.show_calls, 0);
+            assert_eq!(st.registered_hotkeys.len(), 2);
+            assert!(st.unregistered_hotkeys.is_empty());
+            assert_eq!(guard.atom_esc(), 1);
+            assert_eq!(guard.atom_space(), 2);
+        }
+
+        let st = state.borrow();
+        assert!(st.clip.is_none(), "ClipCursor(null) must be called on drop");
+        assert_eq!(st.clip_release_calls, 1);
+        assert_eq!(
+            st.cursor_counter, 2,
+            "ShowCursor(1) must restore the original display counter"
+        );
+        assert_eq!(
+            st.show_calls, st.hide_calls,
+            "ShowCursor(1) count must balance every ShowCursor(0) call"
+        );
+        assert_eq!(st.unregistered_hotkeys, vec![1, 2]);
+    }
+
+    #[test]
+    fn scroll_capture_guard_restores_resources_on_panic_unwind() {
+        let state = Rc::new(RefCell::new(MockScrollState {
+            cursor_counter: 1,
+            ..Default::default()
+        }));
+
+        let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let _guard = ScrollCaptureGuard::acquire_with(
+                MockScrollOps(Rc::clone(&state)),
+                std::ptr::null_mut(),
+                sample_clip(),
+            );
+            assert_eq!(state.borrow().cursor_counter, -1);
+            panic!("simulated scroll loop panic");
+        }));
+
+        assert!(res.is_err());
+        let st = state.borrow();
+        assert!(
+            st.clip.is_none(),
+            "ClipCursor(null) must run on panic unwind"
+        );
+        assert_eq!(st.clip_release_calls, 1);
+        assert_eq!(
+            st.cursor_counter, 1,
+            "cursor visibility counter must be restored on panic unwind"
+        );
+        assert_eq!(st.show_calls, st.hide_calls);
+        assert_eq!(st.unregistered_hotkeys, vec![1, 2]);
+    }
+
+    #[test]
+    fn scroll_capture_guard_handles_failed_hotkey_and_partial_acquire_panic() {
+        let state = Rc::new(RefCell::new(MockScrollState {
+            cursor_counter: 1,
+            fail_space_hotkey: true,
+            panic_on_hide_call: Some(1),
+            ..Default::default()
+        }));
+
+        let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let _guard = ScrollCaptureGuard::acquire_with(
+                MockScrollOps(Rc::clone(&state)),
+                std::ptr::null_mut(),
+                sample_clip(),
+            );
+        }));
+
+        assert!(res.is_err());
+        let st = state.borrow();
+        assert!(st.clip.is_none());
+        assert_eq!(st.clip_release_calls, 1);
+        assert_eq!(st.hide_calls, 1);
+        assert_eq!(st.show_calls, 1);
+        assert_eq!(st.cursor_counter, 1);
+        assert_eq!(
+            st.unregistered_hotkeys,
+            vec![1],
+            "only successfully registered hotkeys must be unregistered"
+        );
     }
 }

@@ -80,3 +80,76 @@ fn hotkey_and_destination_formatters() {
         assert_eq!(crate::shell::auto_save_extension(&s), expected_ext);
     }
 }
+
+fn dummy_dialog_runtime() -> Box<DialogRuntime> {
+    // SAFETY: All control structs contain only nullable Win32 HWND pointers,
+    // which are zero-initialized here for headless unit tests.
+    let capture: CaptureControls = unsafe { std::mem::zeroed() };
+    let output: OutputControls = unsafe { std::mem::zeroed() };
+    let general: GeneralControls = unsafe { std::mem::zeroed() };
+    let hotkeys: HotkeyControls = unsafe { std::mem::zeroed() };
+    Box::new(DialogRuntime {
+        hwnd: std::ptr::null_mut(),
+        state: SettingsDialogState::from_settings(&ProgramSettings::default()),
+        active_tab: 0,
+        tab_pages: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+        capture,
+        output,
+        general,
+        hotkeys,
+        accepted: false,
+        done: false,
+    })
+}
+
+#[test]
+fn with_dlg_rejects_reentrant_borrow_without_aliasing() {
+    let _guard = DialogSessionGuard::enter(dummy_dialog_runtime());
+    let nested = with_dlg(|outer| {
+        outer.active_tab = 2;
+        with_dlg(|_inner| 42usize)
+    });
+    assert_eq!(
+        nested,
+        Some(None),
+        "re-entrant with_dlg must not alias &mut DialogRuntime"
+    );
+    assert_eq!(with_dlg(|d| d.active_tab), Some(2));
+}
+
+#[test]
+fn with_dlg_dispatch_drains_deferred_actions_after_borrow_ends() {
+    let _guard = DialogSessionGuard::enter(dummy_dialog_runtime());
+    let active = with_dlg_dispatch(|d| {
+        let ops = collect_tab_show_ops(d, 3);
+        defer_action(DeferredAction::ShowControls(ops));
+        defer_action(DeferredAction::WakeLoop(std::ptr::null_mut()));
+        d.active_tab
+    });
+    assert_eq!(active, Some(3));
+    let remaining = PENDING_ACTIONS.with(|q| q.borrow().len());
+    assert_eq!(
+        remaining, 0,
+        "deferred actions must be drained once the RefCell borrow ends"
+    );
+}
+
+#[test]
+fn dialog_session_guard_clears_dlg_and_pending_actions_on_panic() {
+    let res = std::panic::catch_unwind(|| {
+        let _guard = DialogSessionGuard::enter(dummy_dialog_runtime());
+        assert!(with_dlg(|_| ()).is_some());
+        defer_action(DeferredAction::WakeLoop(std::ptr::null_mut()));
+        panic!("simulated settings dialog panic");
+    });
+    assert!(res.is_err());
+    assert!(
+        with_dlg(|_| ()).is_none(),
+        "DLG must be cleared after panic unwind"
+    );
+    let remaining = PENDING_ACTIONS.with(|q| q.borrow().len());
+    assert_eq!(
+        remaining, 0,
+        "PENDING_ACTIONS must be cleared after panic unwind"
+    );
+}

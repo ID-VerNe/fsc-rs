@@ -21,6 +21,7 @@ use super::model::{
 };
 use super::DialogRuntime;
 
+#[derive(Clone, Copy)]
 pub(super) struct CaptureControls {
     edit_delay: HWND,
     chk_cursor: HWND,
@@ -30,6 +31,7 @@ pub(super) struct CaptureControls {
     chk_tray: HWND,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct OutputControls {
     cmb_dest: HWND,
     edit_dir: HWND,
@@ -37,11 +39,13 @@ pub(super) struct OutputControls {
     cmb_format: HWND,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct GeneralControls {
     cmb_lang: HWND,
     cmb_icon: HWND,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct HotkeyControls {
     lb_hotkeys: HWND,
     chk_hk_ctrl: HWND,
@@ -561,116 +565,180 @@ pub(super) unsafe fn build_action_buttons(hwnd: HWND, font: HFONT, dpi: i32) {
     );
 }
 
-pub(super) fn switch_tab(d: &mut DialogRuntime, tab: usize) {
+pub(super) fn collect_tab_show_ops(d: &mut DialogRuntime, tab: usize) -> Vec<(HWND, i32)> {
     d.active_tab = tab.min(3);
-    unsafe {
-        for (idx, ctrls) in d.tab_pages.iter().enumerate() {
+    d.tab_pages
+        .iter()
+        .enumerate()
+        .flat_map(|(idx, ctrls)| {
             let cmd = if idx == d.active_tab {
                 SW_SHOW
             } else {
                 SW_HIDE
             };
-            for &h in ctrls {
-                ShowWindow(h, cmd);
-            }
+            ctrls.iter().copied().map(move |h| (h, cmd))
+        })
+        .collect()
+}
+
+pub(super) fn apply_show_ops(ops: &[(HWND, i32)]) {
+    unsafe {
+        for &(h, cmd) in ops {
+            ShowWindow(h, cmd);
         }
     }
 }
 
-pub(super) fn sync_hotkey_editor_from_selection(d: &DialogRuntime) {
+pub(super) fn sync_hotkey_editor_controls(controls: HotkeyControls, hotkeys: &[(u8, u8); 15]) {
     unsafe {
-        let sel = SendMessageW(d.hotkeys.lb_hotkeys, LB_GETCURSEL, 0, 0);
+        let sel = SendMessageW(controls.lb_hotkeys, LB_GETCURSEL, 0, 0);
         if !(0..15).contains(&sel) {
             return;
         }
-        let (ctrl, vk) = d.state.hotkeys[sel as usize];
-        set_checked(d.hotkeys.chk_hk_alt, ctrl & 1 != 0);
-        set_checked(d.hotkeys.chk_hk_ctrl, ctrl & 2 != 0);
-        set_checked(d.hotkeys.chk_hk_shift, ctrl & 4 != 0);
-        set_checked(d.hotkeys.chk_hk_win, ctrl & 8 != 0);
+        let (ctrl, vk) = hotkeys[sel as usize];
+        set_checked(controls.chk_hk_alt, ctrl & 1 != 0);
+        set_checked(controls.chk_hk_ctrl, ctrl & 2 != 0);
+        set_checked(controls.chk_hk_shift, ctrl & 4 != 0);
+        set_checked(controls.chk_hk_win, ctrl & 8 != 0);
         let key_idx = VK_CHOICES
             .iter()
             .position(|&(code, _)| code == vk)
             .unwrap_or(0);
-        SendMessageW(d.hotkeys.cmb_hk_key, CB_SETCURSEL, key_idx, 0);
+        SendMessageW(controls.cmb_hk_key, CB_SETCURSEL, key_idx, 0);
     }
 }
 
-pub(super) fn apply_hotkey_slot_edit(d: &mut DialogRuntime, clear: bool) {
+pub(super) fn read_hotkey_slot_edit(
+    controls: HotkeyControls,
+    clear: bool,
+) -> Option<(usize, (u8, u8))> {
     unsafe {
-        let sel = SendMessageW(d.hotkeys.lb_hotkeys, LB_GETCURSEL, 0, 0);
+        let sel = SendMessageW(controls.lb_hotkeys, LB_GETCURSEL, 0, 0);
         if !(0..15).contains(&sel) {
-            return;
+            return None;
         }
         let idx = sel as usize;
         if clear {
-            d.state.hotkeys[idx] = (0, 0);
-            sync_hotkey_editor_from_selection(d);
-        } else {
-            let mut mask = 0u8;
-            if is_checked(d.hotkeys.chk_hk_alt) {
-                mask |= 1;
-            }
-            if is_checked(d.hotkeys.chk_hk_ctrl) {
-                mask |= 2;
-            }
-            if is_checked(d.hotkeys.chk_hk_shift) {
-                mask |= 4;
-            }
-            if is_checked(d.hotkeys.chk_hk_win) {
-                mask |= 8;
-            }
-            let key_sel = SendMessageW(d.hotkeys.cmb_hk_key, CB_GETCURSEL, 0, 0);
-            let vk = VK_CHOICES
-                .get(key_sel.max(0) as usize)
-                .map(|&(code, _)| code)
-                .unwrap_or(0);
-            d.state.hotkeys[idx] = if vk == 0 { (0, 0) } else { (mask, vk) };
+            return Some((idx, (0, 0)));
         }
+        let mut mask = 0u8;
+        if is_checked(controls.chk_hk_alt) {
+            mask |= 1;
+        }
+        if is_checked(controls.chk_hk_ctrl) {
+            mask |= 2;
+        }
+        if is_checked(controls.chk_hk_shift) {
+            mask |= 4;
+        }
+        if is_checked(controls.chk_hk_win) {
+            mask |= 8;
+        }
+        let key_sel = SendMessageW(controls.cmb_hk_key, CB_GETCURSEL, 0, 0);
+        let vk = VK_CHOICES
+            .get(key_sel.max(0) as usize)
+            .map(|&(code, _)| code)
+            .unwrap_or(0);
+        let value = if vk == 0 { (0, 0) } else { (mask, vk) };
+        Some((idx, value))
+    }
+}
+
+pub(super) fn update_hotkey_listbox_row(controls: HotkeyControls, idx: usize, slot: (u8, u8)) {
+    unsafe {
         let line = format!(
             "{}  ->  {}",
             HOTKEY_SLOT_NAMES[idx],
-            format_hotkey(d.state.hotkeys[idx].0, d.state.hotkeys[idx].1)
+            format_hotkey(slot.0, slot.1)
         );
         let w = crate::i18n::wide_nul(&line);
-        SendMessageW(d.hotkeys.lb_hotkeys, LB_DELETESTRING, idx, 0);
+        SendMessageW(controls.lb_hotkeys, LB_DELETESTRING, idx, 0);
         SendMessageW(
-            d.hotkeys.lb_hotkeys,
+            controls.lb_hotkeys,
             LB_INSERTSTRING,
             idx,
             w.as_ptr() as LPARAM,
         );
-        SendMessageW(d.hotkeys.lb_hotkeys, LB_SETCURSEL, idx, 0);
+        SendMessageW(controls.lb_hotkeys, LB_SETCURSEL, idx, 0);
     }
 }
 
-pub(super) fn read_controls_into_state(d: &mut DialogRuntime) {
+pub(super) struct ControlsSnapshot {
+    delay_seconds: i8,
+    include_cursor: bool,
+    auto_copy_to_clipboard: bool,
+    preview_in_editor: bool,
+    minimize_at_start_up: bool,
+    start_to_tray: bool,
+    destination: i8,
+    auto_save_dir: String,
+    filename_template: String,
+    output_format: i8,
+    language_no: i8,
+    icon_size: IconSize,
+}
+
+pub(super) fn read_controls_snapshot(
+    capture: CaptureControls,
+    output: OutputControls,
+    general: GeneralControls,
+) -> ControlsSnapshot {
     unsafe {
-        let delay_str = get_window_string(d.capture.edit_delay);
-        d.state.delay_seconds = delay_str.trim().parse::<i8>().unwrap_or(0).clamp(0, 30);
-        d.state.include_cursor = is_checked(d.capture.chk_cursor);
-        d.state.auto_copy_to_clipboard = is_checked(d.capture.chk_autocopy);
-        d.state.preview_in_editor = is_checked(d.capture.chk_preview);
-        d.state.minimize_at_start_up = is_checked(d.capture.chk_minimize);
-        d.state.start_to_tray = is_checked(d.capture.chk_tray);
+        let delay_str = get_window_string(capture.edit_delay);
+        let delay_seconds = delay_str.trim().parse::<i8>().unwrap_or(0).clamp(0, 30);
+        let include_cursor = is_checked(capture.chk_cursor);
+        let auto_copy_to_clipboard = is_checked(capture.chk_autocopy);
+        let preview_in_editor = is_checked(capture.chk_preview);
+        let minimize_at_start_up = is_checked(capture.chk_minimize);
+        let start_to_tray = is_checked(capture.chk_tray);
 
-        let dest_idx = SendMessageW(d.output.cmb_dest, CB_GETCURSEL, 0, 0).max(0) as usize;
-        d.state.destination = destination_from_index(dest_idx);
-        d.state.auto_save_dir = get_window_string(d.output.edit_dir).trim().to_string();
-        let tpl = get_window_string(d.output.edit_template).trim().to_string();
-        if !tpl.is_empty() {
-            d.state.filename_template = tpl;
-        }
-        let fmt_idx = SendMessageW(d.output.cmb_format, CB_GETCURSEL, 0, 0).max(0) as usize;
-        d.state.output_format = format_from_index(fmt_idx);
+        let dest_idx = SendMessageW(output.cmb_dest, CB_GETCURSEL, 0, 0).max(0) as usize;
+        let destination = destination_from_index(dest_idx);
+        let auto_save_dir = get_window_string(output.edit_dir).trim().to_string();
+        let filename_template = get_window_string(output.edit_template).trim().to_string();
+        let fmt_idx = SendMessageW(output.cmb_format, CB_GETCURSEL, 0, 0).max(0) as usize;
+        let output_format = format_from_index(fmt_idx);
 
-        let lang_idx = SendMessageW(d.general.cmb_lang, CB_GETCURSEL, 0, 0).max(0) as usize;
-        d.state.language_no = language_from_index(lang_idx);
-        let icon_idx = SendMessageW(d.general.cmb_icon, CB_GETCURSEL, 0, 0).clamp(0, 3) as i8;
-        d.state.icon_size = IconSize::from_i8(icon_idx).unwrap_or_default();
+        let lang_idx = SendMessageW(general.cmb_lang, CB_GETCURSEL, 0, 0).max(0) as usize;
+        let language_no = language_from_index(lang_idx);
+        let icon_idx = SendMessageW(general.cmb_icon, CB_GETCURSEL, 0, 0).clamp(0, 3) as i8;
+        let icon_size = IconSize::from_i8(icon_idx).unwrap_or_default();
+
         let _ = SetWindowTextW(
-            d.capture.edit_delay,
-            crate::i18n::wide_nul(&d.state.delay_seconds.to_string()).as_ptr(),
+            capture.edit_delay,
+            crate::i18n::wide_nul(&delay_seconds.to_string()).as_ptr(),
         );
+
+        ControlsSnapshot {
+            delay_seconds,
+            include_cursor,
+            auto_copy_to_clipboard,
+            preview_in_editor,
+            minimize_at_start_up,
+            start_to_tray,
+            destination,
+            auto_save_dir,
+            filename_template,
+            output_format,
+            language_no,
+            icon_size,
+        }
     }
+}
+
+pub(super) fn apply_controls_snapshot(state: &mut SettingsDialogState, snap: ControlsSnapshot) {
+    state.delay_seconds = snap.delay_seconds;
+    state.include_cursor = snap.include_cursor;
+    state.auto_copy_to_clipboard = snap.auto_copy_to_clipboard;
+    state.preview_in_editor = snap.preview_in_editor;
+    state.minimize_at_start_up = snap.minimize_at_start_up;
+    state.start_to_tray = snap.start_to_tray;
+    state.destination = snap.destination;
+    state.auto_save_dir = snap.auto_save_dir;
+    if !snap.filename_template.is_empty() {
+        state.filename_template = snap.filename_template;
+    }
+    state.output_format = snap.output_format;
+    state.language_no = snap.language_no;
+    state.icon_size = snap.icon_size;
 }
