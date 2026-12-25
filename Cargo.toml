@@ -1,7 +1,11 @@
 [package]
 name = "fsc-rs"
-version = "0.1.0"
+# Local development baseline. Release builds overwrite this at compile time via
+# FSC_RS_RELEASE_VERSION using the same UTC+8 timestamp scheme as releases:
+# <yyyy>.<MMdd>.<HHmmss> (e.g. 2026.1225.181601).
+version = "2026.1225.181601"
 edition = "2021"
+build = "build.rs"
 
 [dependencies]
 # Raw Win32 FFI: hotkeys, layered overlay window, GDI screen capture, DWM frame bounds.
@@ -24,6 +28,8 @@ windows-sys = { version = "0.101", features = [
     "Win32_System_Com",
     "Win32_System_Ole",
     "Win32_System_Variant",
+    "Win32_Networking_WinHttp",
+    "Win32_System_Console",
 ] }
 
 # PNG encode/decode plus the read-only formats offered by the Open dialog.
@@ -53,6 +59,16 @@ winit = "0.30"
 # path. ab_glyph is already in the tree via epaint; pinning it here keeps
 # the API stable across egui updates.
 ab_glyph = "0.2"
+
+# Auto-updater: signed release manifest parsing/verification, SHA-256 staging
+# and persisted scheduler state. HTTP downloads use WinHTTP through windows-sys
+# so updates follow the Windows system proxy / PAC configuration.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+base64 = "0.22"
+ed25519-dalek = "2"
+anyhow = "1"
 
 [profile.dev]
 opt-level = 1

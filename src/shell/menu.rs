@@ -223,7 +223,7 @@ pub(super) fn tray_menu_entries(settings: &ProgramSettings) -> Vec<MenuEntry> {
         })
         .collect();
 
-    vec![
+    let mut entries = vec![
         item(
             MF_STRING,
             TRAY_SHOW_PANEL,
@@ -318,6 +318,20 @@ pub(super) fn tray_menu_entries(settings: &ProgramSettings) -> Vec<MenuEntry> {
         ),
         item(
             MF_STRING,
+            TRAY_CHECK_UPDATE,
+            crate::i18n::t("tray.check_update"),
+        ),
+    ];
+    if let Some(version) = crate::updater::ready_version() {
+        entries.push(item(
+            MF_STRING,
+            TRAY_INSTALL_UPDATE,
+            &crate::i18n::t("tray.install_update").replace("{version}", &version),
+        ));
+    }
+    entries.extend([
+        item(
+            MF_STRING,
             TRAY_RESET_POS,
             crate::i18n::t("tray.reset_position"),
         ),
@@ -330,7 +344,8 @@ pub(super) fn tray_menu_entries(settings: &ProgramSettings) -> Vec<MenuEntry> {
             crate::main_panel::CMD_EXIT as usize,
             crate::i18n::t("cmd.exit"),
         ),
-    ]
+    ]);
+    entries
 }
 
 /// Tray menu, mirroring `TMainPanel.TrayMenu` (spec 04 §2.2) with only
@@ -561,6 +576,9 @@ const TRAY_TOGGLE_PREVIEW_EDITOR: usize = 1634;
 pub(super) const TRAY_ICON_BASE: usize = 1640;
 /// Language radio commands: `TRAY_LANG_BASE + Lang::as_i8()`.
 pub(super) const TRAY_LANG_BASE: usize = 1650;
+/// Auto-updater tray commands.
+pub(super) const TRAY_CHECK_UPDATE: usize = 1660;
+pub(super) const TRAY_INSTALL_UPDATE: usize = 1661;
 
 /// Resource keys for the Output destination submenu.
 pub(super) const DESTINATIONS: [&str; 7] = [
