@@ -220,7 +220,12 @@ impl Page {
         .fill(ACCENT)
         .corner_radius(2.0);
         let ok_resp = col.add_sized([ACTION_BTN_W, OK_H], ok);
-        widget_tooltip(&col, &ok_resp, crate::i18n::t("draw.ok_tip"), ok_resp.rect);
+        widget_tooltip(
+            &col,
+            &ok_resp,
+            crate::i18n::t(self.ok_tooltip_key()),
+            ok_resp.rect,
+        );
         if ok_resp.clicked() {
             request = Some(true);
         }

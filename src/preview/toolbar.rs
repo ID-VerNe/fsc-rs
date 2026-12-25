@@ -329,7 +329,7 @@ impl Preview {
             .and_then(|s| s.to_str())
             .unwrap_or_else(|| crate::i18n::t("prev.tab_image"));
         let name = ops::truncate_tab_name(raw_name, 16);
-        self.tabs.push(Tab::new(name, img));
+        self.tabs.push(Tab::with_dirty(name, img, false));
         self.load_tab_state(self.tabs.len() - 1);
         Ok(())
     }
@@ -365,12 +365,7 @@ impl Preview {
             CMD_SAVE_AS => self.save_png(),
             CMD_SAVE_ALL => self.save_all_tabs(),
             CMD_PRINT => self.print_image(),
-            CMD_CLOSE_WIN => {
-                self.closed = true;
-                if !self.hwnd.is_null() {
-                    unsafe { DestroyWindow(self.hwnd) };
-                }
-            }
+            CMD_CLOSE_WIN => self.close_all_tabs(),
             CMD_UNDO => {
                 self.undo();
             }
@@ -678,10 +673,7 @@ impl Preview {
                 self.copy_selection(true);
             }
             Some(5) => self.paste_clipboard(),
-            Some(6) => {
-                self.closed = true;
-                unsafe { DestroyWindow(self.hwnd) };
-            }
+            Some(6) => self.close_all_tabs(),
             Some(7) => self.crop_selection(),
             Some(8) => self.delete_selection(),
             Some(9) => self.selection_menu(),

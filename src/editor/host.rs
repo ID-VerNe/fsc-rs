@@ -42,6 +42,16 @@ use egui::{Color32, ColorImage, Rect, TextureOptions, Vec2};
 mod host_ui;
 pub use host_ui::Theme;
 
+/// Destination label for the Draw page's OK button tooltip (Enter / Ctrl+S).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum CommitDest {
+    /// Return the flattened image to the Editor/Preview window.
+    #[default]
+    Preview,
+    /// Copy to clipboard and open Save As (Direct Draw with Preview disabled).
+    CopyAndSaveAs,
+}
+
 /// What the shell asks the page to do.
 pub enum Cmd {
     /// Show the page editing `image`. Taking the pixels by value is the
@@ -51,7 +61,11 @@ pub enum Cmd {
     /// page only learns about the request on its next frame, so measuring
     /// from inside `drain` would hide up to a whole frame of latency — which
     /// is exactly the number this project is trying to hit.
-    Open { image: RgbaImage, t: Instant },
+    Open {
+        image: RgbaImage,
+        t: Instant,
+        dest: CommitDest,
+    },
     /// Hide the page, keeping the window and its tree alive for the next `D`.
     Close,
     /// Bring the page forward: show it (if hidden) and take focus. Used by
@@ -92,9 +106,13 @@ pub struct EditorHandle {
 
 impl EditorHandle {
     pub fn open(&self, image: RgbaImage) {
+        self.open_with_dest(image, CommitDest::Preview);
+    }
+    pub fn open_with_dest(&self, image: RgbaImage, dest: CommitDest) {
         let _ = self.tx.send(Cmd::Open {
             image,
             t: Instant::now(),
+            dest,
         });
     }
     pub fn close(&self) {
@@ -298,6 +316,14 @@ struct Page {
     /// Space/middle-button pan drag is in progress (keeps panning alive when
     /// the pointer leaves the canvas mid-drag).
     panning: bool,
+    /// Where OK / Enter / Ctrl+S will route the flattened image, used to align
+    /// the OK button tooltip with the actual shell destination.
+    commit_dest: CommitDest,
+    /// True while the modal "Unsaved Changes" close confirmation is open.
+    confirm_close: bool,
+    /// True after choosing Save in the close confirmation: hide Draw only once
+    /// the queued `Cmd::Save` succeeds; keep Draw open on failure or cancel.
+    save_then_close: bool,
 }
 
 /// The Expand Canvas panel's live state (spec 07 §12).
@@ -392,6 +418,9 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Result>, handle: EditorHandle, theme: Theme
                 last_lang: crate::i18n::current(),
                 object_clipboard: Vec::new(),
                 panning: false,
+                commit_dest: CommitDest::Preview,
+                confirm_close: false,
+                save_then_close: false,
             };
             Ok(Box::new(page) as Box<dyn eframe::App>)
         }),
@@ -408,7 +437,7 @@ impl Page {
     fn drain(&mut self, ctx: &egui::Context) {
         while let Ok(cmd) = self.rx.try_recv() {
             match cmd {
-                Cmd::Open { image, t } => {
+                Cmd::Open { image, t, dest } => {
                     // Already showing? Then `D` means "bring it forward", not
                     // "throw away what I drew". Resetting here would silently
                     // destroy annotations every time the user re-pressed the
@@ -421,8 +450,12 @@ impl Page {
                     self.base = Some(image);
                     self.board = Board::new();
                     self.uploaded_pixel_version = self.board.pixel_version;
+                    self.annot_tex = None;
                     self.base_dirty = false;
-                    self.annot_dirty = true;
+                    self.annot_dirty = false;
+                    self.commit_dest = dest;
+                    self.confirm_close = false;
+                    self.save_then_close = false;
                     // Open at Fit: the whole image is visible and centred on
                     // the first frame. `canvas_panel` re-runs `fit` against
                     // the live canvas rect every frame while Fit mode is on,
@@ -441,6 +474,8 @@ impl Page {
                 }
                 Cmd::Close => {
                     self.visible = false;
+                    self.confirm_close = false;
+                    self.save_then_close = false;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 }
                 Cmd::Raise => {
@@ -449,7 +484,15 @@ impl Page {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 Cmd::Save { path } => {
-                    let _ = self.service_save(path);
+                    let saved = self.service_save(path).is_some();
+                    if self.save_then_close {
+                        self.save_then_close = false;
+                        if saved {
+                            let _ = self.tx.send(Result::Cancelled);
+                            self.visible = false;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                        }
+                    }
                 }
                 Cmd::SetIconSize { tier } => {
                     self.icon_size = tier;
@@ -475,6 +518,9 @@ impl Page {
         match img.save_auto(&path) {
             Ok(_) => {
                 self.last_save_dir = parent_dir(&path);
+                self.board.modified = false;
+                self.base_dirty = false;
+                self.annot_dirty = false;
                 self.status = crate::i18n::t("status.saved_to")
                     .replace("{path}", &path.display().to_string());
                 let _ = self.tx.send(Result::Saved(path.clone()));
@@ -490,9 +536,9 @@ impl Page {
     /// Ask the host to save the current board. A non-empty `FSC_RS_OUT`
     /// writes straight to that path (harness / e2e override); otherwise the
     /// save-as dialog opens, matching the preview side. A cancelled dialog
-    /// writes nothing and keeps the page open (issue #48). The page services
-    /// the `Save` command on its next frame and reports `Saved` back.
-    fn request_save(&mut self) {
+    /// writes nothing and keeps the page open (issue #48). Returns `true`
+    /// when a `Cmd::Save` was queued and `false` when the dialog was cancelled.
+    fn request_save(&mut self) -> bool {
         let env = std::env::var_os("FSC_RS_OUT").and_then(|s| s.into_string().ok());
         // The env override bypasses the dialog; without it the native
         // save-as dialog picks the destination (parity with `preview.rs`).
@@ -507,7 +553,20 @@ impl Page {
             )
         };
         let target = resolve_save_target(env.as_deref(), pick);
-        apply_save_target_with(&self.handle, &mut self.status, target);
+        apply_save_target_with(&self.handle, &mut self.status, target)
+    }
+
+    /// True when the canvas has unsaved edits that would be lost on Cancel / Escape.
+    pub(super) fn has_unsaved_changes(&self) -> bool {
+        self.board.modified || self.base_dirty || self.annot_dirty
+    }
+
+    /// i18n key for the OK button tooltip, aligned with `self.commit_dest`.
+    pub(super) fn ok_tooltip_key(&self) -> &'static str {
+        match self.commit_dest {
+            CommitDest::Preview => "draw.ok_tip",
+            CommitDest::CopyAndSaveAs => "draw.ok_tip_copy_save",
+        }
     }
 
     fn flatten_current(&self) -> Option<(Vec<u8>, u32, u32)> {
@@ -1322,13 +1381,17 @@ impl eframe::App for Page {
     }
 }
 
-fn apply_save_target_with(handle: &EditorHandle, status: &mut String, target: SaveTarget) {
+fn apply_save_target_with(handle: &EditorHandle, status: &mut String, target: SaveTarget) -> bool {
     match target {
-        SaveTarget::Direct(path) => handle.save(path),
+        SaveTarget::Direct(path) => {
+            handle.save(path);
+            true
+        }
         SaveTarget::Cancelled => {
             // The user backed out of the dialog: write nothing and say so
             // in the status strip.
             *status = crate::i18n::t("status.save_cancelled").into();
+            false
         }
     }
 }
@@ -1337,8 +1400,8 @@ fn apply_save_target_with(handle: &EditorHandle, status: &mut String, target: Sa
 mod tests {
     use super::{
         end_label, end_label_for, parent_dir, resolve_save_target, save_dialog_seed, Board, Cmd,
-        EditorHandle, ExpandState, Geom, IconSize, Page, Result, RgbaImage, SaveTarget, Theme,
-        Vec2,
+        CommitDest, EditorHandle, ExpandState, Geom, IconSize, Page, Result, RgbaImage, SaveTarget,
+        Theme, Vec2,
     };
     use crate::editor::{model, raster};
     use crate::i18n::Lang;
@@ -1621,6 +1684,9 @@ mod tests {
             last_lang: crate::i18n::current(),
             object_clipboard: Vec::new(),
             panning: false,
+            commit_dest: CommitDest::Preview,
+            confirm_close: false,
+            save_then_close: false,
         }
     }
 
@@ -1687,5 +1753,76 @@ mod tests {
             base_id_1,
             "pixel edit must trigger a fresh base texture upload"
         );
+    }
+
+    #[test]
+    fn has_unsaved_changes_tracks_modified_and_dirty_flags() {
+        let mut page = test_page_with_base(16, 16);
+        page.base_dirty = false;
+        page.annot_dirty = false;
+        page.board.modified = false;
+        assert!(!page.has_unsaved_changes());
+
+        page.base_dirty = true;
+        assert!(page.has_unsaved_changes());
+        page.base_dirty = false;
+
+        page.annot_dirty = true;
+        assert!(page.has_unsaved_changes());
+        page.annot_dirty = false;
+
+        page.board.modified = true;
+        assert!(page.has_unsaved_changes());
+    }
+
+    #[test]
+    fn ok_tooltip_key_aligns_with_commit_dest() {
+        let mut page = test_page_with_base(16, 16);
+        page.commit_dest = CommitDest::Preview;
+        assert_eq!(page.ok_tooltip_key(), "draw.ok_tip");
+
+        page.commit_dest = CommitDest::CopyAndSaveAs;
+        assert_eq!(page.ok_tooltip_key(), "draw.ok_tip_copy_save");
+    }
+
+    #[test]
+    fn save_then_close_hides_only_after_successful_save_and_stays_open_on_failure() {
+        let ctx = egui::Context::default();
+        let mut page = test_page_with_base(8, 8);
+        let Some(_font) = page.font.as_ref() else {
+            return;
+        };
+
+        // Failing save (directory path cannot be written as PNG): stays open.
+        let bad_path = std::env::temp_dir();
+        page.board.modified = true;
+        page.save_then_close = true;
+        page.visible = true;
+        page.handle.save(bad_path);
+        page.drain(&ctx);
+        assert!(page.visible, "failed save must keep Draw open");
+        assert!(
+            !page.save_then_close,
+            "save_then_close must reset after attempt"
+        );
+        assert!(page.board.modified, "failed save must keep modified flag");
+
+        // Successful save: clears dirty state, emits Saved + Cancelled, hides Draw.
+        let ok_path =
+            std::env::temp_dir().join(format!("fsc-rs-save-then-close-{}.png", std::process::id()));
+        page.board.modified = true;
+        page.save_then_close = true;
+        page.visible = true;
+        page.handle.save(ok_path.clone());
+        page.drain(&ctx);
+        assert!(!page.visible, "successful save_then_close must hide Draw");
+        assert!(!page.save_then_close);
+        assert!(!page.has_unsaved_changes());
+        let replies = page.handle.poll();
+        assert!(
+            matches!(&replies[..], [Result::Saved(p), Result::Cancelled] if *p == ok_path),
+            "expected Saved followed by Cancelled"
+        );
+        let _ = std::fs::remove_file(ok_path);
     }
 }

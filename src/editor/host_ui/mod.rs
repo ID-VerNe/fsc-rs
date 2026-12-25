@@ -607,6 +607,12 @@ impl Page {
 
         let mut cancel = false;
         let mut accepted = false;
+        if self.visible && ctx.input(|i| i.viewport().close_requested()) {
+            // Keep the persistent hidden egui window alive (spec 04 §6.5) and
+            // route OS window close through the dirty-state guard.
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            cancel = true;
+        }
         self.handle_keys(ui, &ctx, &mut accepted, &mut cancel);
 
         // Harness contract (tests poll the last line): the object count is
@@ -657,6 +663,8 @@ impl Page {
 
         // --- report back ----------------------------------------------
         if accepted {
+            self.confirm_close = false;
+            self.save_then_close = false;
             if let Some((pixels, w, h)) = self.flatten_current() {
                 let _ = self.tx.send(Result::Accepted {
                     pixels: pixels.clone(),
@@ -679,13 +687,67 @@ impl Page {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
         if cancel {
-            let _ = self.tx.send(Result::Cancelled);
-            self.visible = false;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            if self.has_unsaved_changes() {
+                self.confirm_close = true;
+            } else {
+                self.confirm_close = false;
+                self.save_then_close = false;
+                let _ = self.tx.send(Result::Cancelled);
+                self.visible = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            }
+        }
+        if self.confirm_close {
+            self.confirm_close_modal(&ctx);
         }
 
         let tick = if self.visible { 16 } else { 80 };
         ctx.request_repaint_after(std::time::Duration::from_millis(tick));
+    }
+
+    /// Modal Save / Discard / Cancel confirmation when closing a dirty Draw canvas.
+    fn confirm_close_modal(&mut self, ctx: &egui::Context) {
+        let mut save_clicked = false;
+        let mut discard_clicked = false;
+        let mut cancel_clicked = false;
+
+        let modal = egui::Modal::new(egui::Id::unique("draw_confirm_close")).show(ctx, |ui| {
+            ui.set_max_width(360.0);
+            ui.heading(crate::i18n::t("dlg.unsaved_title"));
+            ui.add_space(6.0);
+            ui.label(crate::i18n::t("dlg.unsaved_draw_msg"));
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui.button(crate::i18n::t("dlg.unsaved_save")).clicked() {
+                    save_clicked = true;
+                }
+                if ui.button(crate::i18n::t("dlg.unsaved_discard")).clicked() {
+                    discard_clicked = true;
+                }
+                if ui.button(crate::i18n::t("dlg.unsaved_cancel")).clicked() {
+                    cancel_clicked = true;
+                }
+            });
+        });
+
+        if save_clicked {
+            self.confirm_close = false;
+            self.save_then_close = true;
+            if !self.request_save() {
+                self.save_then_close = false;
+            }
+        } else if discard_clicked {
+            self.confirm_close = false;
+            self.save_then_close = false;
+            self.board.modified = false;
+            self.base_dirty = false;
+            self.annot_dirty = false;
+            let _ = self.tx.send(Result::Cancelled);
+            self.visible = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        } else if cancel_clicked || modal.should_close() {
+            self.confirm_close = false;
+        }
     }
 
     /// Light Windows look + Tahoma, matching `Color = clBtnFace` and the
@@ -749,6 +811,27 @@ impl Page {
         cancel: &mut bool,
     ) {
         let events: Vec<egui::Event> = ctx.input(|i| i.events.clone());
+
+        // While the unsaved-changes confirmation modal is open, keep focus in
+        // the modal and treat Escape as Cancel rather than dispatching board
+        // shortcuts underneath.
+        if self.confirm_close {
+            for ev in &events {
+                if matches!(
+                    ev,
+                    egui::Event::Key {
+                        key: egui::Key::Escape,
+                        pressed: true,
+                        ..
+                    }
+                ) {
+                    self.confirm_close = false;
+                }
+            }
+            let _ = ui;
+            return;
+        }
+
         let editing = self.board.text_edit.is_some();
 
         // Character / IME / multi-line input into the in-progress text edit

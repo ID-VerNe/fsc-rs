@@ -518,7 +518,7 @@ impl Preview {
             return;
         }
         if !self.tabs.is_empty() {
-            self.close_tab(self.active_tab);
+            self.close_tab_force(self.active_tab);
             return;
         }
         self.closed = true;
@@ -661,9 +661,21 @@ impl Preview {
     }
 
     /// Pure-disk helper for Save All: writes tab 0 to `base_path` and tab `i`
-    /// (`i >= 1`) to `<stem>_<i+1>.<ext>` in the same directory.
+    /// (`i >= 1`) to `<stem>_<i+1>.<ext>` in the same directory, clearing each
+    /// saved tab's `dirty` flag on success.
     pub(super) fn save_all_to_base(
-        &self,
+        &mut self,
+        base_path: &std::path::Path,
+    ) -> std::io::Result<Vec<std::path::PathBuf>> {
+        let indices: Vec<usize> = (0..self.tabs.len()).collect();
+        self.save_indices_to_base(&indices, base_path)
+    }
+
+    /// Save the specified tab `indices` to `base_path` (`<stem>.<ext>`,
+    /// `<stem>_2.<ext>`, ...), clearing each saved tab's `dirty` flag on success.
+    pub(super) fn save_indices_to_base(
+        &mut self,
+        indices: &[usize],
         base_path: &std::path::Path,
     ) -> std::io::Result<Vec<std::path::PathBuf>> {
         let parent = base_path
@@ -678,14 +690,18 @@ impl Preview {
             .extension()
             .and_then(|s| s.to_str())
             .unwrap_or("png");
-        let mut written = Vec::with_capacity(self.tabs.len());
-        for (i, tab) in self.tabs.iter().enumerate() {
-            let p = if i == 0 {
+        let mut written = Vec::with_capacity(indices.len());
+        for (seq, &tab_idx) in indices.iter().enumerate() {
+            let Some(tab) = self.tabs.get_mut(tab_idx) else {
+                continue;
+            };
+            let p = if seq == 0 {
                 base_path.to_path_buf()
             } else {
-                parent.join(format!("{stem}_{}.{ext}", i + 1))
+                parent.join(format!("{stem}_{}.{ext}", seq + 1))
             };
             tab.image.save_auto(&p)?;
+            tab.dirty = false;
             written.push(p);
         }
         Ok(written)

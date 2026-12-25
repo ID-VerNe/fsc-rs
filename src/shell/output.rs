@@ -13,7 +13,7 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer, MB_ICONERROR};
 
 use crate::config::ProgramSettings;
-use crate::editor::host::{EditorHandle, Result as DrawResult};
+use crate::editor::host::{CommitDest, EditorHandle, Result as DrawResult};
 use crate::winvis::{VisState, WinEvent};
 
 use super::dispatch::apply_actions;
@@ -69,9 +69,13 @@ pub(super) fn route_capture_output(
                     "[output] opening {}x{} directly in Draw host",
                     image.width, image.height
                 );
+                let commit_dest = match direct_draw_accept_action(settings) {
+                    DirectDrawAcceptAction::OpenPreview => CommitDest::Preview,
+                    DirectDrawAcceptAction::CopyAndSaveAs => CommitDest::CopyAndSaveAs,
+                };
                 let _ = vis.plan(WinEvent::DrawRequested);
                 set_direct_draw_active(true);
-                ed.open(image);
+                ed.open_with_dest(image, commit_dest);
                 ed.raise();
                 if !shell_hwnd.is_null() {
                     unsafe {
@@ -105,33 +109,7 @@ pub(super) fn route_capture_output(
             }
         }
         CaptureDest::File => {
-            let initial_dir = auto_save_dir(settings);
-            let serial = (settings.auto_serial.unwrap_or(0).max(0) as u32) + 1;
-            let tpl = settings
-                .filename_template_w
-                .as_deref()
-                .unwrap_or("$Y-$M-$D_#####");
-            let stem = expand_filename_template(tpl, LocalDateTime::now(), serial);
-            let ext = auto_save_extension(settings);
-            let default_name = format!("{stem}.{ext}");
-            if let Some(path) =
-                crate::editor::filedialog::save_image(&default_name, Some(&initial_dir), panel)
-            {
-                let quality = settings.jpeg_quality.unwrap_or(90).clamp(1, 100) as u8;
-                match save_rgba_to_path(&image, &path, quality) {
-                    Ok(()) => {
-                        println!("[output] saved to {}", path.display());
-                        record_last_saved_path(&path, settings, db_path);
-                    }
-                    Err(e) => {
-                        eprintln!("[output] save failed: {e}");
-                        show_messagebox(
-                            &format!("{}\n{e}", crate::i18n::t("err.save")),
-                            MB_ICONERROR,
-                        );
-                    }
-                }
-            }
+            prompt_save_as_image(&image, settings, db_path, panel);
             if preview_after {
                 open_preview_image(settings, image, editor, panel, vis);
             } else {
@@ -174,10 +152,68 @@ pub(super) fn route_capture_output(
     }
 }
 
+/// Destination for a flattened image accepted in Direct Draw mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DirectDrawAcceptAction {
+    /// Open the image in the Preview window (default when `preview_in_editor`
+    /// is unset or `true`).
+    OpenPreview,
+    /// Preview handoff was explicitly disabled (`preview_in_editor == Some(false)`):
+    /// copy to the clipboard and open Save As so pixels are never silently dropped.
+    CopyAndSaveAs,
+}
+
+/// Decide where an accepted Direct Draw image is routed.
+pub(super) fn direct_draw_accept_action(settings: &ProgramSettings) -> DirectDrawAcceptAction {
+    if settings.preview_in_editor.unwrap_or(true) {
+        DirectDrawAcceptAction::OpenPreview
+    } else {
+        DirectDrawAcceptAction::CopyAndSaveAs
+    }
+}
+
+/// Open the Save As dialog for `image` using the configured template/folder and
+/// record the saved path on success.
+fn prompt_save_as_image(
+    image: &crate::image::RgbaImage,
+    settings: &mut ProgramSettings,
+    db_path: Option<&Path>,
+    owner: HWND,
+) {
+    let initial_dir = auto_save_dir(settings);
+    let serial = (settings.auto_serial.unwrap_or(0).max(0) as u32) + 1;
+    let tpl = settings
+        .filename_template_w
+        .as_deref()
+        .unwrap_or("$Y-$M-$D_#####");
+    let stem = expand_filename_template(tpl, LocalDateTime::now(), serial);
+    let ext = auto_save_extension(settings);
+    let default_name = format!("{stem}.{ext}");
+    if let Some(path) =
+        crate::editor::filedialog::save_image(&default_name, Some(&initial_dir), owner)
+    {
+        let quality = settings.jpeg_quality.unwrap_or(90).clamp(1, 100) as u8;
+        match save_rgba_to_path(image, &path, quality) {
+            Ok(()) => {
+                println!("[output] saved to {}", path.display());
+                record_last_saved_path(&path, settings, db_path);
+            }
+            Err(e) => {
+                eprintln!("[output] save failed: {e}");
+                show_messagebox(
+                    &format!("{}\n{e}", crate::i18n::t("err.save")),
+                    MB_ICONERROR,
+                );
+            }
+        }
+    }
+}
+
 /// Poll direct-to-Draw replies while `CaptureDest::Draw` is active.
 pub(super) fn poll_direct_draw(
     shell_hwnd: HWND,
-    settings: &ProgramSettings,
+    settings: &mut ProgramSettings,
+    db_path: Option<&Path>,
     editor: &Option<EditorHandle>,
     panel: HWND,
     vis: &mut VisState,
@@ -200,12 +236,28 @@ pub(super) fn poll_direct_draw(
                 unsafe {
                     KillTimer(shell_hwnd, DRAW_POLL_TIMER);
                 }
-                if settings.preview_in_editor.unwrap_or(false) {
-                    if let Some(img) =
-                        crate::image::RgbaImage::from_raw(width as usize, height as usize, pixels)
-                    {
-                        open_preview_image(settings, img, editor, panel, vis);
-                        return;
+                if let Some(img) =
+                    crate::image::RgbaImage::from_raw(width as usize, height as usize, pixels)
+                {
+                    match direct_draw_accept_action(settings) {
+                        DirectDrawAcceptAction::OpenPreview => {
+                            open_preview_image(settings, img, editor, panel, vis);
+                            return;
+                        }
+                        DirectDrawAcceptAction::CopyAndSaveAs => {
+                            if crate::editor::clipboard::set_image_with_owner(
+                                shell_hwnd, &img.data, img.width, img.height,
+                            ) {
+                                println!(
+                                    "[output] direct draw copied {}x{} to clipboard",
+                                    img.width, img.height
+                                );
+                            } else {
+                                eprintln!("[output] direct draw clipboard copy failed");
+                                show_messagebox(crate::i18n::t("err.copy_failed"), MB_ICONERROR);
+                            }
+                            prompt_save_as_image(&img, settings, db_path, panel);
+                        }
                     }
                 }
                 apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
@@ -796,5 +848,44 @@ fn save_debug_png(r: &crate::capture::overlay::CaptureResult) {
             Ok(_) => println!("[capture] saved debug PNG: {}", path.display()),
             Err(e) => eprintln!("[capture] PNG save failed: {e}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{direct_draw_accept_action, DirectDrawAcceptAction};
+    use crate::config::ProgramSettings;
+
+    #[test]
+    fn direct_draw_accept_action_opens_preview_when_unset_or_true() {
+        let settings_unset = ProgramSettings {
+            preview_in_editor: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            direct_draw_accept_action(&settings_unset),
+            DirectDrawAcceptAction::OpenPreview
+        );
+
+        let settings_true = ProgramSettings {
+            preview_in_editor: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(
+            direct_draw_accept_action(&settings_true),
+            DirectDrawAcceptAction::OpenPreview
+        );
+    }
+
+    #[test]
+    fn direct_draw_accept_action_uses_copy_and_save_when_preview_disabled() {
+        let settings = ProgramSettings {
+            preview_in_editor: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(
+            direct_draw_accept_action(&settings),
+            DirectDrawAcceptAction::CopyAndSaveAs
+        );
     }
 }

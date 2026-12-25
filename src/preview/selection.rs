@@ -206,15 +206,21 @@ pub(super) struct Tab {
     pub(super) image: RgbaImage,
     pub(super) undo: Vec<RgbaImage>,
     pub(super) redo: Vec<RgbaImage>,
+    pub(super) dirty: bool,
 }
 
 impl Tab {
     pub(super) fn new(name: String, image: RgbaImage) -> Self {
+        Self::with_dirty(name, image, true)
+    }
+
+    pub(super) fn with_dirty(name: String, image: RgbaImage, dirty: bool) -> Self {
         Self {
             name,
             image,
             undo: Vec::new(),
             redo: Vec::new(),
+            dirty,
         }
     }
 }
@@ -248,7 +254,59 @@ impl Preview {
         self.load_tab_state(i);
     }
 
+    pub(super) fn mark_active_tab_dirty(&mut self) {
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.dirty = true;
+        }
+    }
+
+    pub(super) fn clear_active_tab_dirty(&mut self) {
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.dirty = false;
+        }
+    }
+
+    /// Return the tab indices within `scope` that currently have unsaved changes.
+    pub(super) fn dirty_indices_for_scope(&self, scope: CloseScope) -> Vec<usize> {
+        match scope {
+            CloseScope::Tab(i) => self
+                .tabs
+                .get(i)
+                .filter(|t| t.dirty)
+                .map(|_| vec![i])
+                .unwrap_or_default(),
+            CloseScope::OtherTabs => self
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|&(idx, t)| idx != self.active_tab && t.dirty)
+                .map(|(idx, _)| idx)
+                .collect(),
+            CloseScope::AllTabs => self
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.dirty)
+                .map(|(idx, _)| idx)
+                .collect(),
+        }
+    }
+
     pub(super) fn close_tab(&mut self, i: usize) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        if !self.dirty_indices_for_scope(CloseScope::Tab(i)).is_empty() {
+            defer_action(DeferredAction::ConfirmClose {
+                hwnd: self.hwnd,
+                scope: CloseScope::Tab(i),
+            });
+            return;
+        }
+        self.close_tab_force(i);
+    }
+
+    pub(super) fn close_tab_force(&mut self, i: usize) {
         if i >= self.tabs.len() {
             return;
         }
@@ -257,7 +315,7 @@ impl Preview {
         if self.tabs.is_empty() {
             self.closed = true;
             if !self.hwnd.is_null() {
-                unsafe { DestroyWindow(self.hwnd) };
+                defer_action(DeferredAction::DestroyWindow(self.hwnd));
             }
             return;
         }
@@ -266,6 +324,26 @@ impl Preview {
     }
 
     pub(super) fn close_other_tabs(&mut self) {
+        if self.tabs.len() <= 1 || self.active_tab >= self.tabs.len() {
+            return;
+        }
+        if !self
+            .dirty_indices_for_scope(CloseScope::OtherTabs)
+            .is_empty()
+        {
+            defer_action(DeferredAction::ConfirmClose {
+                hwnd: self.hwnd,
+                scope: CloseScope::OtherTabs,
+            });
+            return;
+        }
+        self.close_other_tabs_force();
+    }
+
+    pub(super) fn close_other_tabs_force(&mut self) {
+        if self.tabs.len() <= 1 || self.active_tab >= self.tabs.len() {
+            return;
+        }
         self.sync_active_tab();
         let keep = self.tabs.remove(self.active_tab);
         self.tabs = vec![keep];
@@ -274,8 +352,21 @@ impl Preview {
     }
 
     pub(super) fn close_all_tabs(&mut self) {
+        if !self.dirty_indices_for_scope(CloseScope::AllTabs).is_empty() {
+            defer_action(DeferredAction::ConfirmClose {
+                hwnd: self.hwnd,
+                scope: CloseScope::AllTabs,
+            });
+            return;
+        }
+        self.close_all_tabs_force();
+    }
+
+    pub(super) fn close_all_tabs_force(&mut self) {
         self.closed = true;
-        unsafe { DestroyWindow(self.hwnd) };
+        if !self.hwnd.is_null() {
+            defer_action(DeferredAction::DestroyWindow(self.hwnd));
+        }
     }
 
     // --- Undo / Redo ------------------------------------------------------
@@ -309,6 +400,7 @@ impl Preview {
         self.image = Some(prev.clone());
         unsafe { self.reload_dib(&prev) };
         self.sync_active_tab();
+        self.mark_active_tab_dirty();
         self.sel = None;
         self.invalidate();
         true
@@ -324,6 +416,7 @@ impl Preview {
         self.image = Some(next.clone());
         unsafe { self.reload_dib(&next) };
         self.sync_active_tab();
+        self.mark_active_tab_dirty();
         self.sel = None;
         self.invalidate();
         true
@@ -628,6 +721,7 @@ impl Preview {
     pub(super) fn apply_image_edit(&mut self, image: RgbaImage) {
         self.push_undo();
         self.replace_image(image);
+        self.mark_active_tab_dirty();
     }
 
     pub(super) fn replace_image(&mut self, image: RgbaImage) {

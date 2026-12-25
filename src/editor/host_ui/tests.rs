@@ -551,6 +551,9 @@ fn headless_page() -> Page {
         last_lang: crate::i18n::Lang::EnUs,
         object_clipboard: Vec::new(),
         panning: false,
+        commit_dest: CommitDest::Preview,
+        confirm_close: false,
+        save_then_close: false,
     }
 }
 
@@ -994,6 +997,9 @@ fn sync_base_dimensions_tracks_crop_and_undo_redo() {
         last_lang: crate::i18n::Lang::EnUs,
         object_clipboard: Vec::new(),
         panning: false,
+        commit_dest: CommitDest::Preview,
+        confirm_close: false,
+        save_then_close: false,
     };
 
     assert_eq!(page.active_size(), Some((20, 10)));
@@ -1034,4 +1040,105 @@ fn sync_base_dimensions_tracks_crop_and_undo_redo() {
         page.base.as_ref().map(|b| (b.width, b.height)),
         Some((cropped_w, cropped_h))
     );
+}
+
+#[test]
+fn escape_on_clean_draw_closes_immediately_without_prompt() {
+    let ctx = egui::Context::default();
+    let mut page = headless_page();
+    page.visible = true;
+    page.base_dirty = false;
+    page.annot_dirty = false;
+    page.board.modified = false;
+
+    let mut raw = egui::RawInput::default();
+    raw.events.push(egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = ctx.run_ui(raw, |ui| page.page_ui(ui));
+
+    assert!(
+        !page.confirm_close,
+        "clean canvas must not prompt on Escape"
+    );
+    assert!(!page.visible, "clean canvas must hide on single Escape");
+    let replies = page.handle.poll();
+    assert!(matches!(&replies[..], [Result::Cancelled]));
+}
+
+#[test]
+fn escape_on_dirty_draw_opens_confirm_modal_instead_of_closing() {
+    let ctx = egui::Context::default();
+    let mut page = headless_page();
+    page.visible = true;
+    page.board.modified = true;
+
+    let mut raw = egui::RawInput::default();
+    raw.events.push(egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = ctx.run_ui(raw, |ui| page.page_ui(ui));
+
+    assert!(
+        page.confirm_close,
+        "dirty canvas must open confirmation modal"
+    );
+    assert!(
+        page.visible,
+        "dirty canvas must stay visible until confirmed"
+    );
+    assert!(page.handle.poll().is_empty(), "must not emit Cancelled yet");
+
+    // Pressing Escape while confirmation modal is open cancels the modal.
+    let mut raw2 = egui::RawInput::default();
+    raw2.events.push(egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = ctx.run_ui(raw2, |ui| page.page_ui(ui));
+
+    assert!(!page.confirm_close, "Escape in modal must dismiss modal");
+    assert!(page.visible, "cancelling modal must keep Draw open");
+    assert!(page.handle.poll().is_empty());
+}
+
+#[test]
+fn escape_with_active_tool_cancels_tool_without_opening_close_prompt() {
+    let ctx = egui::Context::default();
+    let mut page = headless_page();
+    page.visible = true;
+    page.board.modified = true;
+    page.board.set_tool(Tool::Rectangle1);
+
+    let mut raw = egui::RawInput::default();
+    raw.events.push(egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = ctx.run_ui(raw, |ui| page.page_ui(ui));
+
+    assert_eq!(
+        page.board.tool,
+        Tool::Select,
+        "Escape must cancel active tool"
+    );
+    assert!(
+        !page.confirm_close,
+        "Escape consumed by active tool must not open close prompt"
+    );
+    assert!(page.visible);
 }

@@ -129,7 +129,11 @@ pub const EN: &[(&str, &str)] = &[
     // --- Draw OK / Cancel and action column ---
     ("draw.ok", "OK"),
     ("draw.cancel", "Cancel"),
-    ("draw.ok_tip", "Apply and close  [Ctrl+S]"),
+    ("draw.ok_tip", "Apply and send to Editor  [Enter / Ctrl+S]"),
+    (
+        "draw.ok_tip_copy_save",
+        "Copy to clipboard and Save As…  [Enter / Ctrl+S]",
+    ),
     ("draw.cancel_tip", "Close without applying  [Esc]"),
     ("draw.col_image", "Image"),
     ("draw.col_zoom", "Zoom"),
@@ -267,6 +271,22 @@ pub const EN: &[(&str, &str)] = &[
     ("dlg.cursor_hint", "Click a pointer to place it at the image centre."),
     ("dlg.reset", "Reset"),
     ("dlg.anchor_tip", "Anchor {idx}"),
+    ("dlg.unsaved_title", "Unsaved Changes"),
+    (
+        "dlg.unsaved_draw_msg",
+        "You have unsaved annotations in Draw. Do you want to save before closing?",
+    ),
+    (
+        "dlg.unsaved_preview_one",
+        "This tab has unsaved changes. Save before closing?\n\nYes: Save  ·  No: Discard  ·  Cancel: Keep open",
+    ),
+    (
+        "dlg.unsaved_preview_many",
+        "{n} tab(s) have unsaved changes. Save before closing?\n\nYes: Save  ·  No: Discard  ·  Cancel: Keep open",
+    ),
+    ("dlg.unsaved_save", "Save"),
+    ("dlg.unsaved_discard", "Discard"),
+    ("dlg.unsaved_cancel", "Cancel"),
     // --- 27 Draw option-page titles ---
     ("page.ready", "Ready"),
     ("page.text_box", "Rectangular Text Box"),

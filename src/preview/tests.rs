@@ -743,3 +743,76 @@ fn save_all_to_base_writes_every_tab_to_disk() {
     }
     let _ = std::fs::remove_dir(&dir);
 }
+
+#[test]
+fn tab_dirty_defaults_true_for_captures_and_clears_after_save() {
+    let dir = std::env::temp_dir().join(format!("fsc-rs-dirty-save-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("saved.png");
+
+    let mut p = preview_for_test(Some(RgbaImage::new(4, 4)));
+    p.tabs = vec![Tab::new("Capture 1".into(), RgbaImage::new(4, 4))];
+    p.active_tab = 0;
+    assert!(p.tabs[0].dirty, "new capture tab must start dirty");
+
+    p.save_to(&path).expect("save active tab");
+    assert!(!p.tabs[0].dirty, "successful save must clear dirty flag");
+
+    // Editing a clean tab marks it dirty again.
+    p.apply_image_edit(RgbaImage::new(4, 4));
+    assert!(p.tabs[0].dirty, "image edit must mark tab dirty");
+
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir(&dir);
+}
+
+#[test]
+fn close_guards_prompt_for_dirty_tabs_and_close_immediately_when_clean() {
+    PENDING_ACTIONS.with(|q| q.borrow_mut().clear());
+
+    let mut p = preview_for_test(Some(RgbaImage::new(4, 4)));
+    p.tabs = vec![
+        Tab::with_dirty("Clean".into(), RgbaImage::new(4, 4), false),
+        Tab::with_dirty("Dirty".into(), RgbaImage::new(4, 4), true),
+    ];
+    p.active_tab = 0;
+
+    // Closing a dirty tab defers confirmation and keeps the tab open.
+    p.close_tab(1);
+    assert_eq!(
+        p.tabs.len(),
+        2,
+        "dirty tab must not close without confirmation"
+    );
+    assert!(!p.closed);
+    let queued = PENDING_ACTIONS.with(|q| q.borrow().len());
+    assert_eq!(queued, 1, "dirty close_tab must queue ConfirmClose");
+    PENDING_ACTIONS.with(|q| q.borrow_mut().clear());
+
+    // close_other_tabs checks other tabs (tab 1 is dirty) and defers confirmation.
+    p.close_other_tabs();
+    assert_eq!(p.tabs.len(), 2);
+    assert_eq!(PENDING_ACTIONS.with(|q| q.borrow().len()), 1);
+    PENDING_ACTIONS.with(|q| q.borrow_mut().clear());
+
+    // close_all_tabs checks all tabs (tab 1 is dirty) and defers confirmation.
+    p.close_all_tabs();
+    assert!(!p.closed);
+    assert_eq!(PENDING_ACTIONS.with(|q| q.borrow().len()), 1);
+    PENDING_ACTIONS.with(|q| q.borrow_mut().clear());
+
+    // Closing the clean tab (tab 0) closes immediately without prompting.
+    p.close_tab(0);
+    assert_eq!(p.tabs.len(), 1);
+    assert_eq!(p.tabs[0].name, "Dirty");
+    assert_eq!(PENDING_ACTIONS.with(|q| q.borrow().len()), 0);
+
+    // Once the remaining tab is marked clean, close_all_tabs closes immediately.
+    p.tabs[0].dirty = false;
+    p.close_all_tabs();
+    assert!(
+        p.closed,
+        "clean tabs must close immediately without prompting"
+    );
+    assert_eq!(PENDING_ACTIONS.with(|q| q.borrow().len()), 0);
+}

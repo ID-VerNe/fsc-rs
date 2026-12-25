@@ -391,18 +391,27 @@ fn handle_shell_message(msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
                 Some((
                     st.hwnd,
                     st.panel,
+                    st.db_path.clone(),
                     st.settings.clone(),
                     st.editor.clone(),
                     st.vis,
                 ))
             });
-            let Some((hwnd, panel, settings, editor, mut vis)) = snapshot else {
+            let Some((hwnd, panel, db_path, mut settings, editor, mut vis)) = snapshot else {
                 return true;
             };
             let _guard = DispatchGuard;
-            poll_direct_draw(hwnd, &settings, &editor, panel, &mut vis);
+            poll_direct_draw(
+                hwnd,
+                &mut settings,
+                Some(db_path.as_path()),
+                &editor,
+                panel,
+                &mut vis,
+            );
             SHELL.with(|c| {
                 if let Some(st) = c.borrow_mut().as_mut() {
+                    st.settings = settings;
                     st.vis = vis;
                 }
             });

@@ -40,9 +40,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageA, GetClientRect, GetCursorPos, GetMessageA, GetSystemMetrics, IsWindowVisible,
     LoadCursorA, MessageBoxW, PostMessageW, RegisterClassExA, SetForegroundWindow, SetTimer,
     ShowWindow, TrackPopupMenu, TranslateMessage, UnregisterClassA, CS_HREDRAW, CS_VREDRAW,
-    IDC_ARROW, MB_ICONERROR, MB_OK, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOW,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WS_EX_ACCEPTFILES, WS_OVERLAPPEDWINDOW,
+    IDC_ARROW, IDNO, IDYES, MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_YESNOCANCEL, MF_CHECKED,
+    MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOW, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    WS_EX_ACCEPTFILES, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::editor::host::{EditorHandle, Result as DrawResult};
@@ -154,6 +155,14 @@ thread_local! {
 static OPEN_PREVIEW: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
 const WM_APP_ADD_TAB: u32 = 0x8000 + 0x51;
 
+/// Scope of a guarded tab/window close confirmation in Preview.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CloseScope {
+    Tab(usize),
+    OtherTabs,
+    AllTabs,
+}
+
 /// Win32 operations that can synchronously re-enter `wnd_proc` (or block in a
 /// nested modal loop). Queued while `&mut Preview` is borrowed inside
 /// `with_live` and executed immediately after the borrow ends.
@@ -176,6 +185,10 @@ pub(super) enum DeferredAction {
     SaveDialog {
         hwnd: HWND,
         all_tabs: bool,
+    },
+    ConfirmClose {
+        hwnd: HWND,
+        scope: CloseScope,
     },
 }
 
@@ -264,6 +277,59 @@ fn drain_deferred_actions() {
                         if matches!(save_res, Some(Err(_))) {
                             show_error_box(hwnd, crate::i18n::t("err.save"));
                         }
+                    }
+                }
+                DeferredAction::ConfirmClose { hwnd, scope } => {
+                    let dirty = with_live(|p| p.dirty_indices_for_scope(scope)).unwrap_or_default();
+                    let force_close = |scope: CloseScope| {
+                        let _ = with_live(|p| match scope {
+                            CloseScope::Tab(i) => p.close_tab_force(i),
+                            CloseScope::OtherTabs => p.close_other_tabs_force(),
+                            CloseScope::AllTabs => p.close_all_tabs_force(),
+                        });
+                    };
+                    if dirty.is_empty() {
+                        force_close(scope);
+                        continue;
+                    }
+                    let msg_text = if dirty.len() == 1 {
+                        crate::i18n::t("dlg.unsaved_preview_one").to_string()
+                    } else {
+                        crate::i18n::t("dlg.unsaved_preview_many")
+                            .replace("{n}", &dirty.len().to_string())
+                    };
+                    let msg = wide(&msg_text);
+                    let title = wide(crate::i18n::t("dlg.unsaved_title"));
+                    let choice = unsafe {
+                        MessageBoxW(
+                            hwnd,
+                            msg.as_ptr(),
+                            title.as_ptr(),
+                            MB_YESNOCANCEL | MB_ICONWARNING,
+                        )
+                    };
+                    if choice == IDYES {
+                        let env_target = std::env::var_os("FSC_RS_OUT")
+                            .and_then(|s| s.into_string().ok())
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .map(std::path::PathBuf::from);
+                        let target = env_target.or_else(|| {
+                            crate::editor::filedialog::save_image("Screenshot.png", None, hwnd)
+                        });
+                        if let Some(path) = target {
+                            let save_res = with_live(|p| {
+                                p.sync_active_tab();
+                                p.save_indices_to_base(&dirty, &path).map(|_| ())
+                            });
+                            match save_res {
+                                Some(Ok(())) => force_close(scope),
+                                Some(Err(_)) => show_error_box(hwnd, crate::i18n::t("err.save")),
+                                None => {}
+                            }
+                        }
+                    } else if choice == IDNO {
+                        force_close(scope);
                     }
                 }
             }
@@ -612,15 +678,18 @@ impl Preview {
     }
 
     /// Save the current image to `path`, inferring format from the extension
-    /// (PNG / JPEG / BMP / GIF / TIFF, defaulting to PNG).
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
+    /// (PNG / JPEG / BMP / GIF / TIFF, defaulting to PNG). Clears the active
+    /// tab's `dirty` flag after a successful write.
+    pub fn save_to(&mut self, path: &std::path::Path) -> std::io::Result<()> {
         let Some(image) = self.image.as_ref() else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "nothing to save",
             ));
         };
-        image.save_auto(path)
+        image.save_auto(path)?;
+        self.clear_active_tab_dirty();
+        Ok(())
     }
 
     // --- the Draw page ----------------------------------------------------
@@ -683,6 +752,7 @@ impl Preview {
                             println!("[preview] draw accepted {}x{}", img.width, img.height);
                             self.push_undo();
                             self.reload_image(img);
+                            self.mark_active_tab_dirty();
                         }
                         None => eprintln!("[preview] draw returned a bad buffer"),
                     }
@@ -722,6 +792,7 @@ impl Preview {
             Ok(img) => {
                 println!("[preview] draw saved {}", path.display());
                 self.reload_image(img);
+                self.clear_active_tab_dirty();
                 self.last_saved = Some(path);
             }
             Err(err) => eprintln!(
@@ -1069,8 +1140,7 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     true
                 }
                 VK_ESCAPE_U8 => {
-                    p.closed = true;
-                    defer_action(DeferredAction::DestroyWindow(hwnd));
+                    p.close_all_tabs();
                     true
                 }
                 _ => false,
@@ -1098,6 +1168,10 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         WM_SIZE => {
             let _ = with_live_dispatch(|p| p.invalidate());
             DefWindowProcA(hwnd, msg, wp, lp)
+        }
+        WM_CLOSE => {
+            let _ = with_live_dispatch(|p| p.close_all_tabs());
+            0
         }
         WM_DESTROY => {
             if tracing() {
