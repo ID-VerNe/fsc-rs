@@ -41,7 +41,6 @@ use egui::{Color32, ColorImage, Rect, TextureOptions, Vec2};
 #[path = "host_ui/mod.rs"]
 mod host_ui;
 pub use host_ui::Theme;
-use host_ui::{rail_width, ACTION_W, PAGES_H};
 
 /// What the shell asks the page to do.
 pub enum Cmd {
@@ -137,7 +136,7 @@ pub fn spawn(theme: Theme, icon: IconSize) -> Option<EditorHandle> {
         tx,
         out: std::sync::Arc::new(std::sync::Mutex::new(out_rx)),
     };
-    // A clone goes to the page thread so an in-page save (Ctrl+S) can issue
+    // A clone goes to the page thread so the in-page 另存为… button can issue
     // the same `Save` command the shell side sends through `EditorHandle::save`.
     let page_handle = handle.clone();
     std::thread::Builder::new()
@@ -159,58 +158,6 @@ static PAGE: std::sync::OnceLock<Option<EditorHandle>> = std::sync::OnceLock::ne
 
 pub fn spawn_once(theme: Theme, icon: IconSize) -> Option<EditorHandle> {
     PAGE.get_or_init(|| spawn(theme, icon)).clone()
-}
-
-/// State behind the Ctrl+S "save then close" gesture (issue #51).
-///
-/// The flag is armed on the keypress; the page closes only after the save
-/// replies `Result::Saved`. A failed save disarms the flag and keeps the
-/// window open, so a missing write can never silently dismiss the editor.
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
-struct SaveThenClose {
-    armed: bool,
-    pending_close: bool,
-}
-
-impl SaveThenClose {
-    /// Arm the gesture on a Ctrl+S press.
-    fn arm(&mut self) {
-        self.armed = true;
-    }
-
-    /// Apply the outcome of the save just serviced. Returns true when the
-    /// page must close; a failed save (`saved == false`) disarms and keeps
-    /// the window open.
-    fn finish(&mut self, saved: bool) -> bool {
-        if !self.armed {
-            return false;
-        }
-        if saved {
-            self.pending_close = true;
-            true
-        } else {
-            self.armed = false;
-            false
-        }
-    }
-
-    /// Take the pending close flag, clearing it (and the arm state) so the
-    /// close fires exactly once.
-    fn take_pending_close(&mut self) -> bool {
-        let pending = self.pending_close;
-        if pending {
-            self.pending_close = false;
-            self.armed = false;
-        }
-        pending
-    }
-
-    /// Drop the armed gesture without saving. A cancelled save-as dialog must
-    /// not leave a pending close behind (issue #48).
-    fn disarm(&mut self) {
-        self.armed = false;
-        self.pending_close = false;
-    }
 }
 
 /// Where a Draw-page save writes, decided without touching a dialog or the
@@ -344,9 +291,6 @@ struct Page {
     cursor_picker: bool,
     /// Shadow Options dialog visibility (DFM `BntShadowSettingsClick`).
     show_shadow: bool,
-    /// Ctrl+S "save then close" state (issue #51): armed on the keypress,
-    /// closed only after a successful `Saved` reply; a failed save disarms.
-    save_then_close: SaveThenClose,
     /// Last UI language applied to the viewport title (issue #49).
     last_lang: crate::i18n::Lang,
     /// In-page object clipboard for Ctrl+C / Ctrl+X / Ctrl+V.
@@ -355,6 +299,9 @@ struct Page {
     ui_text_scale: f32,
     /// Last UI text scale applied to egui `Style`.
     applied_text_scale: f32,
+    /// Space/middle-button pan drag is in progress (keeps panning alive when
+    /// the pointer leaves the canvas mid-drag).
+    panning: bool,
 }
 
 /// The Expand Canvas panel's live state (spec 07 §12).
@@ -447,11 +394,11 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Result>, handle: EditorHandle, theme: Theme
                 emoji_picker: false,
                 cursor_picker: false,
                 show_shadow: false,
-                save_then_close: SaveThenClose::default(),
                 last_lang: crate::i18n::current(),
                 object_clipboard: Vec::new(),
                 ui_text_scale: 1.0,
                 applied_text_scale: 1.0,
+                panning: false,
             };
             Ok(Box::new(page) as Box<dyn eframe::App>)
         }),
@@ -483,20 +430,13 @@ impl Page {
                     self.uploaded_pixel_version = self.board.pixel_version;
                     self.base_dirty = false;
                     self.annot_dirty = true;
-                    // Spec 05 §1.6/§6: a freshly opened page shows the image
-                    // at 100 %, centred. Fit is a user action (BntFit).
-                    if let Some(b) = self.base.as_ref() {
-                        let vp = ctx.viewport_rect();
-                        let view = Vec2::new(
-                            (vp.width() - rail_width(self.icon_size) - ACTION_W).max(120.0),
-                            (vp.height() - PAGES_H).max(120.0),
-                        );
-                        self.board.zoom_to(100.0);
-                        self.board.scroll = Vec2::new(
-                            ((b.width as f32 - view.x) * 0.5).max(0.0),
-                            ((b.height as f32 - view.y) * 0.5).max(0.0),
-                        );
-                    }
+                    // Open at Fit: the whole image is visible and centred on
+                    // the first frame. `canvas_panel` re-runs `fit` against
+                    // the live canvas rect every frame while Fit mode is on,
+                    // so it also survives window resizes and crop/expand
+                    // until the user zooms manually.
+                    self.board.fit = true;
+                    self.panning = false;
                     self.reported_first_paint = false;
                     // Stamped by the sender, so this measures the real
                     // keypress-to-pixels interval rather than frame-to-frame.
@@ -516,8 +456,7 @@ impl Page {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 Cmd::Save { path } => {
-                    let saved = self.service_save(path).is_some();
-                    self.save_then_close.finish(saved);
+                    let _ = self.service_save(path);
                 }
                 Cmd::SetIconSize { tier } => {
                     self.icon_size = tier;
@@ -575,12 +514,7 @@ impl Page {
             )
         };
         let target = resolve_save_target(env.as_deref(), pick);
-        apply_save_target_with(
-            &self.handle,
-            &mut self.save_then_close,
-            &mut self.status,
-            target,
-        );
+        apply_save_target_with(&self.handle, &mut self.status, target);
     }
 
     fn flatten_current(&self) -> Option<(Vec<u8>, u32, u32)> {
@@ -1400,8 +1334,8 @@ impl eframe::App for Page {
 mod tests {
     use super::{
         end_label, end_label_for, parent_dir, resolve_save_target, save_dialog_seed, Board, Cmd,
-        EditorHandle, ExpandState, Geom, IconSize, Page, Result, RgbaImage, SaveTarget,
-        SaveThenClose, Theme, Vec2,
+        EditorHandle, ExpandState, Geom, IconSize, Page, Result, RgbaImage, SaveTarget, Theme,
+        Vec2,
     };
     use crate::editor::{model, raster};
     use crate::i18n::Lang;
@@ -1462,7 +1396,7 @@ mod tests {
     /// Issue #21 项3: the save chain round-trips through the channel —
     /// `save` issues `Cmd::Save` inbound, and the page's `Result::Saved`
     /// reply is consumed by `poll()` on the host side. This is the channel
-    /// plumbing behind the in-page Ctrl+S trigger and the preview consumer.
+    /// plumbing behind the in-page 另存为… trigger and the preview consumer.
     #[test]
     fn save_command_round_trips_and_saved_result_is_pollable() {
         use std::sync::mpsc;
@@ -1540,24 +1474,6 @@ mod tests {
         );
     }
 
-    /// Issue #48: cancelling the save-as dialog writes nothing, keeps the page
-    /// open, and leaves no pending close behind the gesture: the armed
-    /// "save then close" is disarmed and no `Saved` reply is produced.
-    #[test]
-    fn cancelled_save_dialog_keeps_page_open_and_sends_no_saved() {
-        let mut gesture = SaveThenClose::default();
-        gesture.arm();
-
-        // No env, no pick => Cancelled: the dialog was backed out.
-        assert_eq!(resolve_save_target(None, None), SaveTarget::Cancelled);
-        gesture.disarm();
-
-        // No pending close remains; a later success cannot fire retroactively.
-        assert!(!gesture.take_pending_close());
-        assert!(!gesture.finish(true));
-        assert!(!gesture.take_pending_close());
-    }
-
     /// Issue #48: a successful save's parent directory becomes the next
     /// dialog's seed folder; a root path has no parent and falls back to the
     /// dialog default.
@@ -1604,63 +1520,6 @@ mod tests {
         let _ = out_tx;
     }
 
-    /// Issue #51: Ctrl+S arms "save then close". The close fires only after
-    /// a successful save (`Saved`); an un-armed save must not close the page
-    /// on its own, and the one-shot flag is consumed after firing.
-    #[test]
-    fn save_then_close_closes_only_after_a_successful_save() {
-        let mut gesture = SaveThenClose::default();
-
-        // Not armed: a successful save must not close the page by itself.
-        assert!(!gesture.finish(true));
-        assert!(!gesture.take_pending_close());
-
-        // Armed: the save succeeds and replies Saved; the page then closes.
-        gesture.arm();
-        assert!(gesture.finish(true));
-        assert!(gesture.take_pending_close());
-        // One-shot: a second take yields nothing.
-        assert!(!gesture.take_pending_close());
-    }
-
-    /// Issue #51: a failed save disarms the gesture and keeps the window
-    /// open. The failed attempt must not close the page retroactively after
-    /// the flag has been disarmed.
-    #[test]
-    fn save_then_close_failure_keeps_the_window_open_and_disarms() {
-        let mut gesture = SaveThenClose::default();
-        gesture.arm();
-
-        // Failed save: no `Saved` reply; the window stays open and the flag
-        // is disarmed.
-        assert!(!gesture.finish(false));
-        assert!(!gesture.take_pending_close());
-
-        // Disarmed state: this failed attempt must not close the page behind
-        // a later save.
-        assert!(!gesture.finish(true));
-        assert!(!gesture.take_pending_close());
-    }
-
-    /// Issue #78 regression: the Draw page stays open until a `Saved` reply
-    /// arrives. An armed Ctrl+S with no save reply must not queue a close; a
-    /// failed / cancelled save disarms and must not leave a retroactive close
-    /// behind the later successful save.
-    #[test]
-    fn draw_page_stays_open_until_saved_reply_arrives() {
-        let mut gesture = SaveThenClose::default();
-
-        // Armed on the keypress, but no `Saved` reply yet: no pending close.
-        gesture.arm();
-        assert!(!gesture.take_pending_close());
-
-        // A failed / cancelled save disarms and leaves no retroactive close.
-        assert!(!gesture.finish(false));
-        assert!(!gesture.take_pending_close());
-        assert!(!gesture.finish(true));
-        assert!(!gesture.take_pending_close());
-    }
-
     /// Issue #68: call-site contract verifying `color_swatch` actually routes
     /// its RGB tooltip through `host_ui::widget_tooltip` (and `tooltip_placement`)
     /// rather than bypassing it with `on_hover_text`.
@@ -1682,25 +1541,22 @@ mod tests {
     }
 
     /// Issue #85: drive the production `SaveTarget::Cancelled` branch via
-    /// `apply_save_target_with`, verifying it disarms `SaveThenClose`, queues
-    /// no `Cmd::Save`, and sets the cancelled status string.
+    /// `apply_save_target_with`, verifying it queues no `Cmd::Save` and sets
+    /// the cancelled status string. (Dismissing the save-as dialog leaves
+    /// the page open; Ctrl+S no longer goes through a file dialog at all.)
     #[test]
-    fn request_save_cancelled_disarms_close_and_sends_no_command() {
+    fn request_save_cancelled_sends_no_command_and_sets_status() {
         let (tx, rx) = std::sync::mpsc::channel();
         let (_rtx, rrx) = std::sync::mpsc::channel();
         let handle = EditorHandle {
             tx,
             out: std::sync::Arc::new(std::sync::Mutex::new(rrx)),
         };
-        let mut gesture = SaveThenClose::default();
-        gesture.arm();
         let mut status = String::new();
 
         let target = resolve_save_target(None, None);
-        super::apply_save_target_with(&handle, &mut gesture, &mut status, target);
+        super::apply_save_target_with(&handle, &mut status, target);
 
-        assert!(!gesture.finish(true));
-        assert!(!gesture.take_pending_close());
         assert!(
             rx.try_recv().is_err(),
             "Cancelled must not enqueue Cmd::Save"
@@ -1759,11 +1615,11 @@ mod tests {
             emoji_picker: false,
             cursor_picker: false,
             show_shadow: false,
-            save_then_close: SaveThenClose::default(),
             last_lang: crate::i18n::current(),
             object_clipboard: Vec::new(),
             ui_text_scale: 1.0,
             applied_text_scale: 1.0,
+            panning: false,
         }
     }
 
@@ -1833,18 +1689,12 @@ mod tests {
     }
 }
 
-fn apply_save_target_with(
-    handle: &EditorHandle,
-    save_then_close: &mut SaveThenClose,
-    status: &mut String,
-    target: SaveTarget,
-) {
+fn apply_save_target_with(handle: &EditorHandle, status: &mut String, target: SaveTarget) {
     match target {
         SaveTarget::Direct(path) => handle.save(path),
         SaveTarget::Cancelled => {
-            // The user backed out of the dialog: do not arm-close behind
-            // them, and say so in the status strip.
-            save_then_close.disarm();
+            // The user backed out of the dialog: write nothing and say so
+            // in the status strip.
             *status = crate::i18n::t("status.save_cancelled").into();
         }
     }

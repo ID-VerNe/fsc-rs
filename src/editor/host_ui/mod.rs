@@ -483,6 +483,7 @@ enum RailItem {
     Undo,
     Redo,
     ZoomIn,
+    ZoomOut,
     ActualSize,
     Fit,
 }
@@ -525,7 +526,7 @@ const RAIL: &[&[RailItem]] = &[
     ],
     &[InsertImage, ExpandCanvas],
     &[Delete, Undo, Redo],
-    &[ZoomIn, ActualSize, Fit],
+    &[ZoomIn, ZoomOut, ActualSize, Fit],
 ];
 
 /// Max width of an icon tooltip; longer text wraps instead of being elided.
@@ -708,12 +709,6 @@ impl Page {
         }
 
         // --- report back ----------------------------------------------
-        // Ctrl+S "save then close" (issue #51): the close follows the
-        // successful `Saved` reply; a failed save already disarmed the flag
-        // in the save service, so this cannot close a page that did not save.
-        if self.save_then_close.take_pending_close() {
-            accepted = true;
-        }
         if accepted {
             if let Some((pixels, w, h)) = self.flatten_current() {
                 let _ = self.tx.send(Result::Accepted {
@@ -866,6 +861,13 @@ impl Page {
             return;
         }
 
+        // A focused inline text field (e.g. the colour swatch hex box) owns
+        // the keyboard: single-letter tool shortcuts must not steal its
+        // keystrokes. The canvas text editor returned above already.
+        if ctx.text_edit_focused() {
+            return;
+        }
+
         let canvas_view = {
             let vp = ctx.viewport_rect();
             canvas_view_size(vp, self.icon_size)
@@ -882,13 +884,13 @@ impl Page {
                 let ctrl = modifiers.command || modifiers.ctrl;
                 let shift = modifiers.shift;
                 match key {
-                    egui::Key::Z if ctrl => {
-                        self.board.undo_step();
+                    egui::Key::Z if ctrl && shift => {
+                        self.board.redo_step();
                         self.sync_base_dimensions();
                         self.mark_annot_dirty();
                     }
-                    egui::Key::Y if ctrl => {
-                        self.board.redo_step();
+                    egui::Key::Z if ctrl => {
+                        self.board.undo_step();
                         self.sync_base_dimensions();
                         self.mark_annot_dirty();
                     }
@@ -934,11 +936,11 @@ impl Page {
                         }
                     }
                     egui::Key::S if ctrl => {
-                        // Arm "save then close" (issue #51): the page
-                        // closes only after the save replies `Saved`;
-                        // a failed save keeps the window open.
-                        self.save_then_close.arm();
-                        self.request_save();
+                        // Ctrl+S = 「应用并关闭」, same as Enter: hand the
+                        // flattened image back to the preview instead of
+                        // opening a save-as dialog. Writing a file stays on
+                        // the 另存为… button.
+                        *accepted = true;
                     }
                     egui::Key::Escape => {
                         if !self.board.on_escape() {
@@ -954,14 +956,17 @@ impl Page {
                             self.mark_annot_dirty();
                         }
                     }
+                    egui::Key::Num0 if !ctrl => {
+                        self.fit_to_canvas();
+                    }
                     egui::Key::Num1 if !ctrl => {
-                        self.board.zoom_to(100.0);
+                        self.zoom_actual_size();
                     }
                     egui::Key::Plus | egui::Key::Equals if !ctrl => {
-                        self.board.zoom_to((self.board.zoom + 25.0).min(1600.0));
+                        self.zoom_step_center(1);
                     }
                     egui::Key::Minus if !ctrl => {
-                        self.board.zoom_to((self.board.zoom - 25.0).max(10.0));
+                        self.zoom_step_center(-1);
                     }
                     k @ (egui::Key::ArrowLeft
                     | egui::Key::ArrowRight
@@ -995,6 +1000,36 @@ impl Page {
     // left rail
     // ------------------------------------------------------------------
 
+    // ------------------------------------------------------------------
+    // zoom / view helpers (rail, keys, action column)
+    // ------------------------------------------------------------------
+
+    /// Step zoom in (`dir > 0`) or out (`dir < 0`) by one standard stop,
+    /// keeping the canvas centre fixed.
+    pub(super) fn zoom_step_center(&mut self, dir: i32) {
+        if let Some((aw, ah)) = self.active_size() {
+            let view = self.canvas_size;
+            self.board
+                .zoom_step(dir, aw as u32, ah as u32, view, view * 0.5);
+        }
+    }
+
+    /// Jump to 100 % keeping the canvas centre fixed.
+    pub(super) fn zoom_actual_size(&mut self) {
+        if let Some((aw, ah)) = self.active_size() {
+            let view = self.canvas_size;
+            self.board
+                .zoom_at(100.0, aw as u32, ah as u32, view, view * 0.5);
+        }
+    }
+
+    /// Fit the whole image into the canvas (sticky Fit mode).
+    pub(super) fn fit_to_canvas(&mut self) {
+        if let Some((aw, ah)) = self.active_size() {
+            self.board.fit(aw as u32, ah as u32, self.canvas_size);
+        }
+    }
+
     fn canvas_panel(&mut self, ui: &mut Ui, ctx: &egui::Context, rect: Rect) {
         self.canvas_size = rect.size();
         if self.base.is_none() {
@@ -1024,6 +1059,7 @@ impl Page {
 
         let shift = ctx.input(|i| i.modifiers.shift);
         let ctrl = ctx.input(|i| i.modifiers.ctrl);
+        let view = rect.size();
 
         // Single source for both painting and hit-testing: the shared layout
         // places the image once, and the Board records the same origin so the
@@ -1032,8 +1068,71 @@ impl Page {
             .active_size()
             .map(|(w, h)| egui::vec2(w as f32, h as f32))
             .unwrap_or_default();
-        let (off, _) =
-            Board::image_layout(image_size, self.board.zoom, rect.size(), self.board.scroll);
+
+        // Resolve view state before the layout so painting and hit-testing
+        // this frame already use the new zoom / scroll.
+        if let Some((aw, ah)) = self.active_size() {
+            if self.board.fit {
+                // Fit is sticky: follow the live canvas rect (window resize,
+                // crop / expand canvas) until a manual zoom takes over.
+                self.board.fit(aw as u32, ah as u32, view);
+            } else {
+                self.board.clamp_scroll(aw as u32, ah as u32, view);
+            }
+        }
+
+        // Ctrl+wheel / pinch: continuous zoom anchored at the pointer so the
+        // image point under the cursor stays put.
+        let hover = ctx.input(|i| i.pointer.hover_pos());
+        let over_canvas = ui.rect_contains_pointer(rect);
+        let zoom_delta = ctx.input(|i| i.zoom_delta());
+        if over_canvas && (zoom_delta - 1.0).abs() > 1e-4 {
+            if let Some((aw, ah)) = self.active_size() {
+                let anchor = hover.map(|p| p - rect.min).unwrap_or(view * 0.5);
+                self.board
+                    .zoom_by(zoom_delta, aw as u32, ah as u32, view, anchor);
+            }
+        }
+
+        // Plain wheel scrolls vertically; Shift+wheel (or a horizontal
+        // trackpad swipe) scrolls horizontally.
+        let scroll_delta = ctx.input(|i| i.smooth_scroll_delta);
+        if over_canvas && scroll_delta != Vec2::ZERO && (zoom_delta - 1.0).abs() <= 1e-4 {
+            let (dx, dy) = if shift && scroll_delta.x == 0.0 {
+                (scroll_delta.y, 0.0)
+            } else {
+                (scroll_delta.x, scroll_delta.y)
+            };
+            self.board.wheel_scroll(-dx / 40.0, -dy / 40.0);
+            if let Some((aw, ah)) = self.active_size() {
+                self.board.clamp_scroll(aw as u32, ah as u32, view);
+            }
+        }
+
+        // Space+left or middle-button drag pans a zoomed-in image. It must
+        // not start a drawing / selection gesture on the board.
+        let space_down = ctx.input(|i| i.key_down(egui::Key::Space));
+        let primary_down = ctx.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
+        let middle_down = ctx.input(|i| i.pointer.button_down(egui::PointerButton::Middle));
+        let can_pan = self.board.text_edit.is_none() && !self.board.is_pointer_held();
+        let pan_gesture = can_pan && (middle_down || (space_down && primary_down));
+        if pan_gesture {
+            if over_canvas {
+                self.panning = true;
+            }
+            let delta = ctx.input(|i| i.pointer.delta());
+            if self.panning && delta != Vec2::ZERO {
+                if let Some((aw, ah)) = self.active_size() {
+                    let z = (self.board.zoom / 100.0).max(f32::EPSILON);
+                    self.board.scroll -= delta / z;
+                    self.board.clamp_scroll(aw as u32, ah as u32, view);
+                }
+            }
+        } else {
+            self.panning = false;
+        }
+
+        let (off, _) = Board::image_layout(image_size, self.board.zoom, view, self.board.scroll);
         self.board
             .set_canvas_layout(off.to_pos2(), ctx.pixels_per_point());
 
@@ -1056,6 +1155,13 @@ impl Page {
                     ctx.set_cursor_icon(icon);
                 }
             }
+        }
+        // Pan affordance wins over tool cursors: grab while Space is held,
+        // grabbing while a pan drag is in progress.
+        if self.panning {
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else if can_pan && space_down && over_canvas {
+            ctx.set_cursor_icon(egui::CursorIcon::Grab);
         }
 
         // Right-clicking an unselected object selects it before opening the
@@ -1173,7 +1279,7 @@ impl Page {
             i.pointer.any_released() && i.pointer.button_released(egui::PointerButton::Primary)
         });
 
-        if pressed {
+        if pressed && !pan_gesture {
             let Some(p) = ctx
                 .input(|i| i.pointer.press_origin())
                 .or_else(|| c_resp.interact_pointer_pos())
@@ -1250,18 +1356,6 @@ impl Page {
                         self.mark_annot_dirty();
                     }
                 }
-            }
-        }
-
-        // Wheel: plain = scroll, Ctrl = Fit <-> 100 % toggle (spec 05 §6).
-        let wheel = ctx.input(|i| i.smooth_scroll_delta.y);
-        if wheel != 0.0 {
-            if ctrl {
-                if let Some((aw, ah)) = self.active_size() {
-                    self.board.toggle_fit_100(aw as u32, ah as u32, rect.size());
-                }
-            } else {
-                self.board.wheel_scroll(-wheel / 40.0);
             }
         }
 
