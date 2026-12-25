@@ -89,6 +89,12 @@ $stop = [System.Diagnostics.Stopwatch]::StartNew()
 [INJ]::mouse_event([INJ]::LU, 0, 0, [IntPtr]::Zero)
 $releaseMs = $stop.ElapsedMilliseconds
 
+# Release enters State::Adjust; press Enter to accept the selection.
+Start-Sleep -Milliseconds 120
+$enter = 0x0D  # VK_RETURN
+[INJ]::keybd_event($enter, 0x1C, [INJ]::KD, [IntPtr]::Zero)
+[INJ]::keybd_event($enter, 0x1C, [INJ]::KU, [IntPtr]::Zero)
+
 $ok = Wait-File $out 4000
 $proc.Kill()
 Start-Sleep -Milliseconds 200

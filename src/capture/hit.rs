@@ -13,6 +13,9 @@
 //! §11.18 requires degrading to WindowFromPoint + GetWindowRect, which
 //! is exactly what we do unconditionally.
 
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, HRGN};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -24,22 +27,32 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 /// present on Vista+; the fallback keeps 3.0 builds working).
 type DwumGetAttrFn = unsafe extern "system" fn(HWND, i32, *mut std::ffi::c_void, u32) -> i32;
 
-fn dwm_extended_frame_bounds(hwnd: HWND, out: *mut RECT) -> bool {
-    unsafe {
-        let lib = windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(
-            b"dwmapi\0".as_ptr() as *const u8
-        );
+/// Resolve `DwmGetWindowAttribute` once per process instead of calling
+/// `GetModuleHandleA` + `GetProcAddress` on every window bounds query.
+fn dwm_get_window_attribute_fn() -> Option<DwumGetAttrFn> {
+    static FN: OnceLock<Option<DwumGetAttrFn>> = OnceLock::new();
+    *FN.get_or_init(|| unsafe {
+        let lib =
+            windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(c"dwmapi".as_ptr().cast());
         if lib.is_null() {
-            return false;
+            return None;
         }
-        let p = match windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+        let p = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
             lib,
-            b"DwmGetWindowAttribute\0".as_ptr() as *const u8,
-        ) {
-            Some(p) => p,
-            None => return false,
-        };
-        let f: DwumGetAttrFn = std::mem::transmute(p);
+            c"DwmGetWindowAttribute".as_ptr().cast(),
+        )?;
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            DwumGetAttrFn,
+        >(p))
+    })
+}
+
+fn dwm_extended_frame_bounds(hwnd: HWND, out: *mut RECT) -> bool {
+    let Some(f) = dwm_get_window_attribute_fn() else {
+        return false;
+    };
+    unsafe {
         // DWMWA_EXTENDED_FRAME_BOUNDS = 9
         f(
             hwnd,
@@ -47,6 +60,113 @@ fn dwm_extended_frame_bounds(hwnd: HWND, out: *mut RECT) -> bool {
             out as *mut std::ffi::c_void,
             std::mem::size_of::<RECT>() as u32,
         ) == 0
+    }
+}
+
+/// Cached per-HWND geometry queried once during a capture session.
+#[derive(Clone, Copy)]
+pub struct CachedBounds {
+    /// Visible bounds (DWM extended frame bounds clamped to monitor, or raw `GetWindowRect`).
+    pub rect: RECT,
+    /// Whether DWM extended frame bounds were used.
+    pub dwm: bool,
+    /// Raw `GetWindowRect` result, reused when offsetting `GetWindowRgn`.
+    pub window_rect: RECT,
+}
+
+/// Per-capture-session cache of Win32/DWM window attribute queries.
+///
+/// During overlay startup (`build_grid`), a 32x32 tile grid samples 2,000–12,000
+/// desktop points that map to only ~10–30 distinct HWNDs. Caching `visible_bounds`
+/// (which calls `GetWindowRect`, `GetWindowLongA`, `DwmGetWindowAttribute`, and
+/// `MonitorFromPoint`/`GetMonitorInfoA`) and `is_own_process` (`GetWindowThreadProcessId`)
+/// per HWND eliminates >99% of redundant syscalls during `build_grid`, hover, and
+/// wheel-escalation ancestor walks.
+#[derive(Default)]
+pub struct WindowQueryCache {
+    bounds: HashMap<usize, CachedBounds>,
+    own_process: HashMap<usize, bool>,
+    bounds_hits: usize,
+    bounds_misses: usize,
+    own_process_hits: usize,
+    own_process_misses: usize,
+}
+
+impl WindowQueryCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clear all cached entries (e.g. between capture sessions).
+    #[allow(dead_code)]
+    pub fn clear(&mut self) {
+        self.bounds.clear();
+        self.own_process.clear();
+        self.bounds_hits = 0;
+        self.bounds_misses = 0;
+        self.own_process_hits = 0;
+        self.own_process_misses = 0;
+    }
+
+    #[cfg(test)]
+    pub fn bounds_stats(&self) -> (usize, usize) {
+        (self.bounds_hits, self.bounds_misses)
+    }
+
+    #[cfg(test)]
+    pub fn own_process_stats(&self) -> (usize, usize) {
+        (self.own_process_hits, self.own_process_misses)
+    }
+
+    /// Query `visible_bounds` with an injectable provider (used by Win32 path
+    /// and deterministic unit tests).
+    pub fn visible_bounds_with<F>(&mut self, hwnd_key: usize, query: F) -> CachedBounds
+    where
+        F: FnOnce() -> CachedBounds,
+    {
+        if let Some(&cached) = self.bounds.get(&hwnd_key) {
+            self.bounds_hits += 1;
+            return cached;
+        }
+        self.bounds_misses += 1;
+        let entry = query();
+        self.bounds.insert(hwnd_key, entry);
+        entry
+    }
+
+    /// Query `is_own_process` with an injectable provider.
+    pub fn is_own_process_with<F>(&mut self, hwnd_key: usize, query: F) -> bool
+    where
+        F: FnOnce() -> bool,
+    {
+        if let Some(&cached) = self.own_process.get(&hwnd_key) {
+            self.own_process_hits += 1;
+            return cached;
+        }
+        self.own_process_misses += 1;
+        let val = query();
+        self.own_process.insert(hwnd_key, val);
+        val
+    }
+
+    /// Cached visible bounds `(rect, dwm)` for `hwnd`.
+    pub fn visible_bounds(&mut self, hwnd: HWND) -> (RECT, bool) {
+        let entry = self.visible_bounds_with(hwnd as usize, || query_visible_bounds_entry(hwnd));
+        (entry.rect, entry.dwm)
+    }
+
+    /// Cached check for whether `hwnd` belongs to the current process.
+    pub fn is_own_process(&mut self, hwnd: HWND) -> bool {
+        self.is_own_process_with(hwnd as usize, || unsafe {
+            crate::capture::overlay_win32::is_own_process_window(hwnd)
+        })
+    }
+
+    /// Build a [`WindowItem`] for `hwnd` using cached visible bounds and raw
+    /// `GetWindowRect` coordinates.
+    pub fn item_for(&mut self, hwnd: HWND) -> Option<WindowItem> {
+        let entry = self.visible_bounds_with(hwnd as usize, || query_visible_bounds_entry(hwnd));
+        item_from_cached_bounds(hwnd, entry)
     }
 }
 
@@ -60,9 +180,7 @@ fn use_dwm_bounds(hwnd: HWND) -> bool {
     }
 }
 
-/// Visible bounds of a window (screen coords, right/bottom exclusive).
-/// Falls back to GetWindowRect when DWM bounds fail or are not wanted.
-pub fn visible_bounds(hwnd: HWND) -> (RECT, bool) {
+fn query_visible_bounds_entry(hwnd: HWND) -> CachedBounds {
     unsafe {
         let mut wr: RECT = std::mem::zeroed();
         GetWindowRect(hwnd, &mut wr);
@@ -82,12 +200,28 @@ pub fn visible_bounds(hwnd: HWND) -> (RECT, bool) {
                     bottom: dr.bottom.min(mon.bottom),
                 };
                 if clamped.right > clamped.left && clamped.bottom > clamped.top {
-                    return (clamped, true);
+                    return CachedBounds {
+                        rect: clamped,
+                        dwm: true,
+                        window_rect: wr,
+                    };
                 }
             }
         }
-        (wr, false)
+        CachedBounds {
+            rect: wr,
+            dwm: false,
+            window_rect: wr,
+        }
     }
+}
+
+/// Visible bounds of a window (screen coords, right/bottom exclusive).
+/// Falls back to GetWindowRect when DWM bounds fail or are not wanted.
+#[allow(dead_code)]
+pub fn visible_bounds(hwnd: HWND) -> (RECT, bool) {
+    let entry = query_visible_bounds_entry(hwnd);
+    (entry.rect, entry.dwm)
 }
 
 trait IsEmptyRect {
@@ -176,8 +310,13 @@ pub fn pick(pt: POINT) -> Option<WindowItem> {
 /// Build the window item for a specific hwnd (test hook). Returns None
 /// when the window has no usable bounds.
 pub fn item_for(hwnd: HWND) -> Option<WindowItem> {
+    let entry = query_visible_bounds_entry(hwnd);
+    item_from_cached_bounds(hwnd, entry)
+}
+
+fn item_from_cached_bounds(hwnd: HWND, entry: CachedBounds) -> Option<WindowItem> {
     unsafe {
-        let (rect, dwm) = visible_bounds(hwnd);
+        let rect = entry.rect;
         if rect.right <= rect.left || rect.bottom <= rect.top {
             return None;
         }
@@ -191,9 +330,11 @@ pub fn item_for(hwnd: HWND) -> Option<WindowItem> {
             0
         };
         let (region, kind) = if got != 0 {
-            let mut wr: RECT = std::mem::zeroed();
-            GetWindowRect(hwnd, &mut wr);
-            windows_sys::Win32::Graphics::Gdi::OffsetRgn(rgn, wr.left, wr.top);
+            windows_sys::Win32::Graphics::Gdi::OffsetRgn(
+                rgn,
+                entry.window_rect.left,
+                entry.window_rect.top,
+            );
             (rgn, ShapeKind::Region)
         } else {
             if !rgn.is_null() {
@@ -212,7 +353,7 @@ pub fn item_for(hwnd: HWND) -> Option<WindowItem> {
             rect,
             region,
             kind,
-            dwm,
+            dwm: entry.dwm,
         })
     }
 }
@@ -251,5 +392,60 @@ mod tests {
     fn dwm_gate_requires_dlgframe() {
         let desk = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetDesktopWindow() };
         assert!(!use_dwm_bounds(desk));
+    }
+
+    #[test]
+    fn window_query_cache_eliminates_redundant_grid_queries() {
+        let mut cache = WindowQueryCache::new();
+        let mut bounds_syscalls = 0usize;
+        let mut pid_syscalls = 0usize;
+
+        // Simulate a 1920x1080 grid (60x34 = 2,040 cells) across 10 distinct HWNDs.
+        const CELLS: usize = 60 * 34;
+        const DISTINCT_HWNDS: usize = 10;
+        for cell in 0..CELLS {
+            let hwnd_key = 0x1000 + (cell % DISTINCT_HWNDS) * 0x10;
+            let own = cache.is_own_process_with(hwnd_key, || {
+                pid_syscalls += 1;
+                false
+            });
+            assert!(!own);
+            let entry = cache.visible_bounds_with(hwnd_key, || {
+                bounds_syscalls += 1;
+                CachedBounds {
+                    rect: RECT {
+                        left: 10,
+                        top: 20,
+                        right: 810,
+                        bottom: 620,
+                    },
+                    dwm: true,
+                    window_rect: RECT {
+                        left: 0,
+                        top: 0,
+                        right: 820,
+                        bottom: 630,
+                    },
+                }
+            });
+            assert_eq!(entry.rect.right - entry.rect.left, 800);
+            assert!(entry.dwm);
+        }
+
+        assert_eq!(bounds_syscalls, DISTINCT_HWNDS);
+        assert_eq!(pid_syscalls, DISTINCT_HWNDS);
+        assert_eq!(
+            cache.bounds_stats(),
+            (CELLS - DISTINCT_HWNDS, DISTINCT_HWNDS)
+        );
+        assert_eq!(
+            cache.own_process_stats(),
+            (CELLS - DISTINCT_HWNDS, DISTINCT_HWNDS)
+        );
+
+        // Clearing resets the session cache cleanly.
+        cache.clear();
+        assert_eq!(cache.bounds_stats(), (0, 0));
+        assert_eq!(cache.own_process_stats(), (0, 0));
     }
 }

@@ -17,11 +17,13 @@
 //! corner. The spec calls this a defect and asks a rewrite to feed the
 //! cursor position; that is what this does.
 
-use windows_sys::Win32::Foundation::{HWND, POINT, RECT, SIZE};
+use std::ops::Range;
+
+use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateSolidBrush, DeleteObject, FillRect, GetDeviceCaps, GetMonitorInfoA,
-    GetTextExtentPoint32A, MonitorFromPoint, SelectObject, SetBkMode, SetTextColor, StretchBlt,
-    TextOutA, MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY,
+    CreateSolidBrush, DeleteObject, ExtTextOutW, FillRect, GetDeviceCaps, GetMonitorInfoA,
+    MonitorFromPoint, SelectObject, SetBkMode, SetTextColor, StretchBlt, ETO_CLIPPED, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, SRCCOPY,
 };
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
@@ -151,7 +153,8 @@ pub fn compute_tip_box_layout(
 }
 
 /// Measure `(max_line_width, line_height)` in pixels for `lines` using `font`
-/// selected into `dc`. Falls back to DPI-scaled estimates if measurement fails.
+/// selected into `dc` via Unicode `GetTextExtentPoint32W`. Falls back to
+/// DPI-scaled estimates if measurement fails.
 pub unsafe fn measure_tip_lines(dc: HDC, font: HFONT, lines: &[&str], dpi: i32) -> (i32, i32) {
     let dpi = if dpi > 0 { dpi } else { 96 };
     let min_lh = scale(13, dpi);
@@ -169,12 +172,9 @@ pub unsafe fn measure_tip_lines(dc: HDC, font: HFONT, lines: &[&str], dpi: i32) 
         if line.is_empty() {
             continue;
         }
-        let mut sz = SIZE { cx: 0, cy: 0 };
-        let bytes = line.as_bytes();
-        if GetTextExtentPoint32A(dc, bytes.as_ptr(), bytes.len() as i32, &mut sz) != 0 {
-            max_w = max_w.max(sz.cx);
-            max_h = max_h.max(sz.cy);
-        }
+        let sz = crate::win32_gdi::measure_text_w(dc, line);
+        max_w = max_w.max(sz.cx);
+        max_h = max_h.max(sz.cy);
     }
     if !old_font.is_null() {
         SelectObject(dc, old_font);
@@ -185,6 +185,25 @@ pub unsafe fn measure_tip_lines(dc: HDC, font: HFONT, lines: &[&str], dpi: i32) 
         min_lh
     };
     (max_w, line_h)
+}
+
+/// Draw a UTF-8 tip line onto `dc` at `(x, y)` clipped to `clip_rc` using
+/// Unicode `ExtTextOutW(..., ETO_CLIPPED, ...)`.
+pub unsafe fn draw_tip_line_clipped(dc: HDC, x: i32, y: i32, clip_rc: &RECT, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    let wide = crate::i18n::wide_nul(text);
+    ExtTextOutW(
+        dc,
+        x,
+        y,
+        ETO_CLIPPED,
+        clip_rc,
+        wide.as_ptr(),
+        (wide.len() - 1) as u32,
+        std::ptr::null(),
+    );
 }
 
 /// Monitor info cached for tips placement.
@@ -244,14 +263,14 @@ pub const READOUT_H: i32 = 18;
 pub const LOUPE_SRC_W: i32 = 48;
 pub const LOUPE_SRC_H: i32 = 40;
 
-/// The six hint lines (English resource, labels 5-8,10,12).
-pub const HINTS: [&str; 6] = [
-    "- F1 key to hide / show this window",
-    "- Click and drag with left mouse button",
-    "- OR: Click on one corner, move mouse to opposite corner and click",
-    "- ENTER or SPACE key to accept corners",
-    "- Arrow keys to move. Tab key to switch corners",
-    "- ESC key to cancel",
+/// i18n keys for the six hint lines (labels 5-8,10,12).
+pub const HINT_KEYS: [&str; 6] = [
+    "tips.region.0",
+    "tips.region.1",
+    "tips.region.2",
+    "tips.region.3",
+    "tips.region.4",
+    "tips.region.5",
 ];
 
 /// Compute client-relative top-left origins for both tips panels on `mon`.
@@ -518,25 +537,20 @@ unsafe fn draw_panel(ov: &mut Overlay, p: TipsPanel, dirty: &mut Rect) {
 
     // 5. Six white hint lines, word-wrapped, in the remaining strip area.
     let text_top = strip_top + m + rh + scale(4, dpi);
-    let mut sz = SIZE { cx: 0, cy: 0 };
-    windows_sys::Win32::Graphics::Gdi::GetTextExtentPoint32A(
-        dc,
-        b"M\0".as_ptr() as *const u8,
-        1,
-        &mut sz,
-    );
+    let old_font = SelectObject(dc, ov.hint_font);
+    let sz = crate::win32_gdi::measure_text_w(dc, "M");
     let line_h = sz.cy.max(1) + scale(2, dpi);
     let old_text = SetTextColor(dc, 0x00FFFFFF);
     let old_bk = SetBkMode(dc, 1 /* TRANSPARENT */);
     let max_w = sw - scale(8, dpi);
     let mut y = text_top;
-    for hint in HINTS {
+    for key in HINT_KEYS {
         y = draw_wrapped(
             dc,
             ov.hint_font,
             p.left + m + scale(2, dpi),
             y,
-            hint,
+            crate::i18n::t(key),
             max_w,
             line_h,
         );
@@ -546,6 +560,7 @@ unsafe fn draw_panel(ov: &mut Overlay, p: TipsPanel, dirty: &mut Rect) {
     }
     SetTextColor(dc, old_text);
     SetBkMode(dc, old_bk);
+    SelectObject(dc, old_font);
 
     dirty.union(Rect {
         l: p.left,
@@ -570,7 +585,73 @@ pub fn loupe_src(v: i32, dpi: i32) -> i32 {
     }
 }
 
-/// Draw `text` word-wrapped into `max_w` px starting at (x, y).
+/// Wrap a slice of UTF-16 code units into line ranges fitting within `max_w`.
+///
+/// Prefers breaking at ASCII space (`0x0020`) when available on the current
+/// line; otherwise breaks at a whole Unicode scalar boundary (never splitting
+/// a UTF-16 surrogate pair) so CJK text without spaces wraps cleanly without
+/// dropping characters.
+pub fn wrap_utf16_lines(
+    utf16: &[u16],
+    max_w: i32,
+    mut measure: impl FnMut(&[u16]) -> i32,
+) -> Vec<Range<usize>> {
+    let mut lines = Vec::new();
+    let len = utf16.len();
+    let mut line_start = 0usize;
+    let mut pos = 0usize;
+    let mut last_space: Option<usize> = None;
+
+    while pos < len {
+        let step = if (0xD800..=0xDBFF).contains(&utf16[pos])
+            && pos + 1 < len
+            && (0xDC00..=0xDFFF).contains(&utf16[pos + 1])
+        {
+            2
+        } else {
+            1
+        };
+        let next_pos = pos + step;
+        if measure(&utf16[line_start..next_pos]) > max_w {
+            if utf16[pos] == 0x0020 && pos > line_start {
+                lines.push(line_start..pos);
+                line_start = pos + 1;
+                pos = line_start;
+                last_space = None;
+                continue;
+            } else if let Some(space_idx) = last_space.filter(|&sp| sp > line_start) {
+                lines.push(line_start..space_idx);
+                line_start = space_idx + 1;
+                pos = line_start;
+                last_space = None;
+                continue;
+            } else if pos > line_start {
+                lines.push(line_start..pos);
+                line_start = pos;
+                last_space = None;
+                continue;
+            } else {
+                // Single character wider than max_w: emit it to ensure progress.
+                lines.push(line_start..next_pos);
+                line_start = next_pos;
+                pos = next_pos;
+                last_space = None;
+                continue;
+            }
+        }
+        if utf16[pos] == 0x0020 {
+            last_space = Some(pos);
+        }
+        pos = next_pos;
+    }
+
+    if line_start < len {
+        lines.push(line_start..len);
+    }
+    lines
+}
+
+/// Draw `text` wrapped into `max_w` px starting at (x, y) using Unicode GDI.
 /// Returns the y after the last line.
 unsafe fn draw_wrapped(
     dc: HDC,
@@ -582,45 +663,12 @@ unsafe fn draw_wrapped(
     line_h: i32,
 ) -> i32 {
     let _ = SelectObject(dc, font);
-    let bytes = text.as_bytes();
-    let mut sz = SIZE { cx: 0, cy: 0 };
-    let mut line_start = 0usize;
-    let mut pos = 0usize;
-    let mut last_space = None;
-    while pos < bytes.len() {
-        if bytes[pos] == b' ' {
-            last_space = Some(pos);
-        }
-        let sub = &text[line_start..pos + 1];
-        windows_sys::Win32::Graphics::Gdi::GetTextExtentPoint32A(
-            dc,
-            sub.as_ptr() as *const u8,
-            (pos + 1 - line_start) as i32,
-            &mut sz,
-        );
-        if sz.cx > max_w {
-            let brk = last_space.unwrap_or(pos);
-            let line = &text[line_start..brk];
-            TextOutA(
-                dc,
-                x,
-                y,
-                line.as_ptr() as *const u8,
-                (brk - line_start) as i32,
-            );
-            y += line_h;
-            line_start = if brk < bytes.len() {
-                brk + 1
-            } else {
-                bytes.len()
-            };
-            last_space = None;
-        }
-        pos += 1;
-    }
-    if line_start < bytes.len() {
-        let line = &text[line_start..];
-        TextOutA(dc, x, y, line.as_ptr() as *const u8, line.len() as i32);
+    let wide = crate::i18n::wide_nul(text);
+    let utf16 = &wide[..wide.len().saturating_sub(1)];
+    for range in wrap_utf16_lines(utf16, max_w, |sub| {
+        crate::win32_gdi::measure_utf16(dc, sub).cx
+    }) {
+        crate::win32_gdi::text_out_utf16(dc, x, y, &utf16[range]);
         y += line_h;
     }
     y
@@ -634,7 +682,10 @@ pub unsafe fn make_tips_fonts(dpi: i32) -> (HFONT, HFONT) {
     )
 }
 
+// Retain Win32 GDI handle naming convention to match windows_sys signatures.
+#[allow(clippy::upper_case_acronyms)]
 type HDC = *mut std::ffi::c_void;
+#[allow(clippy::upper_case_acronyms)]
 type HFONT = *mut std::ffi::c_void;
 
 #[cfg(test)]
@@ -659,8 +710,68 @@ mod tests {
 
     #[test]
     fn hints_are_six_lines() {
-        assert_eq!(HINTS.len(), 6);
-        assert!(HINTS.iter().all(|h| h.starts_with("- ")));
+        assert_eq!(HINT_KEYS.len(), 6);
+        for lang in crate::i18n::Lang::ALL {
+            for key in HINT_KEYS {
+                let text = crate::i18n::tr(lang, key);
+                assert!(
+                    text.starts_with("- "),
+                    "{key} in {lang:?} must start with '- ', got {text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wrap_utf16_lines_wraps_chinese_without_spaces_and_english_on_spaces() {
+        // Fixed-width mock: ASCII = 6 px, CJK/other = 12 px.
+        let measure =
+            |units: &[u16]| -> i32 { units.iter().map(|&u| if u < 0x0080 { 6 } else { 12 }).sum() };
+
+        // Chinese without spaces: must wrap on character boundaries without dropping chars.
+        let zh = "或者：点击一个角，移动鼠标到对角再点击";
+        let zh_u16: Vec<u16> = zh.encode_utf16().collect();
+        let zh_ranges = wrap_utf16_lines(&zh_u16, 72, measure);
+        assert!(zh_ranges.len() >= 3);
+        let rejoined: Vec<u16> = zh_ranges
+            .iter()
+            .flat_map(|r| zh_u16[r.clone()].iter().copied())
+            .collect();
+        assert_eq!(rejoined, zh_u16, "no CJK character may be dropped");
+        for r in &zh_ranges {
+            assert!(measure(&zh_u16[r.clone()]) <= 72);
+        }
+
+        // English with spaces: must wrap at word boundaries.
+        let en = "Click on one corner and move";
+        let en_u16: Vec<u16> = en.encode_utf16().collect();
+        let en_ranges = wrap_utf16_lines(&en_u16, 72, measure);
+        let en_lines: Vec<String> = en_ranges
+            .iter()
+            .map(|r| String::from_utf16_lossy(&en_u16[r.clone()]))
+            .collect();
+        assert_eq!(en_lines, vec!["Click on one", "corner and", "move"]);
+
+        // Single character wider than max_w still terminates cleanly.
+        let wide: Vec<u16> = "中文".encode_utf16().collect();
+        let narrow_ranges = wrap_utf16_lines(&wide, 4, measure);
+        assert_eq!(narrow_ranges.len(), 2);
+    }
+
+    #[test]
+    fn hints_document_adjust_right_click_and_direct_shortcuts() {
+        let joined = HINT_KEYS
+            .iter()
+            .map(|k| crate::i18n::tr(crate::i18n::Lang::EnUs, k))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("adjust"), "missing adjust hint");
+        assert!(joined.contains("Right-click"), "missing right-click hint");
+        assert!(joined.contains("Ctrl+C"), "missing Ctrl+C hint");
+        assert!(joined.contains("Ctrl+S"), "missing Ctrl+S hint");
+        for k in HINT_KEYS {
+            assert!(!crate::i18n::tr(crate::i18n::Lang::ZhCn, k).is_empty());
+        }
     }
 
     #[test]

@@ -1,29 +1,36 @@
-use windows_sys::Win32::Foundation::{HWND, LPARAM};
+use std::ptr;
+
+use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::HFONT;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
+use windows_sys::Win32::UI::Controls::{
+    TCIF_TEXT, TCITEMW, TCM_INSERTITEMW, TCM_SETCURSEL, WC_TABCONTROLW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    SendMessageW, SetWindowTextW, ShowWindow, SW_HIDE, SW_SHOW, WS_BORDER, WS_TABSTOP, WS_VISIBLE,
-    WS_VSCROLL,
+    CreateWindowExW, SendMessageW, ShowWindow, SW_HIDE, SW_SHOW, WM_SETFONT, WS_BORDER, WS_CHILD,
+    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::config::IconSize;
+use crate::i18n::t;
 
 use super::controls::{
     add_combo_items, create_ctrl_tracked, get_window_string, is_checked, set_checked,
-    ControlLayout, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CBS_DROPDOWNLIST,
-    CB_GETCURSEL, CB_SETCURSEL, ES_AUTOHSCROLL, ES_NUMBER, ID_CANCEL, ID_HK_APPLY, ID_HK_CLEAR,
-    ID_HK_LIST, ID_OK, ID_TAB_CAPTURE, ID_TAB_GENERAL, ID_TAB_HOTKEYS, ID_TAB_OUTPUT, LBS_NOTIFY,
-    LB_ADDSTRING, LB_DELETESTRING, LB_GETCURSEL, LB_INSERTSTRING, LB_SETCURSEL,
+    ControlLayout, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_GROUPBOX, BS_PUSHBUTTON, CBS_DROPDOWNLIST,
+    CB_GETCURSEL, CB_SETCURSEL, ES_AUTOHSCROLL, ES_NUMBER, ID_CANCEL, ID_ERROR_LABEL, ID_HK_APPLY,
+    ID_HK_CLEAR, ID_HK_LIST, ID_OK, ID_TAB_CTRL, LBS_NOTIFY, LB_ADDSTRING, LB_DELETESTRING,
+    LB_GETCURSEL, LB_INSERTSTRING, LB_SETCURSEL,
 };
 use super::model::{
-    destination_from_index, destination_index, format_from_index, format_hotkey, format_index,
-    language_from_index, language_index, SettingsDialogState, DESTINATIONS, FORMATS,
-    HOTKEY_SLOT_NAMES, LANGUAGES, VK_CHOICES,
+    destination_from_index, destination_index, format_from_index, format_hotkey_localized,
+    format_index, language_from_index, language_index, validate_inputs, SettingsDialogState,
+    ValidationError, DESTINATIONS, FORMATS, HOTKEY_SLOT_NAMES, LANGUAGES, VK_CHOICES,
 };
 use super::DialogRuntime;
 
 #[derive(Clone, Copy)]
 pub(super) struct CaptureControls {
-    edit_delay: HWND,
+    pub(super) edit_delay: HWND,
     chk_cursor: HWND,
     chk_autocopy: HWND,
     chk_preview: HWND,
@@ -35,7 +42,7 @@ pub(super) struct CaptureControls {
 pub(super) struct OutputControls {
     cmb_dest: HWND,
     edit_dir: HWND,
-    edit_template: HWND,
+    pub(super) edit_template: HWND,
     cmb_format: HWND,
 }
 
@@ -60,31 +67,61 @@ pub(super) unsafe fn build_tab_bar(
     layouts: &mut Vec<ControlLayout>,
     font: HFONT,
     dpi: i32,
-) {
-    // Top tab bar buttons
-    let tab_labels = ["Capture", "Output", "General", "Hotkeys"];
-    let tab_ids = [
-        ID_TAB_CAPTURE,
-        ID_TAB_OUTPUT,
-        ID_TAB_GENERAL,
-        ID_TAB_HOTKEYS,
-    ];
-    for i in 0..4 {
-        create_ctrl_tracked(
-            hwnd,
-            layouts,
-            "BUTTON",
-            tab_labels[i],
-            WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-            14 + i as i32 * 124,
-            12,
-            118,
-            28,
-            dpi,
-            tab_ids[i],
-            font,
-        );
+) -> HWND {
+    let s = |v: i32| crate::capture::tips::scale(v, dpi);
+    let hinstance = GetModuleHandleA(ptr::null());
+    let tab_ctrl = CreateWindowExW(
+        0,
+        WC_TABCONTROLW,
+        ptr::null(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+        s(12),
+        s(10),
+        s(500),
+        s(30),
+        hwnd,
+        ID_TAB_CTRL as _,
+        hinstance,
+        ptr::null(),
+    );
+    if !tab_ctrl.is_null() {
+        layouts.push(ControlLayout {
+            hwnd: tab_ctrl,
+            x96: 12,
+            y96: 10,
+            w96: 500,
+            h96: 30,
+        });
+        if !font.is_null() {
+            SendMessageW(tab_ctrl, WM_SETFONT, font as WPARAM, 1);
+        }
+        let tab_keys = [
+            "settings.tab.capture",
+            "settings.tab.output",
+            "settings.tab.general",
+            "settings.tab.hotkeys",
+        ];
+        for (idx, key) in tab_keys.iter().enumerate() {
+            let mut wide = crate::i18n::wide_nul(t(key));
+            let item = TCITEMW {
+                mask: TCIF_TEXT,
+                dwState: 0,
+                dwStateMask: 0,
+                pszText: wide.as_mut_ptr(),
+                cchTextMax: 0,
+                iImage: -1,
+                lParam: 0,
+            };
+            SendMessageW(
+                tab_ctrl,
+                TCM_INSERTITEMW,
+                idx,
+                &item as *const TCITEMW as LPARAM,
+            );
+        }
+        SendMessageW(tab_ctrl, TCM_SETCURSEL, 0, 0);
     }
+    tab_ctrl
 }
 
 pub(super) unsafe fn build_capture_tab(
@@ -99,11 +136,11 @@ pub(super) unsafe fn build_capture_tab(
         hwnd,
         layouts,
         "STATIC",
-        "Delay before capture (0-30 sec):",
+        t("settings.capture.delay"),
         0,
         20,
         62,
-        210,
+        220,
         22,
         dpi,
         0,
@@ -115,7 +152,7 @@ pub(super) unsafe fn build_capture_tab(
         "EDIT",
         &init.delay_seconds.to_string(),
         WS_BORDER | WS_TABSTOP | ES_NUMBER,
-        235,
+        245,
         58,
         70,
         24,
@@ -127,7 +164,7 @@ pub(super) unsafe fn build_capture_tab(
         hwnd,
         layouts,
         "BUTTON",
-        "Include mouse cursor in capture",
+        t("settings.capture.include_cursor"),
         WS_TABSTOP | BS_AUTOCHECKBOX,
         20,
         96,
@@ -142,7 +179,7 @@ pub(super) unsafe fn build_capture_tab(
         hwnd,
         layouts,
         "BUTTON",
-        "Auto-copy capture to clipboard",
+        t("settings.capture.auto_copy"),
         WS_TABSTOP | BS_AUTOCHECKBOX,
         20,
         128,
@@ -157,7 +194,7 @@ pub(super) unsafe fn build_capture_tab(
         hwnd,
         layouts,
         "BUTTON",
-        "Preview in editor",
+        t("settings.capture.preview_editor"),
         WS_TABSTOP | BS_AUTOCHECKBOX,
         20,
         160,
@@ -172,7 +209,7 @@ pub(super) unsafe fn build_capture_tab(
         hwnd,
         layouts,
         "BUTTON",
-        "Minimize at startup",
+        t("settings.capture.minimize_startup"),
         WS_TABSTOP | BS_AUTOCHECKBOX,
         20,
         192,
@@ -187,7 +224,7 @@ pub(super) unsafe fn build_capture_tab(
         hwnd,
         layouts,
         "BUTTON",
-        "Start to system tray",
+        t("settings.capture.start_tray"),
         WS_TABSTOP | BS_AUTOCHECKBOX,
         20,
         224,
@@ -230,7 +267,7 @@ pub(super) unsafe fn build_output_tab(
         hwnd,
         layouts,
         "STATIC",
-        "Output destination:",
+        t("settings.output.destination"),
         0,
         20,
         62,
@@ -254,14 +291,14 @@ pub(super) unsafe fn build_output_tab(
         0,
         font,
     );
-    let dest_labels: Vec<&str> = DESTINATIONS.iter().map(|&(_, l)| l).collect();
+    let dest_labels: Vec<&str> = DESTINATIONS.iter().map(|&(_, key)| t(key)).collect();
     add_combo_items(cmb_dest, &dest_labels, destination_index(init.destination));
 
     let lbl_dir = create_ctrl_tracked(
         hwnd,
         layouts,
         "STATIC",
-        "Auto-save directory:",
+        t("settings.output.auto_save_dir"),
         0,
         20,
         104,
@@ -290,7 +327,7 @@ pub(super) unsafe fn build_output_tab(
         hwnd,
         layouts,
         "STATIC",
-        "Filename template:",
+        t("settings.output.filename_template"),
         0,
         20,
         146,
@@ -314,15 +351,29 @@ pub(super) unsafe fn build_output_tab(
         0,
         font,
     );
+    let lbl_tpl_hint = create_ctrl_tracked(
+        hwnd,
+        layouts,
+        "STATIC",
+        t("settings.output.template_hint"),
+        0,
+        170,
+        170,
+        330,
+        32,
+        dpi,
+        0,
+        font,
+    );
 
     let lbl_fmt = create_ctrl_tracked(
         hwnd,
         layouts,
         "STATIC",
-        "Output format:",
+        t("settings.output.format"),
         0,
         20,
-        188,
+        214,
         140,
         22,
         dpi,
@@ -336,7 +387,7 @@ pub(super) unsafe fn build_output_tab(
         "",
         WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
         170,
-        184,
+        210,
         160,
         160,
         dpi,
@@ -353,6 +404,7 @@ pub(super) unsafe fn build_output_tab(
         edit_dir,
         lbl_tpl,
         edit_template,
+        lbl_tpl_hint,
         lbl_fmt,
         cmb_format,
     ];
@@ -377,7 +429,7 @@ pub(super) unsafe fn build_general_tab(
         hwnd,
         layouts,
         "STATIC",
-        "UI Language:",
+        t("settings.general.language"),
         0,
         20,
         62,
@@ -401,14 +453,14 @@ pub(super) unsafe fn build_general_tab(
         0,
         font,
     );
-    let lang_labels: Vec<&str> = LANGUAGES.iter().map(|&(_, l)| l).collect();
+    let lang_labels: Vec<&str> = LANGUAGES.iter().map(|&(_, key)| t(key)).collect();
     add_combo_items(cmb_lang, &lang_labels, language_index(init.language_no));
 
     let lbl_icon = create_ctrl_tracked(
         hwnd,
         layouts,
         "STATIC",
-        "Toolbar icon size:",
+        t("settings.general.icon_size"),
         0,
         20,
         104,
@@ -434,7 +486,12 @@ pub(super) unsafe fn build_general_tab(
     );
     add_combo_items(
         cmb_icon,
-        &["Small (16px)", "Medium (20px)", "Large (24px)", "XL (32px)"],
+        &[
+            t("settings.icon.small"),
+            t("settings.icon.medium"),
+            t("settings.icon.large"),
+            t("settings.icon.xl"),
+        ],
         init.icon_size.as_i8() as usize,
     );
     let page = vec![lbl_lang, cmb_lang, lbl_icon, cmb_icon];
@@ -450,6 +507,20 @@ pub(super) unsafe fn build_hotkeys_tab(
     init: &SettingsDialogState,
 ) -> (HotkeyControls, Vec<HWND>) {
     // --- Tab 3: Hotkeys ---
+    let lbl_hotkeys = create_ctrl_tracked(
+        hwnd,
+        layouts,
+        "STATIC",
+        t("settings.hotkeys.list_label"),
+        0,
+        20,
+        50,
+        480,
+        20,
+        dpi,
+        0,
+        font,
+    );
     let lb_hotkeys = create_ctrl_tracked(
         hwnd,
         layouts,
@@ -457,9 +528,9 @@ pub(super) unsafe fn build_hotkeys_tab(
         "",
         WS_BORDER | WS_VSCROLL | WS_TABSTOP | LBS_NOTIFY,
         20,
-        56,
+        72,
         480,
-        190,
+        166,
         dpi,
         ID_HK_LIST,
         font,
@@ -467,23 +538,37 @@ pub(super) unsafe fn build_hotkeys_tab(
     for i in 0..15 {
         let line = format!(
             "{}  ->  {}",
-            HOTKEY_SLOT_NAMES[i],
-            format_hotkey(init.hotkeys[i].0, init.hotkeys[i].1)
+            t(HOTKEY_SLOT_NAMES[i]),
+            format_hotkey_localized(init.hotkeys[i].0, init.hotkeys[i].1)
         );
         let w = crate::i18n::wide_nul(&line);
         SendMessageW(lb_hotkeys, LB_ADDSTRING, 0, w.as_ptr() as LPARAM);
     }
     SendMessageW(lb_hotkeys, LB_SETCURSEL, 0, 0);
 
+    let grp_modifiers = create_ctrl_tracked(
+        hwnd,
+        layouts,
+        "BUTTON",
+        t("settings.hotkeys.modifiers_group"),
+        BS_GROUPBOX,
+        20,
+        246,
+        250,
+        56,
+        dpi,
+        0,
+        font,
+    );
     let chk_hk_ctrl = create_ctrl_tracked(
         hwnd,
         layouts,
         "BUTTON",
         "Ctrl",
         WS_TABSTOP | BS_AUTOCHECKBOX,
-        20,
-        258,
-        60,
+        30,
+        268,
+        54,
         24,
         dpi,
         0,
@@ -495,9 +580,9 @@ pub(super) unsafe fn build_hotkeys_tab(
         "BUTTON",
         "Alt",
         WS_TABSTOP | BS_AUTOCHECKBOX,
-        85,
-        258,
-        55,
+        88,
+        268,
+        50,
         24,
         dpi,
         0,
@@ -509,9 +594,9 @@ pub(super) unsafe fn build_hotkeys_tab(
         "BUTTON",
         "Shift",
         WS_TABSTOP | BS_AUTOCHECKBOX,
-        145,
-        258,
-        65,
+        142,
+        268,
+        62,
         24,
         dpi,
         0,
@@ -523,10 +608,24 @@ pub(super) unsafe fn build_hotkeys_tab(
         "BUTTON",
         "Win",
         WS_TABSTOP | BS_AUTOCHECKBOX,
-        215,
-        258,
-        55,
+        208,
+        268,
+        54,
         24,
+        dpi,
+        0,
+        font,
+    );
+    let lbl_hk_key = create_ctrl_tracked(
+        hwnd,
+        layouts,
+        "STATIC",
+        t("settings.hotkeys.key_label"),
+        0,
+        280,
+        248,
+        115,
+        18,
         dpi,
         0,
         font,
@@ -537,24 +636,33 @@ pub(super) unsafe fn build_hotkeys_tab(
         "COMBOBOX",
         "",
         WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
-        275,
-        256,
-        120,
+        280,
+        268,
+        115,
         220,
         dpi,
         0,
         font,
     );
-    let vk_labels: Vec<&str> = VK_CHOICES.iter().map(|&(_, l)| l).collect();
+    let vk_labels: Vec<&str> = VK_CHOICES
+        .iter()
+        .map(|&(code, label)| {
+            if code == 0 {
+                t("settings.hotkeys.none")
+            } else {
+                label
+            }
+        })
+        .collect();
     add_combo_items(cmb_hk_key, &vk_labels, 0);
     let btn_hk_apply = create_ctrl_tracked(
         hwnd,
         layouts,
         "BUTTON",
-        "Set",
+        t("settings.hotkeys.set"),
         WS_TABSTOP | BS_PUSHBUTTON,
         402,
-        256,
+        268,
         46,
         24,
         dpi,
@@ -565,10 +673,10 @@ pub(super) unsafe fn build_hotkeys_tab(
         hwnd,
         layouts,
         "BUTTON",
-        "Clear",
+        t("settings.hotkeys.clear"),
         WS_TABSTOP | BS_PUSHBUTTON,
         452,
-        256,
+        268,
         48,
         24,
         dpi,
@@ -576,11 +684,14 @@ pub(super) unsafe fn build_hotkeys_tab(
         font,
     );
     let page = vec![
+        lbl_hotkeys,
         lb_hotkeys,
+        grp_modifiers,
         chk_hk_ctrl,
         chk_hk_alt,
         chk_hk_shift,
         chk_hk_win,
+        lbl_hk_key,
         cmb_hk_key,
         btn_hk_apply,
         btn_hk_clear,
@@ -596,6 +707,28 @@ pub(super) unsafe fn build_hotkeys_tab(
     (controls, page)
 }
 
+pub(super) unsafe fn build_error_label(
+    hwnd: HWND,
+    layouts: &mut Vec<ControlLayout>,
+    font: HFONT,
+    dpi: i32,
+) -> HWND {
+    create_ctrl_tracked(
+        hwnd,
+        layouts,
+        "STATIC",
+        "",
+        WS_VISIBLE,
+        20,
+        326,
+        485,
+        24,
+        dpi,
+        ID_ERROR_LABEL,
+        font,
+    )
+}
+
 pub(super) unsafe fn build_action_buttons(
     hwnd: HWND,
     layouts: &mut Vec<ControlLayout>,
@@ -607,10 +740,10 @@ pub(super) unsafe fn build_action_buttons(
         hwnd,
         layouts,
         "BUTTON",
-        "OK",
+        t("settings.btn.ok"),
         WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
         320,
-        340,
+        358,
         85,
         28,
         dpi,
@@ -621,10 +754,10 @@ pub(super) unsafe fn build_action_buttons(
         hwnd,
         layouts,
         "BUTTON",
-        "Cancel",
+        t("settings.btn.cancel"),
         WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
         415,
-        340,
+        358,
         85,
         28,
         dpi,
@@ -716,8 +849,8 @@ pub(super) fn update_hotkey_listbox_row(controls: HotkeyControls, idx: usize, sl
     unsafe {
         let line = format!(
             "{}  ->  {}",
-            HOTKEY_SLOT_NAMES[idx],
-            format_hotkey(slot.0, slot.1)
+            t(HOTKEY_SLOT_NAMES[idx]),
+            format_hotkey_localized(slot.0, slot.1)
         );
         let w = crate::i18n::wide_nul(&line);
         SendMessageW(controls.lb_hotkeys, LB_DELETESTRING, idx, 0);
@@ -750,10 +883,12 @@ pub(super) fn read_controls_snapshot(
     capture: CaptureControls,
     output: OutputControls,
     general: GeneralControls,
-) -> ControlsSnapshot {
+) -> Result<ControlsSnapshot, ValidationError> {
     unsafe {
         let delay_str = get_window_string(capture.edit_delay);
-        let delay_seconds = delay_str.trim().parse::<i8>().unwrap_or(0).clamp(0, 30);
+        let template_str = get_window_string(output.edit_template);
+        let (delay_seconds, filename_template) = validate_inputs(&delay_str, &template_str)?;
+
         let include_cursor = is_checked(capture.chk_cursor);
         let auto_copy_to_clipboard = is_checked(capture.chk_autocopy);
         let preview_in_editor = is_checked(capture.chk_preview);
@@ -763,7 +898,6 @@ pub(super) fn read_controls_snapshot(
         let dest_idx = SendMessageW(output.cmb_dest, CB_GETCURSEL, 0, 0).max(0) as usize;
         let destination = destination_from_index(dest_idx);
         let auto_save_dir = get_window_string(output.edit_dir).trim().to_string();
-        let filename_template = get_window_string(output.edit_template).trim().to_string();
         let fmt_idx = SendMessageW(output.cmb_format, CB_GETCURSEL, 0, 0).max(0) as usize;
         let output_format = format_from_index(fmt_idx);
 
@@ -772,12 +906,7 @@ pub(super) fn read_controls_snapshot(
         let icon_idx = SendMessageW(general.cmb_icon, CB_GETCURSEL, 0, 0).clamp(0, 3) as i8;
         let icon_size = IconSize::from_i8(icon_idx).unwrap_or_default();
 
-        let _ = SetWindowTextW(
-            capture.edit_delay,
-            crate::i18n::wide_nul(&delay_seconds.to_string()).as_ptr(),
-        );
-
-        ControlsSnapshot {
+        Ok(ControlsSnapshot {
             delay_seconds,
             include_cursor,
             auto_copy_to_clipboard,
@@ -790,7 +919,7 @@ pub(super) fn read_controls_snapshot(
             output_format,
             language_no,
             icon_size,
-        }
+        })
     }
 }
 
@@ -803,9 +932,7 @@ pub(super) fn apply_controls_snapshot(state: &mut SettingsDialogState, snap: Con
     state.start_to_tray = snap.start_to_tray;
     state.destination = snap.destination;
     state.auto_save_dir = snap.auto_save_dir;
-    if !snap.filename_template.is_empty() {
-        state.filename_template = snap.filename_template;
-    }
+    state.filename_template = snap.filename_template;
     state.output_format = snap.output_format;
     state.language_no = snap.language_no;
     state.icon_size = snap.icon_size;

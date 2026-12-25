@@ -11,9 +11,11 @@ mod image;
 mod main_panel;
 mod preview;
 mod probe;
+mod save_worker;
 pub mod settings_dialog;
 mod shell;
 mod win32_gdi;
+mod win32_tooltip;
 mod winvis;
 
 use std::panic::PanicHookInfo;
@@ -216,11 +218,11 @@ fn main() {
             Some(r) => {
                 // Write the PNG (BGR -> RGB), mirroring save_debug_png.
                 let mut rgb = r.pixels.clone();
-                for px in rgb.chunks_exact_mut(3) {
+                for px in rgb.as_chunks_mut::<3>().0 {
                     px.swap(0, 2);
                 }
                 let mut rgba = Vec::with_capacity((r.width * r.height * 4) as usize);
-                for p in rgb.chunks_exact(3) {
+                for p in rgb.as_chunks::<3>().0 {
                     rgba.extend_from_slice(&[p[0], p[1], p[2], 255]);
                 }
                 let img =

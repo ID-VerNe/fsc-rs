@@ -32,6 +32,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::capture::freeze::{DesktopRect, FrozenDesktop};
 use crate::capture::overlay::CaptureResult;
+use crate::capture::overlay_win32::{hiword_i16, loword_i16};
 use crate::config::ProgramSettings;
 use crate::win32_gdi::DibSection;
 
@@ -131,14 +132,6 @@ pub fn crop_rect_bgr(master: &[u8], stride: usize, x: i32, y: i32, w: i32, h: i3
         pixels[dst..dst + row_bytes].copy_from_slice(&master[src..src + row_bytes]);
     }
     pixels
-}
-
-fn loword_i16(lp: LPARAM) -> i32 {
-    (lp as usize & 0xFFFF) as u16 as i16 as i32
-}
-
-fn hiword_i16(lp: LPARAM) -> i32 {
-    ((lp as usize >> 16) & 0xFFFF) as u16 as i16 as i32
 }
 
 /// Entry point for Fixed-Size Region capture.
@@ -308,6 +301,7 @@ fn finish_accept(st: &mut FixedState) {
         width: st.rect_w,
         height: st.rect_h,
         pixels,
+        output_override: Default::default(),
     });
     st.done = true;
     unsafe {
@@ -403,7 +397,7 @@ fn paint_overlay(st: &FixedState) {
 
         // Draw crisp red frame around the fixed-size box.
         let pen_w = if st.dpi >= 192 { 3 } else { 2 };
-        let pen = CreatePen(PS_SOLID as i32, pen_w, FRAME_COLOR);
+        let pen = CreatePen(PS_SOLID, pen_w, FRAME_COLOR);
         if !pen.is_null() {
             let old_pen = SelectObject(st.work.dc(), pen as _);
             let old_brush = SelectObject(st.work.dc(), GetStockObject(NULL_BRUSH));

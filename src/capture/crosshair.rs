@@ -42,14 +42,9 @@ pub fn format_coords(x: i32, y: i32) -> String {
 /// Compute HUD top-left `(x, y)` in screen coordinates near the cursor,
 /// flipping inside the monitor when near edges.
 pub fn hud_origin_for_cursor(
-    cx: i32,
-    cy: i32,
-    hud_w: i32,
-    hud_h: i32,
-    mon_l: i32,
-    mon_t: i32,
-    mon_r: i32,
-    mon_b: i32,
+    (cx, cy): (i32, i32),
+    (hud_w, hud_h): (i32, i32),
+    (mon_l, mon_t, mon_r, mon_b): (i32, i32, i32, i32),
 ) -> (i32, i32) {
     let gap = 14;
     let mut x = cx + gap;
@@ -247,7 +242,7 @@ fn paint_crosshair(st: &CrosshairState) {
         let lx = st.cursor.x - st.desktop.left;
         let ly = st.cursor.y - st.desktop.top;
         let pen_w = if st.thin { 1 } else { 2 };
-        let pen = CreatePen(PS_SOLID as i32, pen_w, LINE_COLOR);
+        let pen = CreatePen(PS_SOLID, pen_w, LINE_COLOR);
         if !pen.is_null() {
             let old_pen = SelectObject(hdc, pen as _);
             MoveToEx(hdc, 0, ly, ptr::null_mut());
@@ -264,14 +259,9 @@ fn paint_crosshair(st: &CrosshairState) {
         let hud_h = s(24);
         let mon = crate::capture::tips::monitor_at(st.cursor.x, st.cursor.y);
         let (sx, sy) = hud_origin_for_cursor(
-            st.cursor.x,
-            st.cursor.y,
-            hud_w,
-            hud_h,
-            mon.left,
-            mon.top,
-            mon.right,
-            mon.bottom,
+            (st.cursor.x, st.cursor.y),
+            (hud_w, hud_h),
+            (mon.left, mon.top, mon.right, mon.bottom),
         );
         let hx = sx - st.desktop.left;
         let hy = sy - st.desktop.top;
@@ -333,9 +323,32 @@ unsafe extern "system" fn mouse_ll_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
 unsafe extern "system" fn kbd_ll_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let info = lp as *const KBDLLHOOKSTRUCT;
-        if !info.is_null() && wp as u32 == 0x0100 && (*info).vkCode == 0x1B {
-            close_crosshair();
-            return 1;
+        if !info.is_null() && wp as u32 == 0x0100 {
+            if crate::capture::a11y::has_screen_reader_or_os_modifier() {
+                return CallNextHookEx(ptr::null_mut(), code, wp, lp);
+            }
+            let vk = (*info).vkCode as u16;
+            match vk {
+                0x1B => {
+                    close_crosshair();
+                    return 1;
+                }
+                0x23..=0x28 => {
+                    // VK_END, VK_HOME, VK_LEFT..VK_DOWN
+                    let (shift, ctrl) = crate::capture::a11y::current_modifiers();
+                    let desktop = crate::capture::freeze::DesktopRect::virtual_screen();
+                    if let Some((nx, ny)) =
+                        crate::capture::a11y::move_cursor_by_key(vk, shift, ctrl, desktop)
+                    {
+                        with_state(|st| {
+                            st.cursor = POINT { x: nx, y: ny };
+                            InvalidateRect(st.hwnd, ptr::null(), 0);
+                        });
+                        return 1;
+                    }
+                }
+                _ => {}
+            }
         }
     }
     CallNextHookEx(ptr::null_mut(), code, wp, lp)
@@ -378,7 +391,7 @@ mod tests {
 
     #[test]
     fn hud_origin_flips_at_edges() {
-        let (x, y) = hud_origin_for_cursor(1900, 1070, 120, 24, 0, 0, 1920, 1080);
+        let (x, y) = hud_origin_for_cursor((1900, 1070), (120, 24), (0, 0, 1920, 1080));
         assert!(x + 120 <= 1920);
         assert!(y + 24 <= 1080);
         assert!(x < 1900 && y < 1070);

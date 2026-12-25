@@ -1,6 +1,6 @@
 use super::ops;
-use super::render::dib_header;
-use super::selection::{point_in_selection, DragMode, SelBox, SelHandle, Tab};
+use super::render::{clip_stretch_blt, dib_header, ClippedBlit};
+use super::selection::{point_in_selection, DragMode, SelBox, SelHandle, SelectionMask, Tab};
 use super::*;
 
 /// The view rect must never upscale a small image when fitted, and must
@@ -9,7 +9,7 @@ use super::*;
 fn fitted_view_is_centred_and_not_upscaled() {
     let mut p = Preview {
         hwnd: std::ptr::null_mut(),
-        image: Some(RgbaImage::new(100, 50)),
+        image: Some(Arc::new(RgbaImage::new(100, 50))),
         tabs: Vec::new(),
         active_tab: 0,
         sel: None,
@@ -21,16 +21,19 @@ fn fitted_view_is_centred_and_not_upscaled() {
         hbmp: std::ptr::null_mut(),
         mem_dc: std::ptr::null_mut(),
         bits: std::ptr::null_mut(),
+        gdi: GdiCache::empty(),
         zoom: 100.0,
         fit: true,
         scroll: (0, 0),
-        settings: crate::config::ProgramSettings::default(),
         draw_requested: false,
         closed: false,
         editor: None,
         last_saved: None,
         vis: VisState::new(),
         opened_at: None,
+        tooltip: crate::win32_tooltip::TooltipHost::empty(),
+        tooltip_state: None,
+        status_message: None,
     };
     // Without a real window GetClientRect fails, so exercise the maths
     // through a fake rect by checking the pure part: zoom selection.
@@ -114,14 +117,14 @@ fn restored_geometry_is_kept_fully_on_screen() {
     // 2066x1055 saved at x=1968 on a 2560x1440 desktop used to leave
     // 1000 px of the frame off the right edge because only x was
     // clamped. The size and origin must both be clamped.
-    let (x, y, w, h) = clamp_geometry(1968, 154, 2066, 1055, 0, 0, 2560, 1440);
+    let (x, y, w, h) = clamp_geometry((1968, 154, 2066, 1055), (0, 0, 2560, 1440));
     assert!(x + w <= 2560, "right edge {} > 2560", x + w);
     assert!(y + h <= 1440, "bottom edge {} > 1440", y + h);
     assert_eq!(w, 2066);
     assert_eq!(h, 1055);
 
     // A window larger than the desktop is shrunk, not just moved.
-    let (x, y, w, h) = clamp_geometry(5000, 5000, 5000, 4000, 0, 0, 2560, 1440);
+    let (x, y, w, h) = clamp_geometry((5000, 5000, 5000, 4000), (0, 0, 2560, 1440));
     assert_eq!((w, h), (2520, 1360));
     assert_eq!((x, y), (40, 80));
 }
@@ -261,16 +264,19 @@ fn saved_result_is_consumed_and_recorded() {
         hbmp: std::ptr::null_mut(),
         mem_dc: std::ptr::null_mut(),
         bits: std::ptr::null_mut(),
+        gdi: GdiCache::empty(),
         zoom: 100.0,
         fit: true,
         scroll: (0, 0),
-        settings: crate::config::ProgramSettings::default(),
         draw_requested: false,
         closed: false,
         editor: None,
         last_saved: None,
         vis: VisState::new(),
         opened_at: None,
+        tooltip: crate::win32_tooltip::TooltipHost::empty(),
+        tooltip_state: None,
+        status_message: None,
     };
 
     assert!(p.last_saved.is_none());
@@ -288,7 +294,7 @@ fn saved_result_is_consumed_and_recorded() {
 fn preview_for_test(image: Option<RgbaImage>) -> Preview {
     Preview {
         hwnd: std::ptr::null_mut(),
-        image,
+        image: image.map(Arc::new),
         tabs: Vec::new(),
         active_tab: 0,
         sel: None,
@@ -300,32 +306,47 @@ fn preview_for_test(image: Option<RgbaImage>) -> Preview {
         hbmp: std::ptr::null_mut(),
         mem_dc: std::ptr::null_mut(),
         bits: std::ptr::null_mut(),
+        gdi: GdiCache::empty(),
         zoom: 100.0,
         fit: true,
         scroll: (0, 0),
-        settings: crate::config::ProgramSettings::default(),
         draw_requested: false,
         closed: false,
         editor: None,
         last_saved: None,
         vis: VisState::new(),
         opened_at: None,
+        tooltip: crate::win32_tooltip::TooltipHost::empty(),
+        tooltip_state: None,
+        status_message: None,
     }
 }
 
-/// After a successful Ctrl+C copy, close the current tab; when it is the
-/// last tab (or there are no tabs), close the preview window. A failed copy
-/// must leave the tab and window open.
+/// After a successful Copy-and-Close (`Ctrl+Shift+C`), close the current tab;
+/// when it is the last tab (or there are no tabs), close the preview window. A
+/// failed copy must leave the tab and window open.
 #[test]
 fn ctrl_closes_the_preview_only_on_a_successful_copy() {
     let mut p = preview_for_test(Some(RgbaImage::new(8, 4)));
 
-    p.request_close_after_copy(true);
-    assert!(p.closed, "a successful copy must close the preview");
+    p.finish_copy_with_feedback(true, true);
+    assert!(
+        p.closed,
+        "a successful Copy and Close must close the preview"
+    );
+    assert!(
+        p.status_message.is_none(),
+        "closing the last tab skips setting a transient status message"
+    );
 
     let mut failed = preview_for_test(None);
-    failed.request_close_after_copy(false);
-    assert!(!failed.closed, "a failed copy must not close the preview");
+    failed.finish_copy_with_feedback(false, true);
+    assert!(
+        !failed.closed,
+        "a failed Copy and Close must not close the preview"
+    );
+    assert!(failed.status_message.is_none());
+    PENDING_ACTIONS.with(|q| q.borrow_mut().clear());
 
     let mut multi = preview_for_test(Some(RgbaImage::new(8, 4)));
     multi.tabs = vec![
@@ -333,13 +354,56 @@ fn ctrl_closes_the_preview_only_on_a_successful_copy() {
         Tab::new("t2".into(), RgbaImage::new(4, 4)),
     ];
     multi.active_tab = 1;
-    multi.request_close_after_copy(true);
+    multi.finish_copy_with_feedback(true, true);
     assert!(!multi.closed, "closing one of two tabs keeps preview open");
     assert_eq!(multi.tabs.len(), 1);
     assert_eq!(multi.active_tab, 0);
+    assert_eq!(
+        multi.status_message.as_deref(),
+        Some(crate::i18n::t("prev.status_copied"))
+    );
 
-    multi.request_close_after_copy(true);
+    multi.finish_copy_with_feedback(true, true);
     assert!(multi.closed, "closing the last tab closes the preview");
+    assert!(multi.status_message.is_none());
+}
+
+#[test]
+fn copy_with_feedback_keeps_tab_open_and_sets_status_message() {
+    let mut p = preview_for_test(Some(RgbaImage::new(8, 4)));
+    p.tabs = vec![Tab::new("t1".into(), RgbaImage::new(8, 4))];
+    p.active_tab = 0;
+
+    p.finish_copy_with_feedback(true, false);
+    assert!(!p.closed, "Ctrl+C copy must keep the preview window open");
+    assert_eq!(p.tabs.len(), 1, "Ctrl+C copy must keep the active tab open");
+    assert_eq!(
+        p.status_message.as_deref(),
+        Some(crate::i18n::t("prev.status_copied"))
+    );
+
+    p.clear_status_message();
+    assert!(
+        p.status_message.is_none(),
+        "STATUS_CLEAR_TIMER handler clears the transient status message"
+    );
+
+    // A failed copy (no image loaded) must not close or set a success status.
+    PENDING_ACTIONS.with(|q| q.borrow_mut().clear());
+    let mut no_img = preview_for_test(None);
+    assert!(!no_img.copy_with_feedback(false));
+    assert!(!no_img.closed);
+    assert!(no_img.status_message.is_none());
+    PENDING_ACTIONS.with(|q| {
+        let mut actions = q.borrow_mut();
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, DeferredAction::MessageBoxError { .. })),
+            "failed copy must queue a MessageBoxError notification"
+        );
+        actions.clear();
+    });
 }
 
 /// Issue #52: `copy_selection` reports failure before touching the
@@ -709,16 +773,57 @@ fn cjk_tab_name_truncation_counts_chars_not_bytes() {
 
 #[test]
 fn status_bar_shows_tab_counter_dims_zoom_and_selection() {
-    let s1 = ops::format_status_bar(0, 3, 1920, 1080, "Fit (50%)", None);
+    let s1 = ops::format_status_bar(0, 3, 1920, 1080, "Fit (50%)", None, None);
     assert!(s1.contains("[1/3]"));
     assert!(s1.contains("1920×1080"));
     assert!(s1.contains("Fit (50%)"));
     assert!(!s1.contains("Sel:"));
     assert!(!s1.contains("对象"));
 
-    let s2 = ops::format_status_bar(1, 3, 1920, 1080, "200%", Some((320, 240)));
+    let s2 = ops::format_status_bar(1, 3, 1920, 1080, "200%", Some((320, 240)), None);
     assert!(s2.contains("[2/3]"));
     assert!(s2.contains("Sel: 320×240"));
+}
+
+#[test]
+fn status_bar_renders_transient_status_message() {
+    let baseline = ops::format_status_bar(0, 1, 800, 600, "100%", None, None);
+    let empty = ops::format_status_bar(0, 1, 800, 600, "100%", None, Some(""));
+    assert_eq!(baseline, empty);
+
+    let with_msg =
+        ops::format_status_bar(0, 1, 800, 600, "100%", None, Some("Copied to clipboard"));
+    assert!(with_msg.contains("Copied to clipboard"));
+    assert!(with_msg.contains("[1/1]"));
+    assert!(with_msg.contains("800×600"));
+}
+
+#[test]
+fn copy_i18n_keys_match_between_en_and_zh() {
+    use crate::i18n::{tr, Lang};
+
+    for key in [
+        "menu.copy",
+        "menu.copy_and_close",
+        "prev.status_copied",
+        "err.copy_failed",
+    ] {
+        for lang in Lang::ALL {
+            let val = tr(lang, key);
+            assert!(!val.is_empty(), "{key} must be non-empty in {lang:?}");
+            assert_ne!(val, key, "{key} must not leak key in {lang:?}");
+        }
+    }
+    for lang in Lang::ALL {
+        assert!(
+            tr(lang, "menu.copy").contains("Ctrl+C"),
+            "menu.copy must advertise Ctrl+C in {lang:?}"
+        );
+        assert!(
+            tr(lang, "menu.copy_and_close").contains("Ctrl+Shift+C"),
+            "menu.copy_and_close must advertise Ctrl+Shift+C in {lang:?}"
+        );
+    }
 }
 
 #[test]
@@ -742,4 +847,587 @@ fn save_all_to_base_writes_every_tab_to_disk() {
         let _ = std::fs::remove_file(f);
     }
     let _ = std::fs::remove_dir(&dir);
+}
+
+#[test]
+fn toolbar_button_keys_and_tooltips_resolve_in_both_languages() {
+    let buttons = Preview::toolbar_buttons();
+    let tip_keys = Preview::toolbar_tooltip_keys();
+    assert_eq!(buttons.len(), tip_keys.len());
+    assert_eq!(buttons[11].0, "tb.zoom_out");
+    assert_eq!(buttons[12].0, "tb.zoom_in");
+
+    for lang in crate::i18n::Lang::ALL {
+        assert_eq!(crate::i18n::tr(lang, buttons[11].0), "-");
+        assert_eq!(crate::i18n::tr(lang, buttons[12].0), "+");
+        for &(key, _, _) in &buttons {
+            let text = crate::i18n::tr(lang, key);
+            assert!(
+                !text.is_empty(),
+                "toolbar button key {key} empty in {lang:?}"
+            );
+            assert_ne!(text, key, "toolbar button key {key} leaked in {lang:?}");
+        }
+        for &tip_key in &tip_keys {
+            let text = crate::i18n::tr(lang, tip_key);
+            assert!(
+                !text.is_empty(),
+                "toolbar tooltip key {tip_key} empty in {lang:?}"
+            );
+            assert_ne!(
+                text, tip_key,
+                "toolbar tooltip key {tip_key} leaked in {lang:?}"
+            );
+        }
+        for key in ["prev.tab_close_tip", "prev.tab_new_tip"] {
+            let text = crate::i18n::tr(lang, key);
+            assert!(!text.is_empty(), "tab tooltip key {key} empty in {lang:?}");
+            assert_ne!(text, key, "tab tooltip key {key} leaked in {lang:?}");
+        }
+    }
+}
+
+#[test]
+fn preview_tooltip_specs_match_toolbar_layout_and_handle_narrow_truncation() {
+    let slots = Preview::toolbar_buttons();
+    for tier in IconSize::ALL {
+        let client_w = 1000;
+        let tabs = 3;
+        let specs = preview_tooltip_specs(tier, client_w, tabs);
+        let laid = toolbar_layout(tier, client_w, &slots);
+        // 16 toolbar buttons + 3 tab close X + 1 plus button.
+        assert_eq!(specs.len(), laid.len() + tabs + 1);
+        for (spec, btn) in specs.iter().zip(laid.iter()) {
+            assert_eq!(spec.0, btn.idx as u32);
+            assert_eq!(spec.1.left, btn.left);
+            assert_eq!(spec.1.top, btn.top);
+            assert_eq!(spec.1.right, btn.left + btn.w);
+            assert_eq!(spec.1.bottom, btn.top + btn.h);
+        }
+        // Every rect must stay within client bounds and not overlap another.
+        for (i, (_, a, _)) in specs.iter().enumerate() {
+            assert!(a.left >= 0 && a.top >= 0);
+            assert!(a.right > a.left && a.bottom > a.top);
+            assert!(
+                a.right <= client_w,
+                "tier {tier:?} rect {i} overflows width"
+            );
+            assert!(
+                a.bottom <= TOOLBAR_H + TAB_H,
+                "tier {tier:?} rect {i} overflows chrome band"
+            );
+            for (j, (_, b, _)) in specs.iter().enumerate().skip(i + 1) {
+                let overlap =
+                    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+                assert!(!overlap, "tier {tier:?} tooltip rects {i} and {j} overlap");
+            }
+        }
+    }
+
+    // Narrow window: truncated toolbar buttons and overflowing tabs are omitted.
+    let narrow_w = 180;
+    let narrow_specs = preview_tooltip_specs(IconSize::Small, narrow_w, 5);
+    let narrow_laid = toolbar_layout(IconSize::Small, narrow_w, &slots);
+    assert!(narrow_laid.len() < slots.len());
+    // With 180 px width, 1 tab (6 + 128 = 134 <= 150) fits, second (136 + 128 > 150) does not,
+    // and plus button (136..158 <= 180) fits.
+    assert_eq!(narrow_specs.len(), narrow_laid.len() + 1 + 1);
+    for (_, rc, _) in &narrow_specs {
+        assert!(rc.right <= narrow_w);
+    }
+}
+
+#[test]
+fn preview_two_click_selection_and_click_grab_move_resize() {
+    let mut p = preview_for_test(Some(RgbaImage::new(200, 120)));
+    p.fit = false;
+    p.zoom = 100.0;
+
+    // Without a Win32 HWND, test direct DragMode transitions and keyboard helpers.
+    p.drag_mode = DragMode::NewSelection {
+        origin: (10, 10),
+        press_client: (10, 10),
+        moved: false,
+    };
+    p.finish_selection();
+    assert_eq!(p.drag_mode, DragMode::ClickSelect { origin: (10, 10) });
+    assert!(p.is_dragging());
+
+    // Cancel clears the in-flight click-select without closing the preview.
+    assert!(p.cancel_active_interaction());
+    assert_eq!(p.drag_mode, DragMode::None);
+    assert!(p.sel.is_none());
+
+    // Set a selection and verify keyboard nudge & resize helpers.
+    p.sel = Some(SelBox {
+        l: 10,
+        t: 20,
+        r: 60,
+        b: 70,
+    });
+    assert!(p.nudge_selection(5, -10));
+    assert_eq!(
+        p.sel,
+        Some(SelBox {
+            l: 15,
+            t: 10,
+            r: 65,
+            b: 60,
+        })
+    );
+    assert!(p.resize_selection_by(10, 15));
+    assert_eq!(
+        p.sel,
+        Some(SelBox {
+            l: 15,
+            t: 10,
+            r: 75,
+            b: 75,
+        })
+    );
+
+    // Click-grab handle resize transitions on release without drag, and Esc restores orig.
+    let orig = p.sel.unwrap();
+    p.drag_mode = DragMode::ResizeHandle {
+        handle: SelHandle::Se,
+        orig,
+        press_client: (75, 75),
+        moved: false,
+    };
+    p.finish_selection();
+    assert_eq!(
+        p.drag_mode,
+        DragMode::ClickResize {
+            handle: SelHandle::Se,
+            orig,
+        }
+    );
+    p.sel = Some(SelBox {
+        l: 15,
+        t: 10,
+        r: 120,
+        b: 100,
+    });
+    assert!(p.cancel_active_interaction());
+    assert_eq!(p.sel, Some(orig));
+    assert_eq!(p.drag_mode, DragMode::None);
+}
+
+#[test]
+fn per_tab_dirty_tracks_preview_edits_draw_accept_paste_and_save_clearing() {
+    let img1 = RgbaImage::new(8, 6);
+    let img2 = RgbaImage::new(6, 4);
+    let mut p = preview_for_test(Some(img1.clone()));
+    p.tabs = vec![
+        Tab::new("T1".into(), img1.clone()),
+        Tab::new("T2".into(), img2.clone()),
+    ];
+    p.active_tab = 0;
+
+    // Clean tabs close immediately without confirmation.
+    assert!(!p.has_dirty_tabs());
+    assert_eq!(p.request_close_window(), CloseDecision::CloseImmediately);
+    assert!(p.closed);
+    p.closed = false;
+
+    // A Preview pixel edit marks only the active tab dirty and requires confirmation.
+    p.rotate_cw();
+    assert!(p.tabs[0].dirty);
+    assert!(!p.tabs[1].dirty);
+    assert!(p.has_dirty_tabs());
+    assert_eq!(p.request_close_window(), CloseDecision::NeedsConfirmation);
+    assert!(!p.closed, "dirty close request must not close immediately");
+
+    // Switching to a clean tab still detects the dirty inactive tab.
+    p.switch_tab(1);
+    assert!(p.has_dirty_tabs());
+    assert_eq!(p.request_close_window(), CloseDecision::NeedsConfirmation);
+
+    // Accepting Draw pixels on tab 1 marks tab 1 dirty too.
+    p.apply_draw_accepted(RgbaImage::new(6, 4));
+    assert!(p.tabs[1].dirty);
+
+    // Saving tab 1 to disk clears tab 1's dirty flag while tab 0 stays dirty.
+    let dir = std::env::temp_dir().join(format!("fsc-rs-dirty-tab-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let path1 = dir.join("tab1.png");
+    p.save_to(&path1).expect("save tab 1");
+    assert!(!p.tabs[1].dirty, "save_to must clear active tab dirty flag");
+    assert!(p.tabs[0].dirty, "inactive dirty tab must stay dirty");
+    assert!(p.has_dirty_tabs());
+
+    // Saving all tabs clears every tab's dirty flag.
+    let base = dir.join("all.png");
+    let written = p.save_all_to_base(&base).expect("save all tabs");
+    assert!(!p.has_dirty_tabs(), "save_all_to_base must clear all tabs");
+    assert_eq!(p.request_close_window(), CloseDecision::CloseImmediately);
+    assert!(p.closed);
+    p.closed = false;
+
+    // Pasting creates a dirty tab.
+    p.add_pasted_tab(RgbaImage::new(4, 4));
+    assert!(p.tabs.last().unwrap().dirty);
+    assert!(p.has_dirty_tabs());
+    assert_eq!(p.request_close_window(), CloseDecision::NeedsConfirmation);
+
+    // Drain any queued deferred actions from thread-local queue (no-op in headless test).
+    PENDING_ACTIONS.with(|q| q.borrow_mut().clear());
+    let _ = std::fs::remove_file(&path1);
+    for f in written {
+        let _ = std::fs::remove_file(f);
+    }
+    let _ = std::fs::remove_dir(&dir);
+}
+
+// --- Batch A Performance & Correctness Tests (Issue #120) -----------------
+
+#[test]
+fn arc_undo_stack_shares_frames_without_deep_copy_across_tab_switches() {
+    let img1 = RgbaImage::new(64, 64);
+    let img2 = RgbaImage::new(32, 32);
+
+    let mut p = preview_for_test(Some(img1));
+    let initial_arc = Arc::clone(p.image.as_ref().unwrap());
+    p.tabs = vec![
+        Tab::new("Tab1".into(), Arc::clone(&initial_arc)),
+        Tab::new("Tab2".into(), img2),
+    ];
+    p.active_tab = 0;
+
+    // Fill the undo stack up to MAX_UNDO.
+    for i in 0..selection::MAX_UNDO {
+        let mut frame = RgbaImage::new(64, 64);
+        frame.put(0, 0, [i as u8, 10, 20, 255]);
+        p.apply_image_edit(frame);
+    }
+    assert_eq!(p.undo.len(), selection::MAX_UNDO);
+
+    // Every undo entry in Preview and Tab must share the exact same Arc allocation.
+    let undo_ptrs: Vec<*const RgbaImage> = p.undo.iter().map(Arc::as_ptr).collect();
+    let cur_ptr = Arc::as_ptr(p.image.as_ref().unwrap());
+    assert!(Arc::ptr_eq(p.image.as_ref().unwrap(), &p.tabs[0].image));
+    for (a, b) in p.undo.iter().zip(p.tabs[0].undo.iter()) {
+        assert!(Arc::ptr_eq(a, b), "sync_active_tab must share Arc frames");
+    }
+
+    // Switch away and back: zero pixel buffers cloned, identical Arc pointers restored.
+    p.switch_tab(1);
+    p.switch_tab(0);
+    assert_eq!(Arc::as_ptr(p.image.as_ref().unwrap()), cur_ptr);
+    let restored_ptrs: Vec<*const RgbaImage> = p.undo.iter().map(Arc::as_ptr).collect();
+    assert_eq!(
+        restored_ptrs, undo_ptrs,
+        "switch_tab must not deep-copy undo frames"
+    );
+
+    // Undo and redo move Arcs without reallocating.
+    let expected_prev = *undo_ptrs.last().unwrap();
+    assert!(p.undo());
+    assert_eq!(Arc::as_ptr(p.image.as_ref().unwrap()), expected_prev);
+    assert_eq!(Arc::as_ptr(p.redo.last().unwrap()), cur_ptr);
+    assert!(p.redo());
+    assert_eq!(Arc::as_ptr(p.image.as_ref().unwrap()), cur_ptr);
+}
+
+#[test]
+fn selection_mask_matches_point_in_selection_bit_for_bit() {
+    let sel = SelBox {
+        l: 4,
+        t: 6,
+        r: 72,
+        b: 58,
+    };
+    let concave = [
+        (6, 8),
+        (68, 8),
+        (68, 20),
+        (24, 20),
+        (24, 42),
+        (68, 42),
+        (68, 54),
+        (6, 54),
+    ];
+    let hourglass = [(8, 8), (66, 52), (66, 8), (8, 52)];
+
+    for poly in [&concave[..], &hourglass[..]] {
+        let mask = SelectionMask::new(sel, SelMode::Freehand, poly);
+        for y in (sel.t - 2)..(sel.b + 2) {
+            for x in (sel.l - 2)..(sel.r + 2) {
+                assert_eq!(
+                    mask.contains(x, y),
+                    point_in_selection(x, y, sel, SelMode::Freehand, poly),
+                    "mismatch at ({x}, {y})"
+                );
+            }
+        }
+    }
+
+    // Analytic shapes (Oval, RoundRect, Rect) also delegate identically.
+    for mode in [SelMode::Rect, SelMode::Oval, SelMode::RoundRect] {
+        let mask = SelectionMask::new(sel, mode, &[]);
+        for y in sel.t..sel.b {
+            for x in sel.l..sel.r {
+                assert_eq!(
+                    mask.contains(x, y),
+                    point_in_selection(x, y, sel, mode, &[]),
+                    "mismatch for {mode:?} at ({x}, {y})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn clip_stretch_blt_clips_dirty_rects_and_skips_disjoint_regions() {
+    let dst = RECT {
+        left: 100,
+        top: 120,
+        right: 900,
+        bottom: 520,
+    };
+    let (img_w, img_h) = (1600, 800); // 50% zoom
+
+    // Full repaint returns the exact full image rect.
+    let full_dirty = RECT {
+        left: 0,
+        top: 0,
+        right: 1200,
+        bottom: 800,
+    };
+    assert_eq!(
+        clip_stretch_blt(&dst, &full_dirty, img_w, img_h),
+        Some(ClippedBlit {
+            dst_x: 100,
+            dst_y: 120,
+            dst_w: 800,
+            dst_h: 400,
+            src_x: 0,
+            src_y: 0,
+            src_w: 1600,
+            src_h: 800,
+        })
+    );
+
+    // Disjoint dirty rect (e.g. toolbar band only) skips StretchBlt entirely.
+    let toolbar_dirty = RECT {
+        left: 0,
+        top: 0,
+        right: 1200,
+        bottom: 98,
+    };
+    assert_eq!(clip_stretch_blt(&dst, &toolbar_dirty, img_w, img_h), None);
+
+    // Small interior dirty rect blits only a tight sub-rectangle around it.
+    let small_dirty = RECT {
+        left: 300,
+        top: 220,
+        right: 350,
+        bottom: 270,
+    };
+    let clipped = clip_stretch_blt(&dst, &small_dirty, img_w, img_h).expect("overlaps image");
+    assert!(clipped.dst_x <= small_dirty.left);
+    assert!(clipped.dst_y <= small_dirty.top);
+    assert!(clipped.dst_x + clipped.dst_w >= small_dirty.right);
+    assert!(clipped.dst_y + clipped.dst_h >= small_dirty.bottom);
+    assert!(
+        clipped.src_w < img_w / 4 && clipped.src_h < img_h / 4,
+        "clipped blit must cover only the dirty neighborhood, got {clipped:?}"
+    );
+}
+
+#[test]
+fn tab_strip_layout_and_hit_test_keep_24px_logical_targets_across_dpi() {
+    use super::toolbar::{tab_hit_in, tab_strip_layout, TabHit};
+
+    const {
+        assert!(TAB_H >= crate::dpi::MIN_TARGET_PX);
+    }
+    for (dpi, min_px) in [(96u32, 24), (120, 30), (144, 36), (192, 48)] {
+        let client_w = crate::dpi::scale_i32(800, dpi);
+        let layout = tab_strip_layout(2, client_w, dpi);
+        assert_eq!(layout.tabs.len(), 2);
+        let strip_h = layout.strip_rect.bottom - layout.strip_rect.top;
+        assert!(
+            strip_h >= min_px,
+            "strip height {strip_h} < {min_px} at {dpi} DPI"
+        );
+        for slot in &layout.tabs {
+            let cw = slot.close_rect.right - slot.close_rect.left;
+            let ch = slot.close_rect.bottom - slot.close_rect.top;
+            assert!(
+                cw >= min_px && ch >= min_px,
+                "close rect {cw}x{ch} < {min_px}x{min_px} at {dpi} DPI"
+            );
+            assert_eq!(
+                tab_hit_in(slot.close_rect.left, slot.close_rect.top, 2, client_w, dpi),
+                Some(TabHit::CloseTab(slot.idx))
+            );
+            assert_eq!(
+                tab_hit_in(
+                    slot.close_rect.right - 1,
+                    slot.close_rect.bottom - 1,
+                    2,
+                    client_w,
+                    dpi
+                ),
+                Some(TabHit::CloseTab(slot.idx))
+            );
+            assert_eq!(
+                tab_hit_in(slot.rect.left + 2, slot.rect.top + 2, 2, client_w, dpi),
+                Some(TabHit::SelectTab(slot.idx))
+            );
+        }
+        let pw = layout.plus_rect.right - layout.plus_rect.left;
+        let ph = layout.plus_rect.bottom - layout.plus_rect.top;
+        assert!(
+            pw >= min_px && ph >= min_px,
+            "plus rect {pw}x{ph} < {min_px}x{min_px} at {dpi} DPI"
+        );
+        assert_eq!(
+            tab_hit_in(
+                layout.plus_rect.left,
+                layout.plus_rect.top,
+                2,
+                client_w,
+                dpi
+            ),
+            Some(TabHit::NewTab)
+        );
+        assert_eq!(
+            tab_hit_in(
+                layout.plus_rect.right - 1,
+                layout.plus_rect.bottom - 1,
+                2,
+                client_w,
+                dpi
+            ),
+            Some(TabHit::NewTab)
+        );
+        // Outside strip returns None.
+        assert_eq!(
+            tab_hit_in(
+                layout.plus_rect.left,
+                layout.strip_rect.top - 1,
+                2,
+                client_w,
+                dpi
+            ),
+            None
+        );
+        assert_eq!(
+            tab_hit_in(
+                layout.plus_rect.left,
+                layout.strip_rect.bottom,
+                2,
+                client_w,
+                dpi
+            ),
+            None
+        );
+    }
+
+    // Exercise Preview::tab_click directly on a headless Preview (96 DPI).
+    let mut p = preview_for_test(Some(RgbaImage::new(8, 4)));
+    p.tabs = vec![
+        Tab::new("T1".into(), RgbaImage::new(8, 4)),
+        Tab::new("T2".into(), RgbaImage::new(4, 4)),
+    ];
+    p.active_tab = 0;
+    let layout = tab_strip_layout(2, i32::MAX, crate::dpi::BASE_DPI);
+    // Click second tab body -> switches active tab to 1.
+    assert!(p.tab_click(layout.tabs[1].rect.left + 4, layout.tabs[1].rect.top + 4));
+    assert_eq!(p.active_tab, 1);
+    // Click second tab close X -> closes tab 1, leaving 1 tab.
+    assert!(p.tab_click(
+        layout.tabs[1].close_rect.left + 1,
+        layout.tabs[1].close_rect.top + 1
+    ));
+    assert_eq!(p.tabs.len(), 1);
+}
+
+#[test]
+fn preview_toolbar_layout_keeps_24px_logical_targets_across_dpi() {
+    let slots = Preview::toolbar_buttons();
+    for (dpi, min_px) in [(96u32, 24), (120, 30), (144, 36), (192, 48)] {
+        for tier in IconSize::ALL {
+            let laid = toolbar_layout_for_dpi(tier, i32::MAX, &slots, dpi);
+            assert_eq!(laid.len(), slots.len());
+            for r in laid {
+                assert!(
+                    r.w >= min_px && r.h >= min_px,
+                    "tier {tier:?} at {dpi} DPI slot {} size {}x{} < {min_px}x{min_px}",
+                    r.idx,
+                    r.w,
+                    r.h
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn hit_test_handle_exposes_24px_logical_boxes_and_resolves_small_overlap() {
+    use super::selection::hit_test_handle_in_rect;
+
+    // Large selection: verify all 8 handles expose >= 24x24 logical px hit
+    // boxes across 100%, 125%, 150%, and 200% DPI.
+    for (dpi, tol) in [(96u32, 12), (120, 15), (144, 18), (192, 24)] {
+        let (l, t, r, b) = (100, 100, 400, 300);
+        let mx = (l + r) / 2;
+        let my = (t + b) / 2;
+        let handles = [
+            (SelHandle::Nw, l, t),
+            (SelHandle::N, mx, t),
+            (SelHandle::Ne, r, t),
+            (SelHandle::W, l, my),
+            (SelHandle::E, r, my),
+            (SelHandle::Sw, l, b),
+            (SelHandle::S, mx, b),
+            (SelHandle::Se, r, b),
+        ];
+        for (h, hx, hy) in handles {
+            assert_eq!(
+                hit_test_handle_in_rect(hx - tol, hy - tol, l, t, r, b, dpi),
+                Some(h),
+                "handle {h:?} min corner at {dpi} DPI"
+            );
+            assert_eq!(
+                hit_test_handle_in_rect(hx + tol, hy + tol, l, t, r, b, dpi),
+                Some(h),
+                "handle {h:?} max corner at {dpi} DPI"
+            );
+            assert_eq!(
+                hit_test_handle_in_rect(hx + tol + 1, hy, l, t, r, b, dpi),
+                None,
+                "handle {h:?} outside tolerance at {dpi} DPI"
+            );
+        }
+    }
+
+    // Small selection (20x20 < 48 logical px): overlapping handle hit boxes
+    // must resolve deterministically to the nearest handle center.
+    let (l, t, r, b) = (50, 50, 70, 70);
+    let mx = 60;
+    let my = 60;
+    for (h, hx, hy) in [
+        (SelHandle::Nw, l, t),
+        (SelHandle::N, mx, t),
+        (SelHandle::Ne, r, t),
+        (SelHandle::W, l, my),
+        (SelHandle::E, r, my),
+        (SelHandle::Sw, l, b),
+        (SelHandle::S, mx, b),
+        (SelHandle::Se, r, b),
+    ] {
+        assert_eq!(
+            hit_test_handle_in_rect(hx, hy, l, t, r, b, 96),
+            Some(h),
+            "small selection center for {h:?}"
+        );
+    }
+    // Closer to N (60, 50) than Nw (50, 50).
+    assert_eq!(
+        hit_test_handle_in_rect(57, 50, l, t, r, b, 96),
+        Some(SelHandle::N)
+    );
 }

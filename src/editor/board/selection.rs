@@ -35,11 +35,12 @@ impl Board {
         self.objects.iter().rposition(|o| o.hit_test(ip, tol))
     }
 
-    /// Handle hit tolerance in widget points: half the drawn box plus the
-    /// grab margin. The handle box stays a constant screen size, so this
-    /// does not scale with zoom.
-    fn handle_tol(&self) -> f32 {
-        HANDLE_BOX / 2.0 + HANDLE_GRAB
+    /// Handle hit tolerance in logical points: half the drawn box plus the
+    /// grab margin, clamped to at least [`crate::dpi::MIN_HANDLE_TOL_F32`]
+    /// (12.0 logical px -> 24×24 logical px hit box). The handle box stays a
+    /// constant logical screen size, so this does not scale with zoom.
+    pub fn handle_tol(&self) -> f32 {
+        (HANDLE_BOX / 2.0 + HANDLE_GRAB).max(crate::dpi::MIN_HANDLE_TOL_F32)
     }
 
     /// Click-select (spec 05 §3.2): exclusive by default; Ctrl/Shift keeps
@@ -125,6 +126,7 @@ impl Board {
     }
 
     /// Explicitly enable or disable Eraser axis-lock (spec 07 §6.3, `Ctrl`).
+    #[cfg(test)]
     pub fn set_eraser_axis_lock(&mut self, locked: bool) {
         if locked {
             if self.eraser_axis_lock.is_none() {
@@ -135,6 +137,42 @@ impl Board {
         }
     }
 
+    /// True for tools that support two-click creation (first click sets start
+    /// corner/endpoint, second click sets opposite corner/endpoint without dragging).
+    fn supports_two_click_create(&self) -> bool {
+        self.tool.creates().is_some()
+            && !matches!(
+                self.tool,
+                Tool::PLine | Tool::Polygon | Tool::Polyline | Tool::Eraser | Tool::Number
+            )
+    }
+
+    /// True when a click-to-grab handle resize is waiting for the destination click.
+    pub fn is_handle_grab_active(&self) -> bool {
+        self.handle_grab_active
+    }
+
+    /// Update live preview when hovering during a click-to-grab handle resize.
+    pub fn on_pointer_hover(&mut self, p: Pos2) -> bool {
+        if !self.handle_grab_active || self.state != State::Resizing {
+            return false;
+        }
+        let delta = p - self.drag_last_screen;
+        if delta.length() < 0.5 {
+            return false;
+        }
+        self.drag_last_screen = p;
+        if !self.handle_grab_undo_pushed {
+            self.push_undo(UndoSnapshot::Objects(self.objects.clone()));
+            self.handle_grab_undo_pushed = true;
+        }
+        self.resize_selection(self.resize_handle, delta);
+        if let Some(r) = self.selection_rect() {
+            self.size_readout = Some((r.width().round() as i32, r.height().round() as i32));
+        }
+        true
+    }
+
     /// Mouse-down on the canvas, `p` in widget coordinates.
     ///
     /// The press only decides the gesture (handle / object / rubber band);
@@ -142,6 +180,89 @@ impl Board {
     /// the undo checkpoint for a move / resize is taken at that first
     /// threshold-crossing frame, not on press (issue #12).
     pub fn on_pointer_down(&mut self, p: Pos2, extend: bool) {
+        // Click-to-grab handle resize: second click commits at `p`.
+        if self.handle_grab_active && self.state == State::Resizing {
+            let delta = p - self.drag_last_screen;
+            if delta.length() >= 0.5 {
+                if !self.handle_grab_undo_pushed {
+                    self.push_undo(UndoSnapshot::Objects(self.objects.clone()));
+                    self.handle_grab_undo_pushed = true;
+                }
+                self.resize_selection(self.resize_handle, delta);
+            }
+            self.handle_grab_active = false;
+            self.handle_grab_undo_pushed = false;
+            self.resize_start_bbox = None;
+            self.size_readout = None;
+            self.state = State::Idle;
+            self.pointer_held = false;
+            return;
+        }
+
+        // Two-click non-drag creation: second click commits a shape spanning
+        // `two_click_origin` to `p` without requiring continuous dragging.
+        if let Some(origin_img) = self.two_click_origin.take() {
+            if self.supports_two_click_create() {
+                let ip = self.to_image(p);
+                if (ip - origin_img).length() >= 1.0 {
+                    if let Some(kind) = self.tool.creates() {
+                        let blur = kind == Kind::Blur;
+                        if blur {
+                            self.stroke_dirty_bbox = None;
+                            self.push_undo(UndoSnapshot::Composite {
+                                objects: self.objects.clone(),
+                                pixels: self.pixels.clone().unwrap_or_default(),
+                            });
+                        } else {
+                            self.push_undo(UndoSnapshot::Objects(self.objects.clone()));
+                        }
+                        let mut o = DrawObject::new(
+                            0,
+                            kind,
+                            Geom::Points {
+                                pts: vec![origin_img, ip],
+                                closed: false,
+                            },
+                        );
+                        o.style = self.template(self.tool);
+                        if matches!(kind, Kind::Text | Kind::TextBox) {
+                            o.text = self.text_template(self.tool);
+                        }
+                        apply_create(&mut o, origin_img, ip, self.tool, false);
+                        let idx = self.add_object(o);
+                        self.selected = vec![idx];
+                        if self.tool.edits_text() {
+                            self.begin_text_edit(idx);
+                        }
+                        if blur {
+                            let o = &self.objects[idx];
+                            let style = o.style.clone();
+                            let geom = o.geom.clone();
+                            if let Geom::Box { l, t, r, b, .. } = geom {
+                                let bl = (l.floor() as i64).max(0);
+                                let bt = (t.floor() as i64).max(0);
+                                let br = (r.ceil() as i64).min(self.pixel_w as i64 - 1);
+                                let bb = (b.ceil() as i64).min(self.pixel_h as i64 - 1);
+                                self.blur_rect(bl, bt, br, bb, &style);
+                                self.record_stroke_dirty(bl, bt, br, bb);
+                            }
+                            self.compact_last_stroke_undo();
+                        }
+                        if self.state != State::TextEditing {
+                            self.state = State::Idle;
+                        }
+                        self.pointer_held = false;
+                        self.size_readout = None;
+                        return;
+                    }
+                } else {
+                    // Clicking on the same point cancels two-click creation.
+                    self.pointer_held = false;
+                    return;
+                }
+            }
+        }
+
         // Multi-point PLine / Polygon: subsequent clicks append vertices or
         // close/finish the shape when clicking near the last vertex (or first
         // vertex for Polygon with >= 3 vertices).
@@ -208,14 +329,16 @@ impl Board {
         self.pointer_held = true;
         self.press_local = p;
 
-        // 1. A handle on the current selection beats everything else.
-        if let Some(r) = self.selection_rect() {
-            let sr = self.to_screen_rect(r);
-            if let Some(h) = handle_at(sr, p, self.handle_tol()) {
-                self.resize_handle = h;
-                self.resize_start_bbox = Some(r);
-                self.state = State::Resizing;
-                return;
+        // 1. A handle on the current selection beats everything else in Select mode.
+        if self.tool == Tool::Select {
+            if let Some(r) = self.selection_rect() {
+                let sr = self.to_screen_rect(r);
+                if let Some(h) = handle_at(sr, p, self.handle_tol()) {
+                    self.resize_handle = h;
+                    self.resize_start_bbox = Some(r);
+                    self.state = State::Resizing;
+                    return;
+                }
             }
         }
 
@@ -343,6 +466,12 @@ impl Board {
 
     /// Mouse-move. Returns true when something changed.
     pub fn on_pointer_drag(&mut self, p: Pos2) -> bool {
+        self.on_pointer_drag_with_modifiers(p, false)
+    }
+
+    /// Mouse-move with optional geometry constraint modifier (Shift or Ctrl).
+    /// Returns true when something changed.
+    pub fn on_pointer_drag_with_modifiers(&mut self, p: Pos2, constrain: bool) -> bool {
         if !self.threshold_passed {
             if (p - self.drag_origin_screen).length() <= DRAG_THRESHOLD {
                 return false;
@@ -461,7 +590,7 @@ impl Board {
                     } else {
                         let blur = self.objects.get(i).map(|o| o.kind == Kind::Blur) == Some(true);
                         if let Some(o) = self.objects.get_mut(i) {
-                            apply_create(o, self.drag_origin_image, ip, self.tool);
+                            apply_create(o, self.drag_origin_image, ip, self.tool, constrain);
                         }
                         // The blur region keeps its live box updated and
                         // blurs the pixels beneath it on the fly, so the
@@ -521,6 +650,13 @@ impl Board {
 
     /// Mouse-up, `p` in widget coordinates.
     pub fn on_pointer_up(&mut self, p: Pos2) {
+        // Two-click creation / handle-grab commit on the second press and
+        // already clear `pointer_held`; the matching release must not run the
+        // normal release path (for Text it would immediately commit and leave
+        // TextEditing right after creation).
+        if !self.pointer_held {
+            return;
+        }
         let was_click = !self.threshold_passed;
         match self.state {
             State::Creating => {
@@ -559,6 +695,12 @@ impl Board {
                             if let Some(hit) = self.object_at(p) {
                                 self.tool = Tool::Select;
                                 self.selected = vec![hit];
+                                self.two_click_origin = None;
+                            } else if self.supports_two_click_create() {
+                                // Empty-canvas click arms non-drag two-click
+                                // creation without leaving a phantom object or
+                                // stale undo entry.
+                                self.two_click_origin = Some(self.drag_origin_image);
                             }
                         }
                     } else {
@@ -608,7 +750,23 @@ impl Board {
                     self.state = State::Idle;
                 }
             }
-            State::Dragging | State::Resizing => {
+            State::Dragging => {
+                self.resize_start_bbox = None;
+                self.state = State::Idle;
+            }
+            State::Resizing => {
+                if was_click && !self.handle_grab_active {
+                    // Single click on a resize handle enters click-to-grab mode
+                    // so users can resize with a second click and no dragging
+                    // (WCAG 2.2 SC 2.5.7).
+                    self.handle_grab_active = true;
+                    self.handle_grab_undo_pushed = false;
+                    self.pointer_held = false;
+                    self.size_readout = None;
+                    return;
+                }
+                self.handle_grab_active = false;
+                self.handle_grab_undo_pushed = false;
                 self.resize_start_bbox = None;
                 self.state = State::Idle;
             }
@@ -674,6 +832,7 @@ impl Board {
             object_id: o.id,
             before: Box::new(o.clone()),
             draft: o.text.text.clone(),
+            cursor: o.text.text.len(),
         });
         self.state = State::TextEditing;
     }
@@ -766,10 +925,11 @@ impl Board {
                 | egui::Key::ArrowDown
         );
         if shift && arrow {
+            let step = if ctrl { 10.0 } else { 1.0 };
             let idx = self.selected.clone();
             for i in idx {
                 if let Some(o) = self.objects.get_mut(i) {
-                    o.geom.resize(4, d);
+                    o.geom.resize(4, d * step);
                 }
             }
         } else if ctrl && arrow {
@@ -787,6 +947,21 @@ impl Board {
     pub fn on_escape(&mut self) -> bool {
         if self.text_edit.is_some() {
             self.cancel_text_edit();
+            return true;
+        }
+        if self.two_click_origin.take().is_some() {
+            return true;
+        }
+        if self.handle_grab_active {
+            if self.handle_grab_undo_pushed {
+                self.undo_step();
+            }
+            self.handle_grab_active = false;
+            self.handle_grab_undo_pushed = false;
+            self.resize_start_bbox = None;
+            self.size_readout = None;
+            self.state = State::Idle;
+            self.pointer_held = false;
             return true;
         }
         if self.state != State::Idle {

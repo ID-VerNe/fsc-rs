@@ -1,5 +1,7 @@
 use super::*;
 
+pub(super) type SelectionBboxRgba = ((i64, i64, i64, i64), Vec<u8>);
+
 impl Board {
     // --- canvas selection (spec 07 §10) ------------------------------------
 
@@ -335,7 +337,7 @@ impl Board {
         let pixels = self.pixels.as_mut().unwrap();
         let mut out = vec![0u8; (nw * nh * 4) as usize];
         // Fill the whole new canvas with the background colour.
-        for p in out.chunks_exact_mut(4) {
+        for p in out.as_chunks_mut::<4>().0 {
             p.copy_from_slice(&fill);
         }
         // Paste the old image at the anchored position, clipped to the new
@@ -510,7 +512,7 @@ impl Board {
 
     /// The selection's bounding box and its pixels, top-down RGBA, or
     /// `None` when there is no selection / pixel layer.
-    pub(super) fn selection_bbox_rgba(&self) -> Option<((i64, i64, i64, i64), Vec<u8>)> {
+    pub(super) fn selection_bbox_rgba(&self) -> Option<SelectionBboxRgba> {
         let regions = self.canvas_selection.as_ref()?;
         let pixels = self.pixels.as_ref()?;
         let (w, h) = (self.pixel_w as i64, self.pixel_h as i64);
@@ -653,10 +655,7 @@ impl Board {
             }
             let mut c = raster::Canvas::from_rgba(w, h, std::mem::take(pixels));
             c.blur_region(
-                bg_l as i64,
-                bg_t as i64,
-                bg_r as i64,
-                bg_b as i64,
+                (bg_l as i64, bg_t as i64, bg_r as i64, bg_b as i64),
                 k,
                 true,
                 0,
@@ -678,6 +677,15 @@ impl Board {
         if self.multipoint_active && self.tool != t {
             self.finish_multipoint();
         }
+        if self.tool != t {
+            self.two_click_origin = None;
+            if self.handle_grab_active {
+                self.handle_grab_active = false;
+                self.handle_grab_undo_pushed = false;
+                self.resize_start_bbox = None;
+                self.state = State::Idle;
+            }
+        }
         if t == Tool::Number {
             self.number_seed = (self.objects.len() as u32 + 1).min(99);
         }
@@ -692,6 +700,7 @@ impl Board {
     /// Non-Number objects are untouched — the original's loop also resets
     /// their flags (number=1, letter=0), which in this model are simply
     /// absent, so the observable behaviour is identical.
+    #[cfg(test)]
     pub fn renumber_all(&mut self, value: u32) {
         let value = value.min(99);
         self.push_undo(UndoSnapshot::Objects(self.objects.clone()));

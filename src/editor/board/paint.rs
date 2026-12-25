@@ -47,13 +47,50 @@ pub(super) fn rects_intersect(a: Rect, b: Rect) -> bool {
     !(a.max.x < b.min.x || a.min.x > b.max.x || a.max.y < b.min.y || a.min.y > b.max.y)
 }
 
+/// Lock a box drag endpoint to a 1:1 square anchored at `from`, preserving
+/// negative drag directions.
+fn constrain_square(from: Pos2, to: Pos2) -> Pos2 {
+    let dx = to.x - from.x;
+    let dy = to.y - from.y;
+    let side = dx.abs().max(dy.abs());
+    let sx = if dx < 0.0 { -1.0 } else { 1.0 };
+    let sy = if dy < 0.0 { -1.0 } else { 1.0 };
+    Pos2::new(from.x + sx * side, from.y + sy * side)
+}
+
+/// Snap a line drag endpoint to the nearest 45-degree angle while preserving
+/// the drag length. Zero-length drags return `from` without producing `NaN`.
+fn snap_line_45(from: Pos2, to: Pos2) -> Pos2 {
+    let dx = to.x - from.x;
+    let dy = to.y - from.y;
+    let len = dx.hypot(dy);
+    if len <= f32::EPSILON {
+        return from;
+    }
+    let octant = (dy.atan2(dx) / std::f32::consts::FRAC_PI_4)
+        .round()
+        .rem_euclid(8.0) as u8;
+    let d = std::f32::consts::FRAC_1_SQRT_2;
+    let (ux, uy) = match octant {
+        0 => (1.0, 0.0),
+        1 => (d, d),
+        2 => (0.0, 1.0),
+        3 => (-d, d),
+        4 => (-1.0, 0.0),
+        5 => (-d, -d),
+        6 => (0.0, -1.0),
+        _ => (d, -d),
+    };
+    Pos2::new(from.x + ux * len, from.y + uy * len)
+}
+
 /// Shape the object takes while it is being dragged out.
 ///
 /// Switches on the *kind* the tool creates, not on the tool id: several
 /// tool ids share a kind (Rectangle1/Rectangle2, Ellipse1/Ellipse2,
 /// Line/LLine/PLine), and switching on the tool made the second variant of
 /// each pair fall through to the point-list branch.
-pub(super) fn apply_create(o: &mut DrawObject, from: Pos2, to: Pos2, tool: Tool) {
+pub(super) fn apply_create(o: &mut DrawObject, from: Pos2, to: Pos2, tool: Tool, constrain: bool) {
     match o.kind {
         Kind::Rect
         | Kind::Ellipse
@@ -64,6 +101,11 @@ pub(super) fn apply_create(o: &mut DrawObject, from: Pos2, to: Pos2, tool: Tool)
         | Kind::Highlighter
         | Kind::Bracket
         | Kind::Magnifier => {
+            let to = if constrain && matches!(o.kind, Kind::Rect | Kind::Ellipse) {
+                constrain_square(from, to)
+            } else {
+                to
+            };
             o.geom = Geom::Box {
                 l: from.x.min(to.x),
                 t: from.y.min(to.y),
@@ -91,6 +133,11 @@ pub(super) fn apply_create(o: &mut DrawObject, from: Pos2, to: Pos2, tool: Tool)
             };
         }
         Kind::Line | Kind::Arrow | Kind::LineMarker => {
+            let to = if constrain {
+                snap_line_45(from, to)
+            } else {
+                to
+            };
             o.geom = Geom::Points {
                 pts: vec![from, to],
                 closed: false,
@@ -160,7 +207,7 @@ pub(super) fn paint_object(
                 if o.style.shadow.on {
                     fill_soft_shadow(canvas, li, ti, ri, bi, o, alpha);
                 }
-                canvas.fill_rect(li, ti, ri, bi, to_ab(bg), alpha, 0.0, false);
+                canvas.fill_rect((li, ti, ri, bi), to_ab(bg), alpha, 0.0, false);
                 if let Some(pic) = &o.picture {
                     canvas.blit(li, ti, ri, bi, &pic.rgba, pic.width, pic.height, alpha);
                 }
@@ -213,26 +260,32 @@ pub(super) fn paint_object(
                     // Pixelate the underlying image inside the highlighter box.
                     let shape = (o.style.style_index & 0x03) as u8;
                     if let Some(b) = base.filter(|b| b.len() == canvas.data.len()) {
-                        let cl = li.max(0);
-                        let ct = ti.max(0);
-                        let cr = ri.min(canvas.width as i64 - 1);
-                        let cb = bi.min(canvas.height as i64 - 1);
-                        if cr >= cl && cb >= ct {
-                            let comp = composite_over_base(canvas, b);
-                            let mut tmp = Canvas::from_rgba(canvas.width, canvas.height, comp);
-                            tmp.blur_region(cl, ct, cr, cb, 8, false, shape, None);
+                        if let Some((cl, ct, w, h, comp)) =
+                            composite_region_over_base(canvas, b, li, ti, ri, bi)
+                        {
+                            let mut tmp = Canvas::from_rgba(w, h, comp);
+                            tmp.blur_region(
+                                (0, 0, w as i64 - 1, h as i64 - 1),
+                                8,
+                                false,
+                                shape,
+                                None,
+                            );
+                            // Sample pixel centres (+0.5) so 1:1 unscaled blits
+                            // never truncate `(dx / w) * w` down to `dx - 1` on
+                            // non-power-of-two widths.
                             canvas.blit_region_shaped(
                                 cl,
                                 ct,
-                                cr,
-                                cb,
+                                cl + w as i64 - 1,
+                                ct + h as i64 - 1,
                                 &tmp.data,
                                 tmp.width,
                                 tmp.height,
-                                cl as f32,
-                                ct as f32,
-                                (cr + 1) as f32,
-                                (cb + 1) as f32,
+                                0.5,
+                                0.5,
+                                w as f32 + 0.5,
+                                h as f32 + 0.5,
                                 1.0,
                                 *round,
                                 *oval,
@@ -240,10 +293,12 @@ pub(super) fn paint_object(
                         }
                     } else {
                         canvas.blur_region(
-                            li.max(0),
-                            ti.max(0),
-                            ri.min(canvas.width as i64 - 1),
-                            bi.min(canvas.height as i64 - 1),
+                            (
+                                li.max(0),
+                                ti.max(0),
+                                ri.min(canvas.width as i64 - 1),
+                                bi.min(canvas.height as i64 - 1),
+                            ),
                             8,
                             false,
                             shape,
@@ -252,17 +307,13 @@ pub(super) fn paint_object(
                     }
                 }
                 let fill = o.style.fill.unwrap_or(o.style.pen_color);
-                canvas.fill_rect(li, ti, ri, bi, to_ab(fill), alpha, *round, *oval);
+                canvas.fill_rect((li, ti, ri, bi), to_ab(fill), alpha, *round, *oval);
                 if o.style.style_index & 0x10 != 0 || o.style.outline_width > 0 {
                     canvas.stroke_rect(
-                        li,
-                        ti,
-                        ri,
-                        bi,
+                        (li, ti, ri, bi),
                         to_ab(o.style.pen_color),
                         alpha,
-                        o.style.outline_width.max(1) as f32,
-                        &[],
+                        (o.style.outline_width.max(1) as f32, &[]),
                         *round,
                         *oval,
                     );
@@ -272,14 +323,10 @@ pub(super) fn paint_object(
                     // toggle draws.
                     let d = 4.0_f32;
                     canvas.stroke_rect(
-                        li + d as i64,
-                        ti + d as i64,
-                        ri - d as i64,
-                        bi - d as i64,
+                        (li + d as i64, ti + d as i64, ri - d as i64, bi - d as i64),
                         to_ab(o.style.pen_color),
                         alpha,
-                        1.0,
-                        &[],
+                        (1.0, &[]),
                         *round,
                         *oval,
                     );
@@ -353,10 +400,7 @@ pub(super) fn paint_object(
                 paint_cursor(
                     canvas,
                     o.style.style_index.min(18) as u8 + 1,
-                    li,
-                    ti,
-                    ri,
-                    bi,
+                    (li, ti, ri, bi),
                     to_ab(o.style.pen_color),
                     alpha,
                 );
@@ -371,7 +415,7 @@ pub(super) fn paint_object(
                 fill_soft_shadow(canvas, li, ti, ri, bi, o, alpha);
             }
             if let Some(fill) = o.style.fill {
-                canvas.fill_rect(li, ti, ri, bi, to_ab(fill), alpha, eff_round, *oval);
+                canvas.fill_rect((li, ti, ri, bi), to_ab(fill), alpha, eff_round, *oval);
             }
             let width = o.style.effective_width();
             if width > 0.0 {
@@ -379,27 +423,24 @@ pub(super) fn paint_object(
                     // Outline first, stroke on top (spec 06 §4 / FUN_005a0a38
                     // order: outer contour then the line itself).
                     canvas.stroke_rect(
-                        li - o.style.outline_width as i64,
-                        ti - o.style.outline_width as i64,
-                        ri + o.style.outline_width as i64,
-                        bi + o.style.outline_width as i64,
+                        (
+                            li - o.style.outline_width as i64,
+                            ti - o.style.outline_width as i64,
+                            ri + o.style.outline_width as i64,
+                            bi + o.style.outline_width as i64,
+                        ),
                         to_ab(o.style.outline_color),
                         alpha,
-                        o.style.outline_width as f32,
-                        &[],
+                        (o.style.outline_width as f32, &[]),
                         eff_round,
                         *oval,
                     );
                 }
                 canvas.stroke_rect(
-                    li,
-                    ti,
-                    ri,
-                    bi,
+                    (li, ti, ri, bi),
                     to_ab(o.style.pen_color),
                     alpha,
-                    width,
-                    o.style.dash.pattern(),
+                    (width, o.style.dash.pattern()),
                     eff_round,
                     *oval,
                 );
@@ -416,10 +457,7 @@ pub(super) fn paint_object(
                 // Background first, then the text block on top.
                 if o.text.bg {
                     canvas.fill_rect(
-                        li,
-                        ti,
-                        ri,
-                        bi,
+                        (li, ti, ri, bi),
                         to_ab(o.text.bg_color),
                         alpha,
                         eff_round,
@@ -471,25 +509,37 @@ pub(super) fn paint_object(
                     let cb = (r.max.y.ceil() as i64).min(canvas.height as i64 - 1);
                     if cr >= cl && cb >= ct {
                         if let Some(b) = base.filter(|b| b.len() == canvas.data.len()) {
-                            let comp = composite_over_base(canvas, b);
-                            let mut tmp = Canvas::from_rgba(canvas.width, canvas.height, comp);
-                            tmp.blur_region(cl, ct, cr, cb, 8, false, 0, None);
-                            canvas.blit_region(
-                                cl,
-                                ct,
-                                cr,
-                                cb,
-                                &tmp.data,
-                                tmp.width,
-                                tmp.height,
-                                cl as f32,
-                                ct as f32,
-                                (cr + 1) as f32,
-                                (cb + 1) as f32,
-                                1.0,
-                            );
+                            if let Some((rl, rt, w, h, comp)) =
+                                composite_region_over_base(canvas, b, cl, ct, cr, cb)
+                            {
+                                let mut tmp = Canvas::from_rgba(w, h, comp);
+                                tmp.blur_region(
+                                    (0, 0, w as i64 - 1, h as i64 - 1),
+                                    8,
+                                    false,
+                                    0,
+                                    None,
+                                );
+                                // Sample pixel centres (+0.5) so 1:1 unscaled blits
+                                // never truncate `(dx / w) * w` down to `dx - 1` on
+                                // non-power-of-two widths.
+                                canvas.blit_region(
+                                    rl,
+                                    rt,
+                                    rl + w as i64 - 1,
+                                    rt + h as i64 - 1,
+                                    &tmp.data,
+                                    tmp.width,
+                                    tmp.height,
+                                    0.5,
+                                    0.5,
+                                    w as f32 + 0.5,
+                                    h as f32 + 0.5,
+                                    1.0,
+                                );
+                            }
                         } else {
-                            canvas.blur_region(cl, ct, cr, cb, 8, false, 0, None);
+                            canvas.blur_region((cl, ct, cr, cb), 8, false, 0, None);
                         }
                     }
                 }
@@ -608,10 +658,7 @@ fn fill_soft_shadow(
         let grow = i;
         let a = base * (1.0 - i as f32 / (steps + 1) as f32).powi(2);
         canvas.fill_rect(
-            l + dx - grow,
-            t + dy - grow,
-            r + dx + grow,
-            b + dy + grow,
+            (l + dx - grow, t + dy - grow, r + dx + grow, b + dy + grow),
             c,
             a,
             round + grow as f32,
@@ -659,7 +706,7 @@ fn paint_bracket_color(
     };
     let (lf, tf, rf, bf) = (l as f32, t as f32, r as f32, b as f32);
     let seg = |canvas: &mut Canvas, x1: f32, y1: f32, x2: f32, y2: f32| {
-        canvas.stroke_line(x1, y1, x2, y2, c, alpha, w, &[]);
+        canvas.stroke_line((x1, y1), (x2, y2), c, alpha, w, &[]);
     };
     if left {
         seg(canvas, lf, tf, lf, tf + arm);
@@ -711,10 +758,7 @@ fn cursor_cell(id: u8) -> usize {
 fn paint_cursor(
     canvas: &mut Canvas,
     id: u8,
-    l: i64,
-    t: i64,
-    r: i64,
-    b: i64,
+    (l, t, r, b): (i64, i64, i64, i64),
     c: [u8; 4],
     alpha: f32,
 ) {
@@ -744,7 +788,7 @@ fn paint_cursor(
     let w = (r - l) as f32;
     let h = (b - t) as f32;
     let line = |canvas: &mut Canvas, x1: f32, y1: f32, x2: f32, y2: f32, width: f32| {
-        canvas.stroke_line(x1, y1, x2, y2, c, alpha, width, &[]);
+        canvas.stroke_line((x1, y1), (x2, y2), c, alpha, width, &[]);
     };
     let bar = 2.0_f32.max(w.min(h) * 0.06);
     match id {
@@ -805,10 +849,12 @@ fn paint_cursor(
         2 => {
             // Hand: palm plus four fingers.
             canvas.fill_rect(
-                (x + w * 0.28) as i64,
-                (y + h * 0.45) as i64,
-                (x + w * 0.72) as i64,
-                (y + h * 0.86) as i64,
+                (
+                    (x + w * 0.28) as i64,
+                    (y + h * 0.45) as i64,
+                    (x + w * 0.72) as i64,
+                    (y + h * 0.86) as i64,
+                ),
                 c,
                 alpha,
                 3.0,
@@ -1020,14 +1066,15 @@ fn paint_cursor(
         }
         11 | 15 => {
             canvas.stroke_rect(
-                (x + w * 0.15) as i64,
-                (y + h * 0.15) as i64,
-                (x + w * 0.85) as i64,
-                (y + h * 0.85) as i64,
+                (
+                    (x + w * 0.15) as i64,
+                    (y + h * 0.15) as i64,
+                    (x + w * 0.85) as i64,
+                    (y + h * 0.85) as i64,
+                ),
                 c,
                 alpha,
-                bar,
-                &[],
+                (bar, &[]),
                 2.0,
                 true,
             );
@@ -1050,14 +1097,15 @@ fn paint_cursor(
         }
         12 => {
             canvas.stroke_rect(
-                (x + w * 0.18) as i64,
-                (y + h * 0.18) as i64,
-                (x + w * 0.82) as i64,
-                (y + h * 0.82) as i64,
+                (
+                    (x + w * 0.18) as i64,
+                    (y + h * 0.18) as i64,
+                    (x + w * 0.82) as i64,
+                    (y + h * 0.82) as i64,
+                ),
                 c,
                 alpha,
-                bar,
-                &[],
+                (bar, &[]),
                 4.0,
                 true,
             );
@@ -1096,14 +1144,15 @@ fn paint_cursor(
         }
         13 => {
             canvas.stroke_rect(
-                (x + w * 0.18) as i64,
-                (y + h * 0.18) as i64,
-                (x + w * 0.82) as i64,
-                (y + h * 0.82) as i64,
+                (
+                    (x + w * 0.18) as i64,
+                    (y + h * 0.18) as i64,
+                    (x + w * 0.82) as i64,
+                    (y + h * 0.82) as i64,
+                ),
                 c,
                 alpha,
-                bar,
-                &[],
+                (bar, &[]),
                 4.0,
                 true,
             );
@@ -1152,10 +1201,12 @@ fn paint_cursor(
         }
         16 => {
             canvas.fill_rect(
-                (x + w * 0.12) as i64,
-                (y + h * 0.18) as i64,
-                (x + w * 0.88) as i64,
-                (y + h * 0.66) as i64,
+                (
+                    (x + w * 0.12) as i64,
+                    (y + h * 0.18) as i64,
+                    (x + w * 0.88) as i64,
+                    (y + h * 0.66) as i64,
+                ),
                 c,
                 alpha,
                 3.0,
@@ -1180,14 +1231,15 @@ fn paint_cursor(
         }
         17 => {
             canvas.stroke_rect(
-                (x + w * 0.14) as i64,
-                (y + h * 0.14) as i64,
-                (x + w * 0.86) as i64,
-                (y + h * 0.86) as i64,
+                (
+                    (x + w * 0.14) as i64,
+                    (y + h * 0.14) as i64,
+                    (x + w * 0.86) as i64,
+                    (y + h * 0.86) as i64,
+                ),
                 c,
                 alpha,
-                bar,
-                &[],
+                (bar, &[]),
                 6.0,
                 true,
             );
@@ -1228,28 +1280,98 @@ fn paint_cursor(
     }
 }
 
-/// Composite the annotation `canvas` over `base` RGBA pixels so objects that
-/// sample underlying pixels (Magnifier, pixelated Highlighter) see both the
-/// screenshot and any objects painted beneath them (E-P0-3).
-fn composite_over_base(canvas: &Canvas, base: &[u8]) -> Vec<u8> {
-    let mut comp = base.to_vec();
-    for (dst, src_px) in comp.chunks_exact_mut(4).zip(canvas.data.chunks_exact(4)) {
-        let sa = src_px[3] as f32 / 255.0;
-        if sa >= 0.999 {
-            dst.copy_from_slice(src_px);
-        } else if sa > 0.0 {
-            let inv = 1.0 - sa;
-            for k in 0..3 {
-                dst[k] = (src_px[k] as f32 * sa + dst[k] as f32 * inv)
+/// Composite only the clamped inclusive sub-rectangle `[l..=r, t..=b]` of the
+/// annotation `canvas` over `base` RGBA pixels into a tightly-sized `(w * h * 4)`
+/// buffer, avoiding full-canvas clones when sampling brushes (Magnifier,
+/// pixelated Highlighter / LineMarker) read underlying pixels (Issue #120).
+///
+/// Returns `(clamped_l, clamped_t, width, height, rgba)` or `None` if empty.
+fn composite_region_over_base(
+    canvas: &Canvas,
+    base: &[u8],
+    l: i64,
+    t: i64,
+    r: i64,
+    b: i64,
+) -> Option<(i64, i64, usize, usize, Vec<u8>)> {
+    if canvas.width == 0 || canvas.height == 0 || base.len() != canvas.data.len() {
+        return None;
+    }
+    let cl = l.max(0);
+    let ct = t.max(0);
+    let cr = r.min(canvas.width as i64 - 1);
+    let cb = b.min(canvas.height as i64 - 1);
+    if cr < cl || cb < ct {
+        return None;
+    }
+    let w = (cr - cl + 1) as usize;
+    let h = (cb - ct + 1) as usize;
+    let mut comp = vec![0u8; w * h * 4];
+    let full_stride = canvas.width * 4;
+    let row_bytes = w * 4;
+    for row in 0..h {
+        let src_off = (ct as usize + row) * full_stride + cl as usize * 4;
+        let dst_off = row * row_bytes;
+        let dst_row = &mut comp[dst_off..dst_off + row_bytes];
+        dst_row.copy_from_slice(&base[src_off..src_off + row_bytes]);
+        let src_row = &canvas.data[src_off..src_off + row_bytes];
+        for (dst, src_px) in dst_row
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(src_row.as_chunks::<4>().0.iter())
+        {
+            let sa = src_px[3] as f32 / 255.0;
+            if sa >= 0.999 {
+                dst.copy_from_slice(src_px);
+            } else if sa > 0.0 {
+                let inv = 1.0 - sa;
+                for k in 0..3 {
+                    dst[k] = (src_px[k] as f32 * sa + dst[k] as f32 * inv)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                }
+                dst[3] = (src_px[3] as f32 + dst[3] as f32 * inv)
                     .round()
                     .clamp(0.0, 255.0) as u8;
             }
-            dst[3] = (src_px[3] as f32 + dst[3] as f32 * inv)
-                .round()
-                .clamp(0.0, 255.0) as u8;
         }
     }
-    comp
+    Some((cl, ct, w, h, comp))
+}
+
+/// Copy only the clamped inclusive sub-rectangle `[l..=r, t..=b]` of `canvas`
+/// into a tightly-sized `(w * h * 4)` RGBA buffer (used by `paint_magnifier`
+/// when `base` is `None`, avoiding a full-canvas clone).
+fn copy_region(
+    canvas: &Canvas,
+    l: i64,
+    t: i64,
+    r: i64,
+    b: i64,
+) -> Option<(i64, i64, usize, usize, Vec<u8>)> {
+    if canvas.width == 0 || canvas.height == 0 {
+        return None;
+    }
+    let cl = l.max(0);
+    let ct = t.max(0);
+    let cr = r.min(canvas.width as i64 - 1);
+    let cb = b.min(canvas.height as i64 - 1);
+    if cr < cl || cb < ct {
+        return None;
+    }
+    let w = (cr - cl + 1) as usize;
+    let h = (cb - ct + 1) as usize;
+    let mut out = vec![0u8; w * h * 4];
+    let full_stride = canvas.width * 4;
+    let row_bytes = w * 4;
+    for row in 0..h {
+        let src_off = (ct as usize + row) * full_stride + cl as usize * 4;
+        let dst_off = row * row_bytes;
+        out[dst_off..dst_off + row_bytes]
+            .copy_from_slice(&canvas.data[src_off..src_off + row_bytes]);
+    }
+    Some((cl, ct, w, h, out))
 }
 
 /// Render a magnifier lens. `style_index` low nibble selects the zoom
@@ -1262,7 +1384,7 @@ fn paint_magnifier(canvas: &mut Canvas, o: &DrawObject, alpha: f32, base: Option
         return;
     };
     let (li, ti, ri, bi) = (*l as i64, *t as i64, *r as i64, *b as i64);
-    if ri <= li || bi <= ti {
+    if ri <= li || bi <= ti || canvas.width == 0 || canvas.height == 0 {
         return;
     }
     if o.style.shadow.on {
@@ -1273,28 +1395,41 @@ fn paint_magnifier(canvas: &mut Canvas, o: &DrawObject, alpha: f32, base: Option
     let cy = (ti + bi) as f32 / 2.0;
     let sw = (ri - li) as f32 / zoom;
     let sh = (bi - ti) as f32 / zoom;
-    let src = if let Some(b) = base.filter(|b| b.len() == canvas.data.len()) {
-        composite_over_base(canvas, b)
-    } else {
-        canvas.data.clone()
-    };
-    let (cw, ch) = (canvas.width, canvas.height);
-    canvas.blit_region_shaped(
-        li,
-        ti,
-        ri,
-        bi,
-        &src,
-        cw,
-        ch,
-        cx - sw / 2.0,
-        cy - sh / 2.0,
-        cx + sw / 2.0,
-        cy + sh / 2.0,
-        alpha,
-        8.0,
-        *oval,
-    );
+    if alpha > 0.0 {
+        let sx0 = cx - sw / 2.0;
+        let sy0 = cy - sh / 2.0;
+        let sx1 = cx + sw / 2.0;
+        let sy1 = cy + sh / 2.0;
+        let max_x = canvas.width as i64 - 1;
+        let max_y = canvas.height as i64 - 1;
+        let sl = (sx0.floor() as i64).clamp(0, max_x);
+        let st = (sy0.floor() as i64).clamp(0, max_y);
+        let sr = ((sx0 + (sx1 - sx0).max(1.0)).ceil() as i64).clamp(sl, max_x);
+        let sb = ((sy0 + (sy1 - sy0).max(1.0)).ceil() as i64).clamp(st, max_y);
+        let region = if let Some(b) = base.filter(|b| b.len() == canvas.data.len()) {
+            composite_region_over_base(canvas, b, sl, st, sr, sb)
+        } else {
+            copy_region(canvas, sl, st, sr, sb)
+        };
+        if let Some((rl, rt, rw, rh, src)) = region {
+            canvas.blit_region_shaped(
+                li,
+                ti,
+                ri,
+                bi,
+                &src,
+                rw,
+                rh,
+                sx0 - rl as f32,
+                sy0 - rt as f32,
+                sx1 - rl as f32,
+                sy1 - rt as f32,
+                alpha,
+                8.0,
+                *oval,
+            );
+        }
+    }
     let ring = [
         o.style.pen_color.r(),
         o.style.pen_color.g(),
@@ -1302,15 +1437,210 @@ fn paint_magnifier(canvas: &mut Canvas, o: &DrawObject, alpha: f32, base: Option
         o.style.pen_color.a(),
     ];
     canvas.stroke_rect(
-        li,
-        ti,
-        ri,
-        bi,
+        (li, ti, ri, bi),
         ring,
         alpha,
-        o.style.effective_width().max(2.0),
-        &[],
+        (o.style.effective_width().max(2.0), &[]),
         8.0,
         *oval,
     );
+}
+
+#[cfg(test)]
+mod local_composite_tests {
+    use super::*;
+
+    fn full_composite_reference(canvas: &Canvas, base: &[u8]) -> Vec<u8> {
+        let mut comp = base.to_vec();
+        for (dst, src_px) in comp
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(canvas.data.as_chunks::<4>().0.iter())
+        {
+            let sa = src_px[3] as f32 / 255.0;
+            if sa >= 0.999 {
+                dst.copy_from_slice(src_px);
+            } else if sa > 0.0 {
+                let inv = 1.0 - sa;
+                for k in 0..3 {
+                    dst[k] = (src_px[k] as f32 * sa + dst[k] as f32 * inv)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                }
+                dst[3] = (src_px[3] as f32 + dst[3] as f32 * inv)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            }
+        }
+        comp
+    }
+
+    fn make_base_and_annot(w: usize, h: usize) -> (Vec<u8>, Canvas) {
+        let mut base = vec![0u8; w * h * 4];
+        let mut annot = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                base[i] = ((x * 5 + y * 3) % 256) as u8;
+                base[i + 1] = ((x * 7 + y * 11) % 256) as u8;
+                base[i + 2] = ((x * 13 + y * 17) % 256) as u8;
+                base[i + 3] = 255;
+                if (x + y) % 3 == 0 {
+                    annot[i] = 220;
+                    annot[i + 1] = 40;
+                    annot[i + 2] = 60;
+                    annot[i + 3] = 128;
+                }
+            }
+        }
+        (base, Canvas::from_rgba(w, h, annot))
+    }
+
+    #[test]
+    fn composite_region_over_base_matches_full_composite_and_allocates_local_bbox_only() {
+        let (w, h) = (160, 120);
+        let (base, canvas) = make_base_and_annot(w, h);
+        let full = full_composite_reference(&canvas, &base);
+
+        let (rl, rt, rw, rh, local) =
+            composite_region_over_base(&canvas, &base, 30, 20, 65, 55).expect("non-empty bbox");
+        assert_eq!((rl, rt, rw, rh), (30, 20, 36, 36));
+        assert_eq!(local.len(), 36 * 36 * 4);
+        assert!(local.len() * 10 < full.len());
+
+        for y in 0..rh {
+            for x in 0..rw {
+                let li = (y * rw + x) * 4;
+                let fi = ((rt as usize + y) * w + (rl as usize + x)) * 4;
+                assert_eq!(&local[li..li + 4], &full[fi..fi + 4]);
+            }
+        }
+    }
+
+    #[test]
+    fn paint_magnifier_and_pixelated_highlighter_match_full_canvas_reference() {
+        let (w, h) = (128, 96);
+        let (base, mut canvas) = make_base_and_annot(w, h);
+        let mut expected_canvas = Canvas::from_rgba(w, h, canvas.data.clone());
+        let font = crate::editor::raster::default_font().expect("default font");
+
+        // 1. Magnifier (including an edge-straddling lens).
+        let mut mag = DrawObject::new(
+            1,
+            Kind::Magnifier,
+            Geom::Box {
+                l: 20.0,
+                t: 16.0,
+                r: 68.0,
+                b: 60.0,
+                round: 0.0,
+                oval: true,
+            },
+        );
+        mag.style.style_index = 0x11; // 2.5x oval
+        paint_object(&mut canvas, &font, &mag, None, Some(&base));
+
+        // Compute reference with full-canvas composite.
+        let full_comp = full_composite_reference(&expected_canvas, &base);
+        expected_canvas.blit_region_shaped(
+            20,
+            16,
+            68,
+            60,
+            &full_comp,
+            w,
+            h,
+            44.0 - (48.0 / 2.5) / 2.0,
+            38.0 - (44.0 / 2.5) / 2.0,
+            44.0 + (48.0 / 2.5) / 2.0,
+            38.0 + (44.0 / 2.5) / 2.0,
+            1.0,
+            8.0,
+            true,
+        );
+        let ring = [
+            mag.style.pen_color.r(),
+            mag.style.pen_color.g(),
+            mag.style.pen_color.b(),
+            mag.style.pen_color.a(),
+        ];
+        expected_canvas.stroke_rect(
+            (20, 16, 68, 60),
+            ring,
+            1.0,
+            (mag.style.effective_width().max(2.0), &[]),
+            8.0,
+            true,
+        );
+        assert_eq!(canvas.data, expected_canvas.data);
+
+        // 2. Pixelated Highlighter.
+        let (base2, mut c2) = make_base_and_annot(w, h);
+        let mut ref2 = Canvas::from_rgba(w, h, c2.data.clone());
+        let mut hl = DrawObject::new(
+            2,
+            Kind::Highlighter,
+            Geom::Box {
+                l: 12.0,
+                t: 14.0,
+                r: 58.0,
+                b: 48.0,
+                round: 0.0,
+                oval: false,
+            },
+        );
+        hl.style.style_index = 0x40;
+        hl.style.transparency = 50;
+        paint_object(&mut c2, &font, &hl, None, Some(&base2));
+
+        let full2 = full_composite_reference(&ref2, &base2);
+        let mut tmp = Canvas::from_rgba(w, h, full2);
+        tmp.blur_region((12, 14, 58, 48), 8, false, 0, None);
+        ref2.blit_region_shaped(
+            12, 14, 58, 48, &tmp.data, w, h, 12.0, 14.0, 59.0, 49.0, 1.0, 0.0, false,
+        );
+        let fill = hl.style.fill.unwrap_or(hl.style.pen_color);
+        ref2.fill_rect(
+            (12, 14, 58, 48),
+            [fill.r(), fill.g(), fill.b(), fill.a()],
+            0.5,
+            0.0,
+            false,
+        );
+        assert_eq!(c2.data, ref2.data);
+
+        // 3. Pixelated LineMarker (non-power-of-two bbox width).
+        let (base3, mut c3) = make_base_and_annot(w, h);
+        let mut ref3 = Canvas::from_rgba(w, h, c3.data.clone());
+        let mut lm = DrawObject::new(
+            3,
+            Kind::LineMarker,
+            Geom::Points {
+                pts: vec![Pos2::new(16.0, 18.0), Pos2::new(54.0, 44.0)],
+                closed: false,
+            },
+        );
+        lm.style.style_index = 0x40;
+        lm.style.pen_width = 8.0;
+        lm.style.transparency = 50;
+        paint_object(&mut c3, &font, &lm, None, Some(&base3));
+
+        let full3 = full_composite_reference(&ref3, &base3);
+        let mut tmp3 = Canvas::from_rgba(w, h, full3);
+        tmp3.blur_region((12, 14, 58, 48), 8, false, 0, None);
+        ref3.blit_region(
+            12, 14, 58, 48, &tmp3.data, w, h, 12.0, 14.0, 59.0, 49.0, 1.0,
+        );
+        let pen = lm.style.pen_color;
+        ref3.stroke_polyline(
+            &[(16.0, 18.0), (54.0, 44.0)],
+            false,
+            [pen.r(), pen.g(), pen.b(), pen.a()],
+            0.5,
+            8.0,
+            &[],
+        );
+        assert_eq!(c3.data, ref3.data);
+    }
 }

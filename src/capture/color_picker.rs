@@ -90,14 +90,9 @@ pub fn format_hsv(r: u8, g: u8, b: u8) -> String {
 /// Position the floating loupe window offset from `(cx, cy)`, flipping inside
 /// the monitor rectangle when near the right or bottom edge.
 pub fn loupe_origin_for_cursor(
-    cx: i32,
-    cy: i32,
-    win_w: i32,
-    win_h: i32,
-    mon_l: i32,
-    mon_t: i32,
-    mon_r: i32,
-    mon_b: i32,
+    (cx, cy): (i32, i32),
+    (win_w, win_h): (i32, i32),
+    (mon_l, mon_t, mon_r, mon_b): (i32, i32, i32, i32),
 ) -> (i32, i32) {
     let offset = 22;
     let mut x = cx + offset;
@@ -190,7 +185,9 @@ pub fn run(_settings: &ProgramSettings) {
     }
     let mon = unsafe { crate::capture::tips::monitor_at(cur.x, cur.y) };
     let (ox, oy) = loupe_origin_for_cursor(
-        cur.x, cur.y, win_w, win_h, mon.left, mon.top, mon.right, mon.bottom,
+        (cur.x, cur.y),
+        (win_w, win_h),
+        (mon.left, mon.top, mon.right, mon.bottom),
     );
 
     let class_name = crate::i18n::wide_nul("FSCaptureColorPicker");
@@ -329,7 +326,9 @@ fn update_from_cursor(st: &mut PickerState) {
     st.rgb = sample_screen_pixel(cur.x, cur.y);
     let mon = unsafe { crate::capture::tips::monitor_at(cur.x, cur.y) };
     let (ox, oy) = loupe_origin_for_cursor(
-        cur.x, cur.y, st.win_w, st.win_h, mon.left, mon.top, mon.right, mon.bottom,
+        (cur.x, cur.y),
+        (st.win_w, st.win_h),
+        (mon.left, mon.top, mon.right, mon.bottom),
     );
     unsafe {
         MoveWindow(st.hwnd, ox, oy, st.win_w, st.win_h, 0);
@@ -392,7 +391,7 @@ fn paint_picker(st: &PickerState) {
         // Center pixel reticle inside loupe.
         let center_x = loupe_x + (LOUPE_SRC_CELLS / 2) * cell;
         let center_y = loupe_y + (LOUPE_SRC_CELLS / 2) * cell;
-        let pen = CreatePen(PS_SOLID as i32, 1, 0x000000FF);
+        let pen = CreatePen(PS_SOLID, 1, 0x000000FF);
         if !pen.is_null() {
             let old_pen = SelectObject(hdc, pen as _);
             let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
@@ -454,7 +453,7 @@ fn paint_picker(st: &PickerState) {
 
         // Footer hint across the bottom.
         SetTextColor(hdc, 0x00B0B0B0);
-        let hint = crate::i18n::wide_nul("Click: Copy HEX  |  Esc: Cancel");
+        let hint = crate::i18n::wide_nul("Click/Enter: Copy  |  Arrows: Move  |  Esc: Cancel");
         TextOutW(
             hdc,
             pad,
@@ -501,11 +500,35 @@ unsafe extern "system" fn kbd_ll_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRES
     if code == HC_ACTION as i32 {
         let info = lp as *const KBDLLHOOKSTRUCT;
         if !info.is_null() && wp as u32 == 0x0100 {
-            let vk = (*info).vkCode;
-            if vk == 0x1B {
-                // VK_ESCAPE
-                close_picker(None);
-                return 1;
+            if crate::capture::a11y::has_screen_reader_or_os_modifier() {
+                return CallNextHookEx(ptr::null_mut(), code, wp, lp);
+            }
+            let vk = (*info).vkCode as u16;
+            match vk {
+                0x1B => {
+                    // VK_ESCAPE
+                    close_picker(None);
+                    return 1;
+                }
+                0x0D | 0x20 => {
+                    // VK_RETURN | VK_SPACE: sample pixel under cursor and copy.
+                    let mut cur = POINT { x: 0, y: 0 };
+                    GetCursorPos(&mut cur);
+                    let rgb = sample_screen_pixel(cur.x, cur.y);
+                    close_picker(Some(rgb));
+                    return 1;
+                }
+                0x23..=0x28 => {
+                    // VK_END, VK_HOME, VK_LEFT..VK_DOWN
+                    let (shift, ctrl) = crate::capture::a11y::current_modifiers();
+                    let desktop = crate::capture::freeze::DesktopRect::virtual_screen();
+                    if crate::capture::a11y::move_cursor_by_key(vk, shift, ctrl, desktop).is_some()
+                    {
+                        with_state(update_from_cursor);
+                        return 1;
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -554,7 +577,7 @@ mod tests {
 
     #[test]
     fn loupe_origin_flips_near_bottom_right_edge() {
-        let (x, y) = loupe_origin_for_cursor(1900, 1060, 200, 150, 0, 0, 1920, 1080);
+        let (x, y) = loupe_origin_for_cursor((1900, 1060), (200, 150), (0, 0, 1920, 1080));
         assert!(x + 200 <= 1920);
         assert!(y + 150 <= 1080);
         assert!(x < 1900);

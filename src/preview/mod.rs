@@ -13,6 +13,7 @@
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::Arc;
 
 use crate::config::{IconSize, ProgramSettings};
 use crate::image::RgbaImage;
@@ -23,9 +24,9 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, Ellipse, FillRect,
-    GetObjectA, GetStockObject, LineTo, MoveToEx, Polyline, Rectangle, ReleaseDC, RoundRect,
-    SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt, TextOutW, BITMAP,
-    DEFAULT_GUI_FONT, HALFTONE, HBITMAP, HDC, NULL_BRUSH, PS_DOT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    GetObjectA, GetStockObject, LineTo, MoveToEx, Polyline, Rectangle, RoundRect, SelectObject,
+    SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt, TextOutW, BITMAP, DEFAULT_GUI_FONT,
+    HALFTONE, HBITMAP, HDC, NULL_BRUSH, PS_DOT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, SetClipboardData,
@@ -33,16 +34,19 @@ use windows_sys::Win32::System::DataExchange::{
 use windows_sys::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
+use windows_sys::Win32::UI::Accessibility::NotifyWinEvent;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
 use windows_sys::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, AppendMenuW, CreatePopupMenu, CreateWindowExA, DestroyMenu, DestroyWindow,
     DispatchMessageA, GetClientRect, GetCursorPos, GetMessageA, GetSystemMetrics, IsWindowVisible,
-    LoadCursorA, MessageBoxW, PostMessageW, RegisterClassExA, SetForegroundWindow, SetTimer,
-    ShowWindow, TrackPopupMenu, TranslateMessage, UnregisterClassA, CS_HREDRAW, CS_VREDRAW,
-    IDC_ARROW, MB_ICONERROR, MB_OK, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOW,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WS_EX_ACCEPTFILES, WS_OVERLAPPEDWINDOW,
+    KillTimer, LoadCursorA, MessageBoxW, PostMessageW, RegisterClassExA, SetForegroundWindow,
+    SetTimer, ShowWindow, TrackPopupMenu, TranslateMessage, UnregisterClassA, CHILDID_SELF,
+    CS_HREDRAW, CS_VREDRAW, EVENT_OBJECT_LIVEREGIONCHANGED, IDC_ARROW, IDYES, MB_DEFBUTTON2,
+    MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_YESNO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
+    MSG, OBJID_CLIENT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOW, TPM_RETURNCMD, TPM_RIGHTBUTTON, WS_EX_ACCEPTFILES,
+    WS_OVERLAPPEDWINDOW,
 };
 
 use crate::editor::host::{EditorHandle, Result as DrawResult};
@@ -53,6 +57,9 @@ use crate::winvis::{force_foreground, Action, Role, VisState, WinEvent};
 /// something has to drain it; a timer is the cheapest thing that does.
 const POLL_MS: u32 = 30;
 const POLL_TIMER: usize = 1;
+/// Auto-clear interval for transient status bar feedback (e.g. copy status).
+const STATUS_CLEAR_MS: u32 = 3000;
+const STATUS_CLEAR_TIMER: usize = 2;
 
 /// Mat colour behind the image (`EditorBackgroundColor`, `0xC8C8C8` in
 /// `fsc.db`; spec 04 §5.2).
@@ -60,7 +67,7 @@ const MAT_COLOR: COLORREF = 0x00C8C8C8;
 /// Top action band ("ImgFrame.MainDock" in `TIMGFRAME.json`, simplified
 /// to the operations this shell implements) and bottom status strip.
 const TOOLBAR_H: i32 = 98;
-const TAB_H: i32 = 22;
+const TAB_H: i32 = crate::dpi::MIN_TARGET_PX;
 const STATUS_H: i32 = 20;
 const TOOLBAR_BG: COLORREF = 0x00F0F0F0;
 const TOOLBAR_EDGE: COLORREF = 0x00A0A0A0;
@@ -103,14 +110,8 @@ fn info_line(dims: &str) -> String {
 /// clamped by the *window size*, not by a fixed 100 px, so a saved
 /// `lastX` near the right edge cannot push most of the frame off-screen.
 fn clamp_geometry(
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    vx: i32,
-    vy: i32,
-    vw: i32,
-    vh: i32,
+    (x, y, w, h): (i32, i32, i32, i32),
+    (vx, vy, vw, vh): (i32, i32, i32, i32),
 ) -> (i32, i32, i32, i32) {
     let w = w.clamp(320, vw - 40);
     let h = h.clamp(240, vh - 80);
@@ -131,10 +132,12 @@ mod selection;
 mod tests;
 mod toolbar;
 
-use render::make_dib;
+use render::{make_dib, GdiCache};
 use selection::{DragMode, SelBox, SelMode, Tab};
+#[cfg(test)]
+use toolbar::toolbar_layout;
 pub use toolbar::toolbar_metrics;
-use toolbar::{active_tier, toolbar_layout};
+use toolbar::{active_tier, preview_tooltip_specs, tab_strip_layout, toolbar_layout_for_dpi};
 
 // The live preview, reachable from the window procedure.
 //
@@ -153,12 +156,26 @@ thread_local! {
 /// thread ever dereferences `Preview` memory.
 static OPEN_PREVIEW: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
 const WM_APP_ADD_TAB: u32 = 0x8000 + 0x51;
+/// Posted by the background save worker when a Preview save or Save All fails,
+/// so the preview UI thread displays `show_error_box(hwnd, t("err.save"))`.
+const WM_APP_SAVE_ERR: u32 = 0x8000 + 0x52;
+
+/// Result of evaluating a Preview window-close request (`Esc`, `WM_CLOSE`,
+/// menu/toolbar `Close`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CloseDecision {
+    /// All tabs are clean; close immediately without a prompt.
+    CloseImmediately,
+    /// At least one tab has unsaved edits; confirm via `MessageBoxW` first.
+    NeedsConfirmation,
+}
 
 /// Win32 operations that can synchronously re-enter `wnd_proc` (or block in a
 /// nested modal loop). Queued while `&mut Preview` is borrowed inside
 /// `with_live` and executed immediately after the borrow ends.
 pub(super) enum DeferredAction {
     DestroyWindow(HWND),
+    ConfirmCloseWindow(HWND),
     MessageBoxError {
         hwnd: HWND,
         text: String,
@@ -217,6 +234,19 @@ fn show_error_box(hwnd: HWND, text: &str) {
     }
 }
 
+fn confirm_discard_box(hwnd: HWND) -> bool {
+    unsafe {
+        let msg = wide(crate::i18n::t("prev.confirm_discard_msg"));
+        let caption = wide("FastStone Editor");
+        MessageBoxW(
+            hwnd,
+            msg.as_ptr(),
+            caption.as_ptr(),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        ) == IDYES
+    }
+}
+
 fn drain_deferred_actions() {
     loop {
         let batch: Vec<DeferredAction> = PENDING_ACTIONS.with(|q| {
@@ -232,6 +262,15 @@ fn drain_deferred_actions() {
                     OPEN_PREVIEW.store(std::ptr::null_mut(), Ordering::Release);
                     if !hwnd.is_null() {
                         unsafe { DestroyWindow(hwnd) };
+                    }
+                }
+                DeferredAction::ConfirmCloseWindow(hwnd) => {
+                    if confirm_discard_box(hwnd) {
+                        let _ = with_live(|p| p.closed = true);
+                        OPEN_PREVIEW.store(std::ptr::null_mut(), Ordering::Release);
+                        if !hwnd.is_null() {
+                            unsafe { DestroyWindow(hwnd) };
+                        }
                     }
                 }
                 DeferredAction::MessageBoxError { hwnd, text } => {
@@ -254,15 +293,40 @@ fn drain_deferred_actions() {
                     if let Some(path) =
                         crate::editor::filedialog::save_image("Screenshot.png", None, hwnd)
                     {
-                        let save_res = with_live(|p| {
-                            if all_tabs {
-                                p.save_all_to_base(&path).map(|_| ())
-                            } else {
-                                p.save_to(&path)
+                        let hwnd_raw = hwnd as usize;
+                        if all_tabs {
+                            let items = with_live(|p| p.snapshot_all_tab_saves(&path));
+                            match items {
+                                Some(items) if !items.is_empty() => {
+                                    crate::save_worker::submit_batch(items, None, move |res| {
+                                        if res.is_err() && hwnd_raw != 0 {
+                                            unsafe {
+                                                PostMessageW(
+                                                    hwnd_raw as HWND,
+                                                    WM_APP_SAVE_ERR,
+                                                    0,
+                                                    0,
+                                                );
+                                            }
+                                        }
+                                    });
+                                }
+                                Some(_) => show_error_box(hwnd, crate::i18n::t("err.save")),
+                                None => {}
                             }
-                        });
-                        if matches!(save_res, Some(Err(_))) {
-                            show_error_box(hwnd, crate::i18n::t("err.save"));
+                        } else {
+                            let image = with_live(|p| p.image.clone()).flatten();
+                            if let Some(image) = image {
+                                crate::save_worker::submit_single(image, path, None, move |res| {
+                                    if res.is_err() && hwnd_raw != 0 {
+                                        unsafe {
+                                            PostMessageW(hwnd_raw as HWND, WM_APP_SAVE_ERR, 0, 0);
+                                        }
+                                    }
+                                });
+                            } else {
+                                show_error_box(hwnd, crate::i18n::t("err.save"));
+                            }
                         }
                     }
                 }
@@ -306,9 +370,10 @@ impl Drop for LiveSessionGuard {
 
 pub struct Preview {
     hwnd: HWND,
-    image: Option<RgbaImage>,
+    image: Option<Arc<RgbaImage>>,
     /// Multiple captures in one editor window (spec 04 §11 Tabs). `image`
-    /// is the active tab's pixels; the inactive tabs keep their own copy.
+    /// is the active tab's pixels; inactive tabs share immutable frames via
+    /// `Arc<RgbaImage>`.
     tabs: Vec<Tab>,
     active_tab: usize,
     /// Current selection in image pixels, and the mode that created it.
@@ -316,20 +381,20 @@ pub struct Preview {
     sel_mode: SelMode,
     drag_mode: DragMode,
     freehand: Vec<(i32, i32)>,
-    /// Per-tab undo/redo stacks (synced into `Tab` on tab switch).
-    undo: Vec<RgbaImage>,
-    redo: Vec<RgbaImage>,
+    /// Per-tab undo/redo stacks (synced into `Tab` via cheap `Arc` clones).
+    undo: Vec<Arc<RgbaImage>>,
+    redo: Vec<Arc<RgbaImage>>,
     /// DIB section + memory DC wrapping `image`, so painting is one blit.
     hbmp: HBITMAP,
     mem_dc: HDC,
     bits: *mut u8,
+    /// Cached GDI brushes/pens reused across `WM_PAINT` frames.
+    gdi: GdiCache,
     zoom: f32,
     /// True while the view is fit-to-window.
     fit: bool,
     /// Top-left of the visible region in image px, when not fitted.
     scroll: (i32, i32),
-    #[allow(dead_code)]
-    settings: ProgramSettings,
     /// Set when the user pressed `D`; the shell drains it after `run`.
     pub draw_requested: bool,
     pub closed: bool,
@@ -346,9 +411,32 @@ pub struct Preview {
     /// First-frame latency probe (issue #73): armed in `open()`, consumed on
     /// the first `WM_PAINT` under `FSC_RS_TRACE`.
     opened_at: Option<std::time::Instant>,
+    /// Native Win32 tooltip host for toolbar buttons, tab close boxes, and `+`.
+    tooltip: crate::win32_tooltip::TooltipHost,
+    /// Last `(tier, lang, client_w, tab_count)` synced into `tooltip`.
+    tooltip_state: Option<(IconSize, crate::i18n::Lang, i32, usize)>,
+    /// Transient status message displayed in the bottom status bar and
+    /// announced to assistive technologies on copy success.
+    status_message: Option<String>,
 }
 
 impl Preview {
+    pub(super) fn dpi(&self) -> u32 {
+        crate::dpi::window_dpi(self.hwnd)
+    }
+
+    pub(super) fn toolbar_h(&self) -> i32 {
+        crate::dpi::scale_i32(TOOLBAR_H, self.dpi())
+    }
+
+    pub(super) fn tab_h(&self) -> i32 {
+        crate::dpi::scale_i32(TAB_H, self.dpi())
+    }
+
+    pub(super) fn status_h(&self) -> i32 {
+        crate::dpi::scale_i32(STATUS_H, self.dpi())
+    }
+
     pub fn new(settings: ProgramSettings, editor: Option<EditorHandle>) -> Option<Preview> {
         unsafe {
             let hinstance =
@@ -364,7 +452,7 @@ impl Preview {
                 hCursor: LoadCursorA(std::ptr::null_mut(), IDC_ARROW as *const u8)
                     as windows_sys::Win32::UI::WindowsAndMessaging::HCURSOR,
                 hbrBackground: 0 as windows_sys::Win32::Graphics::Gdi::HBRUSH,
-                lpszClassName: CLASS_NAME.as_ptr() as *const u8,
+                lpszClassName: CLASS_NAME.as_ptr(),
                 style: CS_HREDRAW | CS_VREDRAW,
                 ..std::mem::zeroed()
             };
@@ -391,14 +479,13 @@ impl Preview {
             let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
             let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
             let (x, y, w, h) = clamp_geometry(
-                settings.last_x.unwrap_or(327) as i32,
-                settings.last_y.unwrap_or(191) as i32,
-                settings.last_width.unwrap_or(698) as i32,
-                settings.last_height.unwrap_or(478) as i32,
-                va,
-                vt,
-                vw.max(800),
-                vh.max(600),
+                (
+                    settings.last_x.unwrap_or(327) as i32,
+                    settings.last_y.unwrap_or(191) as i32,
+                    settings.last_width.unwrap_or(698) as i32,
+                    settings.last_height.unwrap_or(478) as i32,
+                ),
+                (va, vt, vw.max(800), vh.max(600)),
             );
 
             let style = WS_OVERLAPPEDWINDOW;
@@ -412,8 +499,8 @@ impl Preview {
             AdjustWindowRectEx(&mut rc, style, 0, exstyle);
             let hwnd = CreateWindowExA(
                 exstyle,
-                CLASS_NAME.as_ptr() as *const u8,
-                CAPTION.as_ptr() as *const u8,
+                CLASS_NAME.as_ptr(),
+                CAPTION.as_ptr(),
                 style,
                 x,
                 y,
@@ -426,7 +513,7 @@ impl Preview {
             );
             if hwnd.is_null() {
                 report_last_error("CreateWindowExA");
-                UnregisterClassA(CLASS_NAME.as_ptr() as *const u8, hinstance as _);
+                UnregisterClassA(CLASS_NAME.as_ptr(), hinstance as _);
                 return None;
             }
 
@@ -434,11 +521,12 @@ impl Preview {
             let hbmp = make_dib(mem_dc, 1, 1);
             if mem_dc.is_null() || hbmp.0.is_null() {
                 DestroyWindow(hwnd);
-                UnregisterClassA(CLASS_NAME.as_ptr() as *const u8, hinstance as _);
+                UnregisterClassA(CLASS_NAME.as_ptr(), hinstance as _);
                 return None;
             }
 
             toolbar::install_menu_bar(hwnd);
+            let tooltip = crate::win32_tooltip::TooltipHost::create(hwnd);
 
             Some(Preview {
                 hwnd,
@@ -454,16 +542,19 @@ impl Preview {
                 hbmp: hbmp.0,
                 mem_dc,
                 bits: hbmp.1,
+                gdi: GdiCache::create(),
                 zoom: 100.0,
                 fit: true,
                 scroll: (0, 0),
-                settings,
                 draw_requested: false,
                 closed: false,
                 editor,
                 last_saved: None,
                 vis: VisState::new(),
                 opened_at: None,
+                tooltip,
+                tooltip_state: None,
+                status_message: None,
             })
         }
     }
@@ -472,6 +563,7 @@ impl Preview {
     /// invoking synchronous window-activation calls.
     fn load_open_image(&mut self, image: RgbaImage) -> HWND {
         unsafe {
+            let image = Arc::new(image);
             // A second capture into a live editor adds a tab rather than
             // replacing the first (spec 04 §11 Tabs).
             if self.image.is_some() && !self.tabs.is_empty() {
@@ -479,13 +571,13 @@ impl Preview {
                 let n = self.tabs.len() + 1;
                 self.tabs.push(Tab::new(
                     crate::i18n::t("prev.tab_capture").replace("{n}", &n.to_string()),
-                    image.clone(),
+                    Arc::clone(&image),
                 ));
                 self.active_tab = self.tabs.len() - 1;
             } else {
                 self.tabs = vec![Tab::new(
                     crate::i18n::t("prev.tab_capture").replace("{n}", "1"),
-                    image.clone(),
+                    Arc::clone(&image),
                 )];
                 self.active_tab = 0;
             }
@@ -493,15 +585,60 @@ impl Preview {
             self.redo.clear();
             self.drag_mode = DragMode::None;
             self.sel = None;
-            self.image = Some(image.clone());
             self.reload_dib(&image);
+            self.image = Some(image);
             // Spec 04 §7: a freshly loaded image is shown fitted.
             self.fit = true;
             self.zoom = 100.0;
             self.scroll = (0, 0);
             self.opened_at = Some(std::time::Instant::now());
+            self.sync_tooltips();
             self.invalidate();
             self.hwnd
+        }
+    }
+
+    pub(super) fn sync_tooltips(&mut self) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        let client_w = unsafe {
+            let mut rc = RECT::default();
+            if GetClientRect(self.hwnd, &mut rc) == 0 {
+                return;
+            }
+            rc.right
+        };
+        let tier = active_tier();
+        let lang = crate::i18n::current();
+        let specs = preview_tooltip_specs(tier, client_w, self.tabs.len());
+        let entries: Vec<(u32, RECT, &str)> = specs
+            .into_iter()
+            .map(|(id, rect, key)| (id, rect, crate::i18n::tr(lang, key)))
+            .collect();
+        self.tooltip.sync(&entries);
+        self.tooltip_state = Some((tier, lang, client_w, self.tabs.len()));
+    }
+
+    pub(super) fn sync_tooltips_if_needed(&mut self) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        let client_w = unsafe {
+            let mut rc = RECT::default();
+            if GetClientRect(self.hwnd, &mut rc) == 0 {
+                return;
+            }
+            rc.right
+        };
+        let state = (
+            active_tier(),
+            crate::i18n::current(),
+            client_w,
+            self.tabs.len(),
+        );
+        if self.tooltip_state != Some(state) {
+            self.sync_tooltips();
         }
     }
 
@@ -519,7 +656,7 @@ impl Preview {
         }
         let mut bmp = BITMAP::default();
         let got = GetObjectA(
-            self.hbmp as *mut std::ffi::c_void,
+            self.hbmp,
             std::mem::size_of::<BITMAP>() as i32,
             &mut bmp as *mut BITMAP as *mut std::ffi::c_void,
         );
@@ -527,7 +664,7 @@ impl Preview {
         let cur_h = if got > 0 { bmp.bmHeight.abs() } else { 0 };
         if cur_w != image.width as i32 || cur_h != image.height as i32 {
             SelectObject(self.mem_dc, std::ptr::null_mut());
-            DeleteObject(self.hbmp as *mut std::ffi::c_void);
+            DeleteObject(self.hbmp);
             let dib = make_dib(self.mem_dc, image.width as i32, image.height as i32);
             if dib.0.is_null() {
                 self.hbmp = std::ptr::null_mut();
@@ -563,8 +700,6 @@ impl Preview {
             windows_sys::Win32::Graphics::Gdi::InvalidateRect(self.hwnd, std::ptr::null(), TRUE);
         }
     }
-
-    /// The image rect inside the client area, plus the scale actually used.
 
     fn image_width(&self) -> i32 {
         self.image.as_ref().map(|i| i.width as i32).unwrap_or(0)
@@ -614,15 +749,42 @@ impl Preview {
     }
 
     /// Save the current image to `path`, inferring format from the extension
-    /// (PNG / JPEG / BMP / GIF / TIFF, defaulting to PNG).
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
+    /// (PNG / JPEG / BMP / GIF / TIFF, defaulting to PNG), and clear the
+    /// active tab's dirty flag on success.
+    pub fn save_to(&mut self, path: &std::path::Path) -> std::io::Result<()> {
         let Some(image) = self.image.as_ref() else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "nothing to save",
             ));
         };
-        image.save_auto(path)
+        image.save_auto(path)?;
+        self.clear_active_tab_dirty();
+        Ok(())
+    }
+
+    /// Close the Preview window immediately when all tabs are clean, or queue
+    /// a native confirmation prompt outside the `LIVE` borrow when any tab
+    /// has unsaved edits.
+    pub(super) fn request_close_window(&mut self) -> CloseDecision {
+        if self.has_dirty_tabs() {
+            defer_action(DeferredAction::ConfirmCloseWindow(self.hwnd));
+            CloseDecision::NeedsConfirmation
+        } else {
+            self.closed = true;
+            if !self.hwnd.is_null() {
+                defer_action(DeferredAction::DestroyWindow(self.hwnd));
+            }
+            CloseDecision::CloseImmediately
+        }
+    }
+
+    /// Apply accepted pixels returned from Draw onto the active tab and mark
+    /// the tab dirty.
+    pub(super) fn apply_draw_accepted(&mut self, img: RgbaImage) {
+        self.push_undo();
+        self.reload_image(img);
+        self.mark_active_tab_dirty();
     }
 
     // --- the Draw page ----------------------------------------------------
@@ -639,7 +801,7 @@ impl Preview {
             eprintln!("[preview] D pressed but no Draw page was spawned");
             return;
         };
-        let Some(image) = self.image.clone() else {
+        let Some(image) = self.image.as_deref().cloned() else {
             eprintln!("[preview] D pressed with no image loaded");
             return;
         };
@@ -683,8 +845,7 @@ impl Preview {
                     {
                         Some(img) => {
                             println!("[preview] draw accepted {}x{}", img.width, img.height);
-                            self.push_undo();
-                            self.reload_image(img);
+                            self.apply_draw_accepted(img);
                         }
                         None => eprintln!("[preview] draw returned a bad buffer"),
                     }
@@ -724,6 +885,7 @@ impl Preview {
             Ok(img) => {
                 println!("[preview] draw saved {}", path.display());
                 self.reload_image(img);
+                self.clear_active_tab_dirty();
                 self.last_saved = Some(path);
             }
             Err(err) => eprintln!(
@@ -737,8 +899,9 @@ impl Preview {
     /// draw-accepted path so both reset fit/zoom identically.
     fn reload_image(&mut self, image: RgbaImage) {
         unsafe {
-            self.image = Some(image.clone());
+            let image = Arc::new(image);
             self.reload_dib(&image);
+            self.image = Some(image);
             self.sync_active_tab();
             self.fit = true;
             self.zoom = 100.0;
@@ -791,8 +954,6 @@ fn report_last_error(what: &str) {
     }
 }
 
-/// Allocate a 32-bit top-down DIB section and select it into `mem_dc`.
-
 fn wnd_boundary<F>(hwnd: HWND, msg: u32, body: F) -> LRESULT
 where
     F: FnOnce() -> LRESULT + std::panic::UnwindSafe,
@@ -824,29 +985,30 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     }
     match msg {
         WM_PAINT => {
-            let _ = with_live(|p| unsafe {
-                p.paint();
-                if let Some(t0) = p.opened_at.take() {
-                    if std::env::var_os("FSC_RS_TRACE").is_some() {
-                        let (w, h) = p
-                            .image
-                            .as_ref()
-                            .map(|img| (img.width, img.height))
-                            .unwrap_or((0, 0));
-                        eprintln!(
-                            "[preview] first_paint_ms={:.2} size={}x{}",
-                            t0.elapsed().as_secs_f64() * 1000.0,
-                            w,
-                            h
-                        );
+            let mut ps: windows_sys::Win32::Graphics::Gdi::PAINTSTRUCT = std::mem::zeroed();
+            let hdc = windows_sys::Win32::Graphics::Gdi::BeginPaint(hwnd, &mut ps);
+            if !hdc.is_null() {
+                let _ = with_live(|p| unsafe {
+                    p.sync_tooltips_if_needed();
+                    p.paint(hdc, &ps.rcPaint);
+                    if let Some(t0) = p.opened_at.take() {
+                        if std::env::var_os("FSC_RS_TRACE").is_some() {
+                            let (w, h) = p
+                                .image
+                                .as_ref()
+                                .map(|img| (img.width, img.height))
+                                .unwrap_or((0, 0));
+                            eprintln!(
+                                "[preview] first_paint_ms={:.2} size={}x{}",
+                                t0.elapsed().as_secs_f64() * 1000.0,
+                                w,
+                                h
+                            );
+                        }
                     }
-                }
-            });
-            // The paint above used GetDC/ReleaseDC, so the update region is
-            // still valid; EndPaint clears it.
-            let mut ps = std::mem::zeroed();
-            windows_sys::Win32::Graphics::Gdi::BeginPaint(hwnd, &mut ps);
-            windows_sys::Win32::Graphics::Gdi::EndPaint(hwnd, &ps);
+                });
+                windows_sys::Win32::Graphics::Gdi::EndPaint(hwnd, &ps);
+            }
             0
         }
         // paint() fills the whole client area, so erasing is wasted work.
@@ -859,6 +1021,12 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     defer_action(DeferredAction::ShowAndForeground(hwnd));
                 });
             }
+            0
+        }
+        // A background save or Save All failed on the save worker: report it
+        // on the preview UI thread.
+        WM_APP_SAVE_ERR => {
+            show_error_box(hwnd, crate::i18n::t("err.save"));
             0
         }
         WM_COMMAND => {
@@ -897,14 +1065,33 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             let x = (lp & 0xFFFF) as i16 as i32;
             let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
             let _ = with_live_dispatch(|p| {
-                if y < TOOLBAR_H {
+                let tb_h = p.toolbar_h();
+                let tab_h = p.tab_h();
+                if y < tb_h {
                     p.toolbar_click(x, y);
-                } else if y < TOOLBAR_H + TAB_H {
+                } else if y < tb_h + tab_h {
                     p.tab_click(x, y);
                 } else {
                     p.start_selection(x, y);
                 }
             });
+            0
+        }
+        WM_DPICHANGED => {
+            let suggested = lp as *const RECT;
+            if !suggested.is_null() {
+                let r = *suggested;
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            let _ = with_live_dispatch(|p| p.invalidate());
             0
         }
         WM_MOUSEMOVE => {
@@ -972,14 +1159,12 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     p.resize_menu();
                     true
                 }
+                b'C' | b'c' if ctrl && shift => {
+                    p.copy_with_feedback(true);
+                    true
+                }
                 b'C' | b'c' if ctrl => {
-                    let copied = p.copy_image_or_selection(false);
-                    if !copied {
-                        p.notify_copy_failed();
-                    }
-                    // Close the current tab (or the preview window if it is
-                    // the last tab) after copying its image to the clipboard.
-                    p.request_close_after_copy(copied);
+                    p.copy_with_feedback(false);
                     true
                 }
                 b'X' | b'x' if ctrl => {
@@ -1056,25 +1241,36 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                         false
                     }
                 }
-                VK_LEFT_U8 => {
-                    p.scroll_by(-20, 0);
-                    true
-                }
-                VK_RIGHT_U8 => {
-                    p.scroll_by(20, 0);
-                    true
-                }
-                VK_UP_U8 => {
-                    p.scroll_by(0, -20);
-                    true
-                }
-                VK_DOWN_U8 => {
-                    p.scroll_by(0, 20);
+                VK_LEFT_U8 | VK_RIGHT_U8 | VK_UP_U8 | VK_DOWN_U8 => {
+                    let (dx, dy) = match vk as u8 {
+                        VK_LEFT_U8 => (-1, 0),
+                        VK_RIGHT_U8 => (1, 0),
+                        VK_UP_U8 => (0, -1),
+                        _ => (0, 1),
+                    };
+                    if p.sel.is_some() && p.sel_mode != SelMode::Pan {
+                        let step = if ctrl { 10 } else { 1 };
+                        if shift {
+                            p.resize_selection_by(dx * step, dy * step);
+                        } else {
+                            p.nudge_selection(dx * step, dy * step);
+                        }
+                    } else {
+                        let pan_step = if ctrl {
+                            100
+                        } else if shift {
+                            50
+                        } else {
+                            20
+                        };
+                        p.scroll_by(dx * pan_step, dy * pan_step);
+                    }
                     true
                 }
                 VK_ESCAPE_U8 => {
-                    p.closed = true;
-                    defer_action(DeferredAction::DestroyWindow(hwnd));
+                    if !p.cancel_active_interaction() {
+                        p.request_close_window();
+                    }
                     true
                 }
                 _ => false,
@@ -1096,20 +1292,37 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         WM_TIMER => {
             if wp == POLL_TIMER {
                 let _ = with_live_dispatch(|p| p.poll_draw());
+            } else if wp == STATUS_CLEAR_TIMER {
+                let _ = with_live_dispatch(|p| p.clear_status_message());
             }
             0
         }
         WM_SIZE => {
-            let _ = with_live_dispatch(|p| p.invalidate());
+            let _ = with_live_dispatch(|p| {
+                p.sync_tooltips();
+                p.invalidate();
+            });
             DefWindowProcA(hwnd, msg, wp, lp)
+        }
+        WM_CLOSE => {
+            let _ = with_live_dispatch(|p| {
+                p.request_close_window();
+            });
+            0
         }
         WM_DESTROY => {
             if tracing() {
                 trace(true, format_args!("WM_DESTROY hwnd={hwnd:?}"));
             }
             OPEN_PREVIEW.store(std::ptr::null_mut(), Ordering::Release);
+            if !hwnd.is_null() {
+                KillTimer(hwnd, STATUS_CLEAR_TIMER);
+            }
             let _ = with_live(|p| unsafe {
                 p.closed = true;
+                p.tooltip.destroy();
+                p.tooltip_state = None;
+                p.status_message = None;
                 if !p.mem_dc.is_null() {
                     DeleteDC(p.mem_dc);
                     p.mem_dc = std::ptr::null_mut();
@@ -1119,6 +1332,7 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     p.hbmp = std::ptr::null_mut();
                 }
                 p.bits = std::ptr::null_mut();
+                p.gdi.destroy();
             });
             LIVE.with(|c| {
                 if let Ok(mut slot) = c.try_borrow_mut() {
@@ -1284,16 +1498,19 @@ mod safety_tests {
             hbmp: std::ptr::null_mut(),
             mem_dc: std::ptr::null_mut(),
             bits: std::ptr::null_mut(),
+            gdi: GdiCache::empty(),
             zoom: 100.0,
             fit: true,
             scroll: (0, 0),
-            settings: crate::config::ProgramSettings::default(),
             draw_requested: false,
             closed: false,
             editor: None,
             last_saved: None,
             vis: VisState::new(),
             opened_at: None,
+            tooltip: crate::win32_tooltip::TooltipHost::empty(),
+            tooltip_state: None,
+            status_message: None,
         };
         let _guard = LiveSessionGuard::enter(&mut p as *mut Preview, std::ptr::null_mut());
         let nested = with_live(|_outer| with_live(|_inner| 123usize));

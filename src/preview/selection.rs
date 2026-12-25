@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::Arc;
 
 pub(super) const MAX_UNDO: usize = 20;
 
@@ -43,26 +44,52 @@ pub(super) enum SelHandle {
     Se,
 }
 
-/// Active pointer drag state on the canvas.
+/// Active pointer drag or non-drag click-click state on the canvas.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(super) enum DragMode {
     #[default]
     None,
     NewSelection {
         origin: (i32, i32),
+        press_client: (i32, i32),
+        moved: bool,
+    },
+    ClickSelect {
+        origin: (i32, i32),
     },
     ResizeHandle {
+        handle: SelHandle,
+        orig: SelBox,
+        press_client: (i32, i32),
+        moved: bool,
+    },
+    ClickResize {
         handle: SelHandle,
         orig: SelBox,
     },
     MoveSelection {
         start: (i32, i32),
         orig: SelBox,
+        press_client: (i32, i32),
+        moved: bool,
+    },
+    ClickMove {
+        start: (i32, i32),
+        orig: SelBox,
     },
     Pan {
         last_client: (i32, i32),
+        press_client: (i32, i32),
+        moved: bool,
+    },
+    ClickPan {
+        last_client: (i32, i32),
     },
 }
+
+/// Minimum pointer movement in client pixels to treat a press-release as a
+/// continuous drag rather than a single click.
+const CLICK_DRAG_TOL: i32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct SelBox {
@@ -180,17 +207,17 @@ pub(super) fn point_in_selection(
             if freehand.len() < 3 {
                 return true;
             }
-            // Ray-casting point-in-polygon.
-            let px = x as f32 + 0.5;
-            let py = y as f32 + 0.5;
+            // Ray-casting point-in-polygon (exact f64 match with `SelectionMask`).
+            let px = x as f64 + 0.5;
+            let py = y as f64 + 0.5;
             let mut inside = false;
             let n = freehand.len();
             let mut j = n - 1;
             for i in 0..n {
-                let (xi, yi) = (freehand[i].0 as f32, freehand[i].1 as f32);
-                let (xj, yj) = (freehand[j].0 as f32, freehand[j].1 as f32);
-                let intersects = ((yi > py) != (yj > py))
-                    && (px < (xj - xi) * (py - yi) / ((yj - yi) + 1e-6) + xi);
+                let (xi, yi) = (freehand[i].0 as f64, freehand[i].1 as f64);
+                let (xj, yj) = (freehand[j].0 as f64, freehand[j].1 as f64);
+                let intersects =
+                    ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi);
                 if intersects {
                     inside = !inside;
                 }
@@ -201,28 +228,238 @@ pub(super) fn point_in_selection(
     }
 }
 
+/// Precomputed selection mask for whole-region operations (`crop_selection`,
+/// `delete_selection`, `apply_masked_effect`, `effect_spotlight`,
+/// `copy_rect_to_clipboard`).
+///
+/// For `SelMode::Freehand | SelMode::Freehand2`, rasterizes the polygon once
+/// with an Active Edge Table (scanline intersection filling) into a compact
+/// 1-bit-per-pixel mask over `sel`, reducing per-pixel queries from `O(V)` to
+/// `O(1)` while preserving exact parity with [`point_in_selection`].
+pub(super) struct SelectionMask {
+    sel: SelBox,
+    mode: SelMode,
+    /// Tightly packed row-major bitset for freehand polygons (`None` for
+    /// analytic shapes or degenerate `< 3`-vertex freehand paths).
+    bits: Option<Vec<u64>>,
+    width: usize,
+}
+
+impl SelectionMask {
+    pub(super) fn new(sel: SelBox, mode: SelMode, freehand: &[(i32, i32)]) -> Self {
+        let w = sel.width().max(0) as usize;
+        let h = sel.height().max(0) as usize;
+        if !matches!(mode, SelMode::Freehand | SelMode::Freehand2)
+            || freehand.len() < 3
+            || w == 0
+            || h == 0
+        {
+            return Self {
+                sel,
+                mode,
+                bits: None,
+                width: w,
+            };
+        }
+
+        #[derive(Clone, Copy)]
+        struct Edge {
+            xi: f64,
+            yi: f64,
+            xj: f64,
+            yj: f64,
+            y_end: i32,
+        }
+
+        #[inline]
+        fn col_bound(x_int: f64, min_x: i32, max_x: i32) -> i32 {
+            let v = (x_int - 0.5).ceil();
+            if v <= min_x as f64 {
+                min_x
+            } else if v >= max_x as f64 {
+                max_x
+            } else {
+                v as i32
+            }
+        }
+
+        let mut buckets: Vec<Vec<Edge>> = vec![Vec::new(); h];
+        let n = freehand.len();
+        let mut j = n - 1;
+        for i in 0..n {
+            let (p_xi, p_yi) = freehand[i];
+            let (p_xj, p_yj) = freehand[j];
+            j = i;
+            if p_yi == p_yj {
+                continue;
+            }
+            let y_min = p_yi.min(p_yj);
+            let y_max = p_yi.max(p_yj);
+            let sy_start = y_min.max(sel.t);
+            let sy_end = y_max.min(sel.b);
+            if sy_start >= sy_end {
+                continue;
+            }
+            buckets[(sy_start - sel.t) as usize].push(Edge {
+                xi: p_xi as f64,
+                yi: p_yi as f64,
+                xj: p_xj as f64,
+                yj: p_yj as f64,
+                y_end: sy_end,
+            });
+        }
+
+        let total_bits = w.saturating_mul(h);
+        let mut bits = vec![0u64; total_bits.div_ceil(64)];
+        let mut active: Vec<Edge> = Vec::new();
+        let mut xs: Vec<f64> = Vec::new();
+
+        for (row, bucket) in buckets.iter().enumerate() {
+            let sy = sel.t + row as i32;
+            active.retain(|e| sy < e.y_end);
+            if !bucket.is_empty() {
+                active.extend_from_slice(bucket);
+            }
+            if active.len() < 2 {
+                continue;
+            }
+            let py = sy as f64 + 0.5;
+            xs.clear();
+            for e in &active {
+                xs.push((e.xj - e.xi) * (py - e.yi) / (e.yj - e.yi) + e.xi);
+            }
+            xs.sort_unstable_by(|a, b| a.total_cmp(b));
+
+            let row_base = row * w;
+            for span in xs.as_chunks::<2>().0 {
+                let s = col_bound(span[0], sel.l, sel.r);
+                let e = col_bound(span[1], sel.l, sel.r);
+                if e <= s {
+                    continue;
+                }
+                let start_bit = row_base + (s - sel.l) as usize;
+                let end_bit = row_base + (e - sel.l) as usize;
+                let first_word = start_bit >> 6;
+                let last_word = (end_bit - 1) >> 6;
+                let first_mask = !0u64 << (start_bit & 63);
+                let last_shift = end_bit & 63;
+                let last_mask = if last_shift == 0 {
+                    !0u64
+                } else {
+                    (1u64 << last_shift) - 1
+                };
+                if first_word == last_word {
+                    bits[first_word] |= first_mask & last_mask;
+                } else {
+                    bits[first_word] |= first_mask;
+                    for word in &mut bits[first_word + 1..last_word] {
+                        *word = !0u64;
+                    }
+                    bits[last_word] |= last_mask;
+                }
+            }
+        }
+
+        Self {
+            sel,
+            mode,
+            bits: Some(bits),
+            width: w,
+        }
+    }
+
+    #[inline]
+    pub(super) fn contains(&self, x: i32, y: i32) -> bool {
+        if x < self.sel.l || x >= self.sel.r || y < self.sel.t || y >= self.sel.b {
+            return false;
+        }
+        if let Some(bits) = &self.bits {
+            let idx = (y - self.sel.t) as usize * self.width + (x - self.sel.l) as usize;
+            return (bits[idx >> 6] & (1u64 << (idx & 63))) != 0;
+        }
+        point_in_selection(x, y, self.sel, self.mode, &[])
+    }
+}
+
 pub(super) struct Tab {
     pub(super) name: String,
-    pub(super) image: RgbaImage,
-    pub(super) undo: Vec<RgbaImage>,
-    pub(super) redo: Vec<RgbaImage>,
+    pub(super) image: Arc<RgbaImage>,
+    pub(super) undo: Vec<Arc<RgbaImage>>,
+    pub(super) redo: Vec<Arc<RgbaImage>>,
+    pub(super) dirty: bool,
 }
 
 impl Tab {
-    pub(super) fn new(name: String, image: RgbaImage) -> Self {
+    pub(super) fn new(name: String, image: impl Into<Arc<RgbaImage>>) -> Self {
         Self {
             name,
-            image,
+            image: image.into(),
             undo: Vec::new(),
             redo: Vec::new(),
+            dirty: false,
         }
     }
 }
 
+/// Pure hit-test for the 8 selection handles of client rect `(l, t, r, b)` at
+/// `dpi`. Uses a tolerance of at least 12 logical px (24×24 logical px hit box)
+/// scaled by `dpi`. When handles overlap on selections smaller than 48 logical
+/// px on an axis, resolves deterministically to the nearest handle center.
+pub(super) fn hit_test_handle_in_rect(
+    x: i32,
+    y: i32,
+    l: i32,
+    t: i32,
+    r: i32,
+    b: i32,
+    dpi: u32,
+) -> Option<SelHandle> {
+    let mx = (l + r) / 2;
+    let my = (t + b) / 2;
+    let handles = [
+        (SelHandle::Nw, l, t),
+        (SelHandle::N, mx, t),
+        (SelHandle::Ne, r, t),
+        (SelHandle::W, l, my),
+        (SelHandle::E, r, my),
+        (SelHandle::Sw, l, b),
+        (SelHandle::S, mx, b),
+        (SelHandle::Se, r, b),
+    ];
+    let tol = crate::dpi::scale_i32(crate::dpi::MIN_HANDLE_TOL_PX, dpi);
+    let mut best: Option<(SelHandle, i64)> = None;
+    for (h, hx, hy) in handles {
+        let dx = (x - hx) as i64;
+        let dy = (y - hy) as i64;
+        if dx.abs() <= tol as i64 && dy.abs() <= tol as i64 {
+            let d2 = dx * dx + dy * dy;
+            if best.is_none_or(|(_, best_d2)| d2 < best_d2) {
+                best = Some((h, d2));
+            }
+        }
+    }
+    best.map(|(h, _)| h)
+}
+
 impl Preview {
+    pub(super) fn mark_active_tab_dirty(&mut self) {
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.dirty = true;
+        }
+    }
+
+    pub(super) fn clear_active_tab_dirty(&mut self) {
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.dirty = false;
+        }
+    }
+
+    pub(super) fn has_dirty_tabs(&self) -> bool {
+        self.tabs.iter().any(|t| t.dirty)
+    }
     pub(super) fn sync_active_tab(&mut self) {
         if let (Some(img), Some(tab)) = (&self.image, self.tabs.get_mut(self.active_tab)) {
-            tab.image = img.clone();
+            tab.image = Arc::clone(img);
             tab.undo = self.undo.clone();
             tab.redo = self.redo.clone();
         }
@@ -230,13 +467,14 @@ impl Preview {
 
     pub(super) fn load_tab_state(&mut self, i: usize) {
         self.active_tab = i;
-        let img = self.tabs[i].image.clone();
+        let img = Arc::clone(&self.tabs[i].image);
         self.undo = self.tabs[i].undo.clone();
         self.redo = self.tabs[i].redo.clone();
-        self.image = Some(img.clone());
+        self.image = Some(Arc::clone(&img));
         unsafe { self.reload_dib(&img) };
         self.sel = None;
         self.drag_mode = DragMode::None;
+        self.sync_tooltips();
         self.invalidate();
     }
 
@@ -270,12 +508,12 @@ impl Preview {
         let keep = self.tabs.remove(self.active_tab);
         self.tabs = vec![keep];
         self.active_tab = 0;
+        self.sync_tooltips();
         self.invalidate();
     }
 
     pub(super) fn close_all_tabs(&mut self) {
-        self.closed = true;
-        unsafe { DestroyWindow(self.hwnd) };
+        self.request_close_window();
     }
 
     // --- Undo / Redo ------------------------------------------------------
@@ -289,7 +527,7 @@ impl Preview {
     }
 
     pub(super) fn push_undo(&mut self) {
-        let Some(cur) = self.image.clone() else {
+        let Some(cur) = self.image.as_ref().map(Arc::clone) else {
             return;
         };
         if self.undo.len() >= MAX_UNDO {
@@ -303,10 +541,10 @@ impl Preview {
         let Some(prev) = self.undo.pop() else {
             return false;
         };
-        if let Some(cur) = self.image.clone() {
+        if let Some(cur) = self.image.take() {
             self.redo.push(cur);
         }
-        self.image = Some(prev.clone());
+        self.image = Some(Arc::clone(&prev));
         unsafe { self.reload_dib(&prev) };
         self.sync_active_tab();
         self.sel = None;
@@ -318,10 +556,10 @@ impl Preview {
         let Some(next) = self.redo.pop() else {
             return false;
         };
-        if let Some(cur) = self.image.clone() {
+        if let Some(cur) = self.image.take() {
             self.undo.push(cur);
         }
-        self.image = Some(next.clone());
+        self.image = Some(Arc::clone(&next));
         unsafe { self.reload_dib(&next) };
         self.sync_active_tab();
         self.sel = None;
@@ -361,7 +599,8 @@ impl Preview {
         Some((ix.clamp(0, w), iy.clamp(0, h)))
     }
 
-    /// Hit-test the 8 selection handles in client coordinates (tolerance ±6 px).
+    /// Hit-test the 8 selection handles in client coordinates (tolerance
+    /// ±12 logical px scaled by window DPI, giving >= 24×24 logical px boxes).
     pub(super) fn hit_test_handle(&self, x: i32, y: i32) -> Option<SelHandle> {
         let sel = self.sel?;
         let (dst, z) = self.view_rect()?;
@@ -376,25 +615,7 @@ impl Preview {
         };
         let (l, t) = map(sel.l, sel.t);
         let (r, b) = map(sel.r, sel.b);
-        let mx = (l + r) / 2;
-        let my = (t + b) / 2;
-        let handles = [
-            (SelHandle::Nw, l, t),
-            (SelHandle::N, mx, t),
-            (SelHandle::Ne, r, t),
-            (SelHandle::W, l, my),
-            (SelHandle::E, r, my),
-            (SelHandle::Sw, l, b),
-            (SelHandle::S, mx, b),
-            (SelHandle::Se, r, b),
-        ];
-        const TOL: i32 = 6;
-        for (h, hx, hy) in handles {
-            if (x - hx).abs() <= TOL && (y - hy).abs() <= TOL {
-                return Some(h);
-            }
-        }
-        None
+        hit_test_handle_in_rect(x, y, l, t, r, b, self.dpi())
     }
 
     pub(super) fn is_dragging(&self) -> bool {
@@ -402,6 +623,29 @@ impl Preview {
     }
 
     pub(super) fn start_selection(&mut self, x: i32, y: i32) {
+        // Second click of a non-drag two-click gesture commits immediately.
+        if matches!(
+            self.drag_mode,
+            DragMode::ClickSelect { .. }
+                | DragMode::ClickResize { .. }
+                | DragMode::ClickMove { .. }
+                | DragMode::ClickPan { .. }
+        ) {
+            self.update_selection(x, y);
+            let was_pan = matches!(self.drag_mode, DragMode::ClickPan { .. });
+            self.drag_mode = DragMode::None;
+            if !was_pan {
+                if let Some((w, h)) = self.image_bounds() {
+                    self.sel = self.sel.map(|s| s.clamp(w, h));
+                    if self.sel.map(|s| s.is_empty()).unwrap_or(true) {
+                        self.sel = None;
+                    }
+                }
+                self.invalidate();
+            }
+            return;
+        }
+
         if self.sel_mode == SelMode::Pan {
             // Switch out of fit mode at current effective scale if needed so pan scrolls smoothly.
             if self.fit {
@@ -412,14 +656,21 @@ impl Preview {
             }
             self.drag_mode = DragMode::Pan {
                 last_client: (x, y),
+                press_client: (x, y),
+                moved: false,
             };
             return;
         }
 
-        // First check if dragging an existing selection's resize handle.
+        // First check if dragging or clicking an existing selection's resize handle.
         if let Some(sel) = self.sel {
             if let Some(handle) = self.hit_test_handle(x, y) {
-                self.drag_mode = DragMode::ResizeHandle { handle, orig: sel };
+                self.drag_mode = DragMode::ResizeHandle {
+                    handle,
+                    orig: sel,
+                    press_client: (x, y),
+                    moved: false,
+                };
                 return;
             }
             if let Some((ix, iy)) = self.point_to_image(x, y) {
@@ -427,6 +678,8 @@ impl Preview {
                     self.drag_mode = DragMode::MoveSelection {
                         start: (ix, iy),
                         orig: sel,
+                        press_client: (x, y),
+                        moved: false,
                     };
                     return;
                 }
@@ -434,7 +687,11 @@ impl Preview {
         }
 
         if let Some((ix, iy)) = self.point_to_image(x, y) {
-            self.drag_mode = DragMode::NewSelection { origin: (ix, iy) };
+            self.drag_mode = DragMode::NewSelection {
+                origin: (ix, iy),
+                press_client: (x, y),
+                moved: false,
+            };
             self.freehand.clear();
             self.freehand.push((ix, iy));
             self.sel = Some(SelBox {
@@ -450,7 +707,17 @@ impl Preview {
     pub(super) fn update_selection(&mut self, x: i32, y: i32) {
         match self.drag_mode {
             DragMode::None => {}
-            DragMode::Pan { last_client } => {
+            DragMode::Pan {
+                last_client,
+                press_client,
+                mut moved,
+            } => {
+                if !moved
+                    && ((x - press_client.0).abs() >= CLICK_DRAG_TOL
+                        || (y - press_client.1).abs() >= CLICK_DRAG_TOL)
+                {
+                    moved = true;
+                }
                 let dx_client = x - last_client.0;
                 let dy_client = y - last_client.1;
                 let z = self.view_rect().map(|(_, z)| z).unwrap_or(1.0).max(0.01);
@@ -460,10 +727,47 @@ impl Preview {
                     self.pan_by(-dx_img, -dy_img);
                     self.drag_mode = DragMode::Pan {
                         last_client: (x, y),
+                        press_client,
+                        moved: true,
+                    };
+                } else if moved {
+                    self.drag_mode = DragMode::Pan {
+                        last_client,
+                        press_client,
+                        moved: true,
                     };
                 }
             }
-            DragMode::ResizeHandle { handle, orig } => {
+            DragMode::ClickPan { last_client } => {
+                let dx_client = x - last_client.0;
+                let dy_client = y - last_client.1;
+                let z = self.view_rect().map(|(_, z)| z).unwrap_or(1.0).max(0.01);
+                let dx_img = (dx_client as f32 / z).round() as i32;
+                let dy_img = (dy_client as f32 / z).round() as i32;
+                if dx_img != 0 || dy_img != 0 {
+                    self.pan_by(-dx_img, -dy_img);
+                    self.drag_mode = DragMode::ClickPan {
+                        last_client: (x, y),
+                    };
+                }
+            }
+            DragMode::ResizeHandle {
+                handle,
+                orig,
+                press_client,
+                moved,
+            } => {
+                let now_moved = moved
+                    || (x - press_client.0).abs() >= CLICK_DRAG_TOL
+                    || (y - press_client.1).abs() >= CLICK_DRAG_TOL;
+                if now_moved {
+                    self.drag_mode = DragMode::ResizeHandle {
+                        handle,
+                        orig,
+                        press_client,
+                        moved: true,
+                    };
+                }
                 let Some((w, h)) = self.image_bounds() else {
                     return;
                 };
@@ -473,7 +777,33 @@ impl Preview {
                 self.sel = Some(orig.resized(handle, ix, iy, w, h));
                 self.invalidate();
             }
-            DragMode::MoveSelection { start, orig } => {
+            DragMode::ClickResize { handle, orig } => {
+                let Some((w, h)) = self.image_bounds() else {
+                    return;
+                };
+                let Some((ix, iy)) = self.point_to_image_clamped(x, y) else {
+                    return;
+                };
+                self.sel = Some(orig.resized(handle, ix, iy, w, h));
+                self.invalidate();
+            }
+            DragMode::MoveSelection {
+                start,
+                orig,
+                press_client,
+                moved,
+            } => {
+                let now_moved = moved
+                    || (x - press_client.0).abs() >= CLICK_DRAG_TOL
+                    || (y - press_client.1).abs() >= CLICK_DRAG_TOL;
+                if now_moved {
+                    self.drag_mode = DragMode::MoveSelection {
+                        start,
+                        orig,
+                        press_client,
+                        moved: true,
+                    };
+                }
                 let Some((w, h)) = self.image_bounds() else {
                     return;
                 };
@@ -483,7 +813,31 @@ impl Preview {
                 self.sel = Some(orig.translated(ix - start.0, iy - start.1, w, h));
                 self.invalidate();
             }
-            DragMode::NewSelection { origin: (ox, oy) } => {
+            DragMode::ClickMove { start, orig } => {
+                let Some((w, h)) = self.image_bounds() else {
+                    return;
+                };
+                let Some((ix, iy)) = self.point_to_image_clamped(x, y) else {
+                    return;
+                };
+                self.sel = Some(orig.translated(ix - start.0, iy - start.1, w, h));
+                self.invalidate();
+            }
+            DragMode::NewSelection {
+                origin: (ox, oy),
+                press_client,
+                moved,
+            } => {
+                let now_moved = moved
+                    || (x - press_client.0).abs() >= CLICK_DRAG_TOL
+                    || (y - press_client.1).abs() >= CLICK_DRAG_TOL;
+                if now_moved {
+                    self.drag_mode = DragMode::NewSelection {
+                        origin: (ox, oy),
+                        press_client,
+                        moved: true,
+                    };
+                }
                 let Some((w, h)) = self.image_bounds() else {
                     return;
                 };
@@ -494,10 +848,68 @@ impl Preview {
                 self.sel = Some(SelBox::normalized(ox, oy, ix, iy, w, h));
                 self.invalidate();
             }
+            DragMode::ClickSelect { origin: (ox, oy) } => {
+                let Some((w, h)) = self.image_bounds() else {
+                    return;
+                };
+                let Some((ix, iy)) = self.point_to_image_clamped(x, y) else {
+                    return;
+                };
+                self.sel = Some(SelBox::normalized(ox, oy, ix, iy, w, h));
+                self.invalidate();
+            }
         }
     }
 
     pub(super) fn finish_selection(&mut self) {
+        // A plain click (press+release without moving) transitions into the
+        // non-drag two-click equivalent so single-pointer users can select,
+        // resize, move, or pan without holding the mouse button down
+        // (WCAG 2.2 SC 2.5.7).
+        match self.drag_mode {
+            DragMode::NewSelection {
+                origin,
+                moved: false,
+                ..
+            } => {
+                self.drag_mode = DragMode::ClickSelect { origin };
+                return;
+            }
+            DragMode::ResizeHandle {
+                handle,
+                orig,
+                moved: false,
+                ..
+            } => {
+                self.drag_mode = DragMode::ClickResize { handle, orig };
+                return;
+            }
+            DragMode::MoveSelection {
+                start,
+                orig,
+                moved: false,
+                ..
+            } => {
+                self.drag_mode = DragMode::ClickMove { start, orig };
+                return;
+            }
+            DragMode::Pan {
+                last_client,
+                moved: false,
+                ..
+            } => {
+                self.drag_mode = DragMode::ClickPan { last_client };
+                return;
+            }
+            DragMode::ClickSelect { .. }
+            | DragMode::ClickResize { .. }
+            | DragMode::ClickMove { .. }
+            | DragMode::ClickPan { .. } => {
+                return;
+            }
+            _ => {}
+        }
+
         let was_pan = matches!(self.drag_mode, DragMode::Pan { .. });
         self.drag_mode = DragMode::None;
         if was_pan {
@@ -510,6 +922,70 @@ impl Preview {
             }
         }
         self.invalidate();
+    }
+
+    /// Cancel an active drag or two-click interaction (Esc). Returns `true`
+    /// when an in-flight interaction was cancelled so the caller does not
+    /// close the Preview window.
+    pub(super) fn cancel_active_interaction(&mut self) -> bool {
+        match self.drag_mode {
+            DragMode::None => false,
+            DragMode::ResizeHandle { orig, .. }
+            | DragMode::ClickResize { orig, .. }
+            | DragMode::MoveSelection { orig, .. }
+            | DragMode::ClickMove { orig, .. } => {
+                self.sel = Some(orig);
+                self.drag_mode = DragMode::None;
+                self.invalidate();
+                true
+            }
+            DragMode::NewSelection { .. } | DragMode::ClickSelect { .. } => {
+                self.sel = None;
+                self.freehand.clear();
+                self.drag_mode = DragMode::None;
+                self.invalidate();
+                true
+            }
+            DragMode::Pan { .. } | DragMode::ClickPan { .. } => {
+                self.drag_mode = DragMode::None;
+                true
+            }
+        }
+    }
+
+    /// Translate the current selection by `(dx, dy)` image pixels, clamped to
+    /// the image bounds. Returns `true` when a selection was moved.
+    pub(super) fn nudge_selection(&mut self, dx: i32, dy: i32) -> bool {
+        let Some((w, h)) = self.image_bounds() else {
+            return false;
+        };
+        let Some(sel) = self.sel.filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        self.sel = Some(sel.translated(dx, dy, w, h));
+        self.invalidate();
+        true
+    }
+
+    /// Resize the current selection's bottom-right corner by `(dw, dh)` image
+    /// pixels, clamped to `[2, image_bounds]`. Returns `true` when resized.
+    pub(super) fn resize_selection_by(&mut self, dw: i32, dh: i32) -> bool {
+        let Some((w, h)) = self.image_bounds() else {
+            return false;
+        };
+        let Some(sel) = self.sel.filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let nr = (sel.r + dw).clamp((sel.l + 2).min(w), w);
+        let nb = (sel.b + dh).clamp((sel.t + 2).min(h), h);
+        self.sel = Some(SelBox {
+            l: sel.l,
+            t: sel.t,
+            r: nr,
+            b: nb,
+        });
+        self.invalidate();
+        true
     }
 
     /// Pan scroll offset by `(dx, dy)` in image pixels, clamped so the image
@@ -552,7 +1028,8 @@ impl Preview {
             }
         }
         let cw = (rc.right - rc.left).max(100) as f32;
-        let ch = ((rc.bottom - rc.top) - (TOOLBAR_H + TAB_H + STATUS_H)).max(100) as f32;
+        let ch = ((rc.bottom - rc.top) - (self.toolbar_h() + self.tab_h() + self.status_h()))
+            .max(100) as f32;
         let sw = sel.width().max(1) as f32;
         let sh = sel.height().max(1) as f32;
         let z = ((cw / sw).min(ch / sh) * 100.0).clamp(10.0, 1600.0);
@@ -585,12 +1062,11 @@ impl Preview {
         if x1 <= x0 || y1 <= y0 {
             return;
         }
-        let mode = self.sel_mode;
-        let fh = self.freehand.clone();
+        let mask = SelectionMask::new(sel, self.sel_mode, &self.freehand);
         let mut out = RgbaImage::new((x1 - x0) as usize, (y1 - y0) as usize);
         for y in y0..y1 {
             for x in x0..x1 {
-                let px = if point_in_selection(x as i32, y as i32, sel, mode, &fh) {
+                let px = if mask.contains(x as i32, y as i32) {
                     img.get(x, y)
                 } else {
                     [255, 255, 255, 255]
@@ -611,12 +1087,11 @@ impl Preview {
         if sel.is_empty() {
             return;
         }
-        let mode = self.sel_mode;
-        let fh = self.freehand.clone();
-        let mut out = img.clone();
+        let mask = SelectionMask::new(sel, self.sel_mode, &self.freehand);
+        let mut out = (**img).clone();
         for y in sel.t.max(0)..sel.b.min(out.height as i32) {
             for x in sel.l.max(0)..sel.r.min(out.width as i32) {
-                if point_in_selection(x, y, sel, mode, &fh) {
+                if mask.contains(x, y) {
                     out.put(x as u32, y as u32, [255, 255, 255, 255]);
                 }
             }
@@ -628,11 +1103,13 @@ impl Preview {
     pub(super) fn apply_image_edit(&mut self, image: RgbaImage) {
         self.push_undo();
         self.replace_image(image);
+        self.mark_active_tab_dirty();
     }
 
     pub(super) fn replace_image(&mut self, image: RgbaImage) {
-        self.image = Some(image.clone());
+        let image = Arc::new(image);
         unsafe { self.reload_dib(&image) };
+        self.image = Some(image);
         self.sync_active_tab();
         self.sel = None;
         self.invalidate();
@@ -690,10 +1167,11 @@ impl Preview {
             return;
         };
         let sel = self.sel.filter(|s| !s.is_empty());
-        let mode = self.sel_mode;
-        let fh = self.freehand.clone();
         let next = match sel {
-            Some(s) => f(img, &|x, y| point_in_selection(x, y, s, mode, &fh)),
+            Some(s) => {
+                let mask = SelectionMask::new(s, self.sel_mode, &self.freehand);
+                f(img, &|x, y| mask.contains(x, y))
+            }
             None => f(img, &|_, _| true),
         };
         self.apply_image_edit(next);
@@ -728,9 +1206,8 @@ impl Preview {
         let Some(img) = self.image.as_ref() else {
             return;
         };
-        let mode = self.sel_mode;
-        let fh = self.freehand.clone();
-        let next = ops::spotlight(img, 0.35, |x, y| point_in_selection(x, y, sel, mode, &fh));
+        let mask = SelectionMask::new(sel, self.sel_mode, &self.freehand);
+        let next = ops::spotlight(img, 0.35, |x, y| mask.contains(x, y));
         self.apply_image_edit(next);
     }
 

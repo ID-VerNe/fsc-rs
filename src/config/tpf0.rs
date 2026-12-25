@@ -434,6 +434,31 @@ pub fn as_i32(v: &Value) -> Option<i32> {
     }
 }
 
+/// Decodes a non-negative integer from any of TPF0's `Int8`, `Int16`, or
+/// `Int32` tags so legacy `fsc.db` files written with narrower tags remain
+/// readable when a counter widens past `i8::MAX`.
+pub fn as_u32(v: &Value) -> Option<u32> {
+    match v {
+        Value::Int8(n) => u32::try_from(*n).ok(),
+        Value::Int16(n) => u32::try_from(*n).ok(),
+        Value::Int32(n) => u32::try_from(*n).ok(),
+        _ => None,
+    }
+}
+
+/// Encodes a `u32` with the narrowest TPF0 integer tag (`Int8` for 0..=127,
+/// `Int16` for 128..=32767, `Int32` for larger values), matching Delphi's
+/// writer and preserving byte-for-byte compatibility with legacy `Int8` values.
+pub fn encode_u32(n: u32) -> Value {
+    if n <= i8::MAX as u32 {
+        Value::Int8(n as i8)
+    } else if n <= i16::MAX as u32 {
+        Value::Int16(n as i16)
+    } else {
+        Value::Int32(n.min(i32::MAX as u32) as i32)
+    }
+}
+
 pub fn as_bool(v: &Value) -> Option<bool> {
     match v {
         Value::True => Some(true),
@@ -467,9 +492,9 @@ pub fn as_set(v: &Value) -> Option<Vec<String>> {
 
 /// Picks the narrowest `vaString`/`vaLString`/`vaUTF8String` encoding that can
 /// hold `s`, which is what Delphi's writer does.
-pub fn encode_string(s: &String) -> Value {
+pub fn encode_string(s: &str) -> Value {
     if s.chars().any(|c| c as u32 > 0xFF) {
-        return Value::Utf8(s.clone());
+        return Value::Utf8(s.to_owned());
     }
     let bytes: Vec<u8> = s.chars().map(|c| c as u8).collect();
     if bytes.len() <= 255 {
@@ -496,10 +521,7 @@ mod tests {
                     b"CaptionFontStyle".to_vec(),
                     Value::Set(vec![b"fsBold".to_vec()]),
                 ),
-                (
-                    b"TemplateListW".to_vec(),
-                    encode_string(&"a\r\nb".to_string()),
-                ),
+                (b"TemplateListW".to_vec(), encode_string("a\r\nb")),
             ],
         };
         let bytes = encode(&root);
@@ -578,6 +600,49 @@ mod tests {
     }
 
     #[test]
+    fn enforces_exact_max_nesting_depth_boundary() {
+        let build_lists = |count: usize| {
+            let mut bytes = header_with_prop(b"L");
+            bytes.resize(bytes.len() + count, 1);
+            bytes.resize(bytes.len() + count, 0);
+            bytes.push(0);
+            bytes.push(0);
+            bytes
+        };
+        assert!(parse(&build_lists(MAX_NESTING_DEPTH + 1)).is_ok());
+        assert_eq!(
+            parse(&build_lists(MAX_NESTING_DEPTH + 2)).unwrap_err().kind,
+            ErrorKind::NestingTooDeep
+        );
+
+        let build_collections = |count: usize| {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(b"TPF0");
+            write_short(&mut bytes, b"TForm");
+            write_short(&mut bytes, b"Form1");
+            for _ in 0..count {
+                write_short(&mut bytes, b"C");
+                bytes.push(14); // vaCollection
+                bytes.push(1); // collection item marker
+            }
+            for _ in 0..count {
+                bytes.push(0); // end item props
+                bytes.push(0); // end collection
+            }
+            bytes.push(0); // end root props
+            bytes.push(0); // end children
+            bytes
+        };
+        assert!(parse(&build_collections(MAX_NESTING_DEPTH)).is_ok());
+        assert_eq!(
+            parse(&build_collections(MAX_NESTING_DEPTH + 1))
+                .unwrap_err()
+                .kind,
+            ErrorKind::NestingTooDeep
+        );
+    }
+
+    #[test]
     fn rejects_truncated_headers_and_payloads() {
         assert_eq!(parse(b"").unwrap_err().kind, ErrorKind::UnexpectedEof);
         assert_eq!(parse(b"TPF").unwrap_err().kind, ErrorKind::UnexpectedEof);
@@ -631,5 +696,17 @@ mod tests {
                 "tag {tag} with len {len:#x} must fail with UnexpectedEof"
             );
         }
+    }
+
+    #[test]
+    fn reader_take_overflow_returns_unexpected_eof() {
+        let mut r = Reader {
+            b: &[1, 2, 3],
+            p: 1,
+        };
+        assert_eq!(
+            r.take(usize::MAX).unwrap_err().kind,
+            ErrorKind::UnexpectedEof
+        );
     }
 }

@@ -78,66 +78,84 @@ impl Page {
             Redo => self.board.can_redo(),
             _ => true,
         };
-        let active = tool.map(|t| self.board.tool == t).unwrap_or(false);
-
-        let resp = ui.interact(rect, ui.scope_id().with(("rail", idx)), Sense::click());
-        if resp.has_focus() {
-            ui.scroll_to_rect(rect, None);
-        }
-        let hovered = resp.hovered() && enabled;
-        let pressed = resp.is_pointer_button_down_on() && enabled;
-
-        let p = ui.painter();
-        if active {
-            p.rect_filled(rect, 2.0, ui.visuals().selection.bg_fill);
-        } else if pressed {
-            p.rect_filled(rect, 2.0, PRESSED);
-        } else if hovered {
-            p.rect_filled(rect, 2.0, HOVER);
-        }
-
-        let color = if !enabled {
-            DISABLED
-        } else if active {
-            Color32::WHITE
-        } else {
-            Color32::from_rgb(0x30, 0x30, 0x30)
-        };
-        paint_icon(ui.painter(), rect, item, color);
+        let active = tool.map(|t| self.board.tool == t);
 
         // Hover tooltip: DFM Hint vocabulary + shortcut + the honest
-        // gesture description.
-        let tip = match item {
+        // gesture description. Accessible name stays concise and localized.
+        let (a11y_label, tip) = match item {
             Tool(t) => {
                 let sc = shortcut_label(t).unwrap_or_default();
-                let sc = if sc.is_empty() {
+                let sc_tip = if sc.is_empty() {
                     String::new()
                 } else {
                     format!("  [{sc}]")
                 };
-                if t.implemented() {
-                    format!("{} — {}{}", t.short_name(), t.tooltip(), sc)
+                let label = if sc.is_empty() {
+                    t.short_name().to_string()
+                } else {
+                    format!("{} [{sc}]", t.short_name())
+                };
+                let tip = if t.implemented() {
+                    format!("{} — {}{}", t.short_name(), t.tooltip(), sc_tip)
                 } else {
                     format!(
                         "{} — {}",
                         t.short_name(),
                         crate::i18n::t("tool.tip.unimplemented")
                     )
-                }
+                };
+                (label, tip)
             }
-            InsertImage => crate::i18n::t("rail.insert_image").into(),
-            ExpandCanvas => crate::i18n::t("rail.expand_canvas").into(),
-            Delete => crate::i18n::t("rail.delete").into(),
-            Undo => crate::i18n::t("rail.undo").into(),
-            Redo => crate::i18n::t("rail.redo").into(),
-            ZoomIn => crate::i18n::t("rail.zoom_in").into(),
-            ZoomOut => crate::i18n::t("rail.zoom_out").into(),
-            ActualSize => crate::i18n::t("rail.actual_size").into(),
-            Fit => crate::i18n::t("rail.fit").into(),
+            InsertImage => {
+                let s = crate::i18n::t("rail.insert_image");
+                (s.to_string(), s.to_string())
+            }
+            ExpandCanvas => {
+                let s = crate::i18n::t("rail.expand_canvas");
+                (s.to_string(), s.to_string())
+            }
+            Delete => {
+                let s = crate::i18n::t("rail.delete");
+                (s.to_string(), s.to_string())
+            }
+            Undo => {
+                let s = crate::i18n::t("rail.undo");
+                (s.to_string(), s.to_string())
+            }
+            Redo => {
+                let s = crate::i18n::t("rail.redo");
+                (s.to_string(), s.to_string())
+            }
+            ZoomIn => {
+                let s = crate::i18n::t("rail.zoom_in");
+                (s.to_string(), s.to_string())
+            }
+            ZoomOut => {
+                let s = crate::i18n::t("rail.zoom_out");
+                (s.to_string(), s.to_string())
+            }
+            ActualSize => {
+                let s = crate::i18n::t("rail.actual_size");
+                (s.to_string(), s.to_string())
+            }
+            Fit => {
+                let s = crate::i18n::t("rail.fit");
+                (s.to_string(), s.to_string())
+            }
         };
-        widget_tooltip(ui, &resp, &tip, rect);
-        if hovered {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+
+        let resp = accessible_icon_button(
+            ui,
+            rect,
+            ui.scope_id().with(("rail", idx)),
+            item,
+            &a11y_label,
+            &tip,
+            enabled,
+            active,
+        );
+        if resp.has_focus() {
+            ui.scroll_to_rect(rect, None);
         }
 
         // Trace contract: tools keep their old `label()` ids so the e2e
@@ -270,7 +288,7 @@ impl Page {
 
                 col.add_space(10.0);
                 let save_as_resp = col.add_sized(
-                    [wide_w, 22.0 * s],
+                    [wide_w, (22.0 * s).max(crate::dpi::MIN_TARGET_F32)],
                     egui::Button::new(crate::i18n::t("menu.save_as")),
                 );
                 widget_tooltip(
@@ -281,10 +299,11 @@ impl Page {
                 );
                 if save_as_resp.clicked() {
                     self.request_save();
+                    col.ctx().request_repaint();
                 }
                 col.add_space(4.0);
                 let copy_clip_resp = col.add_sized(
-                    [wide_w, 22.0 * s],
+                    [wide_w, (22.0 * s).max(crate::dpi::MIN_TARGET_F32)],
                     egui::Button::new(crate::i18n::t("tray.copy_clipboard")),
                 );
                 widget_tooltip(
@@ -425,6 +444,59 @@ impl Page {
     // ------------------------------------------------------------------
     // canvas
     // ------------------------------------------------------------------
+}
+
+/// Shared accessible icon button for the left tool rail. Paints hover,
+/// pressed, and active states plus the vector icon, attaches `widget_info`
+/// (Button role, localized name, enabled state, and toggled state for tools),
+/// and routes the hover tooltip through `widget_tooltip`.
+#[allow(clippy::too_many_arguments)]
+fn accessible_icon_button(
+    ui: &mut Ui,
+    rect: Rect,
+    id: egui::Id,
+    item: RailItem,
+    label: &str,
+    tip: &str,
+    enabled: bool,
+    active: Option<bool>,
+) -> egui::Response {
+    let resp = ui.interact(rect, id, Sense::click());
+    let is_active = active.unwrap_or(false);
+    let hovered = resp.hovered() && enabled;
+    let pressed = resp.is_pointer_button_down_on() && enabled;
+
+    let p = ui.painter();
+    if is_active {
+        p.rect_filled(rect, 2.0, ui.visuals().selection.bg_fill);
+    } else if pressed {
+        p.rect_filled(rect, 2.0, PRESSED);
+    } else if hovered {
+        p.rect_filled(rect, 2.0, HOVER);
+    }
+
+    let color = if !enabled {
+        DISABLED
+    } else if is_active {
+        Color32::WHITE
+    } else {
+        Color32::from_rgb(0x30, 0x30, 0x30)
+    };
+    paint_icon(ui.painter(), rect, item, color);
+    if resp.has_focus() {
+        draw_focus_ring(ui.painter(), rect, 2.0);
+    }
+
+    resp.widget_info(|| match active {
+        Some(selected) => egui::WidgetInfo::selected(egui::Role::Button, enabled, selected, label),
+        None => egui::WidgetInfo::labeled(egui::Role::Button, enabled, label),
+    });
+
+    widget_tooltip(ui, &resp, tip, rect);
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
 }
 
 /// Left-hand-only tool shortcuts (desktop 单手左键位): every slot is a plain

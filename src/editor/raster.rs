@@ -24,6 +24,7 @@ pub struct Canvas {
 }
 
 impl Canvas {
+    #[cfg(test)]
     pub fn new(width: usize, height: usize) -> Self {
         Canvas {
             width,
@@ -78,10 +79,7 @@ impl Canvas {
 
     pub fn fill_rect(
         &mut self,
-        x0: i64,
-        y0: i64,
-        x1: i64,
-        y1: i64,
+        (x0, y0, x1, y1): (i64, i64, i64, i64),
         c: [u8; 4],
         a: f32,
         corner_radius: f32,
@@ -126,14 +124,10 @@ impl Canvas {
 
     pub fn stroke_rect(
         &mut self,
-        x0: i64,
-        y0: i64,
-        x1: i64,
-        y1: i64,
+        (x0, y0, x1, y1): (i64, i64, i64, i64),
         c: [u8; 4],
         a: f32,
-        width: f32,
-        dash: &[f32],
+        (width, dash): (f32, &[f32]),
         corner_radius: f32,
         oval: bool,
     ) {
@@ -146,7 +140,7 @@ impl Canvas {
             for i in 1..=ELLIPSE_SEGMENTS {
                 let th = i as f32 / ELLIPSE_SEGMENTS as f32 * std::f32::consts::TAU;
                 let p = (cx + rx * th.cos(), cy + ry * th.sin());
-                self.stroke_line(prev.0, prev.1, p.0, p.1, c, a, width, dash);
+                self.stroke_line(prev, p, c, a, width, dash);
                 prev = p;
             }
             return;
@@ -193,9 +187,9 @@ impl Canvas {
             (x0 as f32, y1 as f32),
         ];
         for i in 0..4 {
-            let (ax, ay) = pts[i];
-            let (bx, by) = pts[(i + 1) % 4];
-            self.stroke_line(ax, ay, bx, by, c, a, width, dash);
+            let a_pt = pts[i];
+            let b_pt = pts[(i + 1) % 4];
+            self.stroke_line(a_pt, b_pt, c, a, width, dash);
         }
     }
 
@@ -203,10 +197,8 @@ impl Canvas {
     /// dash pattern expressed in units of the pen width.
     pub fn stroke_line(
         &mut self,
-        ax: f32,
-        ay: f32,
-        bx: f32,
-        by: f32,
+        (ax, ay): (f32, f32),
+        (bx, by): (f32, f32),
         c: [u8; 4],
         a: f32,
         width: f32,
@@ -276,9 +268,9 @@ impl Canvas {
         }
         let n = if closed { pts.len() } else { pts.len() - 1 };
         for i in 0..n {
-            let (ax, ay) = pts[i];
-            let (bx, by) = pts[(i + 1) % pts.len()];
-            self.stroke_line(ax, ay, bx, by, c, a, width, dash);
+            let a_pt = pts[i];
+            let b_pt = pts[(i + 1) % pts.len()];
+            self.stroke_line(a_pt, b_pt, c, a, width, dash);
         }
     }
 
@@ -301,7 +293,7 @@ impl Canvas {
                 }
             }
             xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            for pair in xs.chunks_exact(2) {
+            for pair in xs.as_chunks::<2>().0 {
                 let l = pair[0].ceil() as i64;
                 let r = pair[1].floor() as i64;
                 for x in l..=r {
@@ -383,8 +375,8 @@ impl Canvas {
             to.0 - ux * head - nx * head * 0.4,
             to.1 - uy * head - ny * head * 0.4,
         );
-        self.stroke_line(to.0, to.1, p1.0, p1.1, c, a, width, &[]);
-        self.stroke_line(to.0, to.1, p2.0, p2.1, c, a, width, &[]);
+        self.stroke_line(to, p1, c, a, width, &[]);
+        self.stroke_line(to, p2, c, a, width, &[]);
     }
 
     // --- text --------------------------------------------------------------
@@ -476,7 +468,7 @@ impl Canvas {
         if underline && adv > 0.5 {
             let uy = baseline_y + (size * 0.12).max(1.5);
             let uw = (size * 0.07).max(1.0);
-            self.stroke_line(x, uy, x + adv, uy, c, a, uw, &[]);
+            self.stroke_line((x, uy), (x + adv, uy), c, a, uw, &[]);
         }
         adv
     }
@@ -623,10 +615,12 @@ impl Canvas {
         // Shadow: an offset copy of the face, drawn first.
         if let Some((sc, dx, dy)) = shadow {
             self.fill_rect(
-                (l + dx) as i64,
-                (t + dy) as i64,
-                (r + dx) as i64,
-                (b + dy) as i64,
+                (
+                    (l + dx) as i64,
+                    (t + dy) as i64,
+                    (r + dx) as i64,
+                    (b + dy) as i64,
+                ),
                 sc,
                 a * 0.5,
                 0.0,
@@ -634,18 +628,14 @@ impl Canvas {
             );
         }
         // Face.
-        self.fill_rect(l as i64, t as i64, r as i64, b as i64, bg, a, 0.0, round);
+        self.fill_rect((l as i64, t as i64, r as i64, b as i64), bg, a, 0.0, round);
         // Border.
         if border_width > 0.0 {
             self.stroke_rect(
-                l as i64,
-                t as i64,
-                r as i64,
-                b as i64,
+                (l as i64, t as i64, r as i64, b as i64),
                 border,
                 a,
-                border_width,
-                &[],
+                (border_width, &[]),
                 0.0,
                 round,
             );
@@ -834,7 +824,7 @@ impl Canvas {
         };
         // The eraser is always the rectangle shape; the disc mask does the
         // shaping.
-        self.blur_region(l, t, r, b, k, blur, 0, Some(&mask));
+        self.blur_region((l, t, r, b), k, blur, 0, Some(&mask));
     }
 
     /// Blur (smooth) or pixelate (pixelated) a region, per spec 07 §8.
@@ -851,10 +841,7 @@ impl Canvas {
     /// for human verification.
     pub fn blur_region(
         &mut self,
-        l: i64,
-        t: i64,
-        r: i64,
-        b: i64,
+        (l, t, r, b): (i64, i64, i64, i64),
         k: i64,
         smooth: bool,
         shape: u8,
@@ -900,8 +887,8 @@ impl Canvas {
                             n += 1;
                         }
                     }
-                    if n > 0 {
-                        let ar = (sr / n) as u8;
+                    if let Some(ar) = sr.checked_div(n) {
+                        let ar = ar as u8;
                         let ag = (sg / n) as u8;
                         let ab = (sb / n) as u8;
                         for yy in by..ey {
@@ -1232,7 +1219,7 @@ pub fn selection_mask(shape: u8, pts: &[(f32, f32)], w: usize, h: usize) -> Vec<
                     }
                 }
                 xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                for pair in xs.chunks_exact(2) {
+                for pair in xs.as_chunks::<2>().0 {
                     let l = pair[0].ceil() as i64;
                     let r = pair[1].floor() as i64;
                     for x in l..=r {
@@ -1483,7 +1470,7 @@ mod tests {
     #[test]
     fn fill_rect_respects_bounds() {
         let mut c = Canvas::new(4, 4);
-        c.fill_rect(-5, -5, 1, 1, [255, 255, 255, 255], 1.0, 0.0, false);
+        c.fill_rect((-5, -5, 1, 1), [255, 255, 255, 255], 1.0, 0.0, false);
         // Only the in-bounds corner is painted.
         assert_eq!(c.data[0], 255);
         assert_eq!(c.data[(3 * 4 + 3) * 4], 0);
@@ -1492,7 +1479,7 @@ mod tests {
     #[test]
     fn oval_fill_leaves_corners_empty() {
         let mut c = Canvas::new(9, 9);
-        c.fill_rect(0, 0, 8, 8, [255, 255, 255, 255], 1.0, 0.0, true);
+        c.fill_rect((0, 0, 8, 8), [255, 255, 255, 255], 1.0, 0.0, true);
         // Centre painted, corner not.
         assert_eq!(c.data[(4 * 9 + 4) * 4], 255);
         assert_eq!(c.data[0], 0);
@@ -1501,7 +1488,7 @@ mod tests {
     #[test]
     fn stroke_line_hits_both_endpoints() {
         let mut c = Canvas::new(16, 16);
-        c.stroke_line(0.0, 0.0, 15.0, 0.0, [255, 255, 255, 255], 1.0, 1.0, &[]);
+        c.stroke_line((0.0, 0.0), (15.0, 0.0), [255, 255, 255, 255], 1.0, 1.0, &[]);
         assert_eq!(c.data[0], 255);
         assert_eq!(c.data[15 * 4], 255);
         // Midpoint too.
@@ -1512,10 +1499,8 @@ mod tests {
     fn dash_pattern_leaves_gaps() {
         let mut c = Canvas::new(32, 4);
         c.stroke_line(
-            0.0,
-            1.0,
-            31.0,
-            1.0,
+            (0.0, 1.0),
+            (31.0, 1.0),
             [255, 255, 255, 255],
             1.0,
             1.0,
@@ -1585,10 +1570,7 @@ mod tests {
     fn naive_blur_region(
         src_data: &[u8],
         width: usize,
-        l: usize,
-        t: usize,
-        r: usize,
-        b: usize,
+        (l, t, r, b): (usize, usize, usize, usize),
         k: usize,
         smooth: bool,
     ) -> Vec<u8> {
@@ -1646,9 +1628,13 @@ mod tests {
             (8, 6, 0, 0, 7, 5, 20), // k > w and k > h
         ] {
             let mut c = patterned_canvas(w, h);
-            let expected = naive_blur_region(&c.data, w, l, t, r, b, k, true);
+            let expected = naive_blur_region(&c.data, w, (l, t, r, b), k, true);
             c.blur_region(
-                l as i64, t as i64, r as i64, b as i64, k as i64, true, 0, None,
+                (l as i64, t as i64, r as i64, b as i64),
+                k as i64,
+                true,
+                0,
+                None,
             );
             for (idx, (&got, &exp)) in c.data.iter().zip(expected.iter()).enumerate() {
                 assert!(
@@ -1668,9 +1654,13 @@ mod tests {
             (8, 6, 0, 0, 7, 5, 20),
         ] {
             let mut c = patterned_canvas(w, h);
-            let expected = naive_blur_region(&c.data, w, l, t, r, b, k, false);
+            let expected = naive_blur_region(&c.data, w, (l, t, r, b), k, false);
             c.blur_region(
-                l as i64, t as i64, r as i64, b as i64, k as i64, false, 0, None,
+                (l as i64, t as i64, r as i64, b as i64),
+                k as i64,
+                false,
+                0,
+                None,
             );
             assert_eq!(
                 c.data, expected,
@@ -1683,12 +1673,12 @@ mod tests {
     fn blur_region_k_zero_is_noop_and_mask_restricts_writes() {
         let mut c = patterned_canvas(8, 8);
         let orig = c.data.clone();
-        c.blur_region(0, 0, 7, 7, 0, true, 0, None);
+        c.blur_region((0, 0, 7, 7), 0, true, 0, None);
         assert_eq!(c.data, orig);
 
         let mut mask = vec![false; 16];
         mask[0] = true; // only (2, 2)
-        c.blur_region(2, 2, 5, 5, 3, false, 0, Some(&mask));
+        c.blur_region((2, 2, 5, 5), 3, false, 0, Some(&mask));
         // Unmasked pixel inside region stays untouched.
         assert_eq!(
             &c.data[(3 * 8 + 3) * 4..(3 * 8 + 3) * 4 + 4],
@@ -1704,12 +1694,12 @@ mod tests {
 
         let mut c_blur = Canvas::from_rgba(w, h, base.data.clone());
         let t0 = std::time::Instant::now();
-        c_blur.blur_region(0, 0, w as i64 - 1, h as i64 - 1, 12, true, 0, None);
+        c_blur.blur_region((0, 0, w as i64 - 1, h as i64 - 1), 12, true, 0, None);
         let dt_blur = t0.elapsed();
 
         let mut c_mosaic = Canvas::from_rgba(w, h, base.data);
         let t1 = std::time::Instant::now();
-        c_mosaic.blur_region(0, 0, w as i64 - 1, h as i64 - 1, 12, false, 0, None);
+        c_mosaic.blur_region((0, 0, w as i64 - 1, h as i64 - 1), 12, false, 0, None);
         let dt_mosaic = t1.elapsed();
 
         println!("4K (3840x2160) k=12: separable blur={dt_blur:?}, block mosaic={dt_mosaic:?}");

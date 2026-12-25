@@ -1,44 +1,119 @@
 use crate::config::{IconSize, ProgramSettings};
 
-/// Destination codes matching `fsc.db` `CaptureDestination` (spec 04 §4.1).
+/// Allowed delay range before capture (seconds), matching `shell` countdown and tray menus.
+pub const DELAY_MIN: i8 = 0;
+pub const DELAY_MAX: i8 = 9;
+
+/// Destination codes matching `fsc.db` `CaptureDestination` (spec 04 §4.1),
+/// paired with their i18n keys.
 pub const DESTINATIONS: &[(i8, &str)] = &[
-    (0, "To Editor"),
-    (1, "To Clipboard"),
-    (2, "To File (Save As)"),
-    (3, "To File (Auto Save)"),
-    (4, "To Printer"),
-    (9, "To Draw"),
+    (0, "settings.dest.editor"),
+    (1, "settings.dest.clipboard"),
+    (2, "settings.dest.file"),
+    (3, "settings.dest.auto_save"),
+    (4, "settings.dest.printer"),
+    (9, "settings.dest.draw"),
 ];
 
 /// Output image formats matching `AutoOutputFormat` in `fsc.db`
 /// (`0=BMP, 1=GIF, 2=JPEG, 4=PNG, 5=TIFF`, see `shell::auto_save_extension`).
 pub const FORMATS: &[(i8, &str)] = &[(4, "PNG"), (2, "JPEG"), (0, "BMP"), (1, "GIF"), (5, "TIFF")];
 
-/// Languages matching `LanguageNo` (`0=System`, `1=English`, `2=中文`).
+/// Languages matching `LanguageNo` (`0=System`, `1=English`, `2=中文`),
+/// paired with their i18n keys.
 pub const LANGUAGES: &[(i8, &str)] = &[
-    (0, "System Default"),
-    (1, "English"),
-    (2, "中文 (Simplified)"),
+    (0, "settings.lang.system"),
+    (1, "settings.lang.en"),
+    (2, "settings.lang.zh"),
 ];
 
-/// Names of the 15 hotkey slots (spec 04 §1.4).
+/// i18n keys for the 15 hotkey slots (spec 04 §1.4).
 pub const HOTKEY_SLOT_NAMES: [&str; 15] = [
-    "1. Active Window",
-    "2. Window / Object",
-    "3. Rectangular Region",
-    "4. Freehand Region",
-    "5. Full Screen",
-    "6. Scrolling Window",
-    "7. Screen Magnifier",
-    "8. Screen Color Picker",
-    "9. Screen Ruler",
-    "10. Fixed-Size Region",
-    "11. Repeat Last Capture",
-    "12. Paste from Clipboard",
-    "13. Screen Crosshair",
-    "14. Settings",
-    "15. Screen Focus",
+    "settings.hk.slot.1",
+    "settings.hk.slot.2",
+    "settings.hk.slot.3",
+    "settings.hk.slot.4",
+    "settings.hk.slot.5",
+    "settings.hk.slot.6",
+    "settings.hk.slot.7",
+    "settings.hk.slot.8",
+    "settings.hk.slot.9",
+    "settings.hk.slot.10",
+    "settings.hk.slot.11",
+    "settings.hk.slot.12",
+    "settings.hk.slot.13",
+    "settings.hk.slot.14",
+    "settings.hk.slot.15",
 ];
+
+/// i18n keys for the 15 hotkey slots (spec 04 §1.4), reusing `src/i18n`
+/// command keys.
+pub const HOTKEY_SLOT_KEYS: [&str; 15] = [
+    "cmd.active_window",
+    "cmd.window_object",
+    "cmd.rectangle_region",
+    "cmd.freehand_region",
+    "cmd.full_screen",
+    "cmd.scrolling_window",
+    "cmd.magnifier",
+    "cmd.color_picker",
+    "cmd.ruler",
+    "cmd.fixed_region",
+    "cmd.repeat_last",
+    "tray.open_file_clipboard",
+    "cmd.crosshair",
+    "cmd.settings",
+    "cmd.screen_focus",
+];
+
+/// Validation errors reported when the user attempts to save invalid dialog inputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValidationError {
+    InvalidDelay,
+    EmptyFilenameTemplate,
+}
+
+impl ValidationError {
+    /// Tab index containing the invalid control (`0 = Capture`, `1 = Output`).
+    pub const fn tab_index(self) -> usize {
+        match self {
+            Self::InvalidDelay => 0,
+            Self::EmptyFilenameTemplate => 1,
+        }
+    }
+
+    /// i18n key for the user-visible validation error text.
+    pub const fn message_key(self) -> &'static str {
+        match self {
+            Self::InvalidDelay => "settings.err.invalid_delay",
+            Self::EmptyFilenameTemplate => "settings.err.empty_template",
+        }
+    }
+}
+
+/// Pure validation helper for the Settings Dialog text inputs.
+///
+/// Requires `delay_raw` to parse as an integer within `DELAY_MIN..=DELAY_MAX` (`0..=9`)
+/// and `template_raw` to be non-empty after trimming whitespace.
+pub fn validate_inputs(
+    delay_raw: &str,
+    template_raw: &str,
+) -> Result<(i8, String), ValidationError> {
+    let delay = delay_raw
+        .trim()
+        .parse::<i32>()
+        .ok()
+        .filter(|&v| (DELAY_MIN as i32..=DELAY_MAX as i32).contains(&v))
+        .map(|v| v as i8)
+        .ok_or(ValidationError::InvalidDelay)?;
+
+    let template = template_raw.trim();
+    if template.is_empty() {
+        return Err(ValidationError::EmptyFilenameTemplate);
+    }
+
+    Ok((delay, template.to_string()))
+}
 
 /// Selectable virtual keys in the hotkey editor dropdown.
 pub const VK_CHOICES: &[(u8, &str)] = &[
@@ -153,7 +228,10 @@ impl SettingsDialogState {
             .unwrap_or(4);
 
         Self {
-            delay_seconds: s.delay_before_capture.unwrap_or(0).clamp(0, 30),
+            delay_seconds: s
+                .delay_before_capture
+                .unwrap_or(0)
+                .clamp(DELAY_MIN, DELAY_MAX),
             include_cursor: s.display_mouse_cursor.unwrap_or(false),
             auto_copy_to_clipboard: s.auto_copy_to_clipboard.unwrap_or(false),
             preview_in_editor: s.preview_in_editor.unwrap_or(true),
@@ -174,7 +252,7 @@ impl SettingsDialogState {
     }
 
     pub fn apply_to(&self, s: &mut ProgramSettings) {
-        s.delay_before_capture = Some(self.delay_seconds.clamp(0, 30));
+        s.delay_before_capture = Some(self.delay_seconds.clamp(DELAY_MIN, DELAY_MAX));
         s.display_mouse_cursor = Some(self.include_cursor);
         s.auto_copy_to_clipboard = Some(self.auto_copy_to_clipboard);
         s.preview_in_editor = Some(self.preview_in_editor);
@@ -269,6 +347,14 @@ pub fn format_hotkey(ctrl_mask: u8, vk: u8) -> String {
     }
     parts.push(vk_label(vk));
     parts.join("+")
+}
+
+/// Format a hotkey for display in the localized dialog UI.
+pub fn format_hotkey_localized(ctrl_mask: u8, vk: u8) -> String {
+    if vk == 0 {
+        return crate::i18n::t("settings.hotkeys.none").to_string();
+    }
+    format_hotkey(ctrl_mask, vk)
 }
 
 fn read_hotkey_slot(s: &ProgramSettings, slot: usize) -> (u8, u8) {

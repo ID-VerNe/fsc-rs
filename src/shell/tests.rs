@@ -1,9 +1,20 @@
-use super::dispatch::{explorer_exe_path, plan_capture_outcome, resolve_explorer_path_from};
-use super::hotkeys::{mode_for_slot, mode_label, vk_label};
-use super::output::{
-    debug_dump_path, is_debug_dump_enabled, sanitize_filename_stem, save_rgba_to_path,
+use super::dispatch::{
+    explorer_exe_path, explorer_path_from_windows_dir, plan_capture_outcome, resolve_explorer_path,
+    resolve_explorer_path_from, windows_directory_with,
 };
-use super::tray::{render_tray_bgra, tray_icon_for, TrayLifecycle};
+use super::hotkeys::{
+    mode_for_slot, mode_label, vk_label, MODE_ACTIVE_WINDOW, MODE_CROSSHAIR, MODE_FIXED_REGION,
+    MODE_FOCUS, MODE_FREEHAND, MODE_FULL_SCREEN, MODE_MAGNIFIER, MODE_PASTE_CLIPBOARD, MODE_PICKER,
+    MODE_REPEAT, MODE_RULER, MODE_SETTINGS,
+};
+use super::menu::{delay_menu_index, delay_secs_from_menu_index, CaptureDest};
+use super::output::{
+    auto_save_extension, auto_save_image, debug_dump_path, decide_direct_draw_route,
+    expand_filename_template, find_next_available_path, is_debug_dump_enabled,
+    resolve_auto_save_target, sanitize_filename_stem, save_rgba_to_path, spawn_background_save,
+    DirectDrawRoute, LocalDateTime,
+};
+use super::tray::{render_tray_bgra, tray_icon_for, TrayIconSink, TrayLifecycle};
 use super::*;
 use crate::winvis::{Action, Role, WinEvent};
 
@@ -60,7 +71,7 @@ fn tray_icon_for_maps_each_tier_to_its_logical_edge() {
         assert_eq!(spec.size, tier.pixels());
         let bgra = render_tray_bgra(spec.size);
         assert_eq!(bgra.len(), (spec.size * spec.size * 4) as usize);
-        assert!(bgra.chunks_exact(4).any(|px| px[3] == 0xFF));
+        assert!(bgra.as_chunks::<4>().0.iter().any(|px| px[3] == 0xFF));
     }
 }
 
@@ -563,6 +574,153 @@ fn sanitize_filename_strips_control_chars_traversal_trailing_dots_and_reserved_n
 }
 
 #[test]
+fn auto_save_image_increments_serial_past_127_with_single_probe() {
+    let dir = std::env::temp_dir().join(format!(
+        "fsc_rs_autosave_serial_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let mut settings = ProgramSettings::default();
+    settings.last_save_as_path_w = Some(dir.to_string_lossy().into_owned());
+    settings.filename_template_w = Some("shot_#####".into());
+    settings.auto_output_format = Some(4); // png
+    settings.auto_serial = Some(126);
+
+    let img = crate::image::RgbaImage::from_raw(2, 2, [10, 20, 30, 255].repeat(4))
+        .expect("valid 2x2 image");
+
+    // 126 -> 127 -> 128 -> 129: must increment monotonically past 127 without wrapping.
+    let p127 = auto_save_image(&img, &mut settings, None).expect("save 127");
+    assert_eq!(settings.auto_serial, Some(127));
+    assert_eq!(p127.file_name().unwrap(), "shot_00127.png");
+
+    let p128 = auto_save_image(&img, &mut settings, None).expect("save 128");
+    assert_eq!(settings.auto_serial, Some(128));
+    assert_eq!(p128.file_name().unwrap(), "shot_00128.png");
+
+    let p129 = auto_save_image(&img, &mut settings, None).expect("save 129");
+    assert_eq!(settings.auto_serial, Some(129));
+    assert_eq!(p129.file_name().unwrap(), "shot_00129.png");
+
+    // With no external collision at 130, resolve_auto_save_target completes in 1 probe.
+    let dt = LocalDateTime {
+        year: 2026,
+        month: 4,
+        day: 9,
+        hour: 7,
+        minute: 5,
+        second: 3,
+    };
+    let (target, chosen, probes) = resolve_auto_save_target(&dir, "shot_#####", "png", dt, 130);
+    assert_eq!(chosen, 130);
+    assert_eq!(probes, 1, "expected exactly 1 exists() probe");
+    assert_eq!(target.file_name().unwrap(), "shot_00130.png");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn explorer_path_from_windows_dir_rejects_empty_relative_and_missing_paths() {
+    assert_eq!(explorer_path_from_windows_dir(Path::new("")), None);
+    assert_eq!(explorer_path_from_windows_dir(Path::new(".")), None);
+    assert_eq!(explorer_path_from_windows_dir(Path::new("Windows")), None);
+    assert_eq!(
+        explorer_path_from_windows_dir(Path::new("..\\Windows")),
+        None
+    );
+    assert_eq!(explorer_path_from_windows_dir(Path::new("\\Windows")), None);
+    assert_eq!(explorer_path_from_windows_dir(Path::new("C:Windows")), None);
+
+    let dir =
+        std::env::temp_dir().join(format!("fsc_rs_explorer_path_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    // Absolute directory without explorer.exe must fail closed.
+    assert_eq!(explorer_path_from_windows_dir(&dir), None);
+
+    // A directory named explorer.exe is not a file and must be rejected.
+    let fake_dir = dir.join("explorer.exe");
+    std::fs::create_dir(&fake_dir).expect("create fake explorer.exe dir");
+    assert_eq!(explorer_path_from_windows_dir(&dir), None);
+    std::fs::remove_dir(&fake_dir).expect("remove fake explorer.exe dir");
+
+    // A regular file named explorer.exe inside an absolute directory is accepted.
+    let fake_exe = dir.join("explorer.exe");
+    std::fs::write(&fake_exe, b"stub").expect("create stub explorer.exe");
+    let resolved = explorer_path_from_windows_dir(&dir).expect("valid explorer path");
+    assert!(
+        resolved.is_absolute(),
+        "path must be absolute: {resolved:?}"
+    );
+    assert_eq!(resolved, fake_exe);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn windows_directory_with_handles_zero_retry_and_failure() {
+    // Returning 0 signals GetWindowsDirectoryW failure.
+    assert_eq!(windows_directory_with(|_| 0), None);
+
+    // Fits in the initial buffer on the first call.
+    let mut calls = 0usize;
+    let short = windows_directory_with(|buf| {
+        calls += 1;
+        let units: Vec<u16> = "C:\\Windows".encode_utf16().collect();
+        buf[..units.len()].copy_from_slice(&units);
+        units.len() as u32
+    });
+    assert_eq!(calls, 1);
+    assert_eq!(short, Some(PathBuf::from("C:\\Windows")));
+
+    // Requires a larger buffer than INITIAL_LEN (260): first call returns the
+    // required length including NUL, second call fills the resized buffer.
+    let long_path = format!("C:\\{}", "w".repeat(300));
+    let long_units: Vec<u16> = long_path.encode_utf16().collect();
+    let mut retry_calls = 0usize;
+    let retried = windows_directory_with(|buf| {
+        retry_calls += 1;
+        let required = long_units.len() + 1;
+        if buf.len() < required {
+            required as u32
+        } else {
+            buf[..long_units.len()].copy_from_slice(&long_units);
+            long_units.len() as u32
+        }
+    });
+    assert_eq!(retry_calls, 2);
+    assert_eq!(retried, Some(PathBuf::from(&long_path)));
+
+    // Fails closed if the retry still fails or returns an oversized length.
+    assert_eq!(windows_directory_with(|buf| (buf.len() + 10) as u32), None);
+}
+
+#[test]
+#[cfg(windows)]
+fn resolve_explorer_path_returns_absolute_existing_system_explorer() {
+    let resolved = resolve_explorer_path().expect("system explorer.exe must resolve on Windows");
+    assert!(
+        resolved.is_absolute(),
+        "resolved explorer path must be absolute: {resolved:?}"
+    );
+    assert!(
+        resolved.is_file(),
+        "resolved explorer path must exist as a file: {resolved:?}"
+    );
+    assert_eq!(
+        resolved
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("explorer.exe")
+    );
+}
+
+#[test]
 fn resolve_explorer_path_prefers_windows_dir_and_falls_back_to_system_root() {
     let win_dir = Path::new(r"C:\Windows");
     assert_eq!(
@@ -649,4 +807,240 @@ fn debug_dump_is_disabled_by_default_and_requires_explicit_opt_in() {
             .expect("blank FSC_RS_OUT should fall back to temp dir");
         assert_eq!(blank_out, std::env::temp_dir().join("fsc-rs-capture.png"));
     }
+}
+
+fn assert_clean_menu_tree(entries: &[super::menu::MenuEntry], path: &str) {
+    use super::menu::MenuEntry;
+    use windows_sys::Win32::UI::WindowsAndMessaging::MF_GRAYED;
+
+    assert!(!entries.is_empty(), "menu {path} must not be empty");
+    assert!(
+        !matches!(entries.first(), Some(MenuEntry::Separator)),
+        "menu {path} must not start with a separator"
+    );
+    assert!(
+        !matches!(entries.last(), Some(MenuEntry::Separator)),
+        "menu {path} must not end with a separator"
+    );
+    for pair in entries.windows(2) {
+        assert!(
+            !(matches!(pair[0], MenuEntry::Separator) && matches!(pair[1], MenuEntry::Separator)),
+            "menu {path} must not contain adjacent separators"
+        );
+    }
+    for entry in entries {
+        match entry {
+            MenuEntry::Item { flags, label, .. } => {
+                assert_eq!(
+                    flags & MF_GRAYED,
+                    0,
+                    "menu {path} item {label:?} must not have MF_GRAYED"
+                );
+            }
+            MenuEntry::Separator => {}
+            MenuEntry::Submenu { label, items } => {
+                assert_clean_menu_tree(items, &format!("{path} > {label}"));
+            }
+        }
+    }
+}
+
+fn collect_menu_labels(entries: &[super::menu::MenuEntry], out: &mut Vec<String>) {
+    use super::menu::MenuEntry;
+
+    for entry in entries {
+        match entry {
+            MenuEntry::Item { label, .. } => out.push(label.clone()),
+            MenuEntry::Separator => {}
+            MenuEntry::Submenu { label, items } => {
+                out.push(label.clone());
+                collect_menu_labels(items, out);
+            }
+        }
+    }
+}
+
+#[test]
+fn output_menu_lists_only_six_supported_destinations_without_grayed_items() {
+    use super::menu::{output_menu_entries, MenuEntry, TRAY_DEST_BASE};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MF_CHECKED, MF_GRAYED};
+
+    let settings = ProgramSettings {
+        capture_destination: Some(CaptureDest::File.as_setting()),
+        ..ProgramSettings::default()
+    };
+
+    for include_options in [false, true] {
+        let entries = output_menu_entries(&settings, include_options);
+        assert_clean_menu_tree(&entries, "output");
+
+        let dest_items: Vec<(usize, u32, &str)> = entries
+            .iter()
+            .filter_map(|e| match e {
+                MenuEntry::Item { flags, id, label }
+                    if (TRAY_DEST_BASE..TRAY_DEST_BASE + 12).contains(id) =>
+                {
+                    Some((*id, *flags, label.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(dest_items.len(), 6);
+        for (i, (id, flags, label)) in dest_items.iter().enumerate() {
+            assert_eq!(*id, TRAY_DEST_BASE + i);
+            assert_eq!(*flags & MF_GRAYED, 0);
+            assert_eq!(*label, crate::i18n::t(&format!("tray.dest.{i}")));
+            let expect_checked = i == CaptureDest::File.menu_index();
+            assert_eq!((*flags & MF_CHECKED) != 0, expect_checked);
+        }
+    }
+}
+
+#[test]
+fn tray_menu_omits_unimplemented_commands_and_empty_separators() {
+    use super::menu::tray_menu_entries;
+
+    let settings = ProgramSettings::default();
+    let entries = tray_menu_entries(&settings);
+    assert_clean_menu_tree(&entries, "tray");
+
+    let mut labels = Vec::new();
+    collect_menu_labels(&entries, &mut labels);
+
+    let omitted_keys = [
+        "tray.auto_caption",
+        "tray.auto_watermark",
+        "tray.open_file_new",
+        "cmd.interval_capture",
+        "cmd.recorder",
+        "cmd.acquire_scanner",
+        "cmd.to_pdf",
+        "cmd.join_images",
+        "tray.dest.6",
+        "tray.dest.7",
+        "tray.dest.8",
+        "tray.dest.9",
+        "tray.dest.10",
+        "tray.dest.11",
+    ];
+    for key in omitted_keys {
+        let text = crate::i18n::t(key);
+        assert!(
+            !labels.iter().any(|l| l == text),
+            "unimplemented menu item {key} ({text:?}) must be omitted from tray menu"
+        );
+    }
+}
+
+#[test]
+fn direct_draw_routing_copies_to_clipboard_or_falls_back_to_preview() {
+    // When preview_in_editor is true, open Preview directly without touching clipboard.
+    let mut copy_called = false;
+    let route = decide_direct_draw_route(true, || {
+        copy_called = true;
+        true
+    });
+    assert_eq!(route, DirectDrawRoute::OpenPreview);
+    assert!(
+        !copy_called,
+        "preview_in_editor=true must not invoke clipboard copy"
+    );
+
+    // When preview_in_editor is false and clipboard succeeds, route to clipboard.
+    let mut copy_called = false;
+    let route = decide_direct_draw_route(false, || {
+        copy_called = true;
+        true
+    });
+    assert_eq!(route, DirectDrawRoute::CopiedToClipboard);
+    assert!(copy_called);
+
+    // When preview_in_editor is false and clipboard fails, fall back to Preview so edits are kept.
+    let mut copy_called = false;
+    let route = decide_direct_draw_route(false, || {
+        copy_called = true;
+        false
+    });
+    assert_eq!(route, DirectDrawRoute::ClipboardFailedFallbackPreview);
+    assert!(copy_called);
+}
+
+#[test]
+fn find_next_available_path_skips_many_existing_files_and_in_flight_reservations() {
+    use std::collections::HashSet;
+
+    let dir = std::env::temp_dir().join(format!("fsc_rs_seq_probe_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let dt = LocalDateTime {
+        year: 2026,
+        month: 4,
+        day: 9,
+        hour: 7,
+        minute: 5,
+        second: 3,
+    };
+
+    // Fast path: empty directory picks serial 1 immediately.
+    let empty_reserved = HashSet::new();
+    let (p0, s0) = find_next_available_path(&dir, "$Y-$M-$D_#####", dt, "png", 1, &empty_reserved);
+    assert_eq!(s0, 1);
+    assert_eq!(p0, dir.join("2026-04-09_00001.png"));
+
+    // Populate 500 sequential files (simulating a busy screenshot folder).
+    for i in 1..=500u32 {
+        let name = format!("2026-04-09_{i:05}.png");
+        std::fs::write(dir.join(name), b"").expect("create placeholder file");
+    }
+
+    // Reserve slot 501 as in-flight (e.g. concurrent background auto-save).
+    let mut reserved = HashSet::new();
+    reserved.insert(
+        dir.join("2026-04-09_00501.png")
+            .to_string_lossy()
+            .to_ascii_lowercase(),
+    );
+
+    let (p_next, s_next) =
+        find_next_available_path(&dir, "$Y-$M-$D_#####", dt, "png", 1, &reserved);
+    assert_eq!(s_next, 502);
+    assert_eq!(p_next, dir.join("2026-04-09_00502.png"));
+
+    // Non-serial template collision uses _2, _3, ... suffix.
+    std::fs::write(dir.join("2026-04-09.png"), b"").expect("create base file");
+    std::fs::write(dir.join("2026-04-09_2.png"), b"").expect("create _2 file");
+    let (p_noserial, s_noserial) =
+        find_next_available_path(&dir, "$Y-$M-$D", dt, "png", 1, &empty_reserved);
+    assert_eq!(s_noserial, 3);
+    assert_eq!(p_noserial, dir.join("2026-04-09_3.png"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn spawn_background_save_writes_valid_png_atomically_off_thread() {
+    use std::sync::{Arc, Mutex};
+
+    let dir = std::env::temp_dir().join(format!("fsc_rs_bg_save_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let path = dir.join("bg_capture.png");
+
+    let img = crate::image::RgbaImage::from_raw(4, 3, [12, 34, 56, 255].repeat(12))
+        .expect("valid 4x3 image");
+    let outcome: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
+    let outcome_cb = Arc::clone(&outcome);
+
+    let handle = spawn_background_save(img, path.clone(), 90, move |res| {
+        *outcome_cb.lock().expect("lock outcome") = Some(res.is_ok());
+    })
+    .expect("background save thread must spawn");
+    handle.join().expect("background save thread panicked");
+
+    assert_eq!(*outcome.lock().expect("lock outcome"), Some(true));
+    let bytes = std::fs::read(&path).expect("read background-saved png");
+    assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+    let _ = std::fs::remove_dir_all(&dir);
 }

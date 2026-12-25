@@ -4,8 +4,10 @@
 //! overlay covering the whole desktop -> run the mouse/keyboard state
 //! machine -> on accept crop the selection out of the frozen bitmap.
 
+pub mod a11y;
 pub mod color_picker;
 pub mod crosshair;
+pub mod dib_copy;
 pub mod fixed_region;
 pub mod focus;
 pub mod freehand;
@@ -13,6 +15,7 @@ pub mod freeze;
 pub mod hit;
 pub mod magnifier;
 pub mod overlay;
+mod overlay_win32;
 pub mod ruler;
 pub mod scroll;
 pub mod scroll_engine;
@@ -87,6 +90,7 @@ pub fn run_full_screen(settings: &ProgramSettings) -> Option<overlay::CaptureRes
         width: d.width,
         height: d.height,
         pixels,
+        output_override: overlay::CaptureOutputOverride::Default,
     })
 }
 
@@ -248,7 +252,7 @@ pub fn run_headless_test(out_png: &std::path::Path) -> Result<(i32, i32, i32, i3
 
     // Encode to PNG (BGR -> RGB).
     let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
-    for p in pixels.chunks_exact(3) {
+    for p in pixels.as_chunks::<3>().0 {
         rgb.extend_from_slice(&[p[2], p[1], p[0]]);
     }
     let rgb_mean = rgb.iter().map(|b| *b as f32).sum::<f32>() / rgb.len().max(1) as f32;

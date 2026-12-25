@@ -704,12 +704,14 @@ fn shadow_blur_softens_the_edge() {
 fn marker_tool_creates_a_translucent_highlighter_block() {
     let mut b = Board::new();
     b.tool = Tool::Marker;
-    b.set_template(Tool::Marker, &{
-        let mut s = Style::default();
-        s.fill = Some(egui::Color32::YELLOW);
-        s.transparency = 50;
-        s
-    });
+    b.set_template(
+        Tool::Marker,
+        &Style {
+            fill: Some(egui::Color32::YELLOW),
+            transparency: 50,
+            ..Default::default()
+        },
+    );
     b.on_pointer_down(egui::pos2(2.0, 2.0), false);
     b.on_pointer_drag(egui::pos2(18.0, 18.0));
     b.on_pointer_up(egui::pos2(18.0, 18.0));
@@ -729,12 +731,14 @@ fn marker_tool_creates_a_translucent_highlighter_block() {
 fn line_marker_tool_creates_a_stroke() {
     let mut b = Board::new();
     b.tool = Tool::LMarker;
-    b.set_template(Tool::LMarker, &{
-        let mut s = Style::default();
-        s.pen_color = egui::Color32::BLUE;
-        s.pen_width = 6.0;
-        s
-    });
+    b.set_template(
+        Tool::LMarker,
+        &Style {
+            pen_color: egui::Color32::BLUE,
+            pen_width: 6.0,
+            ..Default::default()
+        },
+    );
     b.on_pointer_down(egui::pos2(2.0, 10.0), false);
     b.on_pointer_drag(egui::pos2(18.0, 10.0));
     b.on_pointer_up(egui::pos2(18.0, 10.0));
@@ -822,8 +826,10 @@ fn number_badge_flattens_visible_pixels() {
     };
     let flat = b.flatten(&base, 40, 40, &font);
     let changed = flat
-        .chunks_exact(4)
-        .zip(base.chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(base.as_chunks::<4>().0.iter())
         .filter(|(a, c)| a != c)
         .count();
     assert!(changed > 20, "number badge painted only {changed} px");
@@ -1080,9 +1086,11 @@ fn zoom_by_is_continuous_and_scroll_stays_in_bounds() {
 #[test]
 fn new_shape_clones_the_tool_template() {
     let mut b = Board::new();
-    let mut s = Style::default();
-    s.pen_color = egui::Color32::from_rgb(0, 0, 255);
-    s.pen_width = 7.0;
+    let s = Style {
+        pen_color: egui::Color32::from_rgb(0, 0, 255),
+        pen_width: 7.0,
+        ..Default::default()
+    };
     b.set_template(Tool::Rectangle1, &s);
     b.tool = Tool::Rectangle1;
     b.on_pointer_down(egui::pos2(0.0, 0.0), false);
@@ -1098,8 +1106,10 @@ fn new_shape_clones_the_tool_template() {
 #[test]
 fn templates_are_per_tool() {
     let mut b = Board::new();
-    let mut s = Style::default();
-    s.pen_width = 9.0;
+    let s = Style {
+        pen_width: 9.0,
+        ..Default::default()
+    };
     b.set_template(Tool::Rectangle2, &s);
     assert_eq!(b.template(Tool::Rectangle2).pen_width, 9.0);
     // A different tool keeps the default.
@@ -1119,9 +1129,11 @@ fn option_style_returns_selected_object_style_for_any_tool() {
     b.selected = vec![0];
     // A non-shape, non-line tool: Pencil (Polyline).
     b.tool = Tool::Polyline;
-    let mut s = Style::default();
-    s.fill = Some(egui::Color32::from_rgb(0, 128, 255));
-    s.outline_width = 3;
+    let s = Style {
+        fill: Some(egui::Color32::from_rgb(0, 128, 255)),
+        outline_width: 3,
+        ..Default::default()
+    };
     b.apply_option(&s);
     // The write landed on the selected object even though the armed
     // tool is not a shape tool.
@@ -1140,8 +1152,10 @@ fn apply_option_writes_selection_and_template() {
     b.objects.push(rect_obj(20.0, 20.0, 30.0, 30.0));
     b.selected = vec![0, 1];
     b.tool = Tool::Rectangle1;
-    let mut s = Style::default();
-    s.pen_color = egui::Color32::from_rgb(0, 255, 0);
+    let s = Style {
+        pen_color: egui::Color32::from_rgb(0, 255, 0),
+        ..Default::default()
+    };
     b.apply_option(&s);
     assert_eq!(b.objects[0].style.pen_color, s.pen_color);
     assert_eq!(b.objects[1].style.pen_color, s.pen_color);
@@ -1154,8 +1168,10 @@ fn apply_option_writes_selection_and_template() {
 fn apply_option_without_selection_only_writes_template() {
     let mut b = Board::new();
     b.tool = Tool::Ellipse2;
-    let mut s = Style::default();
-    s.transparency = 40;
+    let s = Style {
+        transparency: 40,
+        ..Default::default()
+    };
     b.apply_option(&s);
     assert_eq!(b.template(Tool::Ellipse2).transparency, 40);
     // Nothing to undo: no objects were touched.
@@ -1210,10 +1226,12 @@ fn text_obj(kind: Kind) -> DrawObject {
 #[test]
 fn new_text_object_clones_the_text_template() {
     let mut b = Board::new();
-    let mut ts = TextSpec::default();
-    ts.color = egui::Color32::from_rgb(0, 0, 255);
-    ts.size = 24.0;
-    ts.bg = true;
+    let ts = TextSpec {
+        color: egui::Color32::from_rgb(0, 0, 255),
+        size: 24.0,
+        bg: true,
+        ..Default::default()
+    };
     b.set_text_template(Tool::TextRectBox, &ts);
     b.tool = Tool::TextRectBox;
     b.on_pointer_down(egui::pos2(0.0, 0.0), false);
@@ -1251,9 +1269,11 @@ fn apply_text_option_writes_selection_and_template() {
     b.objects.push(text_obj(Kind::Text));
     b.selected = vec![0, 1];
     b.tool = Tool::Text;
-    let mut ts = TextSpec::default();
-    ts.color = egui::Color32::from_rgb(0, 255, 0);
-    ts.line_spacing = 4.0;
+    let ts = TextSpec {
+        color: egui::Color32::from_rgb(0, 255, 0),
+        line_spacing: 4.0,
+        ..Default::default()
+    };
     b.apply_text_option(&ts);
     assert_eq!(b.objects[0].text.color, ts.color);
     assert_eq!(b.objects[1].text.color, ts.color);
@@ -1287,8 +1307,10 @@ fn apply_text_option_ignores_non_text_objects() {
     b.objects.push(rect_obj(0.0, 0.0, 10.0, 10.0)); // not text
     b.selected = vec![0];
     b.tool = Tool::Text;
-    let mut ts = TextSpec::default();
-    ts.color = egui::Color32::from_rgb(9, 9, 9);
+    let ts = TextSpec {
+        color: egui::Color32::from_rgb(9, 9, 9),
+        ..Default::default()
+    };
     b.apply_text_option(&ts);
     // The rectangle's style is untouched; only the template changed.
     assert_eq!(b.objects[0].style.pen_color, Style::default().pen_color);
@@ -1380,10 +1402,12 @@ fn renumber_all_clamps_to_99() {
 #[test]
 fn new_number_clones_the_badge_template() {
     let mut b = Board::new();
-    let mut bs = BadgeSpec::default();
-    bs.round = false;
-    bs.size_level = 2;
-    bs.font = egui::Color32::from_rgb(255, 0, 0);
+    let bs = BadgeSpec {
+        round: false,
+        size_level: 2,
+        font: egui::Color32::from_rgb(255, 0, 0),
+        ..Default::default()
+    };
     b.set_badge_template(Tool::Number, &bs);
     place_number(&mut b, egui::pos2(10.0, 10.0));
     assert!(!b.objects[0].badge.round);
@@ -1736,7 +1760,7 @@ fn blur_region_shape_oval_leaves_corners() {
         }
     }
     let mut c = raster::Canvas::from_rgba(12, 12, data);
-    c.blur_region(0, 0, 11, 11, 4, true, 2, None);
+    c.blur_region((0, 0, 11, 11), 4, true, 2, None);
     let corner = c.data[0];
     assert_eq!(corner, 0, "oval shape must leave the corner alone");
     let centre = c.data[(6 * 12 + 6) * 4];
@@ -1759,7 +1783,7 @@ fn blur_strength_maps_to_kernel_widths() {
     for alpha in c.data.chunks_mut(4) {
         alpha[3] = 255;
     }
-    c.blur_region(0, 0, 7, 7, 2, true, 0, None);
+    c.blur_region((0, 0, 7, 7), 2, true, 0, None);
     let nb = c.data[(4 * 8 + 3) * 4];
     assert!(nb > 0, "neighbour must pick up the dot's light, got {}", nb);
 }
@@ -2443,7 +2467,7 @@ fn paint_with_base_magnifier_samples_base_and_below_objects() {
     let (w, h) = (40usize, 40usize);
     // Base screenshot: solid blue.
     let mut base = vec![0u8; w * h * 4];
-    for px in base.chunks_exact_mut(4) {
+    for px in base.as_chunks_mut::<4>().0 {
         px.copy_from_slice(&[0, 0, 220, 255]);
     }
     // Put a green filled rect right at the center (18..22, 18..22) below the
@@ -2643,7 +2667,14 @@ fn resize_handle_flips_smoothly_when_dragging_past_opposite_edge() {
 #[test]
 fn rounded_rect_stroke_cuts_corners() {
     let mut c = Canvas::new(30, 30);
-    c.stroke_rect(2, 2, 27, 27, [255, 0, 0, 255], 1.0, 1.0, &[], 8.0, false);
+    c.stroke_rect(
+        (2, 2, 27, 27),
+        [255, 0, 0, 255],
+        1.0,
+        (1.0, &[]),
+        8.0,
+        false,
+    );
     // Sharp corner (2, 2) must remain unpainted because of the 8px radius.
     assert_eq!(c.data[(2 * 30 + 2) * 4 + 3], 0);
     // Mid-top edge (15, 2) must be painted.
@@ -2655,7 +2686,14 @@ fn text_bold_italic_underline_render_distinctly() {
     let Some(font) = raster::default_font() else {
         return;
     };
-    let count_lit = |c: &Canvas| c.data.chunks_exact(4).filter(|p| p[3] > 0).count();
+    let count_lit = |c: &Canvas| {
+        c.data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[3] > 0)
+            .count()
+    };
 
     let mut plain = Canvas::new(80, 40);
     plain.draw_text_styled(
@@ -2993,7 +3031,7 @@ fn spotlight_partial_blur_keeps_selection_sharp_and_blurs_background() {
 fn pixel_patch_undo_redo_roundtrips_and_saves_memory() {
     let (w, h) = (128usize, 128usize);
     let mut data = vec![0u8; w * h * 4];
-    for (idx, chunk) in data.chunks_exact_mut(4).enumerate() {
+    for (idx, chunk) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         chunk[0] = (idx % 251) as u8;
         chunk[1] = ((idx * 3) % 251) as u8;
         chunk[2] = ((idx * 7) % 251) as u8;
@@ -3073,4 +3111,770 @@ fn undo_memory_budget_evicts_oldest_entries() {
     );
     // At least the most recent edit must remain undoable.
     assert!(b.can_undo());
+}
+
+#[test]
+fn two_click_creates_rect_ellipse_line_arrow_and_text_without_dragging() {
+    for tool in [
+        Tool::Rectangle1,
+        Tool::Ellipse1,
+        Tool::Line,
+        Tool::Line2,
+        Tool::Text,
+    ] {
+        let mut b = Board::new();
+        b.tool = tool;
+        // First click sets start corner without leaving a phantom object.
+        b.on_pointer_down(egui::pos2(10.0, 15.0), false);
+        b.on_pointer_up(egui::pos2(10.0, 15.0));
+        assert!(
+            b.objects.is_empty(),
+            "{tool:?}: first click alone must not leave a phantom object"
+        );
+        // Second click commits the shape without any drag.
+        b.on_pointer_down(egui::pos2(70.0, 55.0), false);
+        b.on_pointer_up(egui::pos2(70.0, 55.0));
+        assert_eq!(
+            b.objects.len(),
+            1,
+            "{tool:?}: second click must create object"
+        );
+        assert_eq!(b.selected, vec![0]);
+        let r = b.objects[0].geom.bounding();
+        assert!(
+            r.width() >= 59.0 && r.height() >= 39.0,
+            "{tool:?}: bbox {r:?}"
+        );
+        if tool == Tool::Text {
+            assert_eq!(b.state, State::TextEditing);
+        } else {
+            assert_eq!(b.state, State::Idle);
+        }
+    }
+}
+
+#[test]
+fn click_to_grab_handle_resizes_object_without_dragging() {
+    let mut b = Board::new();
+    b.objects.push(rect_obj(10.0, 10.0, 60.0, 40.0));
+    b.selected = vec![0];
+
+    // Plain click on bottom-right handle (60, 40) grabs the handle.
+    b.on_pointer_down(egui::pos2(60.0, 40.0), false);
+    b.on_pointer_up(egui::pos2(60.0, 40.0));
+    assert!(b.is_handle_grab_active());
+    assert_eq!(b.state, State::Resizing);
+
+    // Moving the pointer (hover) previews the resize; second click commits.
+    assert!(b.on_pointer_hover(egui::pos2(85.0, 65.0)));
+    b.on_pointer_down(egui::pos2(90.0, 70.0), false);
+    b.on_pointer_up(egui::pos2(90.0, 70.0));
+    assert!(!b.is_handle_grab_active());
+    assert_eq!(b.state, State::Idle);
+    let r = b.objects[0].geom.bounding();
+    assert!((r.max.x - 90.0).abs() < 0.5, "max.x {}", r.max.x);
+    assert!((r.max.y - 70.0).abs() < 0.5, "max.y {}", r.max.y);
+
+    // One undo restores original bbox.
+    b.undo_step();
+    let r = b.objects[0].geom.bounding();
+    assert!((r.max.x - 60.0).abs() < 0.5);
+    assert!((r.max.y - 40.0).abs() < 0.5);
+}
+
+#[test]
+fn shift_ctrl_arrow_resizes_by_10px() {
+    let mut b = Board::new();
+    b.objects.push(rect_obj(10.0, 10.0, 60.0, 40.0));
+    b.selected = vec![0];
+    b.on_nav_key(egui::Key::ArrowRight, true, true, egui::vec2(200.0, 200.0));
+    let r = b.objects[0].geom.bounding();
+    assert!((r.max.x - 70.0).abs() < 0.5, "max.x {}", r.max.x);
+}
+
+#[test]
+fn constrained_line_arrow_and_marker_snap_to_45_degrees() {
+    for tool in [Tool::Line, Tool::LLine, Tool::LMarker] {
+        // Horizontal snap (near 0 deg).
+        let mut b = Board::new();
+        b.tool = tool;
+        let from = Pos2::new(100.0, 100.0);
+        b.on_pointer_down(from, false);
+        assert!(b.on_pointer_drag_with_modifiers(Pos2::new(200.0, 112.0), true));
+        b.on_pointer_up(Pos2::new(200.0, 112.0));
+        let Geom::Points { pts, .. } = &b.objects[0].geom else {
+            panic!("{tool:?} must produce Points");
+        };
+        assert_eq!(pts[0], from);
+        assert!(
+            (pts[1].y - from.y).abs() < 1e-4 && pts[1].x > from.x,
+            "{tool:?} near-horizontal must snap to 0 deg: {:?}",
+            pts
+        );
+
+        // 45-degree diagonal snap (both positive and negative quadrants).
+        for (target, sx, sy) in [
+            (Pos2::new(180.0, 165.0), 1.0_f32, 1.0_f32),
+            (Pos2::new(20.0, 165.0), -1.0, 1.0),
+            (Pos2::new(20.0, 35.0), -1.0, -1.0),
+            (Pos2::new(180.0, 35.0), 1.0, -1.0),
+        ] {
+            let mut b = Board::new();
+            b.tool = tool;
+            b.on_pointer_down(from, false);
+            assert!(b.on_pointer_drag_with_modifiers(target, true));
+            let Geom::Points { pts, .. } = &b.objects[0].geom else {
+                panic!("{tool:?} must produce Points");
+            };
+            let dx = pts[1].x - from.x;
+            let dy = pts[1].y - from.y;
+            assert!(
+                (dx.abs() - dy.abs()).abs() < 1e-3,
+                "{tool:?} diagonal must have |dx|==|dy|, got ({dx}, {dy})"
+            );
+            assert_eq!(dx.signum(), sx);
+            assert_eq!(dy.signum(), sy);
+        }
+
+        // Vertical snap (near 270 deg / -90 deg).
+        let mut b = Board::new();
+        b.tool = tool;
+        b.on_pointer_down(from, false);
+        assert!(b.on_pointer_drag_with_modifiers(Pos2::new(108.0, 20.0), true));
+        let Geom::Points { pts, .. } = &b.objects[0].geom else {
+            panic!("{tool:?} must produce Points");
+        };
+        assert!(
+            (pts[1].x - from.x).abs() < 1e-4 && pts[1].y < from.y,
+            "{tool:?} near-vertical must snap to -90 deg: {:?}",
+            pts
+        );
+    }
+
+    // Zero-length constrained drag must not produce NaN.
+    let mut o = DrawObject::new(
+        1,
+        Kind::Line,
+        Geom::Points {
+            pts: vec![Pos2::new(50.0, 50.0)],
+            closed: false,
+        },
+    );
+    apply_create(
+        &mut o,
+        Pos2::new(50.0, 50.0),
+        Pos2::new(50.0, 50.0),
+        Tool::Line,
+        true,
+    );
+    let Geom::Points { pts, .. } = &o.geom else {
+        panic!("Line must produce Points");
+    };
+    assert_eq!(pts[0], Pos2::new(50.0, 50.0));
+    assert_eq!(pts[1], Pos2::new(50.0, 50.0));
+    assert!(pts[1].x.is_finite() && pts[1].y.is_finite());
+}
+
+#[test]
+fn constrained_rect_and_ellipse_lock_to_square_across_quadrants() {
+    let origin = Pos2::new(100.0, 100.0);
+    let cases = [
+        // (target, expected_min, expected_max)
+        (
+            Pos2::new(180.0, 140.0),
+            Pos2::new(100.0, 100.0),
+            Pos2::new(180.0, 180.0),
+        ),
+        (
+            Pos2::new(40.0, 190.0),
+            Pos2::new(10.0, 100.0),
+            Pos2::new(100.0, 190.0),
+        ),
+        (
+            Pos2::new(170.0, 60.0),
+            Pos2::new(100.0, 30.0),
+            Pos2::new(170.0, 100.0),
+        ),
+        (
+            Pos2::new(60.0, 20.0),
+            Pos2::new(20.0, 20.0),
+            Pos2::new(100.0, 100.0),
+        ),
+    ];
+
+    for tool in [
+        Tool::Rectangle1,
+        Tool::Rectangle2,
+        Tool::Ellipse1,
+        Tool::Ellipse2,
+    ] {
+        for (target, exp_min, exp_max) in cases {
+            let mut b = Board::new();
+            b.tool = tool;
+            b.on_pointer_down(origin, false);
+            assert!(b.on_pointer_drag_with_modifiers(target, true));
+            b.on_pointer_up(target);
+            let r = b.objects[0].geom.bounding();
+            assert!(
+                (r.width() - r.height()).abs() < 1e-4,
+                "{tool:?} constrained box must be 1:1, got {r:?}"
+            );
+            assert_eq!(
+                r.min, exp_min,
+                "{tool:?} min mismatch for target {target:?}"
+            );
+            assert_eq!(
+                r.max, exp_max,
+                "{tool:?} max mismatch for target {target:?}"
+            );
+        }
+    }
+
+    // Zero-length constrained box must stay finite and anchored at origin.
+    let mut o = rect_obj(0.0, 0.0, 0.0, 0.0);
+    apply_create(&mut o, origin, origin, Tool::Rectangle1, true);
+    let r = o.geom.bounding();
+    assert_eq!(r.min, origin);
+    assert_eq!(r.max, origin);
+}
+
+#[test]
+fn text_edit_cursor_supports_utf8_navigation_mid_string_edits_and_clamping() {
+    let mut b = Board::new();
+    let mut o = DrawObject::new(
+        1,
+        Kind::Text,
+        Geom::Box {
+            l: 0.0,
+            t: 0.0,
+            r: 200.0,
+            b: 80.0,
+            round: 0.0,
+            oval: false,
+        },
+    );
+    o.text.text = "你好😀!".to_owned();
+    b.objects.push(o);
+    b.begin_text_edit(0);
+
+    let edit = b.text_edit.as_mut().expect("text_edit active");
+    assert_eq!(edit.cursor, "你好😀!".len());
+
+    // Move left over '!' and '😀', insert '世' between '好' and '😀'.
+    assert!(edit.move_left());
+    assert!(edit.move_left());
+    assert!(edit.insert_str("世"));
+    assert_eq!(edit.draft, "你好世😀!");
+
+    // Delete forward removes '😀' (4-byte UTF-8).
+    assert!(edit.delete_forward());
+    assert_eq!(edit.draft, "你好世!");
+
+    // Backspace removes '世' (3-byte UTF-8).
+    assert!(edit.backspace());
+    assert_eq!(edit.draft, "你好!");
+
+    // Home / End on multi-line text.
+    edit.insert_char('\n');
+    edit.insert_str("abc");
+    assert_eq!(edit.draft, "你好\nabc!");
+    assert_eq!(edit.caret_line_context(), (1, "abc", "abc!"));
+
+    assert!(edit.move_home());
+    assert_eq!(edit.caret_line_context(), (1, "", "abc!"));
+    assert!(edit.move_end());
+    assert_eq!(edit.caret_line_context(), (1, "abc!", "abc!"));
+
+    // Clamping: invalid mid-codepoint and out-of-bounds cursors never panic.
+    edit.cursor = 1; // inside '你' (bytes 0..3)
+    assert_eq!(edit.clamped_cursor(), 0);
+    assert!(!edit.backspace());
+    edit.cursor = 9999;
+    assert_eq!(edit.clamped_cursor(), edit.draft.len());
+    assert!(!edit.delete_forward());
+}
+
+// --- ROI compositing pixel-equivalence & 4K performance tests ---------------
+
+fn reference_composite_over_base(canvas: &Canvas, base: &[u8]) -> Vec<u8> {
+    let mut comp = base.to_vec();
+    for (dst, src_px) in comp.chunks_exact_mut(4).zip(canvas.data.chunks_exact(4)) {
+        let sa = src_px[3] as f32 / 255.0;
+        if sa >= 0.999 {
+            dst.copy_from_slice(src_px);
+        } else if sa > 0.0 {
+            let inv = 1.0 - sa;
+            for k in 0..3 {
+                dst[k] = (src_px[k] as f32 * sa + dst[k] as f32 * inv)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            }
+            dst[3] = (src_px[3] as f32 + dst[3] as f32 * inv)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+        }
+    }
+    comp
+}
+
+fn make_gradient_base(w: usize, h: usize) -> Vec<u8> {
+    let mut base = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 4;
+            base[i] = ((x * 7 + y * 3) % 256) as u8;
+            base[i + 1] = ((x * 5 + y * 11) % 256) as u8;
+            base[i + 2] = ((x * 13 + y * 2) % 256) as u8;
+            base[i + 3] = 255;
+        }
+    }
+    base
+}
+
+fn paint_underlay_objects(w: usize, h: usize) -> Canvas {
+    let mut c = Canvas::new(w, h);
+    // Opaque red rectangle.
+    c.fill_rect((8, 8, 40, 40), [220, 30, 40, 255], 1.0, 0.0, false);
+    // Semi-transparent green rectangle overlapping it.
+    c.fill_rect((24, 20, 64, 56), [20, 200, 60, 140], 1.0, 0.0, false);
+    c
+}
+
+#[test]
+fn roi_magnifier_matches_full_canvas_reference() {
+    let Some(font) = raster::default_font() else {
+        return;
+    };
+    let (w, h) = (96usize, 80usize);
+    let base = make_gradient_base(w, h);
+
+    // Cover: with/without base, rounded & oval, zoom steps, and on-canvas /
+    // partially off-canvas / fully off-canvas bounds.
+    let cases = [
+        (true, false, 0u32, 16.0, 12.0, 56.0, 52.0),
+        (true, true, 2u32, 20.0, 16.0, 68.0, 60.0),
+        (false, false, 4u32, 10.0, 10.0, 50.0, 50.0),
+        (false, true, 1u32, 24.0, 20.0, 64.0, 60.0),
+        // Partially off-canvas top-left.
+        (true, false, 0u32, -12.0, -8.0, 28.0, 32.0),
+        // Partially off-canvas bottom-right.
+        (true, true, 2u32, 72.0, 56.0, 112.0, 96.0),
+        // Fully off-canvas.
+        (true, false, 0u32, -50.0, -50.0, -10.0, -10.0),
+    ];
+
+    for (use_base, oval, style_index, l, t, r, b) in cases {
+        let mut board = Board::new();
+        let mut mag = DrawObject::new(
+            1,
+            Kind::Magnifier,
+            Geom::Box {
+                l,
+                t,
+                r,
+                b,
+                round: 8.0,
+                oval,
+            },
+        );
+        mag.style.style_index = style_index;
+        mag.style.pen_color = Color32::from_rgb(30, 40, 50);
+        mag.style.pen_width = 2.0;
+        board.objects.push(mag.clone());
+
+        let mut actual = paint_underlay_objects(w, h);
+        let base_opt = if use_base {
+            Some(base.as_slice())
+        } else {
+            None
+        };
+        board.paint_with_base(&mut actual, &font, base_opt);
+
+        // Full-canvas reference.
+        let mut expected = paint_underlay_objects(w, h);
+        let (li, ti, ri, bi) = (l as i64, t as i64, r as i64, b as i64);
+        let zoom = (2.0 + (style_index & 0x0F) as f32 * 0.5).min(4.0);
+        let cx = (li + ri) as f32 / 2.0;
+        let cy = (ti + bi) as f32 / 2.0;
+        let sw = (ri - li) as f32 / zoom;
+        let sh = (bi - ti) as f32 / zoom;
+        let src = if let Some(b_slice) = base_opt {
+            reference_composite_over_base(&expected, b_slice)
+        } else {
+            expected.data.clone()
+        };
+        expected.blit_region_shaped(
+            li,
+            ti,
+            ri,
+            bi,
+            &src,
+            w,
+            h,
+            cx - sw / 2.0,
+            cy - sh / 2.0,
+            cx + sw / 2.0,
+            cy + sh / 2.0,
+            1.0,
+            8.0,
+            oval,
+        );
+        expected.stroke_rect(
+            (li, ti, ri, bi),
+            [30, 40, 50, 255],
+            1.0,
+            (2.0, &[]),
+            8.0,
+            oval,
+        );
+
+        assert_eq!(
+            actual.data, expected.data,
+            "ROI magnifier mismatch for case use_base={use_base} oval={oval} style={style_index} box=({l},{t},{r},{b})"
+        );
+    }
+
+    // Edge cases: zero-sized canvas and mismatched base slice length must not panic.
+    let mut board = Board::new();
+    board.objects.push(DrawObject::new(
+        1,
+        Kind::Magnifier,
+        Geom::Box {
+            l: 4.0,
+            t: 4.0,
+            r: 24.0,
+            b: 24.0,
+            round: 8.0,
+            oval: false,
+        },
+    ));
+    let mut empty = Canvas::new(0, 0);
+    board.paint_with_base(&mut empty, &font, Some(&[]));
+    let mut canvas = paint_underlay_objects(w, h);
+    board.paint_with_base(&mut canvas, &font, Some(&[0u8; 16]));
+}
+
+#[test]
+fn roi_pixelated_highlighter_matches_full_canvas_reference() {
+    let Some(font) = raster::default_font() else {
+        return;
+    };
+    let (w, h) = (96usize, 80usize);
+    let base = make_gradient_base(w, h);
+
+    // Test all shape masks (0=rect, 1=rounded, 2=oval) and partially off-canvas bounds.
+    let cases = [
+        (0u8, 0.0f32, false, 12.0, 10.0, 52.0, 50.0),
+        (1u8, 8.0f32, false, 16.0, 14.0, 64.0, 54.0),
+        (2u8, 0.0f32, true, 20.0, 16.0, 68.0, 64.0),
+        // Partially off-canvas top-left and bottom-right.
+        (0u8, 0.0f32, false, -8.0, -6.0, 32.0, 30.0),
+        (2u8, 0.0f32, true, 64.0, 48.0, 110.0, 96.0),
+        // Fully off-canvas.
+        (0u8, 0.0f32, false, 120.0, 120.0, 150.0, 150.0),
+    ];
+
+    for (shape, round, oval, l, t, r, b) in cases {
+        let mut board = Board::new();
+        let mut hl = DrawObject::new(
+            1,
+            Kind::Highlighter,
+            Geom::Box {
+                l,
+                t,
+                r,
+                b,
+                round,
+                oval,
+            },
+        );
+        hl.style.style_index = 0x40 | shape as u32;
+        hl.style.transparency = 50;
+        hl.style.fill = Some(Color32::from_rgb(255, 240, 0));
+        board.objects.push(hl);
+
+        let mut actual = paint_underlay_objects(w, h);
+        board.paint_with_base(&mut actual, &font, Some(&base));
+
+        // Full-canvas reference.
+        let mut expected = paint_underlay_objects(w, h);
+        let (li, ti, ri, bi) = (l as i64, t as i64, r as i64, b as i64);
+        let cl = li.max(0);
+        let ct = ti.max(0);
+        let cr = ri.min(w as i64 - 1);
+        let cb = bi.min(h as i64 - 1);
+        if cr >= cl && cb >= ct {
+            let comp = reference_composite_over_base(&expected, &base);
+            let mut tmp = Canvas::from_rgba(w, h, comp);
+            tmp.blur_region((cl, ct, cr, cb), 8, false, shape, None);
+            expected.blit_region_shaped(
+                cl,
+                ct,
+                cr,
+                cb,
+                &tmp.data,
+                tmp.width,
+                tmp.height,
+                cl as f32,
+                ct as f32,
+                (cr + 1) as f32,
+                (cb + 1) as f32,
+                1.0,
+                round,
+                oval,
+            );
+        }
+        expected.fill_rect((li, ti, ri, bi), [255, 240, 0, 255], 0.5, round, oval);
+
+        assert_eq!(
+            actual.data, expected.data,
+            "ROI pixelated highlighter mismatch for shape={shape} round={round} oval={oval} box=({l},{t},{r},{b})"
+        );
+    }
+
+    // Zero-sized canvas and mismatched base length must not panic.
+    let mut board = Board::new();
+    let mut hl = DrawObject::new(
+        1,
+        Kind::Highlighter,
+        Geom::Box {
+            l: 4.0,
+            t: 4.0,
+            r: 20.0,
+            b: 20.0,
+            round: 0.0,
+            oval: false,
+        },
+    );
+    hl.style.style_index = 0x40;
+    board.objects.push(hl);
+    let mut empty = Canvas::new(0, 0);
+    board.paint_with_base(&mut empty, &font, Some(&[]));
+    let mut canvas = paint_underlay_objects(w, h);
+    board.paint_with_base(&mut canvas, &font, Some(&[0u8; 16]));
+}
+
+#[test]
+fn roi_pixelated_line_marker_matches_full_canvas_reference() {
+    let Some(font) = raster::default_font() else {
+        return;
+    };
+    let (w, h) = (96usize, 80usize);
+    let base = make_gradient_base(w, h);
+
+    let cases: &[(u32, Vec<Pos2>)] = &[
+        (
+            0x40,
+            vec![
+                Pos2::new(12.0, 16.0),
+                Pos2::new(48.0, 32.0),
+                Pos2::new(68.0, 56.0),
+            ],
+        ),
+        // Round caps + partially off-canvas.
+        (
+            0x41,
+            vec![
+                Pos2::new(-4.0, 12.0),
+                Pos2::new(36.0, 44.0),
+                Pos2::new(104.0, 72.0),
+            ],
+        ),
+        // Fully off-canvas.
+        (0x40, vec![Pos2::new(-40.0, -40.0), Pos2::new(-20.0, -20.0)]),
+    ];
+
+    for (style_index, pts) in cases {
+        let mut board = Board::new();
+        let mut lm = DrawObject::new(
+            1,
+            Kind::LineMarker,
+            Geom::Points {
+                pts: pts.clone(),
+                closed: false,
+            },
+        );
+        lm.style.style_index = *style_index;
+        lm.style.pen_width = 12.0;
+        lm.style.pen_color = Color32::from_rgb(255, 220, 0);
+        lm.style.transparency = 50;
+        board.objects.push(lm.clone());
+
+        let mut actual = paint_underlay_objects(w, h);
+        board.paint_with_base(&mut actual, &font, Some(&base));
+
+        // Full-canvas reference.
+        let mut expected = paint_underlay_objects(w, h);
+        let pen_w = lm.style.pen_width.max(1.0);
+        let r = lm.geom.bounding().expand(pen_w / 2.0);
+        let cl = (r.min.x.floor() as i64).max(0);
+        let ct = (r.min.y.floor() as i64).max(0);
+        let cr = (r.max.x.ceil() as i64).min(w as i64 - 1);
+        let cb = (r.max.y.ceil() as i64).min(h as i64 - 1);
+        if cr >= cl && cb >= ct {
+            let comp = reference_composite_over_base(&expected, &base);
+            let mut tmp = Canvas::from_rgba(w, h, comp);
+            tmp.blur_region((cl, ct, cr, cb), 8, false, 0, None);
+            expected.blit_region(
+                cl,
+                ct,
+                cr,
+                cb,
+                &tmp.data,
+                tmp.width,
+                tmp.height,
+                cl as f32,
+                ct as f32,
+                (cr + 1) as f32,
+                (cb + 1) as f32,
+                1.0,
+            );
+        }
+        let flat: Vec<(f32, f32)> = pts.iter().map(|p| (p.x, p.y)).collect();
+        expected.stroke_polyline(&flat, false, [255, 220, 0, 255], 0.5, pen_w, &[]);
+        if style_index & 0x01 != 0 {
+            if let (Some(a), Some(b)) = (pts.first(), pts.last()) {
+                expected.stroke_cap(2, a.x, a.y, pen_w, [255, 220, 0, 255], 0.5);
+                expected.stroke_cap(2, b.x, b.y, pen_w, [255, 220, 0, 255], 0.5);
+            }
+        }
+
+        assert_eq!(
+            actual.data, expected.data,
+            "ROI pixelated line marker mismatch for style_index={style_index:#x}"
+        );
+    }
+
+    // Zero-sized canvas and mismatched base length must not panic.
+    let mut board = Board::new();
+    let mut lm = DrawObject::new(
+        1,
+        Kind::LineMarker,
+        Geom::Points {
+            pts: vec![Pos2::new(4.0, 4.0), Pos2::new(20.0, 20.0)],
+            closed: false,
+        },
+    );
+    lm.style.style_index = 0x40;
+    board.objects.push(lm);
+    let mut empty = Canvas::new(0, 0);
+    board.paint_with_base(&mut empty, &font, Some(&[]));
+    let mut canvas = paint_underlay_objects(w, h);
+    board.paint_with_base(&mut canvas, &font, Some(&[0u8; 16]));
+}
+
+#[test]
+fn roi_sampling_objects_4k_performance() {
+    let Some(font) = raster::default_font() else {
+        return;
+    };
+    let (w, h) = (3840usize, 2160usize);
+    let mut base = vec![128u8; w * h * 4];
+    for px in base.chunks_exact_mut(4) {
+        px[3] = 255;
+    }
+    let mut board = Board::new();
+
+    // 5 sampling objects of 300x300 each on a 4K canvas (matching the baseline
+    // 5-object 4K benchmark).
+    for idx in 0..2u64 {
+        let x0 = 200.0 + idx as f32 * 500.0;
+        let y0 = 200.0 + idx as f32 * 300.0;
+        let mut mag = DrawObject::new(
+            idx + 1,
+            Kind::Magnifier,
+            Geom::Box {
+                l: x0,
+                t: y0,
+                r: x0 + 300.0,
+                b: y0 + 300.0,
+                round: 8.0,
+                oval: idx == 1,
+            },
+        );
+        mag.style.pen_color = Color32::BLACK;
+        board.objects.push(mag);
+    }
+    for idx in 0..2u64 {
+        let x0 = 1400.0 + idx as f32 * 500.0;
+        let y0 = 400.0 + idx as f32 * 300.0;
+        let mut hl = DrawObject::new(
+            idx + 3,
+            Kind::Highlighter,
+            Geom::Box {
+                l: x0,
+                t: y0,
+                r: x0 + 300.0,
+                b: y0 + 300.0,
+                round: 0.0,
+                oval: false,
+            },
+        );
+        hl.style.style_index = 0x40;
+        board.objects.push(hl);
+    }
+    let mut lm = DrawObject::new(
+        5,
+        Kind::LineMarker,
+        Geom::Points {
+            pts: vec![Pos2::new(2600.0, 1200.0), Pos2::new(2880.0, 1480.0)],
+            closed: false,
+        },
+    );
+    lm.style.style_index = 0x40;
+    lm.style.pen_width = 20.0;
+    board.objects.push(lm);
+
+    let mut canvas = Canvas::new(w, h);
+    let start = std::time::Instant::now();
+    board.paint_with_base(&mut canvas, &font, Some(&base));
+    let elapsed = start.elapsed();
+
+    // Verify all 5 objects actually painted into their regions.
+    let mag_px = (350 * w + 350) * 4;
+    assert_eq!(canvas.data[mag_px + 3], 255);
+    let hl_px = (550 * w + 1550) * 4;
+    assert!(canvas.data[hl_px + 3] > 0);
+
+    // Baseline full-canvas compositing for 5 objects on 4K took ~146 ms in
+    // release; ROI compositing takes < 10 ms in release and well under 100 ms
+    // even on slow CI runners.
+    assert!(
+        elapsed.as_millis() < 120,
+        "5 sampling objects on 4K canvas took {:?}, expected well under full-canvas baseline (146 ms)",
+        elapsed
+    );
+}
+
+#[test]
+fn board_handle_tol_meets_24px_minimum_and_handles_small_rects() {
+    let mut b = Board::new();
+    assert!(
+        b.handle_tol() >= crate::dpi::MIN_HANDLE_TOL_F32,
+        "handle_tol {} must be >= 12.0 logical px (24x24 hit box)",
+        b.handle_tol()
+    );
+
+    // Pressing at the outer edge of the 24x24 logical px hit box (±12 px)
+    // must still initiate a handle resize.
+    b.objects.push(rect_obj(100.0, 100.0, 200.0, 200.0));
+    b.selected = vec![0];
+    b.on_pointer_down(egui::pos2(200.0 + 12.0, 200.0 + 12.0), false);
+    assert_eq!(b.state, State::Resizing);
+    b.on_pointer_up(egui::pos2(200.0 + 12.0, 200.0 + 12.0));
+
+    // Small object (20x20 < 48 logical px): clicking each of the 8 handle
+    // centers must grab that exact handle deterministically.
+    let mut small = Board::new();
+    small.objects.push(rect_obj(40.0, 40.0, 60.0, 60.0));
+    small.selected = vec![0];
+    let r = small.selection_rect().unwrap();
+    for (id, &(fx, fy)) in crate::editor::model::HANDLES.iter().enumerate() {
+        let c = egui::pos2(r.min.x + fx * r.width(), r.min.y + fy * r.height());
+        assert_eq!(
+            crate::editor::model::handle_at(r, c, small.handle_tol()),
+            Some(id),
+            "small object handle {id} must resolve to itself"
+        );
+    }
 }

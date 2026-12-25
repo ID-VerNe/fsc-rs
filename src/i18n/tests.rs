@@ -108,6 +108,55 @@ fn cursor_names_resolve_in_both_languages() {
 }
 
 #[test]
+fn emoji_anchor_and_palette_keys_resolve_in_both_languages() {
+    for i in 0..61 {
+        let key = format!("emoji.{i}");
+        for lang in Lang::ALL {
+            let out = tr(lang, &key);
+            assert!(!out.is_empty(), "{key} empty in {lang:?}");
+            assert_ne!(out, key, "{key} leaks in {lang:?}");
+        }
+    }
+    for i in 0..9 {
+        let key = format!("anchor.{i}");
+        for lang in Lang::ALL {
+            let out = tr(lang, &key);
+            assert!(!out.is_empty(), "{key} empty in {lang:?}");
+            assert_ne!(out, key, "{key} leaks in {lang:?}");
+        }
+    }
+    for key in [
+        "pal.black",
+        "pal.white",
+        "pal.red",
+        "pal.green",
+        "pal.blue",
+        "pal.yellow",
+        "pal.cyan",
+        "pal.magenta",
+        "pal.gray",
+        "pal.dark_gray",
+        "pal.light_red",
+        "pal.light_green",
+        "pal.light_blue",
+        "pal.orange",
+        "pal.purple",
+        "pal.brown",
+        "pal.gold",
+        "pal.silver",
+        "pal.teal",
+        "draw.canvas",
+        "draw.canvas_status",
+    ] {
+        for lang in Lang::ALL {
+            let out = tr(lang, key);
+            assert!(!out.is_empty(), "{key} empty in {lang:?}");
+            assert_ne!(out, key, "{key} leaks in {lang:?}");
+        }
+    }
+}
+
+#[test]
 fn language_no_round_trips_through_i8() {
     for lang in Lang::ALL {
         assert_eq!(Lang::from_i8(lang.as_i8()), Some(lang));
@@ -151,4 +200,25 @@ fn resolve_prefers_explicit_choice_over_system() {
     assert_eq!(resolve_with(None, system), system);
     assert_eq!(resolve_with(Some(0), system), system);
     assert_eq!(resolve_with(Some(99), system), system);
+}
+
+#[test]
+fn zoom_labels_and_tooltip_keys_resolve_in_both_languages() {
+    for lang in Lang::ALL {
+        assert_eq!(tr(lang, "tb.zoom_out"), "-");
+        assert_eq!(tr(lang, "tb.zoom_in"), "+");
+        for key in [
+            "tb.zoom_out_tip",
+            "tb.zoom_in_tip",
+            "prev.tab_close_tip",
+            "prev.tab_new_tip",
+            "panel.more_tip",
+            "panel.close_tip",
+            "tray.minimize",
+        ] {
+            let val = tr(lang, key);
+            assert!(!val.is_empty(), "{key} empty in {lang:?}");
+            assert_ne!(val, key, "{key} leaks in {lang:?}");
+        }
+    }
 }

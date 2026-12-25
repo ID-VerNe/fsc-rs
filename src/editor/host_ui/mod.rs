@@ -227,7 +227,7 @@ pub(super) fn apply_ui_text_scale(style: &mut egui::Style, scale: f32) {
     let s = scale.clamp(1.0, 2.0);
     style.spacing.item_spacing = egui::vec2(5.0 * s, 4.0 * s);
     style.spacing.button_padding = egui::vec2(6.0 * s, 2.0 * s);
-    style.spacing.interact_size.y = 20.0 * s;
+    style.spacing.interact_size.y = crate::dpi::MIN_TARGET_F32 * s;
     style.spacing.slider_width = 70.0 * s;
     style.text_styles = [
         (egui::TextStyle::Small, FontId::proportional(9.5 * s)),
@@ -325,6 +325,7 @@ enum PageId {
 
 impl PageId {
     /// The 27 `TTntPageControl.Pages` tabs of TTEXTBOARD, in DFM order.
+    #[cfg(test)]
     const ALL: [PageId; 27] = [
         PageId::Ready,
         PageId::TextBox,
@@ -600,6 +601,9 @@ fn tooltip_rect(anchor: Pos2, align: egui::RectAlign, size: Vec2) -> Rect {
 /// screen rect used for placement. Shared with the host's colour swatch so
 /// every hover tooltip uses the same placement strategy (issue #49).
 pub(super) fn widget_tooltip(ui: &Ui, resp: &egui::Response, text: &str, widget_rect: Rect) {
+    if !resp.hovered() {
+        return;
+    }
     let ctx = ui.ctx();
     let screen = ctx.viewport_rect();
 
@@ -634,6 +638,28 @@ pub(super) fn widget_tooltip(ui: &Ui, resp: &egui::Response, text: &str, widget_
     });
 }
 
+/// High-contrast outer focus ring colour (WCAG 2.2 SC 2.4.7 / Technique G195).
+/// Deep blue maintains > 6.5:1 contrast against light surfaces (`RAIL_BG`,
+/// `PANEL_BG`, white/yellow swatches), paired with an inner white halo so the
+/// indicator stays clearly visible on dark fills and active `ACCENT` buttons.
+const FOCUS_RING_OUTER: Color32 = Color32::from_rgb(0x00, 0x45, 0x78);
+
+/// Paint a dual-tone keyboard focus ring around `rect`.
+pub(super) fn draw_focus_ring(painter: &egui::Painter, rect: Rect, corner_radius: f32) {
+    painter.rect_stroke(
+        rect,
+        corner_radius,
+        Stroke::new(1.0, Color32::WHITE),
+        StrokeKind::Inside,
+    );
+    painter.rect_stroke(
+        rect,
+        corner_radius,
+        Stroke::new(2.0, FOCUS_RING_OUTER),
+        StrokeKind::Outside,
+    );
+}
+
 impl Page {
     // ------------------------------------------------------------------
     // entry point
@@ -657,9 +683,14 @@ impl Page {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
 
+        if !self.visible {
+            return;
+        }
+
         let mut cancel = false;
         let mut accepted = false;
-        self.handle_keys(ui, &ctx, &mut accepted, &mut cancel);
+        let popup_open_before = egui::Popup::is_any_open(&ctx);
+        let wants_kb_before = ctx.egui_wants_keyboard_input();
 
         // Harness contract (tests poll the last line): the object count is
         // traced every frame so a click-to-object-count wait is reliable.
@@ -670,12 +701,14 @@ impl Page {
         let vp = ctx.viewport_rect();
         let (rail_rect, action_rect, page_rect, canvas_rect) =
             panel_layout_scaled(vp, self.icon_size, self.ui_text_scale);
+        self.canvas_size = canvas_rect.size();
 
-        // Panels first: an option change must be visible in this frame's
-        // canvas texture, not one frame later.
-        self.option_panel(ui, page_rect, canvas_rect.size());
-        self.canvas_panel(ui, &ctx, canvas_rect);
+        // Instantiate panels in visual reading order (left tool rail -> center
+        // canvas -> bottom option panel -> right action column) so Tab focus
+        // order matches visual layout (WCAG 2.2 SC 2.4.3 / Technique G59).
         self.tool_rail(ui, rail_rect);
+        self.canvas_panel(ui, &ctx, canvas_rect);
+        self.option_panel(ui, page_rect, canvas_rect.size());
         if let Some(accept) = self.action_column(ui, action_rect) {
             if accept {
                 accepted = true;
@@ -695,6 +728,27 @@ impl Page {
         }
         if self.show_shadow {
             self.shadow_window(&ctx);
+        }
+        let mut confirmed_discard = false;
+        if self.confirm_discard {
+            confirmed_discard = self.confirm_discard_modal(&ctx);
+        }
+
+        self.handle_keys(
+            ui,
+            &ctx,
+            &mut accepted,
+            &mut cancel,
+            popup_open_before,
+            wants_kb_before,
+        );
+        self.widget_had_focus = ctx.egui_wants_keyboard_input();
+
+        // Option-panel edits, modeless sub-windows, or key shortcuts may dirty
+        // the canvas after `canvas_panel` has already run; request an immediate
+        // repaint so the updated texture appears without waiting for the tick.
+        if self.is_dirty() {
+            ctx.request_repaint();
         }
 
         // --- D-to-first-paint measurement -----------------------------
@@ -725,20 +779,32 @@ impl Page {
                     self.board = Board::new();
                     self.uploaded_pixel_version = self.board.pixel_version;
                 }
+                self.mark_session_clean();
                 self.base_dirty = false;
                 self.annot_dirty = false;
             }
             self.visible = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
-        if cancel {
+        if confirmed_discard || (cancel && self.request_cancel()) {
+            self.confirm_discard = false;
             let _ = self.tx.send(Result::Cancelled);
             self.visible = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
 
-        let tick = if self.visible { 16 } else { 80 };
-        ctx.request_repaint_after(std::time::Duration::from_millis(tick));
+        let awaiting_first_paint = self.opened_at.is_some() && !self.reported_first_paint;
+        match decide_repaint_schedule(
+            self.visible,
+            self.is_dirty(),
+            self.board.is_pointer_held(),
+            awaiting_first_paint,
+            self.board.text_edit.is_some(),
+        ) {
+            RepaintSchedule::Immediate => ctx.request_repaint(),
+            RepaintSchedule::After(d) => ctx.request_repaint_after(d),
+            RepaintSchedule::OnDemand => {}
+        }
     }
 
     /// Light Windows look + Tahoma, matching `Color = clBtnFace` and the
@@ -781,6 +847,34 @@ impl Page {
         ctx.set_fonts(fonts);
     }
 
+    /// In-page confirmation modal shown when `Esc` or `Cancel` is triggered
+    /// with unsaved Draw edits. Returns `true` if the user chose `Discard`.
+    fn confirm_discard_modal(&mut self, ctx: &egui::Context) -> bool {
+        let mut discard = false;
+        let mut keep = false;
+        egui::Window::new(crate::i18n::t("draw.confirm_discard_title"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_min_width(280.0);
+                ui.label(crate::i18n::t("draw.confirm_discard_msg"));
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button(crate::i18n::t("draw.discard")).clicked() {
+                        discard = true;
+                    }
+                    if ui.button(crate::i18n::t("draw.keep_editing")).clicked() {
+                        keep = true;
+                    }
+                });
+            });
+        if keep {
+            self.confirm_discard = false;
+        }
+        discard
+    }
+
     // ------------------------------------------------------------------
     // keyboard (spec 05 §3.1 DFM Hint table / §4.1 text edit)
     // ------------------------------------------------------------------
@@ -791,8 +885,30 @@ impl Page {
         ctx: &egui::Context,
         accepted: &mut bool,
         cancel: &mut bool,
+        popup_open_before: bool,
+        wants_kb_before: bool,
     ) {
         let events: Vec<egui::Event> = ctx.input(|i| i.events.clone());
+
+        // While the discard-confirmation modal is open, suppress canvas
+        // shortcuts and let `Esc` dismiss the modal ("Keep Editing").
+        if self.confirm_discard {
+            for ev in &events {
+                if matches!(
+                    ev,
+                    egui::Event::Key {
+                        key: egui::Key::Escape,
+                        pressed: true,
+                        ..
+                    }
+                ) {
+                    self.confirm_discard = false;
+                }
+            }
+            let _ = ui;
+            return;
+        }
+
         let editing = self.board.text_edit.is_some();
 
         // Character / IME / multi-line input into the in-progress text edit
@@ -807,8 +923,9 @@ impl Page {
                         let filtered: String = s.chars().filter(|&c| !c.is_control()).collect();
                         if !filtered.is_empty() {
                             if let Some(edit) = self.board.text_edit.as_mut() {
-                                edit.draft.push_str(&filtered);
-                                typed = true;
+                                if edit.insert_str(&filtered) {
+                                    typed = true;
+                                }
                             }
                         }
                     }
@@ -816,8 +933,9 @@ impl Page {
                         let normalized = s.replace("\r\n", "\n").replace('\r', "\n");
                         if !normalized.is_empty() {
                             if let Some(edit) = self.board.text_edit.as_mut() {
-                                edit.draft.push_str(&normalized);
-                                typed = true;
+                                if edit.insert_str(&normalized) {
+                                    typed = true;
+                                }
                             }
                         }
                     }
@@ -831,8 +949,36 @@ impl Page {
                         match key {
                             egui::Key::Backspace => {
                                 if let Some(edit) = self.board.text_edit.as_mut() {
-                                    edit.draft.pop();
-                                    typed = true;
+                                    if edit.backspace() {
+                                        typed = true;
+                                    }
+                                }
+                            }
+                            egui::Key::Delete => {
+                                if let Some(edit) = self.board.text_edit.as_mut() {
+                                    if edit.delete_forward() {
+                                        typed = true;
+                                    }
+                                }
+                            }
+                            egui::Key::ArrowLeft => {
+                                if let Some(edit) = self.board.text_edit.as_mut() {
+                                    edit.move_left();
+                                }
+                            }
+                            egui::Key::ArrowRight => {
+                                if let Some(edit) = self.board.text_edit.as_mut() {
+                                    edit.move_right();
+                                }
+                            }
+                            egui::Key::Home => {
+                                if let Some(edit) = self.board.text_edit.as_mut() {
+                                    edit.move_home();
+                                }
+                            }
+                            egui::Key::End => {
+                                if let Some(edit) = self.board.text_edit.as_mut() {
+                                    edit.move_end();
                                 }
                             }
                             egui::Key::Enter => {
@@ -840,7 +986,7 @@ impl Page {
                                     self.board.commit_text_edit();
                                     typed = true;
                                 } else if let Some(edit) = self.board.text_edit.as_mut() {
-                                    edit.draft.push('\n');
+                                    edit.insert_char('\n');
                                     typed = true;
                                 }
                             }
@@ -861,10 +1007,15 @@ impl Page {
             return;
         }
 
-        // A focused inline text field (e.g. the colour swatch hex box) owns
-        // the keyboard: single-letter tool shortcuts must not steal its
-        // keystrokes. The canvas text editor returned above already.
-        if ctx.text_edit_focused() {
+        // Do not fire global shortcuts while any egui widget (DragValue,
+        // Hex TextEdit, focused button/swatch) owns keyboard focus or just
+        // released focus on this frame's Enter/Escape.
+        if wants_kb_before
+            || ctx.egui_wants_keyboard_input()
+            || ctx.text_edit_focused()
+            || self.widget_had_focus
+        {
+            let _ = ui;
             return;
         }
 
@@ -943,7 +1094,22 @@ impl Page {
                         *accepted = true;
                     }
                     egui::Key::Escape => {
-                        if !self.board.on_escape() {
+                        if popup_open_before {
+                            // `egui::Popup` already dismissed itself on Esc.
+                            ctx.request_repaint();
+                        } else if self.show_expand {
+                            self.show_expand = false;
+                            ctx.request_repaint();
+                        } else if self.show_shadow {
+                            self.show_shadow = false;
+                            ctx.request_repaint();
+                        } else if self.emoji_picker {
+                            self.emoji_picker = false;
+                            ctx.request_repaint();
+                        } else if self.cursor_picker {
+                            self.cursor_picker = false;
+                            ctx.request_repaint();
+                        } else if !self.board.on_escape() {
                             *cancel = true;
                         }
                     }
@@ -956,16 +1122,16 @@ impl Page {
                             self.mark_annot_dirty();
                         }
                     }
-                    egui::Key::Num0 if !ctrl => {
+                    egui::Key::Num0 if ctrl => {
                         self.fit_to_canvas();
                     }
-                    egui::Key::Num1 if !ctrl => {
+                    egui::Key::Num1 if ctrl => {
                         self.zoom_actual_size();
                     }
-                    egui::Key::Plus | egui::Key::Equals if !ctrl => {
+                    egui::Key::Plus | egui::Key::Equals if ctrl => {
                         self.zoom_step_center(1);
                     }
-                    egui::Key::Minus if !ctrl => {
+                    egui::Key::Minus if ctrl => {
                         self.zoom_step_center(-1);
                     }
                     k @ (egui::Key::ArrowLeft
@@ -1146,11 +1312,29 @@ impl Page {
         // layout `rect`.
         let (canvas_rect, c_resp) =
             canvas_ui.allocate_exact_size(rect.size(), Sense::click_and_drag());
+        let canvas_name = crate::i18n::t("draw.canvas");
+        let canvas_status = crate::i18n::t("draw.canvas_status")
+            .replace("{mode}", self.board.tool.short_name())
+            .replace("{n}", &(self.board.zoom.round() as u32).to_string())
+            .replace(
+                "{name}",
+                &crate::i18n::t("draw.object_count")
+                    .replace("{n}", &self.board.selected.len().to_string()),
+            );
+        c_resp.widget_info(|| {
+            let mut info =
+                egui::WidgetInfo::labeled(egui::Role::Canvas, canvas_ui.is_enabled(), canvas_name);
+            info.current_text_value = Some(canvas_status.clone());
+            info
+        });
 
         // Hover cursor: resize handles, move over objects, text/crosshair for tools.
         if c_resp.hovered() {
             if let Some(p) = ctx.input(|i| i.pointer.hover_pos()) {
                 let local = (p - canvas_rect.min).to_pos2();
+                if self.board.is_handle_grab_active() && self.board.on_pointer_hover(local) {
+                    self.mark_annot_dirty();
+                }
                 if let Some(icon) = canvas_hover_cursor(&self.board, local) {
                     ctx.set_cursor_icon(icon);
                 }
@@ -1334,7 +1518,10 @@ impl Page {
                 .or_else(|| c_resp.interact_pointer_pos())
             {
                 let local = (p - canvas_rect.min).to_pos2();
-                if self.board.on_pointer_drag(local) {
+                if self
+                    .board
+                    .on_pointer_drag_with_modifiers(local, shift || ctrl)
+                {
                     self.mark_annot_dirty();
                 }
             }
@@ -1370,6 +1557,46 @@ impl Page {
     // ------------------------------------------------------------------
 }
 
+/// Caret blink interval (2 Hz) while an inline text object is being edited.
+pub(super) const TEXT_CARET_BLINK_MS: u64 = 500;
+
+/// Event-driven repaint decision for [`Page::page_ui`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RepaintSchedule {
+    /// Active interaction, dirty texture, or pending first paint.
+    Immediate,
+    /// Timed repaint (e.g. 2 Hz text caret blink while editing text).
+    After(std::time::Duration),
+    /// Hidden or visible-and-idle: schedule no timer and wake purely on OS
+    /// input events or explicit `EditorHandle` command wakeups.
+    OnDemand,
+}
+
+/// Decide whether the Draw editor needs to schedule another repaint after the
+/// current frame.
+///
+/// Both hidden and visible-idle states return [`RepaintSchedule::OnDemand`]
+/// (0 Hz polling) because `EditorHandle` wakes the bound `egui::Context`
+/// directly whenever a command is sent.
+pub(super) fn decide_repaint_schedule(
+    visible: bool,
+    is_dirty: bool,
+    pointer_held: bool,
+    awaiting_first_paint: bool,
+    text_edit_active: bool,
+) -> RepaintSchedule {
+    if !visible {
+        return RepaintSchedule::OnDemand;
+    }
+    if is_dirty || pointer_held || awaiting_first_paint {
+        RepaintSchedule::Immediate
+    } else if text_edit_active {
+        RepaintSchedule::After(std::time::Duration::from_millis(TEXT_CARET_BLINK_MS))
+    } else {
+        RepaintSchedule::OnDemand
+    }
+}
+
 /// Localised context-menu label for entries not yet in `src/i18n.rs`.
 fn ctx_label(en: &'static str, zh: &'static str) -> &'static str {
     if crate::i18n::current() == crate::i18n::Lang::ZhCn {
@@ -1398,14 +1625,14 @@ pub(super) fn canvas_hover_cursor(board: &Board, local: Pos2) -> Option<egui::Cu
     if board.state == State::Dragging {
         return Some(egui::CursorIcon::Grabbing);
     }
-    if let Some(r) = board.selection_rect() {
-        let sr = board.to_screen_rect(r);
-        let tol = board::HANDLE_BOX / 2.0 + board::HANDLE_GRAB;
-        if let Some(h) = model::handle_at(sr, local, tol) {
-            return Some(handle_cursor(h));
-        }
-    }
     if board.tool == Tool::Select {
+        if let Some(r) = board.selection_rect() {
+            let sr = board.to_screen_rect(r);
+            let tol = board.handle_tol();
+            if let Some(h) = model::handle_at(sr, local, tol) {
+                return Some(handle_cursor(h));
+            }
+        }
         if board.object_at(local).is_some() {
             return Some(egui::CursorIcon::Move);
         }

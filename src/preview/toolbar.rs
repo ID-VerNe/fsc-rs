@@ -11,6 +11,7 @@ pub(super) const CMD_CLOSE_WIN: usize = 1005;
 pub(super) const CMD_UNDO: usize = 1010;
 pub(super) const CMD_REDO: usize = 1011;
 pub(super) const CMD_COPY: usize = 1012;
+pub(super) const CMD_COPY_AND_CLOSE: usize = 1019;
 pub(super) const CMD_CUT: usize = 1013;
 pub(super) const CMD_PASTE: usize = 1014;
 pub(super) const CMD_DELETE: usize = 1015;
@@ -100,17 +101,34 @@ pub(super) fn toolbar_layout(
     client_w: i32,
     slots: &[(&'static str, i32, i32)],
 ) -> Vec<ToolRect> {
-    let (edge, gap, _) = toolbar_metrics(tier);
+    toolbar_layout_for_dpi(tier, client_w, slots, crate::dpi::BASE_DPI)
+}
+
+/// Lay the two toolbar rows out for `tier` scaled to `dpi` inside a
+/// `client_w`-px wide client area.
+pub(super) fn toolbar_layout_for_dpi(
+    tier: IconSize,
+    client_w: i32,
+    slots: &[(&'static str, i32, i32)],
+    dpi: u32,
+) -> Vec<ToolRect> {
+    let (base_edge, base_gap, _) = toolbar_metrics(tier);
+    let edge = crate::dpi::scale_i32(base_edge, dpi);
+    let gap = crate::dpi::scale_i32(base_gap, dpi).max(1);
+    let side = crate::dpi::scale_i32(TOOLBAR_SIDE, dpi);
+    let right_pad = crate::dpi::scale_i32(2, dpi).max(1);
     let mut out = Vec::with_capacity(slots.len());
-    let mut left = TOOLBAR_SIDE;
+    let mut left = side;
     let mut cur_top = -1;
-    for (i, &(_, base_w, top)) in slots.iter().enumerate() {
+    for (i, &(_, base_w, base_top)) in slots.iter().enumerate() {
+        let top = crate::dpi::scale_i32(base_top, dpi);
         if top != cur_top {
             cur_top = top;
-            left = TOOLBAR_SIDE;
+            left = side;
         }
-        let w = base_w + (edge - 28).max(0);
-        if left + w > client_w - 2 {
+        let logical_w = base_w + (base_edge - 28).max(0);
+        let w = crate::dpi::scale_i32(logical_w, dpi);
+        if left + w > client_w - right_pad {
             continue; // truncate overflowing buttons in this row
         }
         out.push(ToolRect {
@@ -125,12 +143,197 @@ pub(super) fn toolbar_layout(
     out
 }
 
+/// One laid-out tab in the Preview tab strip, with shared paint/hit rects.
+#[derive(Clone, Copy)]
+pub(super) struct TabSlot {
+    pub(super) idx: usize,
+    pub(super) rect: RECT,
+    pub(super) close_rect: RECT,
+}
+
+/// Full DPI-scaled geometry of the Preview tab strip, shared between
+/// `paint_chrome` and `tab_click` so painted bounds match hit bounds.
+#[derive(Clone)]
+pub(super) struct TabStripLayout {
+    pub(super) strip_rect: RECT,
+    pub(super) tabs: Vec<TabSlot>,
+    pub(super) plus_rect: RECT,
+}
+
+/// Hit-test outcome inside the Preview tab strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TabHit {
+    SelectTab(usize),
+    CloseTab(usize),
+    NewTab,
+    StripBackground,
+}
+
+const TAB_LEFT_LOGICAL: i32 = 6;
+const TAB_W_LOGICAL: i32 = 136;
+const TAB_GAP_LOGICAL: i32 = 2;
+const TAB_CLOSE_W_LOGICAL: i32 = crate::dpi::MIN_TARGET_PX;
+const TAB_PLUS_W_LOGICAL: i32 = crate::dpi::MIN_TARGET_PX;
+
+/// Compute the DPI-scaled Preview tab strip layout for `tab_count` tabs inside
+/// `client_w`. Every tab, close `X` button, and `+` button is at least 24×24
+/// logical px.
+pub(super) fn tab_strip_layout(tab_count: usize, client_w: i32, dpi: u32) -> TabStripLayout {
+    let tab_top = crate::dpi::scale_i32(TOOLBAR_H, dpi);
+    let tab_h = crate::dpi::scale_i32(TAB_H, dpi);
+    let tab_left = crate::dpi::scale_i32(TAB_LEFT_LOGICAL, dpi);
+    let tab_w = crate::dpi::scale_i32(TAB_W_LOGICAL, dpi);
+    let tab_gap = crate::dpi::scale_i32(TAB_GAP_LOGICAL, dpi).max(1);
+    let close_w = crate::dpi::scale_i32(TAB_CLOSE_W_LOGICAL, dpi);
+    let plus_w = crate::dpi::scale_i32(TAB_PLUS_W_LOGICAL, dpi);
+    let right_reserve = plus_w + tab_gap + tab_left;
+
+    let mut tabs = Vec::with_capacity(tab_count);
+    let mut left = tab_left;
+    for i in 0..tab_count {
+        if left + tab_w > client_w - right_reserve {
+            break;
+        }
+        let rect = RECT {
+            left,
+            top: tab_top,
+            right: left + tab_w,
+            bottom: tab_top + tab_h,
+        };
+        let close_rect = RECT {
+            left: rect.right - close_w,
+            top: tab_top,
+            right: rect.right,
+            bottom: tab_top + tab_h,
+        };
+        tabs.push(TabSlot {
+            idx: i,
+            rect,
+            close_rect,
+        });
+        left += tab_w + tab_gap;
+    }
+
+    let plus_left = left.max(tab_left);
+    let plus_rect = RECT {
+        left: plus_left,
+        top: tab_top,
+        right: plus_left + plus_w,
+        bottom: tab_top + tab_h,
+    };
+
+    TabStripLayout {
+        strip_rect: RECT {
+            left: 0,
+            top: tab_top,
+            right: client_w,
+            bottom: tab_top + tab_h,
+        },
+        tabs,
+        plus_rect,
+    }
+}
+
+/// Pure hit-test for the Preview tab strip at `(x, y)` using `tab_strip_layout`.
+pub(super) fn tab_hit_in(
+    x: i32,
+    y: i32,
+    tab_count: usize,
+    client_w: i32,
+    dpi: u32,
+) -> Option<TabHit> {
+    let layout = tab_strip_layout(tab_count, client_w, dpi);
+    if y < layout.strip_rect.top || y >= layout.strip_rect.bottom {
+        return None;
+    }
+    for slot in &layout.tabs {
+        if (slot.close_rect.left..slot.close_rect.right).contains(&x)
+            && (slot.close_rect.top..slot.close_rect.bottom).contains(&y)
+        {
+            return Some(TabHit::CloseTab(slot.idx));
+        }
+        if (slot.rect.left..slot.rect.right).contains(&x)
+            && (slot.rect.top..slot.rect.bottom).contains(&y)
+        {
+            return Some(TabHit::SelectTab(slot.idx));
+        }
+    }
+    if (layout.plus_rect.left..layout.plus_rect.right).contains(&x)
+        && (layout.plus_rect.top..layout.plus_rect.bottom).contains(&y)
+    {
+        return Some(TabHit::NewTab);
+    }
+    Some(TabHit::StripBackground)
+}
+
 /// Tier the visible preview follows. Reads the same process-wide shared slot
 /// the panel and Draw page update on a tier change (`main_panel::active_tier`),
 /// so an open preview picks up the new tier on its next repaint without a
 /// restart (issue #47).
 pub(super) fn active_tier() -> IconSize {
     crate::main_panel::active_tier()
+}
+
+/// Pure tooltip layout builder for Preview: visible toolbar buttons from
+/// [`toolbar_layout`], each visible tab close `X`, and the `+` new-tab button.
+/// Truncated toolbar buttons and overflowing tabs are omitted so hidden
+/// controls never expose phantom tips.
+pub(super) fn preview_tooltip_specs(
+    tier: IconSize,
+    client_w: i32,
+    tab_count: usize,
+) -> Vec<(u32, RECT, &'static str)> {
+    let slots = Preview::toolbar_buttons();
+    let tip_keys = Preview::toolbar_tooltip_keys();
+    let mut out = Vec::new();
+    for r in toolbar_layout(tier, client_w, &slots) {
+        out.push((
+            r.idx as u32,
+            RECT {
+                left: r.left,
+                top: r.top,
+                right: r.left + r.w,
+                bottom: r.top + r.h,
+            },
+            tip_keys[r.idx],
+        ));
+    }
+
+    let tab_top = TOOLBAR_H;
+    let mut left = 6;
+    for i in 0..tab_count {
+        let w = 128;
+        if left + w > client_w - 30 {
+            break;
+        }
+        out.push((
+            100 + i as u32,
+            RECT {
+                left: left + w - 18,
+                top: tab_top + 2,
+                right: left + w,
+                bottom: tab_top + TAB_H - 1,
+            },
+            "prev.tab_close_tip",
+        ));
+        left += w + 2;
+    }
+
+    let plus_left = left.max(6);
+    let plus_right = plus_left + 22;
+    if plus_right <= client_w {
+        out.push((
+            200,
+            RECT {
+                left: plus_left,
+                top: tab_top + 2,
+                right: plus_right,
+                bottom: tab_top + TAB_H - 1,
+            },
+            "prev.tab_new_tip",
+        ));
+    }
+    out
 }
 
 /// Install the native Win32 menu bar on `hwnd`.
@@ -158,65 +361,86 @@ pub(super) unsafe fn install_menu_bar(hwnd: HWND) {
     add_item(file, CMD_PRINT, crate::i18n::t("menu.print"));
     AppendMenuW(file, MF_SEPARATOR, 0, std::ptr::null());
     add_item(file, CMD_CLOSE_WIN, crate::i18n::t("tb.close"));
-    add_sub(bar, file, "&File");
+    add_sub(bar, file, crate::i18n::t("menu.top.file"));
 
     let edit = CreatePopupMenu();
-    add_item(edit, CMD_UNDO, "Undo\tCtrl+Z");
-    add_item(edit, CMD_REDO, "Redo\tCtrl+Y");
+    add_item(edit, CMD_UNDO, crate::i18n::t("menu.undo"));
+    add_item(edit, CMD_REDO, crate::i18n::t("menu.redo"));
     AppendMenuW(edit, MF_SEPARATOR, 0, std::ptr::null());
-    add_item(edit, CMD_COPY, crate::i18n::t("tb.copy"));
+    add_item(edit, CMD_COPY, crate::i18n::t("menu.copy"));
+    add_item(
+        edit,
+        CMD_COPY_AND_CLOSE,
+        crate::i18n::t("menu.copy_and_close"),
+    );
     add_item(edit, CMD_CUT, crate::i18n::t("tb.cut"));
     add_item(edit, CMD_PASTE, crate::i18n::t("tb.paste"));
-    add_item(edit, CMD_SELECT_ALL, "Select All\tCtrl+A");
+    add_item(edit, CMD_SELECT_ALL, crate::i18n::t("menu.select_all"));
     AppendMenuW(edit, MF_SEPARATOR, 0, std::ptr::null());
     add_item(edit, CMD_CROP, crate::i18n::t("tb.crop"));
     add_item(edit, CMD_DELETE, crate::i18n::t("menu.delete"));
     add_item(edit, CMD_DRAW, crate::i18n::t("menu.draw_text"));
-    add_sub(bar, edit, "&Edit");
+    add_sub(bar, edit, crate::i18n::t("menu.top.edit"));
 
     let xform = CreatePopupMenu();
-    add_item(xform, CMD_ROTATE_CW, "Rotate 90° CW\tR");
-    add_item(xform, CMD_ROTATE_CCW, "Rotate 90° CCW\tL");
-    add_item(xform, CMD_ROTATE_180, "Rotate 180°");
+    add_item(xform, CMD_ROTATE_CW, crate::i18n::t("menu.rotate_cw"));
+    add_item(xform, CMD_ROTATE_CCW, crate::i18n::t("menu.rotate_ccw"));
+    add_item(xform, CMD_ROTATE_180, crate::i18n::t("menu.rotate_180"));
     AppendMenuW(xform, MF_SEPARATOR, 0, std::ptr::null());
-    add_item(xform, CMD_FLIP_H, "Flip Horizontal\tJ");
-    add_item(xform, CMD_FLIP_V, "Flip Vertical\tV");
+    add_item(xform, CMD_FLIP_H, crate::i18n::t("menu.flip_h"));
+    add_item(xform, CMD_FLIP_V, crate::i18n::t("menu.flip_v"));
     AppendMenuW(xform, MF_SEPARATOR, 0, std::ptr::null());
-    add_item(xform, CMD_RESIZE_50, "Resize 50%");
-    add_item(xform, CMD_RESIZE_75, "Resize 75%");
-    add_item(xform, CMD_RESIZE_125, "Resize 125%");
-    add_item(xform, CMD_RESIZE_150, "Resize 150%");
-    add_item(xform, CMD_RESIZE_200, "Resize 200%");
-    add_sub(bar, xform, "&Transform");
+    add_item(xform, CMD_RESIZE_50, crate::i18n::t("menu.resize_50"));
+    add_item(xform, CMD_RESIZE_75, crate::i18n::t("menu.resize_75"));
+    add_item(xform, CMD_RESIZE_125, crate::i18n::t("menu.resize_125"));
+    add_item(xform, CMD_RESIZE_150, crate::i18n::t("menu.resize_150"));
+    add_item(xform, CMD_RESIZE_200, crate::i18n::t("menu.resize_200"));
+    add_sub(bar, xform, crate::i18n::t("menu.top.transform"));
 
     let colors = CreatePopupMenu();
-    add_item(colors, CMD_GRAYSCALE, "Grayscale");
-    add_item(colors, CMD_INVERT, "Invert / Negative");
-    add_item(colors, CMD_SEPIA, "Sepia");
+    add_item(colors, CMD_GRAYSCALE, crate::i18n::t("menu.grayscale"));
+    add_item(colors, CMD_INVERT, crate::i18n::t("menu.invert"));
+    add_item(colors, CMD_SEPIA, crate::i18n::t("menu.sepia"));
     AppendMenuW(colors, MF_SEPARATOR, 0, std::ptr::null());
-    add_item(colors, CMD_BRIGHT_UP, "Brightness +15%");
-    add_item(colors, CMD_BRIGHT_DOWN, "Brightness -15%");
-    add_item(colors, CMD_CONTRAST_UP, "Contrast +20%");
-    add_item(colors, CMD_CONTRAST_DOWN, "Contrast -20%");
-    add_sub(bar, colors, "&Colors");
+    add_item(colors, CMD_BRIGHT_UP, crate::i18n::t("menu.bright_up"));
+    add_item(colors, CMD_BRIGHT_DOWN, crate::i18n::t("menu.bright_down"));
+    add_item(colors, CMD_CONTRAST_UP, crate::i18n::t("menu.contrast_up"));
+    add_item(
+        colors,
+        CMD_CONTRAST_DOWN,
+        crate::i18n::t("menu.contrast_down"),
+    );
+    add_sub(bar, colors, crate::i18n::t("menu.top.colors"));
 
     let effects = CreatePopupMenu();
-    add_item(effects, CMD_BLUR, "Blur (Selection / Image)");
-    add_item(effects, CMD_SPOTLIGHT, "Spotlight Selection");
+    add_item(effects, CMD_BLUR, crate::i18n::t("menu.blur"));
+    add_item(effects, CMD_SPOTLIGHT, crate::i18n::t("menu.spotlight"));
     AppendMenuW(effects, MF_SEPARATOR, 0, std::ptr::null());
-    add_item(effects, CMD_BORDER, "Add Border (4px)");
-    add_item(effects, CMD_DROP_SHADOW, "Drop Shadow");
-    add_item(effects, CMD_CAPTION, "Add Caption Banner");
-    add_sub(bar, effects, "E&ffects");
+    add_item(effects, CMD_BORDER, crate::i18n::t("menu.border"));
+    add_item(effects, CMD_DROP_SHADOW, crate::i18n::t("menu.drop_shadow"));
+    add_item(effects, CMD_CAPTION, crate::i18n::t("menu.caption"));
+    add_sub(bar, effects, crate::i18n::t("menu.top.effects"));
 
     let view = CreatePopupMenu();
-    add_item(view, CMD_ZOOM_IN, "Zoom In\t+");
-    add_item(view, CMD_ZOOM_OUT, "Zoom Out\t-");
-    add_item(view, CMD_ACTUAL_SIZE, "Actual Size (100%)\tA");
-    add_item(view, CMD_FIT_WINDOW, "Fit to Window\tF");
-    add_item(view, CMD_FIT_WIDTH, "Fit to Width\tW");
-    add_item(view, CMD_ZOOM_SEL, "Zoom Selection\tZ");
-    add_sub(bar, view, "&View");
+    add_item(view, CMD_ZOOM_IN, crate::i18n::t("menu.zoom_in"));
+    add_item(view, CMD_ZOOM_OUT, crate::i18n::t("menu.zoom_out"));
+    add_item(
+        view,
+        CMD_ACTUAL_SIZE,
+        crate::i18n::t("menu.actual_size_shortcut"),
+    );
+    add_item(
+        view,
+        CMD_FIT_WINDOW,
+        crate::i18n::t("menu.fit_window_shortcut"),
+    );
+    add_item(
+        view,
+        CMD_FIT_WIDTH,
+        crate::i18n::t("menu.fit_width_shortcut"),
+    );
+    add_item(view, CMD_ZOOM_SEL, crate::i18n::t("menu.zoom_sel"));
+    add_sub(bar, view, crate::i18n::t("menu.top.view"));
 
     let tabs = CreatePopupMenu();
     add_item(tabs, CMD_NEW_TAB, crate::i18n::t("menu.new_tab"));
@@ -226,7 +450,7 @@ pub(super) unsafe fn install_menu_bar(hwnd: HWND) {
     add_item(tabs, CMD_CLOSE_TAB, crate::i18n::t("menu.close_tab"));
     add_item(tabs, CMD_CLOSE_OTHER, crate::i18n::t("menu.close_other"));
     add_item(tabs, CMD_CLOSE_ALL, crate::i18n::t("menu.close_all"));
-    add_sub(bar, tabs, "&Tabs");
+    add_sub(bar, tabs, crate::i18n::t("menu.top.tabs"));
 
     SetMenu(hwnd, bar);
 }
@@ -245,17 +469,39 @@ impl Preview {
             ("tb.del", 42, TOOLBAR_ROW1_TOP),
             ("tb.sel", 42, TOOLBAR_ROW1_TOP),
             ("tb.all", 42, TOOLBAR_ROW1_TOP),
-            ("-", 26, TOOLBAR_ROW1_TOP),
-            ("+", 26, TOOLBAR_ROW1_TOP),
+            ("tb.zoom_out", 26, TOOLBAR_ROW1_TOP),
+            ("tb.zoom_in", 26, TOOLBAR_ROW1_TOP),
             ("tb.fit", 38, TOOLBAR_ROW1_TOP),
             ("tb.actual", 38, TOOLBAR_ROW1_TOP),
             ("tb.width", 50, TOOLBAR_ROW1_TOP),
         ]
     }
 
+    pub(super) fn toolbar_tooltip_keys() -> [&'static str; 16] {
+        [
+            "tb.save_tip",
+            "tb.print_tip",
+            "tb.draw_tip",
+            "tb.copy_tip",
+            "tb.cut_tip",
+            "tb.paste_tip",
+            "tb.close_tip",
+            "tb.crop_tip",
+            "tb.del_tip",
+            "tb.sel_tip",
+            "tb.all_tip",
+            "tb.zoom_out_tip",
+            "tb.zoom_in_tip",
+            "tb.fit_tip",
+            "tb.actual_tip",
+            "tb.width_tip",
+        ]
+    }
+
     /// Hit-test a click against a layout computed for `tier` inside a
-    /// `client_w`-px window. Pure over the layout table so headless tests can
-    /// pin the geometry without a window or the shared tier slot.
+    /// `client_w`-px window at 96 DPI. Pure over the layout table so headless
+    /// tests can pin the geometry without a window or the shared tier slot.
+    #[cfg(test)]
     pub(super) fn toolbar_hit_in(
         x: i32,
         y: i32,
@@ -263,59 +509,67 @@ impl Preview {
         client_w: i32,
         slots: &[(&'static str, i32, i32)],
     ) -> Option<usize> {
-        toolbar_layout(tier, client_w, slots)
+        Self::toolbar_hit_in_dpi(x, y, tier, client_w, slots, crate::dpi::BASE_DPI)
+    }
+
+    /// DPI-aware variant of [`Self::toolbar_hit_in`].
+    pub(super) fn toolbar_hit_in_dpi(
+        x: i32,
+        y: i32,
+        tier: IconSize,
+        client_w: i32,
+        slots: &[(&'static str, i32, i32)],
+        dpi: u32,
+    ) -> Option<usize> {
+        toolbar_layout_for_dpi(tier, client_w, slots, dpi)
             .into_iter()
             .find(|r| y >= r.top && y < r.top + r.h && (r.left..r.left + r.w).contains(&x))
             .map(|r| r.idx)
     }
 
     /// Hit-test a click in the command bands; returns the button index. Uses
-    /// the same [`toolbar_layout`] geometry as painting, so a button truncated
-    /// in a narrow window cannot be clicked through (issue #47).
+    /// the same [`toolbar_layout_for_dpi`] geometry as painting, so a button
+    /// truncated in a narrow window cannot be clicked through (issue #47).
     pub(super) fn toolbar_hit(x: i32, y: i32) -> Option<usize> {
-        let client_w = match hwnd() {
+        let (client_w, dpi) = match hwnd() {
             Some(h) => unsafe {
                 let mut rc = RECT::default();
-                if GetClientRect(h, &mut rc) == 0 {
+                let w = if GetClientRect(h, &mut rc) == 0 {
                     i32::MAX
                 } else {
                     rc.right
-                }
+                };
+                (w, crate::dpi::window_dpi(h))
             },
-            None => i32::MAX,
+            None => (i32::MAX, crate::dpi::BASE_DPI),
         };
-        Self::toolbar_hit_in(x, y, active_tier(), client_w, &Self::toolbar_buttons())
+        Self::toolbar_hit_in_dpi(x, y, active_tier(), client_w, &Self::toolbar_buttons(), dpi)
     }
 
-    /// Hit-test a click on the top tab strip (`TOOLBAR_H .. TOOLBAR_H + TAB_H`).
+    /// Hit-test a click on the top tab strip (`toolbar_h .. toolbar_h + tab_h`).
     pub(super) fn tab_click(&mut self, x: i32, y: i32) -> bool {
-        if y < TOOLBAR_H || y >= TOOLBAR_H + TAB_H {
-            return false;
-        }
-        unsafe {
+        let client_w = if self.hwnd.is_null() {
+            i32::MAX
+        } else {
             let mut rc = RECT::default();
-            GetClientRect(self.hwnd, &mut rc);
-            let mut left = 6;
-            for i in 0..self.tabs.len() {
-                let w = 128;
-                if left + w > rc.right - 30 {
-                    break;
-                }
-                if (left..left + w).contains(&x) {
-                    if x >= left + w - 18 {
-                        self.close_tab(i);
-                    } else {
-                        self.switch_tab(i);
-                    }
-                    return true;
-                }
-                left += w + 2;
+            unsafe { GetClientRect(self.hwnd, &mut rc) };
+            rc.right
+        };
+        match tab_hit_in(x, y, self.tabs.len(), client_w, self.dpi()) {
+            None => false,
+            Some(TabHit::CloseTab(i)) => {
+                self.close_tab(i);
+                true
             }
-            if (left.max(6)..left.max(6) + 22).contains(&x) {
+            Some(TabHit::SelectTab(i)) => {
+                self.switch_tab(i);
+                true
+            }
+            Some(TabHit::NewTab) => {
                 self.open_file_tab();
-                return true;
+                true
             }
-            true // the tab strip itself never starts a selection
+            Some(TabHit::StripBackground) => true,
         }
     }
 
@@ -366,10 +620,7 @@ impl Preview {
             CMD_SAVE_ALL => self.save_all_tabs(),
             CMD_PRINT => self.print_image(),
             CMD_CLOSE_WIN => {
-                self.closed = true;
-                if !self.hwnd.is_null() {
-                    unsafe { DestroyWindow(self.hwnd) };
-                }
+                self.request_close_window();
             }
             CMD_UNDO => {
                 self.undo();
@@ -378,7 +629,10 @@ impl Preview {
                 self.redo();
             }
             CMD_COPY => {
-                self.copy_image_or_selection(false);
+                self.copy_with_feedback(false);
+            }
+            CMD_COPY_AND_CLOSE => {
+                self.copy_with_feedback(true);
             }
             CMD_CUT => {
                 self.copy_selection(true);
@@ -527,7 +781,13 @@ impl Preview {
             item(menu, CMD_UNDO, "Undo\tCtrl+Z", self.can_undo());
             item(menu, CMD_REDO, "Redo\tCtrl+Y", self.can_redo());
             AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-            item(menu, CMD_COPY, crate::i18n::t("tb.copy"), has_image);
+            item(menu, CMD_COPY, crate::i18n::t("menu.copy"), has_image);
+            item(
+                menu,
+                CMD_COPY_AND_CLOSE,
+                crate::i18n::t("menu.copy_and_close"),
+                has_image,
+            );
             item(menu, CMD_CUT, crate::i18n::t("tb.cut"), has_sel);
             item(menu, CMD_PASTE, crate::i18n::t("tb.paste"), clip);
             item(menu, CMD_DELETE, crate::i18n::t("menu.delete"), has_sel);
@@ -672,15 +932,14 @@ impl Preview {
             Some(1) => self.print_image(),
             Some(2) => self.open_draw(),
             Some(3) => {
-                self.copy_image_or_selection(false);
+                self.copy_with_feedback(false);
             }
             Some(4) => {
                 self.copy_selection(true);
             }
             Some(5) => self.paste_clipboard(),
             Some(6) => {
-                self.closed = true;
-                unsafe { DestroyWindow(self.hwnd) };
+                self.request_close_window();
             }
             Some(7) => self.crop_selection(),
             Some(8) => self.delete_selection(),
