@@ -38,7 +38,7 @@ fn settings_dialog_state_round_trips_all_fields() {
     assert_eq!(st.hotkeys[2], (1, 0x41));
 
     // Mutate and apply back to a fresh ProgramSettings.
-    st.delay_seconds = 10;
+    st.delay_seconds = 9;
     st.destination = 3; // AutoSave
     st.output_format = 4; // PNG
     st.language_no = 1; // English
@@ -47,7 +47,7 @@ fn settings_dialog_state_round_trips_all_fields() {
 
     let mut out = ProgramSettings::default();
     st.apply_to(&mut out);
-    assert_eq!(out.delay_before_capture, Some(10));
+    assert_eq!(out.delay_before_capture, Some(9));
     assert_eq!(out.capture_destination, Some(3));
     assert_eq!(out.auto_output_format, Some(4));
     assert_eq!(out.new_image_save_format.as_deref(), Some("PNG"));
@@ -112,6 +112,9 @@ fn dummy_dialog_runtime() -> Box<DialogRuntime> {
     let hotkeys: HotkeyControls = unsafe { std::mem::zeroed() };
     Box::new(DialogRuntime {
         hwnd: std::ptr::null_mut(),
+        tab_ctrl: std::ptr::null_mut(),
+        error_label: std::ptr::null_mut(),
+        bg_brush: std::ptr::null_mut(),
         state: SettingsDialogState::from_settings(&ProgramSettings::default()),
         active_tab: 0,
         tab_pages: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
@@ -174,4 +177,94 @@ fn dialog_session_guard_clears_dlg_and_pending_actions_on_panic() {
         remaining, 0,
         "PENDING_ACTIONS must be cleared after panic unwind"
     );
+}
+
+#[test]
+fn from_settings_clamps_legacy_delay_to_zero_through_nine() {
+    let mut s = ProgramSettings {
+        delay_before_capture: Some(30),
+        ..Default::default()
+    };
+    let st = SettingsDialogState::from_settings(&s);
+    assert_eq!(st.delay_seconds, 9);
+
+    s.delay_before_capture = Some(-5);
+    let st_neg = SettingsDialogState::from_settings(&s);
+    assert_eq!(st_neg.delay_seconds, 0);
+
+    let mut out = ProgramSettings::default();
+    let mut overflow = st;
+    overflow.delay_seconds = 25;
+    overflow.apply_to(&mut out);
+    assert_eq!(out.delay_before_capture, Some(9));
+}
+
+#[test]
+fn validate_inputs_accepts_valid_delay_and_template() {
+    assert_eq!(
+        validate_inputs("0", "$Y-$M-$D"),
+        Ok((0, "$Y-$M-$D".to_string()))
+    );
+    assert_eq!(
+        validate_inputs(" 9 ", "  shot_###  "),
+        Ok((9, "shot_###".to_string()))
+    );
+}
+
+#[test]
+fn validate_inputs_rejects_invalid_delay() {
+    for bad in ["", "   ", "-1", "10", "30", "999", "abc"] {
+        let err = validate_inputs(bad, "$Y-$M-$D").unwrap_err();
+        assert_eq!(err, ValidationError::InvalidDelay, "input: {bad:?}");
+        assert_eq!(err.tab_index(), 0);
+        assert_eq!(err.message_key(), "settings.err.invalid_delay");
+    }
+}
+
+#[test]
+fn validate_inputs_rejects_empty_filename_template() {
+    for bad in ["", "   ", "\t\n"] {
+        let err = validate_inputs("3", bad).unwrap_err();
+        assert_eq!(
+            err,
+            ValidationError::EmptyFilenameTemplate,
+            "input: {bad:?}"
+        );
+        assert_eq!(err.tab_index(), 1);
+        assert_eq!(err.message_key(), "settings.err.empty_template");
+    }
+}
+
+#[test]
+fn settings_dialog_i18n_keys_resolve_in_both_languages() {
+    use crate::i18n::{tr, Lang};
+
+    let mut keys: Vec<&str> = Vec::new();
+    keys.extend(DESTINATIONS.iter().map(|&(_, k)| k));
+    keys.extend(LANGUAGES.iter().map(|&(_, k)| k));
+    keys.extend(HOTKEY_SLOT_NAMES.iter().copied());
+    keys.push(ValidationError::InvalidDelay.message_key());
+    keys.push(ValidationError::EmptyFilenameTemplate.message_key());
+    keys.extend([
+        "settings.tab.capture",
+        "settings.tab.output",
+        "settings.tab.general",
+        "settings.tab.hotkeys",
+        "settings.capture.delay",
+        "settings.output.template_hint",
+        "settings.hotkeys.list_label",
+        "settings.hotkeys.modifiers_group",
+        "settings.hotkeys.key_label",
+        "settings.hotkeys.none",
+        "settings.btn.ok",
+        "settings.btn.cancel",
+    ]);
+
+    for key in keys {
+        for lang in Lang::ALL {
+            let val = tr(lang, key);
+            assert!(!val.is_empty(), "{key} empty in {lang:?}");
+            assert_ne!(val, key, "{key} leaked in {lang:?}");
+        }
+    }
 }
