@@ -1,5 +1,5 @@
 use super::ops;
-use super::render::dib_header;
+use super::render::{dib_header, visible_blit_rects};
 use super::selection::{point_in_selection, DragMode, SelBox, SelHandle, Tab};
 use super::*;
 
@@ -31,6 +31,10 @@ fn fitted_view_is_centred_and_not_upscaled() {
         last_saved: None,
         vis: VisState::new(),
         opened_at: None,
+        image_gen: 0,
+        viewport_cache: ScaledViewportCache::default(),
+        back_buffer: BackBuffer::default(),
+        paint_res: PaintResources::default(),
     };
     // Without a real window GetClientRect fails, so exercise the maths
     // through a fake rect by checking the pure part: zoom selection.
@@ -271,6 +275,10 @@ fn saved_result_is_consumed_and_recorded() {
         last_saved: None,
         vis: VisState::new(),
         opened_at: None,
+        image_gen: 0,
+        viewport_cache: ScaledViewportCache::default(),
+        back_buffer: BackBuffer::default(),
+        paint_res: PaintResources::default(),
     };
 
     assert!(p.last_saved.is_none());
@@ -310,6 +318,10 @@ fn preview_for_test(image: Option<RgbaImage>) -> Preview {
         last_saved: None,
         vis: VisState::new(),
         opened_at: None,
+        image_gen: 0,
+        viewport_cache: ScaledViewportCache::default(),
+        back_buffer: BackBuffer::default(),
+        paint_res: PaintResources::default(),
     }
 }
 
@@ -742,4 +754,186 @@ fn save_all_to_base_writes_every_tab_to_disk() {
         let _ = std::fs::remove_file(f);
     }
     let _ = std::fs::remove_dir(&dir);
+}
+
+// --- Clipped StretchBlt & Scaled Viewport Cache ---------------------------
+
+#[test]
+fn visible_blit_rects_fully_visible_matches_full_image_and_dst() {
+    let vp_top = TOOLBAR_H + TAB_H;
+    let client_w = 1200;
+    let client_h = 900;
+    let dst = RECT {
+        left: 200,
+        top: vp_top + 50,
+        right: 1000,
+        bottom: vp_top + 650,
+    };
+    let (blit_dst, blit_src) =
+        visible_blit_rects(dst, 0.5, 1600, 1200, client_w, client_h).expect("fully visible");
+    assert_eq!(
+        (blit_src.left, blit_src.top, blit_src.right, blit_src.bottom),
+        (0, 0, 1600, 1200)
+    );
+    assert_eq!(
+        (blit_dst.left, blit_dst.top, blit_dst.right, blit_dst.bottom),
+        (dst.left, dst.top, dst.right, dst.bottom)
+    );
+}
+
+#[test]
+fn visible_blit_rects_zoomed_and_panned_clips_and_snaps_without_drift() {
+    let vp_top = TOOLBAR_H + TAB_H;
+    let client_w = 800;
+    let client_h = 600;
+    let vp_bottom = client_h - STATUS_H;
+    let zoom = 4.0f32;
+    // 1000x800 image at 400% zoom -> 4000x3200 destination, panned so origin is off-screen.
+    let dst = RECT {
+        left: -1001,
+        top: vp_top - 402,
+        right: -1001 + 4000,
+        bottom: vp_top - 402 + 3200,
+    };
+    let (blit_dst, blit_src) =
+        visible_blit_rects(dst, zoom, 1000, 800, client_w, client_h).expect("partially visible");
+
+    // Source bounds stay within image dimensions and cover only the visible slice.
+    assert!(blit_src.left >= 0 && blit_src.right <= 1000);
+    assert!(blit_src.top >= 0 && blit_src.bottom <= 800);
+    assert!(blit_src.right - blit_src.left <= 202);
+    assert!(blit_src.bottom - blit_src.top <= (vp_bottom - vp_top) / 4 + 2);
+
+    // Snapped destination covers the entire visible canvas without sub-pixel drift.
+    assert!(blit_dst.left <= 0);
+    assert!(blit_dst.right >= client_w);
+    assert!(blit_dst.top <= vp_top);
+    assert!(blit_dst.bottom >= vp_bottom);
+    assert_eq!(
+        blit_dst.left,
+        dst.left + (blit_src.left as f32 * zoom).round() as i32
+    );
+    assert_eq!(
+        blit_dst.top,
+        dst.top + (blit_src.top as f32 * zoom).round() as i32
+    );
+    assert_eq!(
+        blit_dst.right - blit_dst.left,
+        ((blit_src.right - blit_src.left) as f32 * zoom).round() as i32
+    );
+    assert_eq!(
+        blit_dst.bottom - blit_dst.top,
+        ((blit_src.bottom - blit_src.top) as f32 * zoom).round() as i32
+    );
+}
+
+#[test]
+fn visible_blit_rects_returns_none_for_offscreen_or_minimized_client() {
+    let vp_top = TOOLBAR_H + TAB_H;
+    // Panned completely left of viewport.
+    let off_left = RECT {
+        left: -500,
+        top: vp_top,
+        right: 0,
+        bottom: vp_top + 200,
+    };
+    assert!(visible_blit_rects(off_left, 1.0, 500, 200, 800, 600).is_none());
+
+    // Panned completely above viewport (under toolbar/tabs).
+    let off_top = RECT {
+        left: 100,
+        top: 0,
+        right: 400,
+        bottom: vp_top,
+    };
+    assert!(visible_blit_rects(off_top, 1.0, 300, vp_top, 800, 600).is_none());
+
+    // Panned completely below viewport (under status bar).
+    let off_bottom = RECT {
+        left: 100,
+        top: 600 - STATUS_H,
+        right: 400,
+        bottom: 900,
+    };
+    assert!(visible_blit_rects(off_bottom, 1.0, 300, 300, 800, 600).is_none());
+
+    // Minimized / zero-sized client area or height smaller than chrome bands.
+    let normal = RECT {
+        left: 0,
+        top: vp_top,
+        right: 400,
+        bottom: vp_top + 300,
+    };
+    assert!(visible_blit_rects(normal, 1.0, 400, 300, 0, 0).is_none());
+    assert!(visible_blit_rects(normal, 1.0, 400, 300, 800, TOOLBAR_H + TAB_H + STATUS_H).is_none());
+}
+
+#[test]
+fn visible_blit_rects_clips_32768px_scrolling_capture_to_viewport_slice() {
+    let vp_top = TOOLBAR_H + TAB_H;
+    let client_w = 1280;
+    let client_h = 800;
+    let vp_h = client_h - vp_top - STATUS_H; // 660 px
+    let img_w = 1920;
+    let img_h = 32_768;
+    // Viewing at 100% zoom, scrolled down to y = 15_000 in the scrolling capture.
+    let dst = RECT {
+        left: (client_w - img_w) / 2,
+        top: vp_top - 15_000,
+        right: (client_w - img_w) / 2 + img_w,
+        bottom: vp_top - 15_000 + img_h,
+    };
+    let (blit_dst, blit_src) =
+        visible_blit_rects(dst, 1.0, img_w, img_h, client_w, client_h).expect("visible slice");
+
+    assert_eq!(blit_src.top, 15_000);
+    assert_eq!(blit_src.bottom, 15_000 + vp_h);
+    assert_eq!(blit_src.right - blit_src.left, client_w);
+    assert_eq!(blit_src.bottom - blit_src.top, vp_h);
+    assert_eq!(blit_dst.left, 0);
+    assert_eq!(blit_dst.right, client_w);
+    assert_eq!(blit_dst.top, vp_top);
+    assert_eq!(blit_dst.bottom, vp_top + vp_h);
+}
+
+#[test]
+fn viewport_cache_key_invalidates_on_image_zoom_pan_and_resize_but_not_selection() {
+    let mut p = preview_for_test(Some(RgbaImage::new(400, 300)));
+    let k0 = p.viewport_cache_key(1000, 700);
+
+    // Selection changes must NOT invalidate the scaled viewport cache.
+    p.sel = Some(SelBox {
+        l: 10,
+        t: 20,
+        r: 200,
+        b: 150,
+    });
+    p.sel_mode = SelMode::Oval;
+    assert_eq!(p.viewport_cache_key(1000, 700), k0);
+
+    // Window resize invalidates the cache key.
+    let k_resize = p.viewport_cache_key(1200, 700);
+    assert_ne!(k_resize, k0);
+
+    // Zoom change invalidates the cache key.
+    p.zoom_to(200.0);
+    let k_zoom = p.viewport_cache_key(1000, 700);
+    assert_ne!(k_zoom, k0);
+
+    // Pan change invalidates the cache key.
+    p.pan_by(40, -20);
+    let k_pan = p.viewport_cache_key(1000, 700);
+    assert_ne!(k_pan, k_zoom);
+
+    // Fit toggle invalidates the cache key.
+    p.fit_to_window();
+    let k_fit = p.viewport_cache_key(1000, 700);
+    assert_ne!(k_fit, k_pan);
+
+    // Image edit (via replace_image -> reload_dib) increments image_gen and invalidates.
+    let gen_before = p.image_gen;
+    p.effect_invert();
+    assert!(p.image_gen > gen_before);
+    let k_img = p.viewport_cache_key(1000, 700);
+    assert_ne!(k_img, k_fit);
 }

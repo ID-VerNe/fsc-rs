@@ -22,10 +22,11 @@ use windows_sys::Win32::Foundation::{
     WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, Ellipse, FillRect,
-    GetObjectA, GetStockObject, LineTo, MoveToEx, Polyline, Rectangle, ReleaseDC, RoundRect,
-    SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt, TextOutW, BITMAP,
-    DEFAULT_GUI_FONT, HALFTONE, HBITMAP, HDC, NULL_BRUSH, PS_DOT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, CreateSolidBrush, DeleteDC,
+    DeleteObject, Ellipse, FillRect, GetObjectA, GetStockObject, LineTo, MoveToEx, Polyline,
+    Rectangle, RoundRect, SelectObject, SetBkMode, SetBrushOrgEx, SetStretchBltMode, SetTextColor,
+    StretchBlt, TextOutW, BITMAP, DEFAULT_GUI_FONT, HALFTONE, HBITMAP, HBRUSH, HDC, HGDIOBJ, HPEN,
+    NULL_BRUSH, PAINTSTRUCT, PS_DOT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, SetClipboardData,
@@ -131,7 +132,7 @@ mod selection;
 mod tests;
 mod toolbar;
 
-use render::make_dib;
+use render::{make_dib, BackBuffer, PaintResources, ScaledViewportCache};
 use selection::{DragMode, SelBox, SelMode, Tab};
 pub use toolbar::toolbar_metrics;
 use toolbar::{active_tier, toolbar_layout};
@@ -346,6 +347,16 @@ pub struct Preview {
     /// First-frame latency probe (issue #73): armed in `open()`, consumed on
     /// the first `WM_PAINT` under `FSC_RS_TRACE`.
     opened_at: Option<std::time::Instant>,
+    /// Monotonic counter incremented on every `reload_dib` to invalidate
+    /// `viewport_cache` when the source image changes.
+    image_gen: u64,
+    /// Cached scaled viewport (mat + clipped `StretchBlt` image) reused on
+    /// selection-only repaints.
+    viewport_cache: ScaledViewportCache,
+    /// Persistent client-sized back-buffer for flicker-free `WM_PAINT`.
+    back_buffer: BackBuffer,
+    /// Static GDI brushes and pens reused across all preview repaints.
+    paint_res: PaintResources,
 }
 
 impl Preview {
@@ -440,6 +451,8 @@ impl Preview {
 
             toolbar::install_menu_bar(hwnd);
 
+            let paint_res = PaintResources::new();
+
             Some(Preview {
                 hwnd,
                 image: None,
@@ -464,6 +477,10 @@ impl Preview {
                 last_saved: None,
                 vis: VisState::new(),
                 opened_at: None,
+                image_gen: 0,
+                viewport_cache: ScaledViewportCache::default(),
+                back_buffer: BackBuffer::default(),
+                paint_res,
             })
         }
     }
@@ -514,6 +531,7 @@ impl Preview {
     /// Rewrite the DIB section from `image`, resizing it only when the
     /// image dimensions actually changed.
     unsafe fn reload_dib(&mut self, image: &RgbaImage) {
+        self.image_gen = self.image_gen.wrapping_add(1);
         if image.width == 0 || image.height == 0 {
             return;
         }
@@ -824,28 +842,28 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     }
     match msg {
         WM_PAINT => {
-            let _ = with_live(|p| unsafe {
-                p.paint();
-                if let Some(t0) = p.opened_at.take() {
-                    if std::env::var_os("FSC_RS_TRACE").is_some() {
-                        let (w, h) = p
-                            .image
-                            .as_ref()
-                            .map(|img| (img.width, img.height))
-                            .unwrap_or((0, 0));
-                        eprintln!(
-                            "[preview] first_paint_ms={:.2} size={}x{}",
-                            t0.elapsed().as_secs_f64() * 1000.0,
-                            w,
-                            h
-                        );
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = windows_sys::Win32::Graphics::Gdi::BeginPaint(hwnd, &mut ps);
+            if !hdc.is_null() {
+                let _ = with_live(|p| unsafe {
+                    p.paint(hdc);
+                    if let Some(t0) = p.opened_at.take() {
+                        if std::env::var_os("FSC_RS_TRACE").is_some() {
+                            let (w, h) = p
+                                .image
+                                .as_ref()
+                                .map(|img| (img.width, img.height))
+                                .unwrap_or((0, 0));
+                            eprintln!(
+                                "[preview] first_paint_ms={:.2} size={}x{}",
+                                t0.elapsed().as_secs_f64() * 1000.0,
+                                w,
+                                h
+                            );
+                        }
                     }
-                }
-            });
-            // The paint above used GetDC/ReleaseDC, so the update region is
-            // still valid; EndPaint clears it.
-            let mut ps = std::mem::zeroed();
-            windows_sys::Win32::Graphics::Gdi::BeginPaint(hwnd, &mut ps);
+                });
+            }
             windows_sys::Win32::Graphics::Gdi::EndPaint(hwnd, &ps);
             0
         }
@@ -1119,6 +1137,9 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     p.hbmp = std::ptr::null_mut();
                 }
                 p.bits = std::ptr::null_mut();
+                p.viewport_cache.release();
+                p.back_buffer.release();
+                p.paint_res.release();
             });
             LIVE.with(|c| {
                 if let Ok(mut slot) = c.try_borrow_mut() {
@@ -1294,6 +1315,10 @@ mod safety_tests {
             last_saved: None,
             vis: VisState::new(),
             opened_at: None,
+            image_gen: 0,
+            viewport_cache: ScaledViewportCache::default(),
+            back_buffer: BackBuffer::default(),
+            paint_res: PaintResources::default(),
         };
         let _guard = LiveSessionGuard::enter(&mut p as *mut Preview, std::ptr::null_mut());
         let nested = with_live(|_outer| with_live(|_inner| 123usize));

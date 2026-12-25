@@ -22,15 +22,391 @@ pub(super) fn dib_header(width: i32, height: i32, stride: usize) -> [u8; 40] {
     header
 }
 
-impl Preview {
-    pub(super) fn view_rect(&self) -> Option<(RECT, f32)> {
-        let image = self.image.as_ref()?;
-        let mut rc = RECT::default();
-        unsafe {
-            GetClientRect(self.hwnd, &mut rc);
+/// Cache key for [`ScaledViewportCache`]. Any change to image pixels/dimensions
+/// (`image_gen`), client dimensions, fit mode, zoom factor, or pan scroll
+/// invalidates the cached scaled image, whereas selection-only repaints keep
+/// the exact same key and hit the cache with zero `StretchBlt` work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ViewportCacheKey {
+    pub image_gen: u64,
+    pub client_w: i32,
+    pub client_h: i32,
+    pub fit: bool,
+    pub zoom_bits: u32,
+    pub scroll: (i32, i32),
+}
+
+/// Offscreen compatible memory DC + bitmap caching the rendered mat and
+/// clipped `HALFTONE` scaled viewport image.
+pub(super) struct ScaledViewportCache {
+    dc: HDC,
+    hbmp: HBITMAP,
+    old_bmp: HGDIOBJ,
+    width: i32,
+    height: i32,
+    key: Option<ViewportCacheKey>,
+}
+
+impl Default for ScaledViewportCache {
+    fn default() -> Self {
+        Self {
+            dc: std::ptr::null_mut(),
+            hbmp: std::ptr::null_mut(),
+            old_bmp: std::ptr::null_mut(),
+            width: 0,
+            height: 0,
+            key: None,
         }
-        let cw = (rc.right - rc.left).max(1) as f32;
-        let ch = (rc.bottom - rc.top).max(1) as f32;
+    }
+}
+
+impl ScaledViewportCache {
+    pub(super) fn is_hit(&self, key: ViewportCacheKey) -> bool {
+        !self.dc.is_null() && !self.hbmp.is_null() && self.key == Some(key)
+    }
+
+    pub(super) fn dc(&self) -> HDC {
+        self.dc
+    }
+
+    pub(super) fn set_key(&mut self, key: ViewportCacheKey) {
+        self.key = Some(key);
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.key = None;
+    }
+
+    /// Ensure the cache owns a compatible memory DC and bitmap of `(width, height)`.
+    /// Returns `None` if allocation fails so the caller can fall back to direct
+    /// clipped `StretchBlt` without panicking.
+    pub(super) unsafe fn ensure(
+        &mut self,
+        reference_dc: HDC,
+        width: i32,
+        height: i32,
+    ) -> Option<HDC> {
+        if width <= 0 || height <= 0 || reference_dc.is_null() {
+            return None;
+        }
+        if !self.dc.is_null()
+            && !self.hbmp.is_null()
+            && self.width == width
+            && self.height == height
+        {
+            return Some(self.dc);
+        }
+        self.key = None;
+        if self.dc.is_null() {
+            self.dc = CreateCompatibleDC(reference_dc);
+            if self.dc.is_null() {
+                return None;
+            }
+        }
+        if !self.hbmp.is_null() {
+            if !self.old_bmp.is_null() {
+                SelectObject(self.dc, self.old_bmp);
+                self.old_bmp = std::ptr::null_mut();
+            }
+            DeleteObject(self.hbmp as *mut _);
+            self.hbmp = std::ptr::null_mut();
+            self.width = 0;
+            self.height = 0;
+        }
+        let hbmp = CreateCompatibleBitmap(reference_dc, width, height);
+        if hbmp.is_null() {
+            return None;
+        }
+        self.old_bmp = SelectObject(self.dc, hbmp as HGDIOBJ);
+        self.hbmp = hbmp;
+        self.width = width;
+        self.height = height;
+        Some(self.dc)
+    }
+
+    pub(super) unsafe fn release(&mut self) {
+        if !self.dc.is_null() {
+            if !self.old_bmp.is_null() {
+                SelectObject(self.dc, self.old_bmp);
+                self.old_bmp = std::ptr::null_mut();
+            }
+            DeleteDC(self.dc);
+            self.dc = std::ptr::null_mut();
+        }
+        if !self.hbmp.is_null() {
+            DeleteObject(self.hbmp as *mut _);
+            self.hbmp = std::ptr::null_mut();
+        }
+        self.width = 0;
+        self.height = 0;
+        self.key = None;
+    }
+}
+
+impl Drop for ScaledViewportCache {
+    fn drop(&mut self) {
+        unsafe {
+            self.release();
+        }
+    }
+}
+
+/// Persistent client-sized offscreen back-buffer for flicker-free `WM_PAINT`.
+pub(super) struct BackBuffer {
+    dc: HDC,
+    hbmp: HBITMAP,
+    old_bmp: HGDIOBJ,
+    width: i32,
+    height: i32,
+}
+
+impl Default for BackBuffer {
+    fn default() -> Self {
+        Self {
+            dc: std::ptr::null_mut(),
+            hbmp: std::ptr::null_mut(),
+            old_bmp: std::ptr::null_mut(),
+            width: 0,
+            height: 0,
+        }
+    }
+}
+
+impl BackBuffer {
+    /// Ensure the back-buffer owns a compatible memory DC and bitmap sized to
+    /// `(width, height)`. Returns `None` on failure so `paint` can fall back to
+    /// drawing directly onto the `BeginPaint` DC.
+    pub(super) unsafe fn ensure(
+        &mut self,
+        reference_dc: HDC,
+        width: i32,
+        height: i32,
+    ) -> Option<HDC> {
+        if width <= 0 || height <= 0 || reference_dc.is_null() {
+            return None;
+        }
+        if !self.dc.is_null()
+            && !self.hbmp.is_null()
+            && self.width == width
+            && self.height == height
+        {
+            return Some(self.dc);
+        }
+        if self.dc.is_null() {
+            self.dc = CreateCompatibleDC(reference_dc);
+            if self.dc.is_null() {
+                return None;
+            }
+        }
+        if !self.hbmp.is_null() {
+            if !self.old_bmp.is_null() {
+                SelectObject(self.dc, self.old_bmp);
+                self.old_bmp = std::ptr::null_mut();
+            }
+            DeleteObject(self.hbmp as *mut _);
+            self.hbmp = std::ptr::null_mut();
+            self.width = 0;
+            self.height = 0;
+        }
+        let hbmp = CreateCompatibleBitmap(reference_dc, width, height);
+        if hbmp.is_null() {
+            return None;
+        }
+        self.old_bmp = SelectObject(self.dc, hbmp as HGDIOBJ);
+        self.hbmp = hbmp;
+        self.width = width;
+        self.height = height;
+        Some(self.dc)
+    }
+
+    pub(super) unsafe fn release(&mut self) {
+        if !self.dc.is_null() {
+            if !self.old_bmp.is_null() {
+                SelectObject(self.dc, self.old_bmp);
+                self.old_bmp = std::ptr::null_mut();
+            }
+            DeleteDC(self.dc);
+            self.dc = std::ptr::null_mut();
+        }
+        if !self.hbmp.is_null() {
+            DeleteObject(self.hbmp as *mut _);
+            self.hbmp = std::ptr::null_mut();
+        }
+        self.width = 0;
+        self.height = 0;
+    }
+}
+
+impl Drop for BackBuffer {
+    fn drop(&mut self) {
+        unsafe {
+            self.release();
+        }
+    }
+}
+
+/// Static GDI brushes and pens allocated once on preview window creation and
+/// reused across `paint`, `paint_selection`, and `paint_chrome`.
+pub(super) struct PaintResources {
+    pub mat_brush: HBRUSH,
+    pub toolbar_bg_brush: HBRUSH,
+    pub toolbar_edge_brush: HBRUSH,
+    pub white_brush: HBRUSH,
+    pub inactive_tab_brush: HBRUSH,
+    pub active_tab_accent_brush: HBRUSH,
+    pub sel_pen: HPEN,
+    pub handle_pen: HPEN,
+}
+
+impl Default for PaintResources {
+    fn default() -> Self {
+        Self {
+            mat_brush: std::ptr::null_mut(),
+            toolbar_bg_brush: std::ptr::null_mut(),
+            toolbar_edge_brush: std::ptr::null_mut(),
+            white_brush: std::ptr::null_mut(),
+            inactive_tab_brush: std::ptr::null_mut(),
+            active_tab_accent_brush: std::ptr::null_mut(),
+            sel_pen: std::ptr::null_mut(),
+            handle_pen: std::ptr::null_mut(),
+        }
+    }
+}
+
+impl PaintResources {
+    pub(super) unsafe fn new() -> Self {
+        Self {
+            mat_brush: CreateSolidBrush(MAT_COLOR),
+            toolbar_bg_brush: CreateSolidBrush(TOOLBAR_BG),
+            toolbar_edge_brush: CreateSolidBrush(TOOLBAR_EDGE),
+            white_brush: CreateSolidBrush(0x00FF_FFFF),
+            inactive_tab_brush: CreateSolidBrush(0x00E4_E4E4),
+            active_tab_accent_brush: CreateSolidBrush(0x00D7_7800),
+            sel_pen: CreatePen(PS_DOT, 1, 0x0000_FFFF), // yellow, BGR
+            handle_pen: CreatePen(PS_SOLID, 1, 0x0000_0000),
+        }
+    }
+
+    pub(super) unsafe fn release(&mut self) {
+        let brushes = [
+            &mut self.mat_brush,
+            &mut self.toolbar_bg_brush,
+            &mut self.toolbar_edge_brush,
+            &mut self.white_brush,
+            &mut self.inactive_tab_brush,
+            &mut self.active_tab_accent_brush,
+        ];
+        for b in brushes {
+            if !b.is_null() {
+                DeleteObject(*b as *mut _);
+                *b = std::ptr::null_mut();
+            }
+        }
+        let pens = [&mut self.sel_pen, &mut self.handle_pen];
+        for p in pens {
+            if !p.is_null() {
+                DeleteObject(*p as *mut _);
+                *p = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+impl Drop for PaintResources {
+    fn drop(&mut self) {
+        unsafe {
+            self.release();
+        }
+    }
+}
+
+/// Compute the clipped `(dst_rect, src_rect)` pair for `StretchBlt` by
+/// intersecting `dst` (from `view_rect`) with the visible canvas viewport
+/// (`0..client_w` by `TOOLBAR_H + TAB_H..client_h - STATUS_H`).
+///
+/// The clipped destination rectangle is mapped back to integer source bounds
+/// clamped to `0..img_w` and `0..img_h` (using `floor` on left/top and `ceil`
+/// on right/bottom so zoomed edges never leave an unpainted seam), and the
+/// destination bounds are snapped back onto the integer source grid to prevent
+/// sub-pixel drift during panning.
+pub(super) fn visible_blit_rects(
+    dst: RECT,
+    zoom: f32,
+    img_w: i32,
+    img_h: i32,
+    client_w: i32,
+    client_h: i32,
+) -> Option<(RECT, RECT)> {
+    if img_w <= 0
+        || img_h <= 0
+        || client_w <= 0
+        || client_h <= 0
+        || !zoom.is_finite()
+        || zoom <= 0.0
+    {
+        return None;
+    }
+    let vp_left = 0;
+    let vp_top = TOOLBAR_H + TAB_H;
+    let vp_right = client_w;
+    let vp_bottom = client_h - STATUS_H;
+    if vp_right <= vp_left || vp_bottom <= vp_top {
+        return None;
+    }
+
+    let vis_left = dst.left.max(vp_left);
+    let vis_top = dst.top.max(vp_top);
+    let vis_right = dst.right.min(vp_right);
+    let vis_bottom = dst.bottom.min(vp_bottom);
+    if vis_right <= vis_left || vis_bottom <= vis_top {
+        return None;
+    }
+
+    let src_left = (((vis_left - dst.left) as f32 / zoom).floor() as i32).clamp(0, img_w);
+    let src_top = (((vis_top - dst.top) as f32 / zoom).floor() as i32).clamp(0, img_h);
+    let src_right = (((vis_right - dst.left) as f32 / zoom).ceil() as i32).clamp(0, img_w);
+    let src_bottom = (((vis_bottom - dst.top) as f32 / zoom).ceil() as i32).clamp(0, img_h);
+    if src_right <= src_left || src_bottom <= src_top {
+        return None;
+    }
+
+    let snapped_left = dst.left + (src_left as f32 * zoom).round() as i32;
+    let snapped_top = dst.top + (src_top as f32 * zoom).round() as i32;
+    let snapped_right = if src_right == img_w {
+        dst.right
+    } else {
+        dst.left + (src_right as f32 * zoom).round() as i32
+    };
+    let snapped_bottom = if src_bottom == img_h {
+        dst.bottom
+    } else {
+        dst.top + (src_bottom as f32 * zoom).round() as i32
+    };
+    if snapped_right <= snapped_left || snapped_bottom <= snapped_top {
+        return None;
+    }
+
+    Some((
+        RECT {
+            left: snapped_left,
+            top: snapped_top,
+            right: snapped_right,
+            bottom: snapped_bottom,
+        },
+        RECT {
+            left: src_left,
+            top: src_top,
+            right: src_right,
+            bottom: src_bottom,
+        },
+    ))
+}
+
+impl Preview {
+    pub(super) fn view_rect_in_client(&self, client_w: i32, client_h: i32) -> Option<(RECT, f32)> {
+        let image = self.image.as_ref()?;
+        let cw = client_w.max(1) as f32;
+        let ch = client_h.max(1) as f32;
         let iw = image.width.max(1) as f32;
         let ih = image.height.max(1) as f32;
         let band = (TOOLBAR_H + TAB_H + STATUS_H) as f32;
@@ -63,6 +439,26 @@ impl Preview {
         ))
     }
 
+    pub(super) fn view_rect(&self) -> Option<(RECT, f32)> {
+        self.image.as_ref()?;
+        let mut rc = RECT::default();
+        unsafe {
+            GetClientRect(self.hwnd, &mut rc);
+        }
+        self.view_rect_in_client(rc.right - rc.left, rc.bottom - rc.top)
+    }
+
+    pub(super) fn viewport_cache_key(&self, client_w: i32, client_h: i32) -> ViewportCacheKey {
+        ViewportCacheKey {
+            image_gen: self.image_gen,
+            client_w,
+            client_h,
+            fit: self.fit,
+            zoom_bits: self.zoom.to_bits(),
+            scroll: self.scroll,
+        }
+    }
+
     /// Effective zoom percentage (accounting for Fit mode's actual scale).
     pub(super) fn effective_zoom_percent(&self) -> f32 {
         if self.fit {
@@ -74,52 +470,104 @@ impl Preview {
         }
     }
 
-    pub(super) unsafe fn paint(&self) {
-        let hdc = windows_sys::Win32::Graphics::Gdi::GetDC(self.hwnd);
+    unsafe fn blit_image_clipped(&self, dc: HDC, dst: RECT, z: f32, client_w: i32, client_h: i32) {
+        if self.hbmp.is_null() || self.mem_dc.is_null() {
+            return;
+        }
+        let Some((blit_dst, blit_src)) = visible_blit_rects(
+            dst,
+            z,
+            self.image_width(),
+            self.image_height(),
+            client_w,
+            client_h,
+        ) else {
+            return;
+        };
+        SetStretchBltMode(dc, HALFTONE);
+        SetBrushOrgEx(dc, 0, 0, std::ptr::null_mut());
+        StretchBlt(
+            dc,
+            blit_dst.left,
+            blit_dst.top,
+            blit_dst.right - blit_dst.left,
+            blit_dst.bottom - blit_dst.top,
+            self.mem_dc,
+            blit_src.left,
+            blit_src.top,
+            blit_src.right - blit_src.left,
+            blit_src.bottom - blit_src.top,
+            SRCCOPY,
+        );
+    }
+
+    pub(super) unsafe fn paint(&mut self, hdc: HDC) {
         if hdc.is_null() {
             return;
         }
         let mut rc = RECT::default();
         GetClientRect(self.hwnd, &mut rc);
-        // Mat behind the image.
-        let brush = CreateSolidBrush(MAT_COLOR);
-        FillRect(hdc, &rc, brush);
-        DeleteObject(brush as *mut _);
+        let client_w = rc.right - rc.left;
+        let client_h = rc.bottom - rc.top;
+        if client_w <= 0 || client_h <= 0 {
+            return;
+        }
 
-        if let Some((dst, _z)) = self.view_rect() {
-            if !self.hbmp.is_null() && !self.mem_dc.is_null() {
-                SetStretchBltMode(hdc, HALFTONE);
-                StretchBlt(
-                    hdc,
-                    dst.left,
-                    dst.top,
-                    dst.right - dst.left,
-                    dst.bottom - dst.top,
-                    self.mem_dc,
+        let (target_dc, using_back_buffer) = match self.back_buffer.ensure(hdc, client_w, client_h)
+        {
+            Some(bb_dc) => (bb_dc, true),
+            None => (hdc, false),
+        };
+
+        if let Some((dst, z)) = self.view_rect_in_client(client_w, client_h) {
+            let key = self.viewport_cache_key(client_w, client_h);
+            if self.viewport_cache.is_hit(key) {
+                BitBlt(
+                    target_dc,
                     0,
                     0,
-                    self.image_width(),
-                    self.image_height(),
+                    client_w,
+                    client_h,
+                    self.viewport_cache.dc(),
+                    0,
+                    0,
                     SRCCOPY,
                 );
+            } else if let Some(cache_dc) = self.viewport_cache.ensure(hdc, client_w, client_h) {
+                if !self.paint_res.mat_brush.is_null() {
+                    FillRect(cache_dc, &rc, self.paint_res.mat_brush);
+                }
+                self.blit_image_clipped(cache_dc, dst, z, client_w, client_h);
+                self.viewport_cache.set_key(key);
+                BitBlt(target_dc, 0, 0, client_w, client_h, cache_dc, 0, 0, SRCCOPY);
+            } else {
+                if !self.paint_res.mat_brush.is_null() {
+                    FillRect(target_dc, &rc, self.paint_res.mat_brush);
+                }
+                self.blit_image_clipped(target_dc, dst, z, client_w, client_h);
             }
-            self.paint_selection(hdc);
+            self.paint_selection(target_dc, dst, z);
+        } else {
+            self.viewport_cache.invalidate();
+            if !self.paint_res.mat_brush.is_null() {
+                FillRect(target_dc, &rc, self.paint_res.mat_brush);
+            }
         }
         // Paint chrome AFTER the image so zoomed/panned images never bleed
         // over the toolbar, top tab strip, or bottom status bar.
-        self.paint_chrome(hdc, &rc);
-        ReleaseDC(self.hwnd, hdc);
+        self.paint_chrome(target_dc, &rc);
+
+        if using_back_buffer {
+            BitBlt(hdc, 0, 0, client_w, client_h, target_dc, 0, 0, SRCCOPY);
+        }
     }
 
     /// Draw the selection outline, the six modes' shapes and the eight
     /// handles (spec 04 §11). GDI has no alpha compositing here, so the
     /// outside is not dimmed; the mode outline and handles make the
     /// selection unambiguous.
-    pub(super) unsafe fn paint_selection(&self, hdc: HDC) {
+    pub(super) unsafe fn paint_selection(&self, hdc: HDC, dst: RECT, z: f32) {
         let Some(sel) = self.sel else {
-            return;
-        };
-        let Some((dst, z)) = self.view_rect() else {
             return;
         };
         if z <= 0.0 {
@@ -133,8 +581,7 @@ impl Preview {
         };
         let (l, t) = map(sel.l, sel.t);
         let (r, b) = map(sel.r, sel.b);
-        let pen = CreatePen(PS_DOT, 1, 0x0000FFFF); // yellow, BGR
-        let old = SelectObject(hdc, pen as *mut _);
+        let old = SelectObject(hdc, self.paint_res.sel_pen as *mut _);
         let hollow = GetStockObject(NULL_BRUSH);
         let old_b = SelectObject(hdc, hollow as *mut _);
         match self.sel_mode {
@@ -161,13 +608,12 @@ impl Preview {
         }
         SelectObject(hdc, old_b);
         SelectObject(hdc, old);
-        DeleteObject(pen as *mut _);
 
         // 8 handles: corners, edge midpoints.
         let hx = [l, (l + r) / 2, r];
         let hy = [t, (t + b) / 2, b];
-        let white = CreateSolidBrush(0x00FFFFFF);
-        let black = CreatePen(PS_SOLID, 1, 0x00000000);
+        let oldp = SelectObject(hdc, self.paint_res.handle_pen as *mut _);
+        let oldb = SelectObject(hdc, hollow as *mut _);
         for (i, &x) in hx.iter().enumerate() {
             for (j, &y) in hy.iter().enumerate() {
                 if i == 1 && j == 1 {
@@ -179,16 +625,14 @@ impl Preview {
                     right: x + 3,
                     bottom: y + 3,
                 };
-                FillRect(hdc, &hr, white);
-                let oldp = SelectObject(hdc, black as *mut _);
-                let oldb = SelectObject(hdc, GetStockObject(NULL_BRUSH) as *mut _);
+                if !self.paint_res.white_brush.is_null() {
+                    FillRect(hdc, &hr, self.paint_res.white_brush);
+                }
                 Rectangle(hdc, hr.left, hr.top, hr.right, hr.bottom);
-                SelectObject(hdc, oldb);
-                SelectObject(hdc, oldp);
             }
         }
-        DeleteObject(black as *mut _);
-        DeleteObject(white as *mut _);
+        SelectObject(hdc, oldb);
+        SelectObject(hdc, oldp);
     }
 
     /// Top action band, top tab strip (directly below toolbar), and bottom
@@ -200,18 +644,18 @@ impl Preview {
             right: rc.right,
             bottom: TOOLBAR_H,
         };
-        let brush = CreateSolidBrush(TOOLBAR_BG);
-        FillRect(hdc, &tb, brush);
-        DeleteObject(brush as *mut _);
+        if !self.paint_res.toolbar_bg_brush.is_null() {
+            FillRect(hdc, &tb, self.paint_res.toolbar_bg_brush);
+        }
         let edge = RECT {
             left: 0,
             top: TOOLBAR_H - 1,
             right: rc.right,
             bottom: TOOLBAR_H,
         };
-        let brush = CreateSolidBrush(TOOLBAR_EDGE);
-        FillRect(hdc, &edge, brush);
-        DeleteObject(brush as *mut _);
+        if !self.paint_res.toolbar_edge_brush.is_null() {
+            FillRect(hdc, &edge, self.paint_res.toolbar_edge_brush);
+        }
 
         let old = SelectObject(hdc, GetStockObject(DEFAULT_GUI_FONT));
         SetBkMode(hdc, TRANSPARENT as i32);
@@ -227,12 +671,16 @@ impl Preview {
                 right: r.left + r.w,
                 bottom: r.top + r.h,
             };
-            let brush = CreateSolidBrush(0x00FF_FFFF);
-            FillRect(hdc, &rect, brush);
-            DeleteObject(brush as *mut _);
-            let brush = CreateSolidBrush(TOOLBAR_EDGE);
-            windows_sys::Win32::Graphics::Gdi::FrameRect(hdc, &rect, brush);
-            DeleteObject(brush as *mut _);
+            if !self.paint_res.white_brush.is_null() {
+                FillRect(hdc, &rect, self.paint_res.white_brush);
+            }
+            if !self.paint_res.toolbar_edge_brush.is_null() {
+                windows_sys::Win32::Graphics::Gdi::FrameRect(
+                    hdc,
+                    &rect,
+                    self.paint_res.toolbar_edge_brush,
+                );
+            }
             let text = wide(crate::i18n::t(label));
             let dy = if r.h <= 28 { 7 } else { (r.h - 16) / 2 };
             TextOutW(
@@ -265,18 +713,18 @@ impl Preview {
             right: rc.right,
             bottom: tab_top + TAB_H,
         };
-        let brush = CreateSolidBrush(TOOLBAR_BG);
-        FillRect(hdc, &tabs, brush);
-        DeleteObject(brush as *mut _);
+        if !self.paint_res.toolbar_bg_brush.is_null() {
+            FillRect(hdc, &tabs, self.paint_res.toolbar_bg_brush);
+        }
         let tab_edge = RECT {
             left: 0,
             top: tab_top + TAB_H - 1,
             right: rc.right,
             bottom: tab_top + TAB_H,
         };
-        let brush = CreateSolidBrush(TOOLBAR_EDGE);
-        FillRect(hdc, &tab_edge, brush);
-        DeleteObject(brush as *mut _);
+        if !self.paint_res.toolbar_edge_brush.is_null() {
+            FillRect(hdc, &tab_edge, self.paint_res.toolbar_edge_brush);
+        }
 
         let mut left = 6;
         for (i, tab) in self.tabs.iter().enumerate() {
@@ -290,27 +738,29 @@ impl Preview {
                 right: left + w,
                 bottom: tab_top + TAB_H - 1,
             };
-            let bg = if i == self.active_tab {
-                0x00FFFFFF
+            let bg_brush = if i == self.active_tab {
+                self.paint_res.white_brush
             } else {
-                0x00E4E4E4
+                self.paint_res.inactive_tab_brush
             };
-            let brush = CreateSolidBrush(bg);
-            FillRect(hdc, &tr, brush);
-            DeleteObject(brush as *mut _);
-            let brush = CreateSolidBrush(TOOLBAR_EDGE);
-            windows_sys::Win32::Graphics::Gdi::FrameRect(hdc, &tr, brush);
-            DeleteObject(brush as *mut _);
-            if i == self.active_tab {
-                let accent = CreateSolidBrush(0x00D77800);
+            if !bg_brush.is_null() {
+                FillRect(hdc, &tr, bg_brush);
+            }
+            if !self.paint_res.toolbar_edge_brush.is_null() {
+                windows_sys::Win32::Graphics::Gdi::FrameRect(
+                    hdc,
+                    &tr,
+                    self.paint_res.toolbar_edge_brush,
+                );
+            }
+            if i == self.active_tab && !self.paint_res.active_tab_accent_brush.is_null() {
                 let ar = RECT {
                     left: tr.left,
                     top: tr.top,
                     right: tr.right,
                     bottom: tr.top + 2,
                 };
-                FillRect(hdc, &ar, accent);
-                DeleteObject(accent as *mut _);
+                FillRect(hdc, &ar, self.paint_res.active_tab_accent_brush);
             }
             let display_name = ops::truncate_tab_name(&tab.name, 14);
             let name = wide(&display_name);
@@ -335,12 +785,16 @@ impl Preview {
             right: left.max(6) + 22,
             bottom: tab_top + TAB_H - 1,
         };
-        let brush = CreateSolidBrush(0x00FFFFFF);
-        FillRect(hdc, &plus, brush);
-        DeleteObject(brush as *mut _);
-        let brush = CreateSolidBrush(TOOLBAR_EDGE);
-        windows_sys::Win32::Graphics::Gdi::FrameRect(hdc, &plus, brush);
-        DeleteObject(brush as *mut _);
+        if !self.paint_res.white_brush.is_null() {
+            FillRect(hdc, &plus, self.paint_res.white_brush);
+        }
+        if !self.paint_res.toolbar_edge_brush.is_null() {
+            windows_sys::Win32::Graphics::Gdi::FrameRect(
+                hdc,
+                &plus,
+                self.paint_res.toolbar_edge_brush,
+            );
+        }
         let plus_w = wide("+");
         TextOutW(hdc, plus.left + 6, tab_top + 3, plus_w.as_ptr(), 1);
 
@@ -351,18 +805,18 @@ impl Preview {
             right: rc.right,
             bottom: rc.bottom,
         };
-        let brush = CreateSolidBrush(TOOLBAR_BG);
-        FillRect(hdc, &sb, brush);
-        DeleteObject(brush as *mut _);
+        if !self.paint_res.toolbar_bg_brush.is_null() {
+            FillRect(hdc, &sb, self.paint_res.toolbar_bg_brush);
+        }
         let sb_edge = RECT {
             left: 0,
             top: rc.bottom - STATUS_H,
             right: rc.right,
             bottom: rc.bottom - STATUS_H + 1,
         };
-        let brush = CreateSolidBrush(TOOLBAR_EDGE);
-        FillRect(hdc, &sb_edge, brush);
-        DeleteObject(brush as *mut _);
+        if !self.paint_res.toolbar_edge_brush.is_null() {
+            FillRect(hdc, &sb_edge, self.paint_res.toolbar_edge_brush);
+        }
 
         let zoom_label = if self.fit {
             format!(
