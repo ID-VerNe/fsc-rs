@@ -33,9 +33,12 @@ impl Preview {
         let ch = (rc.bottom - rc.top).max(1) as f32;
         let iw = image.width.max(1) as f32;
         let ih = image.height.max(1) as f32;
-        let band = (TOOLBAR_H + TAB_H + STATUS_H) as f32;
+        let toolbar_h = self.toolbar_h();
+        let tab_h = self.tab_h();
+        let status_h = self.status_h();
+        let band = (toolbar_h + tab_h + status_h) as f32;
         // Tab strip sits at the top directly below the toolbar.
-        let vy = (TOOLBAR_H + TAB_H) as f32;
+        let vy = (toolbar_h + tab_h) as f32;
         let vh = (ch - band).max(1.0);
         let z = if self.fit {
             // Fitted never enlarges: a 200x100 grab in a 2000x1000 window
@@ -164,6 +167,7 @@ impl Preview {
         DeleteObject(pen as *mut _);
 
         // 8 handles: corners, edge midpoints.
+        let hs = crate::dpi::scale_i32(3, self.dpi()).max(3);
         let hx = [l, (l + r) / 2, r];
         let hy = [t, (t + b) / 2, b];
         let white = CreateSolidBrush(0x00FFFFFF);
@@ -174,10 +178,10 @@ impl Preview {
                     continue;
                 }
                 let hr = RECT {
-                    left: x - 3,
-                    top: y - 3,
-                    right: x + 3,
-                    bottom: y + 3,
+                    left: x - hs,
+                    top: y - hs,
+                    right: x + hs,
+                    bottom: y + hs,
                 };
                 FillRect(hdc, &hr, white);
                 let oldp = SelectObject(hdc, black as *mut _);
@@ -194,20 +198,25 @@ impl Preview {
     /// Top action band, top tab strip (directly below toolbar), and bottom
     /// status strip.
     pub(super) unsafe fn paint_chrome(&self, hdc: HDC, rc: &RECT) {
+        let dpi = self.dpi();
+        let s = |v: i32| crate::dpi::scale_i32(v, dpi);
+        let tb_h = self.toolbar_h();
+        let status_h = self.status_h();
+
         let tb = RECT {
             left: 0,
             top: 0,
             right: rc.right,
-            bottom: TOOLBAR_H,
+            bottom: tb_h,
         };
         let brush = CreateSolidBrush(TOOLBAR_BG);
         FillRect(hdc, &tb, brush);
         DeleteObject(brush as *mut _);
         let edge = RECT {
             left: 0,
-            top: TOOLBAR_H - 1,
+            top: tb_h - 1,
             right: rc.right,
-            bottom: TOOLBAR_H,
+            bottom: tb_h,
         };
         let brush = CreateSolidBrush(TOOLBAR_EDGE);
         FillRect(hdc, &edge, brush);
@@ -218,8 +227,9 @@ impl Preview {
         SetTextColor(hdc, 0x0000_0000);
         let tier = active_tier();
         let slots = Self::toolbar_buttons();
-        let (_, _, inset) = toolbar_metrics(tier);
-        for r in toolbar_layout(tier, rc.right, &slots) {
+        let (_, _, base_inset) = toolbar_metrics(tier);
+        let inset = s(base_inset);
+        for r in toolbar_layout_for_dpi(tier, rc.right, &slots, dpi) {
             let label = slots[r.idx].0;
             let rect = RECT {
                 left: r.left,
@@ -234,7 +244,7 @@ impl Preview {
             windows_sys::Win32::Graphics::Gdi::FrameRect(hdc, &rect, brush);
             DeleteObject(brush as *mut _);
             let text = wide(crate::i18n::t(label));
-            let dy = if r.h <= 28 { 7 } else { (r.h - 16) / 2 };
+            let dy = ((r.h - s(16)) / 2).max(2);
             TextOutW(
                 hdc,
                 r.left + inset,
@@ -253,44 +263,37 @@ impl Preview {
             .replace("{h}", &self.image_height().to_string());
         let info = info_line(&dims);
         let info_w = wide(&info);
-        TextOutW(hdc, 8, 72 + 7, info_w.as_ptr(), (info_w.len() - 1) as i32);
+        TextOutW(
+            hdc,
+            s(8),
+            s(72 + 7),
+            info_w.as_ptr(),
+            (info_w.len() - 1) as i32,
+        );
 
         // Tab strip (TIMGFRAME.PageControl1) at the top directly below the
-        // toolbar: every open capture has a tab, an explicit close box, and a
-        // `+` for opening another file.
-        let tab_top = TOOLBAR_H;
-        let tabs = RECT {
-            left: 0,
-            top: tab_top,
-            right: rc.right,
-            bottom: tab_top + TAB_H,
-        };
+        // toolbar: every open capture has a tab, an explicit >=24x24 logical px
+        // close box, and a >=24x24 logical px `+` button for opening another file.
+        let tab_layout = tab_strip_layout(self.tabs.len(), rc.right, dpi);
         let brush = CreateSolidBrush(TOOLBAR_BG);
-        FillRect(hdc, &tabs, brush);
+        FillRect(hdc, &tab_layout.strip_rect, brush);
         DeleteObject(brush as *mut _);
         let tab_edge = RECT {
             left: 0,
-            top: tab_top + TAB_H - 1,
+            top: tab_layout.strip_rect.bottom - 1,
             right: rc.right,
-            bottom: tab_top + TAB_H,
+            bottom: tab_layout.strip_rect.bottom,
         };
         let brush = CreateSolidBrush(TOOLBAR_EDGE);
         FillRect(hdc, &tab_edge, brush);
         DeleteObject(brush as *mut _);
 
-        let mut left = 6;
-        for (i, tab) in self.tabs.iter().enumerate() {
-            let w = 128;
-            if left + w > rc.right - 30 {
-                break;
-            }
-            let tr = RECT {
-                left,
-                top: tab_top + 2,
-                right: left + w,
-                bottom: tab_top + TAB_H - 1,
-            };
-            let bg = if i == self.active_tab {
+        let x_half = s(4).max(3);
+        let accent_h = s(2).max(2);
+        for slot in &tab_layout.tabs {
+            let tab = &self.tabs[slot.idx];
+            let tr = slot.rect;
+            let bg = if slot.idx == self.active_tab {
                 0x00FFFFFF
             } else {
                 0x00E4E4E4
@@ -301,13 +304,13 @@ impl Preview {
             let brush = CreateSolidBrush(TOOLBAR_EDGE);
             windows_sys::Win32::Graphics::Gdi::FrameRect(hdc, &tr, brush);
             DeleteObject(brush as *mut _);
-            if i == self.active_tab {
+            if slot.idx == self.active_tab {
                 let accent = CreateSolidBrush(0x00D77800);
                 let ar = RECT {
                     left: tr.left,
                     top: tr.top,
                     right: tr.right,
-                    bottom: tr.top + 2,
+                    bottom: tr.top + accent_h,
                 };
                 FillRect(hdc, &ar, accent);
                 DeleteObject(accent as *mut _);
@@ -316,25 +319,31 @@ impl Preview {
             let name = wide(&display_name);
             TextOutW(
                 hdc,
-                tr.left + 6,
-                tab_top + 4,
+                tr.left + s(6),
+                tr.top + ((tr.bottom - tr.top - s(16)) / 2).max(2),
                 name.as_ptr(),
                 (name.len() - 1) as i32,
             );
-            // Close box.
-            MoveToEx(hdc, tr.right - 13, tab_top + 6, std::ptr::null_mut());
-            LineTo(hdc, tr.right - 7, tab_top + 12);
-            MoveToEx(hdc, tr.right - 7, tab_top + 6, std::ptr::null_mut());
-            LineTo(hdc, tr.right - 13, tab_top + 12);
-            left += w + 2;
+            // Close box: painted bounds match slot.close_rect (>= 24x24 logical px).
+            let cr = slot.close_rect;
+            let sep_brush = CreateSolidBrush(TOOLBAR_EDGE);
+            let sep = RECT {
+                left: cr.left,
+                top: cr.top + s(3),
+                right: cr.left + 1,
+                bottom: cr.bottom - s(3),
+            };
+            FillRect(hdc, &sep, sep_brush);
+            DeleteObject(sep_brush as *mut _);
+            let cx = (cr.left + cr.right) / 2;
+            let cy = (cr.top + cr.bottom) / 2;
+            MoveToEx(hdc, cx - x_half, cy - x_half, std::ptr::null_mut());
+            LineTo(hdc, cx + x_half, cy + x_half);
+            MoveToEx(hdc, cx + x_half, cy - x_half, std::ptr::null_mut());
+            LineTo(hdc, cx - x_half, cy + x_half);
         }
-        // Plus button.
-        let plus = RECT {
-            left: left.max(6),
-            top: tab_top + 2,
-            right: left.max(6) + 22,
-            bottom: tab_top + TAB_H - 1,
-        };
+        // Plus button: painted bounds match tab_layout.plus_rect (>= 24x24 logical px).
+        let plus = tab_layout.plus_rect;
         let brush = CreateSolidBrush(0x00FFFFFF);
         FillRect(hdc, &plus, brush);
         DeleteObject(brush as *mut _);
@@ -342,12 +351,18 @@ impl Preview {
         windows_sys::Win32::Graphics::Gdi::FrameRect(hdc, &plus, brush);
         DeleteObject(brush as *mut _);
         let plus_w = wide("+");
-        TextOutW(hdc, plus.left + 6, tab_top + 3, plus_w.as_ptr(), 1);
+        TextOutW(
+            hdc,
+            plus.left + ((plus.right - plus.left - s(8)) / 2).max(2),
+            plus.top + ((plus.bottom - plus.top - s(16)) / 2).max(2),
+            plus_w.as_ptr(),
+            1,
+        );
 
         // Bottom status bar with `1/N` tab counter, dimensions, zoom %, and selection W×H.
         let sb = RECT {
             left: 0,
-            top: rc.bottom - STATUS_H,
+            top: rc.bottom - status_h,
             right: rc.right,
             bottom: rc.bottom,
         };
@@ -356,9 +371,9 @@ impl Preview {
         DeleteObject(brush as *mut _);
         let sb_edge = RECT {
             left: 0,
-            top: rc.bottom - STATUS_H,
+            top: rc.bottom - status_h,
             right: rc.right,
-            bottom: rc.bottom - STATUS_H + 1,
+            bottom: rc.bottom - status_h + 1,
         };
         let brush = CreateSolidBrush(TOOLBAR_EDGE);
         FillRect(hdc, &sb_edge, brush);
@@ -388,8 +403,8 @@ impl Preview {
         let status_w = wide(&status);
         TextOutW(
             hdc,
-            6,
-            rc.bottom - STATUS_H + 3,
+            s(6),
+            rc.bottom - status_h + s(3),
             status_w.as_ptr(),
             (status_w.len() - 1) as i32,
         );

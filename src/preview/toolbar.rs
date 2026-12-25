@@ -95,22 +95,40 @@ pub(super) struct ToolRect {
 /// `client_w - 2` is dropped together with every later button in that row
 /// (truncation; no third row). The other row is laid out independently, so a
 /// short first row cannot hide a still-fitting second row.
+#[cfg(test)]
 pub(super) fn toolbar_layout(
     tier: IconSize,
     client_w: i32,
     slots: &[(&'static str, i32, i32)],
 ) -> Vec<ToolRect> {
-    let (edge, gap, _) = toolbar_metrics(tier);
+    toolbar_layout_for_dpi(tier, client_w, slots, crate::dpi::BASE_DPI)
+}
+
+/// Lay the two toolbar rows out for `tier` scaled to `dpi` inside a
+/// `client_w`-px wide client area.
+pub(super) fn toolbar_layout_for_dpi(
+    tier: IconSize,
+    client_w: i32,
+    slots: &[(&'static str, i32, i32)],
+    dpi: u32,
+) -> Vec<ToolRect> {
+    let (base_edge, base_gap, _) = toolbar_metrics(tier);
+    let edge = crate::dpi::scale_i32(base_edge, dpi);
+    let gap = crate::dpi::scale_i32(base_gap, dpi).max(1);
+    let side = crate::dpi::scale_i32(TOOLBAR_SIDE, dpi);
+    let right_pad = crate::dpi::scale_i32(2, dpi).max(1);
     let mut out = Vec::with_capacity(slots.len());
-    let mut left = TOOLBAR_SIDE;
+    let mut left = side;
     let mut cur_top = -1;
-    for (i, &(_, base_w, top)) in slots.iter().enumerate() {
+    for (i, &(_, base_w, base_top)) in slots.iter().enumerate() {
+        let top = crate::dpi::scale_i32(base_top, dpi);
         if top != cur_top {
             cur_top = top;
-            left = TOOLBAR_SIDE;
+            left = side;
         }
-        let w = base_w + (edge - 28).max(0);
-        if left + w > client_w - 2 {
+        let logical_w = base_w + (base_edge - 28).max(0);
+        let w = crate::dpi::scale_i32(logical_w, dpi);
+        if left + w > client_w - right_pad {
             continue; // truncate overflowing buttons in this row
         }
         out.push(ToolRect {
@@ -123,6 +141,129 @@ pub(super) fn toolbar_layout(
         left += w + gap;
     }
     out
+}
+
+/// One laid-out tab in the Preview tab strip, with shared paint/hit rects.
+#[derive(Clone, Copy)]
+pub(super) struct TabSlot {
+    pub(super) idx: usize,
+    pub(super) rect: RECT,
+    pub(super) close_rect: RECT,
+}
+
+/// Full DPI-scaled geometry of the Preview tab strip, shared between
+/// `paint_chrome` and `tab_click` so painted bounds match hit bounds.
+#[derive(Clone)]
+pub(super) struct TabStripLayout {
+    pub(super) strip_rect: RECT,
+    pub(super) tabs: Vec<TabSlot>,
+    pub(super) plus_rect: RECT,
+}
+
+/// Hit-test outcome inside the Preview tab strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TabHit {
+    SelectTab(usize),
+    CloseTab(usize),
+    NewTab,
+    StripBackground,
+}
+
+const TAB_LEFT_LOGICAL: i32 = 6;
+const TAB_W_LOGICAL: i32 = 136;
+const TAB_GAP_LOGICAL: i32 = 2;
+const TAB_CLOSE_W_LOGICAL: i32 = crate::dpi::MIN_TARGET_PX;
+const TAB_PLUS_W_LOGICAL: i32 = crate::dpi::MIN_TARGET_PX;
+
+/// Compute the DPI-scaled Preview tab strip layout for `tab_count` tabs inside
+/// `client_w`. Every tab, close `X` button, and `+` button is at least 24×24
+/// logical px.
+pub(super) fn tab_strip_layout(tab_count: usize, client_w: i32, dpi: u32) -> TabStripLayout {
+    let tab_top = crate::dpi::scale_i32(TOOLBAR_H, dpi);
+    let tab_h = crate::dpi::scale_i32(TAB_H, dpi);
+    let tab_left = crate::dpi::scale_i32(TAB_LEFT_LOGICAL, dpi);
+    let tab_w = crate::dpi::scale_i32(TAB_W_LOGICAL, dpi);
+    let tab_gap = crate::dpi::scale_i32(TAB_GAP_LOGICAL, dpi).max(1);
+    let close_w = crate::dpi::scale_i32(TAB_CLOSE_W_LOGICAL, dpi);
+    let plus_w = crate::dpi::scale_i32(TAB_PLUS_W_LOGICAL, dpi);
+    let right_reserve = plus_w + tab_gap + tab_left;
+
+    let mut tabs = Vec::with_capacity(tab_count);
+    let mut left = tab_left;
+    for i in 0..tab_count {
+        if left + tab_w > client_w - right_reserve {
+            break;
+        }
+        let rect = RECT {
+            left,
+            top: tab_top,
+            right: left + tab_w,
+            bottom: tab_top + tab_h,
+        };
+        let close_rect = RECT {
+            left: rect.right - close_w,
+            top: tab_top,
+            right: rect.right,
+            bottom: tab_top + tab_h,
+        };
+        tabs.push(TabSlot {
+            idx: i,
+            rect,
+            close_rect,
+        });
+        left += tab_w + tab_gap;
+    }
+
+    let plus_left = left.max(tab_left);
+    let plus_rect = RECT {
+        left: plus_left,
+        top: tab_top,
+        right: plus_left + plus_w,
+        bottom: tab_top + tab_h,
+    };
+
+    TabStripLayout {
+        strip_rect: RECT {
+            left: 0,
+            top: tab_top,
+            right: client_w,
+            bottom: tab_top + tab_h,
+        },
+        tabs,
+        plus_rect,
+    }
+}
+
+/// Pure hit-test for the Preview tab strip at `(x, y)` using `tab_strip_layout`.
+pub(super) fn tab_hit_in(
+    x: i32,
+    y: i32,
+    tab_count: usize,
+    client_w: i32,
+    dpi: u32,
+) -> Option<TabHit> {
+    let layout = tab_strip_layout(tab_count, client_w, dpi);
+    if y < layout.strip_rect.top || y >= layout.strip_rect.bottom {
+        return None;
+    }
+    for slot in &layout.tabs {
+        if (slot.close_rect.left..slot.close_rect.right).contains(&x)
+            && (slot.close_rect.top..slot.close_rect.bottom).contains(&y)
+        {
+            return Some(TabHit::CloseTab(slot.idx));
+        }
+        if (slot.rect.left..slot.rect.right).contains(&x)
+            && (slot.rect.top..slot.rect.bottom).contains(&y)
+        {
+            return Some(TabHit::SelectTab(slot.idx));
+        }
+    }
+    if (layout.plus_rect.left..layout.plus_rect.right).contains(&x)
+        && (layout.plus_rect.top..layout.plus_rect.bottom).contains(&y)
+    {
+        return Some(TabHit::NewTab);
+    }
+    Some(TabHit::StripBackground)
 }
 
 /// Tier the visible preview follows. Reads the same process-wide shared slot
@@ -254,8 +395,9 @@ impl Preview {
     }
 
     /// Hit-test a click against a layout computed for `tier` inside a
-    /// `client_w`-px window. Pure over the layout table so headless tests can
-    /// pin the geometry without a window or the shared tier slot.
+    /// `client_w`-px window at 96 DPI. Pure over the layout table so headless
+    /// tests can pin the geometry without a window or the shared tier slot.
+    #[cfg(test)]
     pub(super) fn toolbar_hit_in(
         x: i32,
         y: i32,
@@ -263,59 +405,67 @@ impl Preview {
         client_w: i32,
         slots: &[(&'static str, i32, i32)],
     ) -> Option<usize> {
-        toolbar_layout(tier, client_w, slots)
+        Self::toolbar_hit_in_dpi(x, y, tier, client_w, slots, crate::dpi::BASE_DPI)
+    }
+
+    /// DPI-aware variant of [`Self::toolbar_hit_in`].
+    pub(super) fn toolbar_hit_in_dpi(
+        x: i32,
+        y: i32,
+        tier: IconSize,
+        client_w: i32,
+        slots: &[(&'static str, i32, i32)],
+        dpi: u32,
+    ) -> Option<usize> {
+        toolbar_layout_for_dpi(tier, client_w, slots, dpi)
             .into_iter()
             .find(|r| y >= r.top && y < r.top + r.h && (r.left..r.left + r.w).contains(&x))
             .map(|r| r.idx)
     }
 
     /// Hit-test a click in the command bands; returns the button index. Uses
-    /// the same [`toolbar_layout`] geometry as painting, so a button truncated
-    /// in a narrow window cannot be clicked through (issue #47).
+    /// the same [`toolbar_layout_for_dpi`] geometry as painting, so a button
+    /// truncated in a narrow window cannot be clicked through (issue #47).
     pub(super) fn toolbar_hit(x: i32, y: i32) -> Option<usize> {
-        let client_w = match hwnd() {
+        let (client_w, dpi) = match hwnd() {
             Some(h) => unsafe {
                 let mut rc = RECT::default();
-                if GetClientRect(h, &mut rc) == 0 {
+                let w = if GetClientRect(h, &mut rc) == 0 {
                     i32::MAX
                 } else {
                     rc.right
-                }
+                };
+                (w, crate::dpi::window_dpi(h))
             },
-            None => i32::MAX,
+            None => (i32::MAX, crate::dpi::BASE_DPI),
         };
-        Self::toolbar_hit_in(x, y, active_tier(), client_w, &Self::toolbar_buttons())
+        Self::toolbar_hit_in_dpi(x, y, active_tier(), client_w, &Self::toolbar_buttons(), dpi)
     }
 
-    /// Hit-test a click on the top tab strip (`TOOLBAR_H .. TOOLBAR_H + TAB_H`).
+    /// Hit-test a click on the top tab strip (`toolbar_h .. toolbar_h + tab_h`).
     pub(super) fn tab_click(&mut self, x: i32, y: i32) -> bool {
-        if y < TOOLBAR_H || y >= TOOLBAR_H + TAB_H {
-            return false;
-        }
-        unsafe {
+        let client_w = if self.hwnd.is_null() {
+            i32::MAX
+        } else {
             let mut rc = RECT::default();
-            GetClientRect(self.hwnd, &mut rc);
-            let mut left = 6;
-            for i in 0..self.tabs.len() {
-                let w = 128;
-                if left + w > rc.right - 30 {
-                    break;
-                }
-                if (left..left + w).contains(&x) {
-                    if x >= left + w - 18 {
-                        self.close_tab(i);
-                    } else {
-                        self.switch_tab(i);
-                    }
-                    return true;
-                }
-                left += w + 2;
+            unsafe { GetClientRect(self.hwnd, &mut rc) };
+            rc.right
+        };
+        match tab_hit_in(x, y, self.tabs.len(), client_w, self.dpi()) {
+            None => false,
+            Some(TabHit::CloseTab(i)) => {
+                self.close_tab(i);
+                true
             }
-            if (left.max(6)..left.max(6) + 22).contains(&x) {
+            Some(TabHit::SelectTab(i)) => {
+                self.switch_tab(i);
+                true
+            }
+            Some(TabHit::NewTab) => {
                 self.open_file_tab();
-                return true;
+                true
             }
-            true // the tab strip itself never starts a selection
+            Some(TabHit::StripBackground) => true,
         }
     }
 

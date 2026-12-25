@@ -464,7 +464,7 @@ impl Page {
             {
                 changed = true;
             }
-            let shadow_btn = ui.small_button("…");
+            let shadow_btn = min_target_button(ui, "…");
             widget_tooltip(
                 ui,
                 &shadow_btn,
@@ -576,7 +576,7 @@ impl Page {
             ("C", Align::Center),
             ("R", Align::Right),
         ] {
-            if ui.selectable_label(ts.align == a, label).clicked() {
+            if min_target_toggle(ui, ts.align == a, label).clicked() {
                 ts.align = a;
             }
         }
@@ -649,7 +649,7 @@ impl Page {
 
         field(ui, crate::i18n::t("fld.size"));
         for (label, lvl) in [("S", 0u8), ("M", 1), ("L", 2)] {
-            if ui.selectable_label(bs.size_level == lvl, label).clicked() {
+            if min_target_toggle(ui, bs.size_level == lvl, label).clicked() {
                 bs.size_level = lvl;
             }
         }
@@ -1042,7 +1042,7 @@ impl Page {
                                 let idx = row * 3 + col;
                                 let sel = self.expand.anchor == idx;
                                 let anchor_btn = ui.add_sized(
-                                    [22.0, 18.0],
+                                    EXPAND_ANCHOR_BTN_SIZE,
                                     egui::Button::new(if sel { "*" } else { "." }).selected(sel),
                                 );
                                 widget_tooltip(
@@ -1197,7 +1197,7 @@ impl Page {
                             let name = crate::i18n::t(key);
                             if ui
                                 .add_sized(
-                                    [92.0, 22.0],
+                                    [92.0, crate::dpi::MIN_TARGET_F32],
                                     egui::Button::new(format!("{}  {name}", i + 1)),
                                 )
                                 .clicked()
@@ -1254,6 +1254,28 @@ pub(super) const CURSOR_KEYS: [&str; 19] = [
     "cursor.17",
     "cursor.18",
 ];
+
+/// Minimum target size for Expand Canvas 3×3 anchor grid buttons (WCAG 2.2 SC 2.5.8).
+pub(super) const EXPAND_ANCHOR_BTN_SIZE: [f32; 2] =
+    [crate::dpi::MIN_TARGET_F32, crate::dpi::MIN_TARGET_F32];
+
+/// Compact action button enforcing at least 24×24 logical px pointer target.
+pub(super) fn min_target_button(ui: &mut Ui, label: &str) -> egui::Response {
+    ui.add_sized(
+        [crate::dpi::MIN_TARGET_F32, crate::dpi::MIN_TARGET_F32],
+        egui::Button::new(label),
+    )
+}
+
+/// Compact toggle button enforcing at least 24×24 logical px pointer target.
+pub(super) fn min_target_toggle(ui: &mut Ui, selected: bool, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::selectable(selected, label).min_size(egui::vec2(
+            crate::dpi::MIN_TARGET_F32,
+            crate::dpi::MIN_TARGET_F32,
+        )),
+    )
+}
 
 fn field(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).size(10.0).color(MUTED));

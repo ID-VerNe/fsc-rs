@@ -35,11 +35,12 @@ impl Board {
         self.objects.iter().rposition(|o| o.hit_test(ip, tol))
     }
 
-    /// Handle hit tolerance in widget points: half the drawn box plus the
-    /// grab margin. The handle box stays a constant screen size, so this
-    /// does not scale with zoom.
-    fn handle_tol(&self) -> f32 {
-        HANDLE_BOX / 2.0 + HANDLE_GRAB
+    /// Handle hit tolerance in logical points: half the drawn box plus the
+    /// grab margin, clamped to at least [`crate::dpi::MIN_HANDLE_TOL_F32`]
+    /// (12.0 logical px -> 24×24 logical px hit box). The handle box stays a
+    /// constant logical screen size, so this does not scale with zoom.
+    pub fn handle_tol(&self) -> f32 {
+        (HANDLE_BOX / 2.0 + HANDLE_GRAB).max(crate::dpi::MIN_HANDLE_TOL_F32)
     }
 
     /// Click-select (spec 05 §3.2): exclusive by default; Ctrl/Shift keeps

@@ -219,6 +219,46 @@ impl Tab {
     }
 }
 
+/// Pure hit-test for the 8 selection handles of client rect `(l, t, r, b)` at
+/// `dpi`. Uses a tolerance of at least 12 logical px (24×24 logical px hit box)
+/// scaled by `dpi`. When handles overlap on selections smaller than 48 logical
+/// px on an axis, resolves deterministically to the nearest handle center.
+pub(super) fn hit_test_handle_in_rect(
+    x: i32,
+    y: i32,
+    l: i32,
+    t: i32,
+    r: i32,
+    b: i32,
+    dpi: u32,
+) -> Option<SelHandle> {
+    let mx = (l + r) / 2;
+    let my = (t + b) / 2;
+    let handles = [
+        (SelHandle::Nw, l, t),
+        (SelHandle::N, mx, t),
+        (SelHandle::Ne, r, t),
+        (SelHandle::W, l, my),
+        (SelHandle::E, r, my),
+        (SelHandle::Sw, l, b),
+        (SelHandle::S, mx, b),
+        (SelHandle::Se, r, b),
+    ];
+    let tol = crate::dpi::scale_i32(crate::dpi::MIN_HANDLE_TOL_PX, dpi);
+    let mut best: Option<(SelHandle, i64)> = None;
+    for (h, hx, hy) in handles {
+        let dx = (x - hx) as i64;
+        let dy = (y - hy) as i64;
+        if dx.abs() <= tol as i64 && dy.abs() <= tol as i64 {
+            let d2 = dx * dx + dy * dy;
+            if best.is_none_or(|(_, best_d2)| d2 < best_d2) {
+                best = Some((h, d2));
+            }
+        }
+    }
+    best.map(|(h, _)| h)
+}
+
 impl Preview {
     pub(super) fn sync_active_tab(&mut self) {
         if let (Some(img), Some(tab)) = (&self.image, self.tabs.get_mut(self.active_tab)) {
@@ -361,7 +401,8 @@ impl Preview {
         Some((ix.clamp(0, w), iy.clamp(0, h)))
     }
 
-    /// Hit-test the 8 selection handles in client coordinates (tolerance ±6 px).
+    /// Hit-test the 8 selection handles in client coordinates (tolerance
+    /// ±12 logical px scaled by window DPI, giving >= 24×24 logical px boxes).
     pub(super) fn hit_test_handle(&self, x: i32, y: i32) -> Option<SelHandle> {
         let sel = self.sel?;
         let (dst, z) = self.view_rect()?;
@@ -376,25 +417,7 @@ impl Preview {
         };
         let (l, t) = map(sel.l, sel.t);
         let (r, b) = map(sel.r, sel.b);
-        let mx = (l + r) / 2;
-        let my = (t + b) / 2;
-        let handles = [
-            (SelHandle::Nw, l, t),
-            (SelHandle::N, mx, t),
-            (SelHandle::Ne, r, t),
-            (SelHandle::W, l, my),
-            (SelHandle::E, r, my),
-            (SelHandle::Sw, l, b),
-            (SelHandle::S, mx, b),
-            (SelHandle::Se, r, b),
-        ];
-        const TOL: i32 = 6;
-        for (h, hx, hy) in handles {
-            if (x - hx).abs() <= TOL && (y - hy).abs() <= TOL {
-                return Some(h);
-            }
-        }
-        None
+        hit_test_handle_in_rect(x, y, l, t, r, b, self.dpi())
     }
 
     pub(super) fn is_dragging(&self) -> bool {
@@ -552,7 +575,8 @@ impl Preview {
             }
         }
         let cw = (rc.right - rc.left).max(100) as f32;
-        let ch = ((rc.bottom - rc.top) - (TOOLBAR_H + TAB_H + STATUS_H)).max(100) as f32;
+        let ch = ((rc.bottom - rc.top) - (self.toolbar_h() + self.tab_h() + self.status_h()))
+            .max(100) as f32;
         let sw = sel.width().max(1) as f32;
         let sh = sel.height().max(1) as f32;
         let z = ((cw / sw).min(ch / sh) * 100.0).clamp(10.0, 1600.0);

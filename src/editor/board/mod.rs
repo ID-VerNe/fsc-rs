@@ -59,11 +59,12 @@ pub struct TextEdit {
 pub const DRAG_THRESHOLD: f32 = 3.0;
 /// Handle visual box edge length in logical points. The host draws the same
 /// 7x7 box around each handle (host.rs `draw_canvas`); the hit region covers
-/// the whole box plus [`HANDLE_GRAB`] so the nine drawn points are all
-/// clickable instead of a fixed 5 px spot (issue #12).
+/// the whole box plus [`HANDLE_GRAB`] so every handle exposes at least a
+/// 24×24 logical px hit target (WCAG 2.2 SC 2.5.8).
 pub const HANDLE_BOX: f32 = 7.0;
-/// Extra grab margin beyond the drawn handle box, points.
-pub const HANDLE_GRAB: f32 = 1.0;
+/// Extra grab margin beyond the drawn handle box, logical points
+/// (`HANDLE_BOX / 2.0 + HANDLE_GRAB == 12.0` -> 24×24 logical px hit box).
+pub const HANDLE_GRAB: f32 = crate::dpi::MIN_HANDLE_TOL_F32 - HANDLE_BOX / 2.0;
 /// Object hit tolerance, screen px.
 pub const OBJECT_TOL: f32 = 4.0;
 
