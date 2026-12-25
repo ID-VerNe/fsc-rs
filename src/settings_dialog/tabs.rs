@@ -16,8 +16,8 @@ use super::controls::{
 };
 use super::model::{
     destination_from_index, destination_index, format_from_index, format_hotkey, format_index,
-    language_from_index, language_index, SettingsDialogState, DESTINATIONS, FORMATS,
-    HOTKEY_SLOT_NAMES, LANGUAGES, VK_CHOICES,
+    hotkey_slot_label, language_display_label, language_from_index, language_index,
+    SettingsDialogState, DESTINATIONS, FORMATS, LANGUAGES, VK_CHOICES,
 };
 use super::DialogRuntime;
 
@@ -58,7 +58,12 @@ pub(super) struct HotkeyControls {
 pub(super) unsafe fn build_tab_bar(hwnd: HWND, font: HFONT, dpi: i32) {
     let s = |v: i32| crate::capture::tips::scale(v, dpi);
     // Top tab bar buttons
-    let tab_labels = ["Capture", "Output", "General", "Hotkeys"];
+    let tab_labels = [
+        crate::i18n::t("settings.tab.capture"),
+        crate::i18n::t("settings.tab.output"),
+        crate::i18n::t("settings.tab.general"),
+        crate::i18n::t("settings.tab.hotkeys"),
+    ];
     let tab_ids = [
         ID_TAB_CAPTURE,
         ID_TAB_OUTPUT,
@@ -92,7 +97,7 @@ pub(super) unsafe fn build_capture_tab(
     let lbl_delay = create_ctrl(
         hwnd,
         "STATIC",
-        "Delay before capture (0-30 sec):",
+        crate::i18n::t("settings.capture.delay"),
         0,
         s(20),
         s(62),
@@ -116,7 +121,7 @@ pub(super) unsafe fn build_capture_tab(
     let chk_cursor = create_ctrl(
         hwnd,
         "BUTTON",
-        "Include mouse cursor in capture",
+        crate::i18n::t("settings.capture.include_cursor"),
         WS_TABSTOP | BS_AUTOCHECKBOX,
         s(20),
         s(96),
@@ -129,7 +134,7 @@ pub(super) unsafe fn build_capture_tab(
     let chk_autocopy = create_ctrl(
         hwnd,
         "BUTTON",
-        "Auto-copy capture to clipboard",
+        crate::i18n::t("settings.capture.auto_copy"),
         WS_TABSTOP | BS_AUTOCHECKBOX,
         s(20),
         s(128),
@@ -142,7 +147,7 @@ pub(super) unsafe fn build_capture_tab(
     let chk_preview = create_ctrl(
         hwnd,
         "BUTTON",
-        "Preview in editor",
+        crate::i18n::t("tray.preview_editor"),
         WS_TABSTOP | BS_AUTOCHECKBOX,
         s(20),
         s(160),
@@ -155,7 +160,7 @@ pub(super) unsafe fn build_capture_tab(
     let chk_minimize = create_ctrl(
         hwnd,
         "BUTTON",
-        "Minimize at startup",
+        crate::i18n::t("settings.capture.minimize_startup"),
         WS_TABSTOP | BS_AUTOCHECKBOX,
         s(20),
         s(192),
@@ -168,7 +173,7 @@ pub(super) unsafe fn build_capture_tab(
     let chk_tray = create_ctrl(
         hwnd,
         "BUTTON",
-        "Start to system tray",
+        crate::i18n::t("settings.capture.start_to_tray"),
         WS_TABSTOP | BS_AUTOCHECKBOX,
         s(20),
         s(224),
@@ -209,7 +214,7 @@ pub(super) unsafe fn build_output_tab(
     let lbl_dest = create_ctrl(
         hwnd,
         "STATIC",
-        "Output destination:",
+        crate::i18n::t("settings.output.destination"),
         0,
         s(20),
         s(62),
@@ -230,13 +235,16 @@ pub(super) unsafe fn build_output_tab(
         0,
         font,
     );
-    let dest_labels: Vec<&str> = DESTINATIONS.iter().map(|&(_, l)| l).collect();
+    let dest_labels: Vec<&str> = DESTINATIONS
+        .iter()
+        .map(|&(_, k)| crate::i18n::t(k))
+        .collect();
     add_combo_items(cmb_dest, &dest_labels, destination_index(init.destination));
 
     let lbl_dir = create_ctrl(
         hwnd,
         "STATIC",
-        "Auto-save directory:",
+        crate::i18n::t("settings.output.auto_save_dir"),
         0,
         s(20),
         s(104),
@@ -261,7 +269,7 @@ pub(super) unsafe fn build_output_tab(
     let lbl_tpl = create_ctrl(
         hwnd,
         "STATIC",
-        "Filename template:",
+        crate::i18n::t("settings.output.filename_template"),
         0,
         s(20),
         s(146),
@@ -286,7 +294,7 @@ pub(super) unsafe fn build_output_tab(
     let lbl_fmt = create_ctrl(
         hwnd,
         "STATIC",
-        "Output format:",
+        crate::i18n::t("settings.output.format"),
         0,
         s(20),
         s(188),
@@ -340,7 +348,7 @@ pub(super) unsafe fn build_general_tab(
     let lbl_lang = create_ctrl(
         hwnd,
         "STATIC",
-        "UI Language:",
+        crate::i18n::t("settings.general.language"),
         0,
         s(20),
         s(62),
@@ -361,13 +369,16 @@ pub(super) unsafe fn build_general_tab(
         0,
         font,
     );
-    let lang_labels: Vec<&str> = LANGUAGES.iter().map(|&(_, l)| l).collect();
+    let lang_labels: Vec<&str> = LANGUAGES
+        .iter()
+        .map(|&(code, label)| language_display_label(code, label))
+        .collect();
     add_combo_items(cmb_lang, &lang_labels, language_index(init.language_no));
 
     let lbl_icon = create_ctrl(
         hwnd,
         "STATIC",
-        "Toolbar icon size:",
+        crate::i18n::t("settings.general.icon_size"),
         0,
         s(20),
         s(104),
@@ -390,7 +401,12 @@ pub(super) unsafe fn build_general_tab(
     );
     add_combo_items(
         cmb_icon,
-        &["Small (16px)", "Medium (20px)", "Large (24px)", "XL (32px)"],
+        &[
+            crate::i18n::t("tray.icon_small"),
+            crate::i18n::t("tray.icon_medium"),
+            crate::i18n::t("tray.icon_large"),
+            crate::i18n::t("tray.icon_xl"),
+        ],
         init.icon_size.as_i8() as usize,
     );
     let page = vec![lbl_lang, cmb_lang, lbl_icon, cmb_icon];
@@ -421,7 +437,7 @@ pub(super) unsafe fn build_hotkeys_tab(
     for i in 0..15 {
         let line = format!(
             "{}  ->  {}",
-            HOTKEY_SLOT_NAMES[i],
+            hotkey_slot_label(i),
             format_hotkey(init.hotkeys[i].0, init.hotkeys[i].1)
         );
         let w = crate::i18n::wide_nul(&line);
@@ -494,7 +510,7 @@ pub(super) unsafe fn build_hotkeys_tab(
     let btn_hk_apply = create_ctrl(
         hwnd,
         "BUTTON",
-        "Set",
+        crate::i18n::t("settings.hotkeys.set"),
         WS_TABSTOP | BS_PUSHBUTTON,
         s(402),
         s(256),
@@ -506,7 +522,7 @@ pub(super) unsafe fn build_hotkeys_tab(
     let btn_hk_clear = create_ctrl(
         hwnd,
         "BUTTON",
-        "Clear",
+        crate::i18n::t("btn.clear"),
         WS_TABSTOP | BS_PUSHBUTTON,
         s(452),
         s(256),
@@ -542,7 +558,7 @@ pub(super) unsafe fn build_action_buttons(hwnd: HWND, font: HFONT, dpi: i32) {
     create_ctrl(
         hwnd,
         "BUTTON",
-        "OK",
+        crate::i18n::t("draw.ok"),
         WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
         s(320),
         s(340),
@@ -554,7 +570,7 @@ pub(super) unsafe fn build_action_buttons(hwnd: HWND, font: HFONT, dpi: i32) {
     create_ctrl(
         hwnd,
         "BUTTON",
-        "Cancel",
+        crate::i18n::t("draw.cancel"),
         WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
         s(415),
         s(340),
@@ -648,7 +664,7 @@ pub(super) fn update_hotkey_listbox_row(controls: HotkeyControls, idx: usize, sl
     unsafe {
         let line = format!(
             "{}  ->  {}",
-            HOTKEY_SLOT_NAMES[idx],
+            hotkey_slot_label(idx),
             format_hotkey(slot.0, slot.1)
         );
         let w = crate::i18n::wide_nul(&line);

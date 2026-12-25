@@ -4,10 +4,12 @@ use std::ffi::CStr;
 use std::mem;
 use std::ptr;
 
+use windows_sys::Win32::Foundation::SIZE;
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontA, CreatePen, DeleteDC, DeleteObject, GetDC,
-    ReleaseDC, SelectObject, SetBkMode, SetROP2, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    DEFAULT_CHARSET, DIB_RGB_COLORS, HBITMAP, HDC, HFONT, HGDIOBJ, HPEN, R2_XORPEN, RGBQUAD,
+    GetTextExtentPoint32W, ReleaseDC, SelectObject, SetBkMode, SetROP2, TextOutW, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, DEFAULT_CHARSET, DIB_RGB_COLORS, HBITMAP, HDC, HFONT, HGDIOBJ, HPEN,
+    R2_XORPEN, RGBQUAD,
 };
 
 /// Allocate a top-down (`biHeight < 0`) `CreateDIBSection` bitmap with `bpp`
@@ -203,6 +205,45 @@ pub unsafe fn with_xor_pen<F: FnOnce(HDC)>(dc: HDC, width: i32, color: u32, draw
         old_bk,
     };
     draw(dc);
+}
+
+/// Draw a UTF-8 string onto `dc` at `(x, y)` using Unicode `TextOutW`.
+pub unsafe fn text_out_w(dc: HDC, x: i32, y: i32, text: &str) -> i32 {
+    if text.is_empty() {
+        return 1;
+    }
+    let wide = crate::i18n::wide_nul(text);
+    // Exclude trailing NUL from the UTF-16 code-unit count passed to TextOutW.
+    TextOutW(dc, x, y, wide.as_ptr(), (wide.len() - 1) as i32)
+}
+
+/// Measure a UTF-8 string on `dc` using Unicode `GetTextExtentPoint32W`.
+pub unsafe fn measure_text_w(dc: HDC, text: &str) -> SIZE {
+    let mut sz = SIZE { cx: 0, cy: 0 };
+    if text.is_empty() {
+        return sz;
+    }
+    let wide = crate::i18n::wide_nul(text);
+    GetTextExtentPoint32W(dc, wide.as_ptr(), (wide.len() - 1) as i32, &mut sz);
+    sz
+}
+
+/// Draw a slice of UTF-16 code units onto `dc` at `(x, y)` using `TextOutW`.
+pub unsafe fn text_out_utf16(dc: HDC, x: i32, y: i32, utf16: &[u16]) -> i32 {
+    if utf16.is_empty() {
+        return 1;
+    }
+    TextOutW(dc, x, y, utf16.as_ptr(), utf16.len() as i32)
+}
+
+/// Measure a slice of UTF-16 code units on `dc` using `GetTextExtentPoint32W`.
+pub unsafe fn measure_utf16(dc: HDC, utf16: &[u16]) -> SIZE {
+    let mut sz = SIZE { cx: 0, cy: 0 };
+    if utf16.is_empty() {
+        return sz;
+    }
+    GetTextExtentPoint32W(dc, utf16.as_ptr(), utf16.len() as i32, &mut sz);
+    sz
 }
 
 #[cfg(test)]

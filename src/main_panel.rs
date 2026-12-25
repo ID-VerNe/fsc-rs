@@ -18,8 +18,8 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM}
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreatePen, CreateSolidBrush, DeleteObject, Ellipse as GdiEllipse, EndPaint,
     FillRect, GetDC, GetMonitorInfoW, LineTo, MonitorFromWindow, MoveToEx, Polygon, ReleaseDC,
-    SelectObject, SetBkMode, SetTextColor, TextOutA, MONITORINFO, MONITOR_DEFAULTTONEAREST, PS_DOT,
-    PS_SOLID, TRANSPARENT,
+    SelectObject, SetBkMode, SetTextColor, MONITORINFO, MONITOR_DEFAULTTONEAREST, PS_DOT, PS_SOLID,
+    TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -935,8 +935,7 @@ fn paint(hwnd: HWND, m: &PanelMetrics) {
 
         SetBkMode(hdc, TRANSPARENT as i32);
         SetTextColor(hdc, rgb(0x20, 0x20, 0x20));
-        let title = b"FastStone Capture";
-        TextOutA(hdc, 22, 5, title.as_ptr(), title.len() as i32);
+        crate::win32_gdi::text_out_w(hdc, 22, 5, crate::i18n::t("app.title"));
 
         // Minimise and close glyphs.
         let ink = CreatePen(PS_SOLID, 1, rgb(0x30, 0x30, 0x30));
