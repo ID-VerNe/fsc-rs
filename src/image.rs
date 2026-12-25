@@ -99,10 +99,43 @@ impl RgbaImage {
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad RGBA size"))
     }
 
-    /// Save as PNG explicitly using borrowed pixel encoding and atomic
-    /// temp-file replacement (zero RGBA buffer clones).
+    /// Validate that dimensions are non-zero and `data.len() == width * height * 4`.
+    fn validated_dims(&self) -> std::io::Result<(u32, u32)> {
+        if self.width == 0 || self.height == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "zero-sized image",
+            ));
+        }
+        let expected = self
+            .width
+            .checked_mul(self.height)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "image dimensions overflow",
+                )
+            })?;
+        if self.data.len() != expected {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid RGBA buffer",
+            ));
+        }
+        let w = u32::try_from(self.width).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "image width overflow")
+        })?;
+        let h = u32::try_from(self.height).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "image height overflow")
+        })?;
+        Ok((w, h))
+    }
+
+    /// Save as PNG explicitly using atomic temp-file replacement without
+    /// cloning the RGBA pixel buffer.
     pub fn save_png(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let (w, h) = validate_rgba_dimensions(self)?;
+        let (w, h) = self.validated_dims()?;
         crate::config::atomic_write_with(path, |file| {
             use image::ImageEncoder as _;
             use std::io::Write;
@@ -115,6 +148,43 @@ impl RgbaImage {
     }
 
     /// Save dispatching format by file extension (PNG, JPEG, BMP, GIF, TIFF)
+    /// using atomic temp-file replacement and avoiding redundant pixel copies.
+    /// Unknown or missing extensions default to PNG.
+    #[allow(dead_code)]
+    pub fn save_with_quality(
+        &self,
+        path: &std::path::Path,
+        jpeg_quality: u8,
+    ) -> std::io::Result<()> {
+        save_rgba_borrowed(self, path, Some(jpeg_quality))
+    }
+
+    /// Consuming variant of [`Self::save_with_quality`]: moves `self.data`
+    /// straight into the encoder when an owned buffer is required (GIF),
+    /// eliminating the last remaining pixel-buffer clone.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn save_owned_with_quality(
+        self,
+        path: &std::path::Path,
+        jpeg_quality: u8,
+    ) -> std::io::Result<()> {
+        let (w, h) = self.validated_dims()?;
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase());
+        encode_rgba_atomic(
+            &[],
+            Some(self.data),
+            w,
+            h,
+            ext.as_deref(),
+            path,
+            Some(jpeg_quality),
+        )
+    }
+
+    /// Save dispatching format by file extension (PNG, JPEG, BMP, GIF, TIFF)
     /// using borrowed pixel encoding and atomic temp-file replacement.
     /// Unknown or missing extensions default to PNG.
     pub fn save_auto(&self, path: &std::path::Path) -> std::io::Result<()> {
@@ -122,86 +192,81 @@ impl RgbaImage {
     }
 }
 
-fn validate_rgba_dimensions(img: &RgbaImage) -> std::io::Result<(u32, u32)> {
-    if img.width == 0 || img.height == 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "zero-sized image",
-        ));
-    }
-    let expected = img
-        .width
-        .checked_mul(img.height)
-        .and_then(|n| n.checked_mul(4))
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "image dimensions overflow",
-            )
-        })?;
-    if img.data.len() != expected {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "invalid RGBA buffer",
-        ));
-    }
-    let w = u32::try_from(img.width).map_err(|_| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "image width exceeds u32")
-    })?;
-    let h = u32::try_from(img.height).map_err(|_| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "image height exceeds u32")
-    })?;
-    Ok((w, h))
-}
-
-/// Convert borrowed RGBA bytes directly into a single packed RGB buffer without
-/// cloning the RGBA buffer first.
-fn rgba_to_rgb_packed(rgba: &[u8]) -> Vec<u8> {
+/// Pack RGBA bytes into tightly packed RGB bytes in one pass (avoids cloning
+/// the RGBA buffer before converting to RGB for JPEG encoding).
+fn rgba_to_rgb(rgba: &[u8]) -> Vec<u8> {
     let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
-    for px in rgba.chunks_exact(4) {
-        rgb.extend_from_slice(&px[..3]);
+    for &[r, g, b, _] in rgba.as_chunks::<4>().0 {
+        rgb.extend_from_slice(&[r, g, b]);
     }
     rgb
 }
 
-fn encode_borrowed_non_gif<W: std::io::Write + std::io::Seek>(
-    writer: &mut W,
-    rgba: &[u8],
+/// Encode an RGBA pixel buffer atomically to `path`.
+///
+/// Accepts either a borrowed slice `borrowed` or an owned `owned` buffer so
+/// PNG, TIFF, and BMP never copy pixels, JPEG performs a single RGBA->RGB
+/// packing pass without an intermediate RGBA clone, and GIF reuses `owned`
+/// directly when available.
+fn encode_rgba_atomic(
+    borrowed: &[u8],
+    owned: Option<Vec<u8>>,
     w: u32,
     h: u32,
     ext: Option<&str>,
+    path: &std::path::Path,
     jpeg_quality: Option<u8>,
 ) -> std::io::Result<()> {
-    match ext {
-        Some("jpg" | "jpeg") => {
-            let rgb = rgba_to_rgb_packed(rgba);
-            let mut enc = match jpeg_quality {
-                Some(q) => {
-                    image::codecs::jpeg::JpegEncoder::new_with_quality(writer, q.clamp(1, 100))
-                }
-                None => image::codecs::jpeg::JpegEncoder::new(writer),
-            };
-            enc.encode(&rgb, w, h, image::ExtendedColorType::Rgb8)
-                .map_err(|e| std::io::Error::other(e.to_string()))
+    let mut owned = owned;
+    crate::config::atomic_write_with(path, |file| {
+        use image::ImageEncoder as _;
+        use std::io::Write;
+        let mut writer = std::io::BufWriter::new(file);
+        let data: &[u8] = owned.as_deref().unwrap_or(borrowed);
+        match ext {
+            Some("jpg" | "jpeg") => {
+                let rgb = rgba_to_rgb(data);
+                let mut enc = match jpeg_quality {
+                    Some(q) => image::codecs::jpeg::JpegEncoder::new_with_quality(
+                        &mut writer,
+                        q.clamp(1, 100),
+                    ),
+                    None => image::codecs::jpeg::JpegEncoder::new(&mut writer),
+                };
+                enc.encode(&rgb, w, h, image::ExtendedColorType::Rgb8)
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+            }
+            Some("bmp") => {
+                let mut enc = image::codecs::bmp::BmpEncoder::new(&mut writer);
+                enc.encode(data, w, h, image::ExtendedColorType::Rgba8)
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+            }
+            Some("gif") => {
+                // speed=30 keeps NeuQuant quantization fast even on ultra-wide
+                // multi-monitor screenshots (e.g. 7680x1600) instead of stalling
+                // at default speed=1.
+                let raw = owned.take().unwrap_or_else(|| borrowed.to_vec());
+                let buf: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_raw(w, h, raw)
+                    .ok_or_else(|| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid RGBA buffer")
+                    })?;
+                let mut enc = image::codecs::gif::GifEncoder::new_with_speed(&mut writer, 30);
+                enc.encode_frame(image::Frame::new(buf))
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+            }
+            Some("tif" | "tiff") => {
+                let enc = image::codecs::tiff::TiffEncoder::new(&mut writer);
+                enc.write_image(data, w, h, image::ExtendedColorType::Rgba8)
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+            }
+            _ => {
+                let enc = image::codecs::png::PngEncoder::new(&mut writer);
+                enc.write_image(data, w, h, image::ExtendedColorType::Rgba8)
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+            }
         }
-        Some("bmp") => {
-            let mut enc = image::codecs::bmp::BmpEncoder::new(writer);
-            enc.encode(rgba, w, h, image::ExtendedColorType::Rgba8)
-                .map_err(|e| std::io::Error::other(e.to_string()))
-        }
-        Some("tif" | "tiff") => {
-            use image::ImageEncoder as _;
-            let enc = image::codecs::tiff::TiffEncoder::new(writer);
-            enc.write_image(rgba, w, h, image::ExtendedColorType::Rgba8)
-                .map_err(|e| std::io::Error::other(e.to_string()))
-        }
-        _ => {
-            use image::ImageEncoder as _;
-            let enc = image::codecs::png::PngEncoder::new(writer);
-            enc.write_image(rgba, w, h, image::ExtendedColorType::Rgba8)
-                .map_err(|e| std::io::Error::other(e.to_string()))
-        }
-    }
+        writer.flush()
+    })
 }
 
 /// Atomically save a borrowed `RgbaImage` using zero-copy encoders for PNG,
@@ -212,27 +277,12 @@ pub fn save_rgba_borrowed(
     path: &std::path::Path,
     jpeg_quality: Option<u8>,
 ) -> std::io::Result<()> {
-    let (w, h) = validate_rgba_dimensions(img)?;
+    let (w, h) = img.validated_dims()?;
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase());
-    crate::config::atomic_write_with(path, |file| {
-        use std::io::Write;
-        let mut writer = std::io::BufWriter::new(file);
-        if ext.as_deref() == Some("gif") {
-            let buf: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_raw(w, h, img.data.clone())
-                .ok_or_else(|| {
-                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid RGBA buffer")
-                })?;
-            let mut enc = image::codecs::gif::GifEncoder::new_with_speed(&mut writer, 30);
-            enc.encode_frame(image::Frame::new(buf))
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
-        } else {
-            encode_borrowed_non_gif(&mut writer, &img.data, w, h, ext.as_deref(), jpeg_quality)?;
-        }
-        writer.flush()
-    })
+    encode_rgba_atomic(&img.data, None, w, h, ext.as_deref(), path, jpeg_quality)
 }
 
 /// Atomically save an `Arc<RgbaImage>` using zero-copy borrowed encoding for
@@ -243,31 +293,28 @@ pub fn save_arc_rgba_to_path(
     path: &std::path::Path,
     jpeg_quality: Option<u8>,
 ) -> std::io::Result<()> {
-    let (w, h) = validate_rgba_dimensions(&img)?;
+    let (w, h) = img.validated_dims()?;
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase());
-    crate::config::atomic_write_with(path, |file| {
-        use std::io::Write;
-        let mut writer = std::io::BufWriter::new(file);
-        if ext.as_deref() == Some("gif") {
-            let owned_data = match std::sync::Arc::try_unwrap(img) {
-                Ok(owned) => owned.data,
-                Err(shared) => shared.data.clone(),
-            };
-            let buf: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_raw(w, h, owned_data)
-                .ok_or_else(|| {
-                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid RGBA buffer")
-                })?;
-            let mut enc = image::codecs::gif::GifEncoder::new_with_speed(&mut writer, 30);
-            enc.encode_frame(image::Frame::new(buf))
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
-        } else {
-            encode_borrowed_non_gif(&mut writer, &img.data, w, h, ext.as_deref(), jpeg_quality)?;
-        }
-        writer.flush()
-    })
+    if ext.as_deref() == Some("gif") {
+        let owned_data = match std::sync::Arc::try_unwrap(img) {
+            Ok(owned) => owned.data,
+            Err(shared) => shared.data.clone(),
+        };
+        encode_rgba_atomic(
+            &[],
+            Some(owned_data),
+            w,
+            h,
+            ext.as_deref(),
+            path,
+            jpeg_quality,
+        )
+    } else {
+        encode_rgba_atomic(&img.data, None, w, h, ext.as_deref(), path, jpeg_quality)
+    }
 }
 
 /// Convert a bottom-up 24-bit DIB (what `CreateDIBSection` with a negative
@@ -463,5 +510,37 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "leftover files found: {leftovers:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_owned_with_quality_round_trips_all_formats() {
+        let dir = std::env::temp_dir();
+        let cases = [
+            ("fsc_rs_owned_test.png", image::ImageFormat::Png),
+            ("fsc_rs_owned_test.jpg", image::ImageFormat::Jpeg),
+            ("fsc_rs_owned_test.bmp", image::ImageFormat::Bmp),
+            ("fsc_rs_owned_test.gif", image::ImageFormat::Gif),
+            ("fsc_rs_owned_test.tif", image::ImageFormat::Tiff),
+        ];
+        for (name, expected_fmt) in cases {
+            let mut img = RgbaImage::new(4, 3);
+            for y in 0..3 {
+                for x in 0..4 {
+                    img.put(x, y, [40, 120, 220, 255]);
+                }
+            }
+            let path = dir.join(name);
+            img.save_owned_with_quality(&path, 85)
+                .unwrap_or_else(|e| panic!("save_owned_with_quality failed for {name}: {e}"));
+            let bytes = std::fs::read(&path).expect("read saved file");
+            assert_eq!(
+                image::guess_format(&bytes).expect("guess format"),
+                expected_fmt,
+                "format mismatch for {name}"
+            );
+            let loaded = RgbaImage::load_image(&path).expect("load back");
+            assert_eq!((loaded.width, loaded.height), (4, 3), "size for {name}");
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }

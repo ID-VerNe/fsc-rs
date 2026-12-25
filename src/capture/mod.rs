@@ -6,6 +6,7 @@
 
 pub mod color_picker;
 pub mod crosshair;
+pub mod dib_copy;
 pub mod fixed_region;
 pub mod focus;
 pub mod freehand;

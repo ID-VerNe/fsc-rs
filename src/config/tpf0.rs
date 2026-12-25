@@ -603,6 +603,49 @@ mod tests {
     }
 
     #[test]
+    fn enforces_exact_max_nesting_depth_boundary() {
+        let build_lists = |count: usize| {
+            let mut bytes = header_with_prop(b"L");
+            bytes.resize(bytes.len() + count, 1);
+            bytes.resize(bytes.len() + count, 0);
+            bytes.push(0);
+            bytes.push(0);
+            bytes
+        };
+        assert!(parse(&build_lists(MAX_NESTING_DEPTH + 1)).is_ok());
+        assert_eq!(
+            parse(&build_lists(MAX_NESTING_DEPTH + 2)).unwrap_err().kind,
+            ErrorKind::NestingTooDeep
+        );
+
+        let build_collections = |count: usize| {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(b"TPF0");
+            write_short(&mut bytes, b"TForm");
+            write_short(&mut bytes, b"Form1");
+            for _ in 0..count {
+                write_short(&mut bytes, b"C");
+                bytes.push(14); // vaCollection
+                bytes.push(1); // collection item marker
+            }
+            for _ in 0..count {
+                bytes.push(0); // end item props
+                bytes.push(0); // end collection
+            }
+            bytes.push(0); // end root props
+            bytes.push(0); // end children
+            bytes
+        };
+        assert!(parse(&build_collections(MAX_NESTING_DEPTH)).is_ok());
+        assert_eq!(
+            parse(&build_collections(MAX_NESTING_DEPTH + 1))
+                .unwrap_err()
+                .kind,
+            ErrorKind::NestingTooDeep
+        );
+    }
+
+    #[test]
     fn rejects_truncated_headers_and_payloads() {
         assert_eq!(parse(b"").unwrap_err().kind, ErrorKind::UnexpectedEof);
         assert_eq!(parse(b"TPF").unwrap_err().kind, ErrorKind::UnexpectedEof);
@@ -656,5 +699,17 @@ mod tests {
                 "tag {tag} with len {len:#x} must fail with UnexpectedEof"
             );
         }
+    }
+
+    #[test]
+    fn reader_take_overflow_returns_unexpected_eof() {
+        let mut r = Reader {
+            b: &[1, 2, 3],
+            p: 1,
+        };
+        assert_eq!(
+            r.take(usize::MAX).unwrap_err().kind,
+            ErrorKind::UnexpectedEof
+        );
     }
 }

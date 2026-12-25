@@ -24,9 +24,9 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, Ellipse, FillRect,
-    GetObjectA, GetStockObject, LineTo, MoveToEx, Polyline, Rectangle, ReleaseDC, RoundRect,
-    SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt, TextOutW, BITMAP,
-    DEFAULT_GUI_FONT, HALFTONE, HBITMAP, HDC, NULL_BRUSH, PS_DOT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    GetObjectA, GetStockObject, LineTo, MoveToEx, Polyline, Rectangle, RoundRect, SelectObject,
+    SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt, TextOutW, BITMAP, DEFAULT_GUI_FONT,
+    HALFTONE, HBITMAP, HDC, NULL_BRUSH, PS_DOT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, SetClipboardData,
@@ -41,9 +41,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageA, GetClientRect, GetCursorPos, GetMessageA, GetSystemMetrics, IsWindowVisible,
     LoadCursorA, MessageBoxW, PostMessageW, RegisterClassExA, SetForegroundWindow, SetTimer,
     ShowWindow, TrackPopupMenu, TranslateMessage, UnregisterClassA, CS_HREDRAW, CS_VREDRAW,
-    IDC_ARROW, MB_ICONERROR, MB_OK, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOW,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WS_EX_ACCEPTFILES, WS_OVERLAPPEDWINDOW,
+    IDC_ARROW, IDYES, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_YESNO, MF_CHECKED,
+    MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOW, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    WS_EX_ACCEPTFILES, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::editor::host::{EditorHandle, Result as DrawResult};
@@ -132,7 +133,7 @@ mod selection;
 mod tests;
 mod toolbar;
 
-use render::make_dib;
+use render::{make_dib, GdiCache};
 use selection::{DragMode, SelBox, SelMode, Tab};
 pub use toolbar::toolbar_metrics;
 use toolbar::{active_tier, toolbar_layout};
@@ -158,11 +159,22 @@ const WM_APP_ADD_TAB: u32 = 0x8000 + 0x51;
 /// so the preview UI thread displays `show_error_box(hwnd, t("err.save"))`.
 const WM_APP_SAVE_ERR: u32 = 0x8000 + 0x52;
 
+/// Result of evaluating a Preview window-close request (`Esc`, `WM_CLOSE`,
+/// menu/toolbar `Close`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CloseDecision {
+    /// All tabs are clean; close immediately without a prompt.
+    CloseImmediately,
+    /// At least one tab has unsaved edits; confirm via `MessageBoxW` first.
+    NeedsConfirmation,
+}
+
 /// Win32 operations that can synchronously re-enter `wnd_proc` (or block in a
 /// nested modal loop). Queued while `&mut Preview` is borrowed inside
 /// `with_live` and executed immediately after the borrow ends.
 pub(super) enum DeferredAction {
     DestroyWindow(HWND),
+    ConfirmCloseWindow(HWND),
     MessageBoxError {
         hwnd: HWND,
         text: String,
@@ -221,6 +233,19 @@ fn show_error_box(hwnd: HWND, text: &str) {
     }
 }
 
+fn confirm_discard_box(hwnd: HWND) -> bool {
+    unsafe {
+        let msg = wide(crate::i18n::t("prev.confirm_discard_msg"));
+        let caption = wide("FastStone Editor");
+        MessageBoxW(
+            hwnd,
+            msg.as_ptr(),
+            caption.as_ptr(),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        ) == IDYES
+    }
+}
+
 fn drain_deferred_actions() {
     loop {
         let batch: Vec<DeferredAction> = PENDING_ACTIONS.with(|q| {
@@ -236,6 +261,15 @@ fn drain_deferred_actions() {
                     OPEN_PREVIEW.store(std::ptr::null_mut(), Ordering::Release);
                     if !hwnd.is_null() {
                         unsafe { DestroyWindow(hwnd) };
+                    }
+                }
+                DeferredAction::ConfirmCloseWindow(hwnd) => {
+                    if confirm_discard_box(hwnd) {
+                        let _ = with_live(|p| p.closed = true);
+                        OPEN_PREVIEW.store(std::ptr::null_mut(), Ordering::Release);
+                        if !hwnd.is_null() {
+                            unsafe { DestroyWindow(hwnd) };
+                        }
                     }
                 }
                 DeferredAction::MessageBoxError { hwnd, text } => {
@@ -337,7 +371,8 @@ pub struct Preview {
     hwnd: HWND,
     image: Option<Arc<RgbaImage>>,
     /// Multiple captures in one editor window (spec 04 §11 Tabs). `image`
-    /// is the active tab's pixels; inactive tabs share immutable `Arc`s.
+    /// is the active tab's pixels; inactive tabs share immutable frames via
+    /// `Arc<RgbaImage>`.
     tabs: Vec<Tab>,
     active_tab: usize,
     /// Current selection in image pixels, and the mode that created it.
@@ -345,13 +380,15 @@ pub struct Preview {
     sel_mode: SelMode,
     drag_mode: DragMode,
     freehand: Vec<(i32, i32)>,
-    /// Per-tab undo/redo stacks (synced into `Tab` on tab switch).
+    /// Per-tab undo/redo stacks (synced into `Tab` via cheap `Arc` clones).
     undo: Vec<Arc<RgbaImage>>,
     redo: Vec<Arc<RgbaImage>>,
     /// DIB section + memory DC wrapping `image`, so painting is one blit.
     hbmp: HBITMAP,
     mem_dc: HDC,
     bits: *mut u8,
+    /// Cached GDI brushes/pens reused across `WM_PAINT` frames.
+    gdi: GdiCache,
     zoom: f32,
     /// True while the view is fit-to-window.
     fit: bool,
@@ -483,6 +520,7 @@ impl Preview {
                 hbmp: hbmp.0,
                 mem_dc,
                 bits: hbmp.1,
+                gdi: GdiCache::create(),
                 zoom: 100.0,
                 fit: true,
                 scroll: (0, 0),
@@ -642,15 +680,42 @@ impl Preview {
     }
 
     /// Save the current image to `path`, inferring format from the extension
-    /// (PNG / JPEG / BMP / GIF / TIFF, defaulting to PNG).
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
+    /// (PNG / JPEG / BMP / GIF / TIFF, defaulting to PNG), and clear the
+    /// active tab's dirty flag on success.
+    pub fn save_to(&mut self, path: &std::path::Path) -> std::io::Result<()> {
         let Some(image) = self.image.as_ref() else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "nothing to save",
             ));
         };
-        image.save_auto(path)
+        image.save_auto(path)?;
+        self.clear_active_tab_dirty();
+        Ok(())
+    }
+
+    /// Close the Preview window immediately when all tabs are clean, or queue
+    /// a native confirmation prompt outside the `LIVE` borrow when any tab
+    /// has unsaved edits.
+    pub(super) fn request_close_window(&mut self) -> CloseDecision {
+        if self.has_dirty_tabs() {
+            defer_action(DeferredAction::ConfirmCloseWindow(self.hwnd));
+            CloseDecision::NeedsConfirmation
+        } else {
+            self.closed = true;
+            if !self.hwnd.is_null() {
+                defer_action(DeferredAction::DestroyWindow(self.hwnd));
+            }
+            CloseDecision::CloseImmediately
+        }
+    }
+
+    /// Apply accepted pixels returned from Draw onto the active tab and mark
+    /// the tab dirty.
+    pub(super) fn apply_draw_accepted(&mut self, img: RgbaImage) {
+        self.push_undo();
+        self.reload_image(img);
+        self.mark_active_tab_dirty();
     }
 
     // --- the Draw page ----------------------------------------------------
@@ -711,8 +776,7 @@ impl Preview {
                     {
                         Some(img) => {
                             println!("[preview] draw accepted {}x{}", img.width, img.height);
-                            self.push_undo();
-                            self.reload_image(img);
+                            self.apply_draw_accepted(img);
                         }
                         None => eprintln!("[preview] draw returned a bad buffer"),
                     }
@@ -752,6 +816,7 @@ impl Preview {
             Ok(img) => {
                 println!("[preview] draw saved {}", path.display());
                 self.reload_image(img);
+                self.clear_active_tab_dirty();
                 self.last_saved = Some(path);
             }
             Err(err) => eprintln!(
@@ -851,29 +916,29 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     }
     match msg {
         WM_PAINT => {
-            let _ = with_live(|p| unsafe {
-                p.paint();
-                if let Some(t0) = p.opened_at.take() {
-                    if std::env::var_os("FSC_RS_TRACE").is_some() {
-                        let (w, h) = p
-                            .image
-                            .as_ref()
-                            .map(|img| (img.width, img.height))
-                            .unwrap_or((0, 0));
-                        eprintln!(
-                            "[preview] first_paint_ms={:.2} size={}x{}",
-                            t0.elapsed().as_secs_f64() * 1000.0,
-                            w,
-                            h
-                        );
+            let mut ps: windows_sys::Win32::Graphics::Gdi::PAINTSTRUCT = std::mem::zeroed();
+            let hdc = windows_sys::Win32::Graphics::Gdi::BeginPaint(hwnd, &mut ps);
+            if !hdc.is_null() {
+                let _ = with_live(|p| unsafe {
+                    p.paint(hdc, &ps.rcPaint);
+                    if let Some(t0) = p.opened_at.take() {
+                        if std::env::var_os("FSC_RS_TRACE").is_some() {
+                            let (w, h) = p
+                                .image
+                                .as_ref()
+                                .map(|img| (img.width, img.height))
+                                .unwrap_or((0, 0));
+                            eprintln!(
+                                "[preview] first_paint_ms={:.2} size={}x{}",
+                                t0.elapsed().as_secs_f64() * 1000.0,
+                                w,
+                                h
+                            );
+                        }
                     }
-                }
-            });
-            // The paint above used GetDC/ReleaseDC, so the update region is
-            // still valid; EndPaint clears it.
-            let mut ps = std::mem::zeroed();
-            windows_sys::Win32::Graphics::Gdi::BeginPaint(hwnd, &mut ps);
-            windows_sys::Win32::Graphics::Gdi::EndPaint(hwnd, &ps);
+                });
+                windows_sys::Win32::Graphics::Gdi::EndPaint(hwnd, &ps);
+            }
             0
         }
         // paint() fills the whole client area, so erasing is wasted work.
@@ -1106,8 +1171,7 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     true
                 }
                 VK_ESCAPE_U8 => {
-                    p.closed = true;
-                    defer_action(DeferredAction::DestroyWindow(hwnd));
+                    p.request_close_window();
                     true
                 }
                 _ => false,
@@ -1136,6 +1200,12 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             let _ = with_live_dispatch(|p| p.invalidate());
             DefWindowProcA(hwnd, msg, wp, lp)
         }
+        WM_CLOSE => {
+            let _ = with_live_dispatch(|p| {
+                p.request_close_window();
+            });
+            0
+        }
         WM_DESTROY => {
             if tracing() {
                 trace(true, format_args!("WM_DESTROY hwnd={hwnd:?}"));
@@ -1152,6 +1222,7 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     p.hbmp = std::ptr::null_mut();
                 }
                 p.bits = std::ptr::null_mut();
+                p.gdi.destroy();
             });
             LIVE.with(|c| {
                 if let Ok(mut slot) = c.try_borrow_mut() {
@@ -1317,6 +1388,7 @@ mod safety_tests {
             hbmp: std::ptr::null_mut(),
             mem_dc: std::ptr::null_mut(),
             bits: std::ptr::null_mut(),
+            gdi: GdiCache::empty(),
             zoom: 100.0,
             fit: true,
             scroll: (0, 0),
