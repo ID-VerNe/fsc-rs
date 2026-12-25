@@ -825,6 +825,7 @@ impl DibCopyLayout {
 
 /// Validated, desktop-clamped 24-bpp crop geometry from the frozen virtual
 /// desktop DIB into a tightly packed BGR `CaptureResult` buffer.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DesktopCrop24 {
     screen_left: i32,
@@ -839,6 +840,7 @@ struct DesktopCrop24 {
 
 /// Clamp an inclusive screen-space rectangle `(l, t, r, b)` against the
 /// virtual desktop DIB bounds and validate every offset against `src_stride`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn clamp_desktop_crop_24bpp(
     l: i32,
@@ -920,10 +922,12 @@ unsafe fn accept_single(ov: &mut Overlay, backdrop: u32) {
         return;
     }
     // The work DIB covers the virtual desktop; index by screen - origin.
-    let Some(dl) = l.checked_sub(ov.desktop.left) else {
-        return;
-    };
-    let Some(dt) = t.checked_sub(ov.desktop.top) else {
+    let (Some(dl), Some(dt), Some(dr), Some(db)) = (
+        l.checked_sub(ov.desktop.left),
+        t.checked_sub(ov.desktop.top),
+        r.checked_sub(ov.desktop.left),
+        b.checked_sub(ov.desktop.top),
+    ) else {
         return;
     };
     let stride = ov.work_stride;
@@ -935,35 +939,34 @@ unsafe fn accept_single(ov: &mut Overlay, backdrop: u32) {
         if ov.work_bits.is_null() {
             return;
         }
-        let Some(crop) = clamp_desktop_crop_24bpp(
-            l,
-            t,
-            r,
-            b,
-            ov.desktop.left,
-            ov.desktop.top,
+        let Some(buf_len) = crate::capture::dib_copy::dib_byte_len(stride, ov.desktop.height)
+        else {
+            return;
+        };
+        let work_slice = std::slice::from_raw_parts(ov.work_bits as *const u8, buf_len);
+        let Some((clamped, pixels)) = crate::capture::dib_copy::crop_dib_rect_24(
+            work_slice,
+            stride,
             ov.desktop.width,
             ov.desktop.height,
-            stride,
+            dl,
+            dt,
+            dr,
+            db,
         ) else {
             return;
         };
-        let mut pixels = vec![0u8; crop.dst_len];
-        for row in 0..crop.height as usize {
-            let src = ov
-                .work_bits
-                .add((crop.src_y + row) * stride + crop.src_x_bytes);
-            std::ptr::copy_nonoverlapping(
-                src,
-                pixels.as_mut_ptr().add(row * crop.row_bytes),
-                crop.row_bytes,
-            );
-        }
+        let (Some(screen_left), Some(screen_top)) = (
+            ov.desktop.left.checked_add(clamped.l),
+            ov.desktop.top.checked_add(clamped.t),
+        ) else {
+            return;
+        };
         ov.result = Some(CaptureResult {
-            left: crop.screen_left,
-            top: crop.screen_top,
-            width: crop.width,
-            height: crop.height,
+            left: screen_left,
+            top: screen_top,
+            width: clamped.width(),
+            height: clamped.height(),
             pixels,
             output_override: Default::default(),
         });
