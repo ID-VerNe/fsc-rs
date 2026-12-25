@@ -181,6 +181,19 @@ pub(super) fn dib_header(width: i32, height: i32, stride: usize) -> [u8; 40] {
     header
 }
 
+/// Compute the client-area focus ring rectangle for the Preview image canvas,
+/// strictly below the DPI-scaled toolbar + tab strip and above the status bar.
+pub(super) fn canvas_focus_rect(client_w: i32, client_h: i32, dpi: u32) -> RECT {
+    let top_band = crate::dpi::scale_i32(TOOLBAR_H, dpi) + crate::dpi::scale_i32(TAB_H, dpi);
+    let status_h = crate::dpi::scale_i32(STATUS_H, dpi);
+    RECT {
+        left: 1,
+        top: top_band + 1,
+        right: client_w - 1,
+        bottom: client_h - status_h - 1,
+    }
+}
+
 impl Preview {
     pub(super) fn view_rect(&self) -> Option<(RECT, f32)> {
         let image = self.image.as_ref()?;
@@ -316,17 +329,14 @@ impl Preview {
         // Paint chrome AFTER the image so zoomed/panned images never bleed
         // over the toolbar, top tab strip, or bottom status bar.
         self.paint_chrome(hdc, &rc, &paint_rc);
+        let canvas_top = self.toolbar_h() + self.tab_h();
+        let canvas_bottom = rc.bottom - self.status_h();
         if self.focus.has_focus
             && self.focus.zone() == PreviewZone::Canvas
-            && paint_rc.bottom > TOOLBAR_H + TAB_H
-            && paint_rc.top < rc.bottom - STATUS_H
+            && paint_rc.bottom > canvas_top
+            && paint_rc.top < canvas_bottom
         {
-            let canvas_rc = RECT {
-                left: 1,
-                top: TOOLBAR_H + TAB_H + 1,
-                right: rc.right - 1,
-                bottom: rc.bottom - STATUS_H - 1,
-            };
+            let canvas_rc = canvas_focus_rect(rc.right, rc.bottom, self.dpi());
             draw_focus_ring(hdc, &canvas_rc);
         }
     }
@@ -590,7 +600,7 @@ impl Preview {
             );
 
             if self.focus.has_focus && self.focus.zone() == PreviewZone::Tabs {
-                let items = tab_focus_items(self.tabs.len(), rc.right);
+                let items = tab_focus_items(self.tabs.len(), rc.right, self.dpi());
                 if let Some(&(_, focus_rc)) = items.get(self.focus.index_for(PreviewZone::Tabs)) {
                     draw_focus_ring(hdc, &focus_rc);
                 }
