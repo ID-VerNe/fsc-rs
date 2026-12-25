@@ -1,6 +1,8 @@
 use super::dispatch::plan_capture_outcome;
 use super::hotkeys::{mode_for_slot, mode_label, vk_label};
-use super::output::{sanitize_filename_stem, save_rgba_to_path};
+use super::output::{
+    resolve_debug_png_path, sanitize_filename_stem, save_debug_png_to, save_rgba_to_path,
+};
 use super::tray::{render_tray_bgra, tray_icon_for, TrayLifecycle};
 use super::*;
 use crate::winvis::{Action, Role, WinEvent};
@@ -558,4 +560,77 @@ fn sanitize_filename_strips_control_chars_traversal_trailing_dots_and_reserved_n
         "2026-04-09_00004"
     );
     assert_eq!(sanitize_filename_stem("", ""), "capture");
+}
+
+#[test]
+fn resolve_debug_png_path_ignores_unset_empty_and_blank() {
+    assert_eq!(resolve_debug_png_path(None), None);
+    assert_eq!(resolve_debug_png_path(Some("")), None);
+    assert_eq!(resolve_debug_png_path(Some("   ")), None);
+    assert_eq!(resolve_debug_png_path(Some("\t\r\n ")), None);
+    assert_eq!(
+        resolve_debug_png_path(Some("C:/tmp/capture.png")),
+        Some(PathBuf::from("C:/tmp/capture.png"))
+    );
+    assert_eq!(
+        resolve_debug_png_path(Some("  C:/tmp/capture.png  ")),
+        Some(PathBuf::from("C:/tmp/capture.png"))
+    );
+}
+
+#[test]
+fn save_debug_png_to_skips_when_none_and_writes_valid_png_when_some() {
+    let dir = std::env::temp_dir().join(format!(
+        "fsc-rs-debug-png-test-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp test dir");
+
+    let img = crate::image::RgbaImage::from_raw(
+        2,
+        2,
+        vec![
+            255, 0, 0, 255, // red
+            0, 255, 0, 255, // green
+            0, 0, 255, 255, // blue
+            255, 255, 0, 255, // yellow
+        ],
+    )
+    .expect("valid 2x2 RGBA image");
+
+    // Disabled (None): returns Ok(false) and creates no files.
+    assert_eq!(save_debug_png_to(&img, None), Ok(false));
+    let entries_before: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .collect();
+    assert!(
+        entries_before.is_empty(),
+        "no file should be created when debug PNG is disabled"
+    );
+
+    // Enabled (Some(path)): writes a valid PNG matching the RGBA buffer.
+    let out_path = dir.join("debug.png");
+    assert_eq!(save_debug_png_to(&img, Some(&out_path)), Ok(true));
+    let bytes = std::fs::read(&out_path).expect("read written debug PNG");
+    assert!(
+        bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+        "output must have PNG signature"
+    );
+    let decoded = crate::image::RgbaImage::load_image(&out_path).expect("decode debug PNG");
+    assert_eq!(decoded, img);
+
+    // Zero-sized image fails gracefully without panicking or creating a file.
+    let zero_path = dir.join("zero.png");
+    let zero_img = crate::image::RgbaImage::new(0, 0);
+    assert!(save_debug_png_to(&zero_img, Some(&zero_path)).is_err());
+    assert!(
+        !zero_path.exists(),
+        "zero-sized image must not leave a file behind"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

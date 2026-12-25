@@ -36,8 +36,8 @@ pub(super) fn route_capture_output(
     vis: &mut VisState,
 ) {
     let image = bgr_to_rgba(r);
-    // Always leave a debug PNG behind for the harness when requested.
-    save_debug_png(r);
+    // Leave a debug PNG behind only when FSC_RS_OUT is explicitly set.
+    save_debug_png(&image);
 
     let dest = CaptureDest::from_setting(settings.capture_destination);
     let auto_copy = settings.auto_copy_to_clipboard.unwrap_or(false);
@@ -741,29 +741,53 @@ fn bgr_to_rgba(r: &crate::capture::overlay::CaptureResult) -> crate::image::Rgba
     out
 }
 
-fn save_debug_png(r: &crate::capture::overlay::CaptureResult) {
-    use image::ColorType;
+/// Normalise `FSC_RS_OUT` for capture debug PNG output: unset, empty, or
+/// whitespace-only values are treated as disabled so normal captures never
+/// write a debug PNG to disk.
+pub(super) fn resolve_debug_png_path(env: Option<&str>) -> Option<PathBuf> {
+    env.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Synchronously encode `image` as PNG to `path` when enabled, borrowing
+/// `image.data` directly without cloning or re-allocating pixel buffers.
+/// Returns `Ok(false)` when `path` is `None`, `Ok(true)` when written, and
+/// `Err` if the image is zero-sized, malformed, or cannot be written.
+pub(super) fn save_debug_png_to(
+    image: &crate::image::RgbaImage,
+    path: Option<&Path>,
+) -> Result<bool, String> {
+    let Some(path) = path else {
+        return Ok(false);
+    };
+    if image.width == 0 || image.height == 0 {
+        return Err("zero-sized image".to_string());
+    }
+    let width = u32::try_from(image.width).map_err(|_| "image width overflow".to_string())?;
+    let height = u32::try_from(image.height).map_err(|_| "image height overflow".to_string())?;
+    let img = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(
+        width,
+        height,
+        image.data.as_slice(),
+    )
+    .ok_or_else(|| "invalid RGBA buffer length".to_string())?;
+    img.save_with_format(path, image::ImageFormat::Png)
+        .map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+fn save_debug_png(image: &crate::image::RgbaImage) {
     // FSC_RS_OUT lets the test harness pick a distinct file per run.
-    let path = std::env::var_os("FSC_RS_OUT")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join("fsc-rs-capture.png"));
-    // Pixels are BGR (DIB order); image crate expects RGB.
-    let mut rgb = r.pixels.clone();
-    for px in rgb.chunks_exact_mut(3) {
-        px.swap(0, 2);
-    }
-    let img = image::RgbaImage::from_raw(r.width as u32, r.height as u32, {
-        let mut out = Vec::with_capacity((r.width * r.height * 4) as usize);
-        for p in rgb.chunks_exact(3) {
-            out.extend_from_slice(&[p[0], p[1], p[2], 255]);
+    let env = std::env::var_os("FSC_RS_OUT").and_then(|s| s.into_string().ok());
+    let path = resolve_debug_png_path(env.as_deref());
+    match save_debug_png_to(image, path.as_deref()) {
+        Ok(true) => {
+            if let Some(path) = path {
+                println!("[capture] saved debug PNG: {}", path.display());
+            }
         }
-        out
-    });
-    if let Some(img) = img {
-        match img.save_with_format(&path, image::ImageFormat::Png) {
-            Ok(_) => println!("[capture] saved debug PNG: {}", path.display()),
-            Err(e) => eprintln!("[capture] PNG save failed: {e}"),
-        }
+        Ok(false) => {}
+        Err(e) => eprintln!("[capture] PNG save failed: {e}"),
     }
-    let _ = ColorType::Rgb8;
 }
