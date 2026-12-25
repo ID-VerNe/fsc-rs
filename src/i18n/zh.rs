@@ -687,4 +687,25 @@ pub const ZH: &[(&str, &str)] = &[
     ("a11y.window_hover", "{name}，{w} x {h} 像素"),
     ("a11y.unnamed_window", "窗口"),
     ("a11y.color_status", "颜色 {name}"),
+    // --- Auto-updater ---
+    ("tray.check_update", "检查更新..."),
+    ("tray.install_update", "安装更新 v{version}"),
+    ("update.caption", "FSC-rs 更新"),
+    ("update.checking", "正在检查更新，请稍候..."),
+    ("update.up_to_date", "当前已是最新版本（v{version}）。"),
+    (
+        "update.available_no_installer",
+        "发现新版本 v{version}。\n请前往发布页下载：{url}",
+    ),
+    (
+        "update.ready_confirm",
+        "FSC-rs v{version} 已下载并校验完成。\n是否立即安装？应用会自动重启。",
+    ),
+    ("update.balloon_title", "FSC-rs 更新已就绪"),
+    (
+        "update.balloon_body",
+        "版本 v{version} 已就绪。右键托盘图标并选择“安装更新”即可完成。",
+    ),
+    ("update.failed_manual", "检查更新失败：\n{error}"),
+    ("update.install_failed", "启动安装程序失败：\n{error}"),
 ];
