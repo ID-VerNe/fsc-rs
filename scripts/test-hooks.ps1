@@ -62,6 +62,55 @@ try {
     if ($pass.Code -ne 0) {
         $failures.Add('合规场景被误拦：钩子退出码非 0')
     }
+    & git reset -- -- $cleanFile
+
+    # ③ URL 白名单回归场景：放行合法精确域名/子域名/带端口 localhost/标点结尾/大写域名，拦截仿冒/userinfo/query/fragment/IP 子域/畸形 URL
+    Write-Output ''
+    Write-Output '===== 场景 3：URL 白名单回归（合法放行） ====='
+    $urlFixture = Join-Path $scratchDir 'selftest-url.txt'
+    $allowedUrls = @(
+        ('{0}://{1}' -f 'https', 'github.com/ID-VerNe/fsc-rs'),
+        ('{0}://{1}' -f 'https', 'docs.github.com/en'),
+        ('{0}://{1}' -f 'http', 'localhost:8080/health'),
+        ('{0}://{1}' -f 'http', '127.0.0.1:8080/health'),
+        ('{0}://{1}' -f 'https', 'GITHUB.COM/ID-VerNe/fsc-rs'),
+        ('{0}://{1}' -f 'https', 'github.com/ID-VerNe/fsc-rs]'),
+        ('{0}://{1}' -f 'https', 'github.com:')
+    )
+    foreach ($u in $allowedUrls) {
+        Set-Content -LiteralPath $urlFixture -Value "allowed url: $u" -Encoding UTF8
+        & git add -- $urlFixture
+        $res = Invoke-Hook
+        Write-Output "  [allow] $u => 退出码 $($res.Code)"
+        if ($res.Code -ne 0) {
+            $failures.Add("合法 URL 被误拦 ($u)：退出码 $($res.Code)")
+        }
+        & git reset -q -- $urlFixture
+    }
+
+    Write-Output ''
+    Write-Output '===== 场景 4：URL 白名单回归（违规拦截） ====='
+    $rejectedUrls = @(
+        ('{0}://{1}' -f 'https', 'example-github.com/canary'),
+        ('{0}://{1}' -f 'https', 'canary.invalid@github.com/test'),
+        ('{0}://{1}' -f 'https', 'internal.corp?x=github.com'),
+        ('{0}://{1}' -f 'https', 'internal.corp#github.com'),
+        ('{0}://{1}' -f 'https', 'evil.127.0.0.1/test'),
+        ('{0}://{1}' -f 'https', '[invalid')
+    )
+    foreach ($u in $rejectedUrls) {
+        Set-Content -LiteralPath $urlFixture -Value "disallowed url: $u" -Encoding UTF8
+        & git add -- $urlFixture
+        $res = Invoke-Hook
+        Write-Output "  [block] $u => 退出码 $($res.Code)"
+        if ($res.Code -eq 0) {
+            $failures.Add("违规 URL 未被拦住 ($u)：退出码为 0")
+        }
+        if ($res.Output -notmatch 'POLICY:') {
+            $failures.Add("违规 URL 缺少 POLICY 原因行 ($u)")
+        }
+        & git reset -q -- $urlFixture
+    }
 
     Write-Output ''
     if ($failures.Count -gt 0) {

@@ -132,6 +132,8 @@ struct Overlay {
     /// Tip window shown during the run.
     tip_hwnd: HWND,
     announcer: crate::a11y::ThrottledAnnouncer,
+    /// Per-session cache of DWM/Win32 window bounds and process-ID queries.
+    query_cache: hit::WindowQueryCache,
 }
 
 thread_local! {
@@ -201,6 +203,7 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
             atom_space: 0,
             tip_hwnd: std::ptr::null_mut(),
             announcer: crate::a11y::ThrottledAnnouncer::default_overlay(),
+            query_cache: hit::WindowQueryCache::new(),
         });
 
         SOV.with(|cell| {
@@ -384,14 +387,6 @@ unsafe fn force_foreground(hwnd: HWND, d: DesktopRect) {
 
 // --- hover / rubber band ----------------------------------------------------
 
-/// Returns true if `hwnd` belongs to our own process (our overlay, main
-/// panel, hidden shell, etc.).
-unsafe fn is_own_process_window(hwnd: HWND) -> bool {
-    let mut pid: u32 = 0;
-    GetWindowThreadProcessId(hwnd, &mut pid);
-    pid != 0 && pid == std::process::id()
-}
-
 /// Clone `region` (screen coords) and offset it into overlay client coords
 /// (`(-desktop.left, -desktop.top)`) for negative-origin multi-monitor setups.
 unsafe fn clone_region_to_client(region: HRGN, desktop: DesktopRect) -> HRGN {
@@ -424,11 +419,11 @@ unsafe fn build_grid(ov: &mut Overlay) {
             let cy = d.top + ry * GRID_TILE + GRID_TILE / 2;
             let pt = POINT { x: cx, y: cy };
             let hwnd = WindowFromPoint(pt);
-            if hwnd.is_null() || hwnd == ov.hwnd || is_own_process_window(hwnd) {
+            if hwnd.is_null() || hwnd == ov.hwnd || ov.query_cache.is_own_process(hwnd) {
                 continue;
             }
             // Only keep windows with usable bounds (the pick gate).
-            let (rect, _) = hit::visible_bounds(hwnd);
+            let (rect, _) = ov.query_cache.visible_bounds(hwnd);
             if rect.right > rect.left && rect.bottom > rect.top {
                 ov.grid[(ry * cols + rx) as usize] = Some(hwnd);
             }
@@ -436,20 +431,15 @@ unsafe fn build_grid(ov: &mut Overlay) {
     }
 }
 
-/// Grid lookup: the window item whose cell contains the point. The
-/// original's `FUN_008997fc` maps a point to an item via the grid +
-/// neighbour propagation; we take the cell's hwnd directly (the tile is
-/// small enough that a point near a cell edge still resolves to the
-/// window it is visually over in almost all cases).
-unsafe fn pick_object(ov: &Overlay, sx: i32, sy: i32) -> Option<WindowItem> {
+/// Look up the precomputed grid cell's HWND at screen point `(sx, sy)`.
+fn grid_hwnd(ov: &Overlay, sx: i32, sy: i32) -> Option<HWND> {
     let rx = (sx - ov.desktop.left) / GRID_TILE;
     let ry = (sy - ov.desktop.top) / GRID_TILE;
     if rx < 0 || ry < 0 || rx >= ov.grid_cols {
         return None;
     }
     let idx = (ry * ov.grid_cols + rx) as usize;
-    let hwnd = ov.grid.get(idx).copied().flatten()?;
-    hit::item_for(hwnd)
+    ov.grid.get(idx).copied().flatten()
 }
 
 unsafe fn update_hover(ov: &mut Overlay, sx: i32, sy: i32) {
@@ -460,9 +450,9 @@ unsafe fn update_hover(ov: &mut Overlay, sx: i32, sy: i32) {
     match ov.mode {
         Mode::Auto => {
             let prev = ov.hovered.as_ref().map(|i| i.hwnd);
-            let next = pick_object(ov, sx, sy);
-            let next_hwnd = next.as_ref().map(|i| i.hwnd);
+            let next_hwnd = grid_hwnd(ov, sx, sy);
             if prev != next_hwnd {
+                let next = next_hwnd.and_then(|h| ov.query_cache.item_for(h));
                 drop(ov.hovered.take());
                 ov.hovered = next;
                 repaint(ov);

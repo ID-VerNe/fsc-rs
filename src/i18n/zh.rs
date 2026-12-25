@@ -112,6 +112,10 @@ pub const ZH: &[(&str, &str)] = &[
     ("prev.tab_unnamed", "标签页 {n}"),
     ("prev.tab_clipboard", "剪贴板 {n}"),
     ("prev.sel_menu", "选区：{name}"),
+    (
+        "prev.confirm_discard_msg",
+        "打开的标签页中有未保存的编辑。是否放弃更改并关闭？",
+    ),
     ("err.open_file", "无法打开"),
     ("err.open_image", "无法打开图像：\n"),
     ("err.clipboard_empty", "剪贴板中没有图像。"),
@@ -123,6 +127,13 @@ pub const ZH: &[(&str, &str)] = &[
     ("draw.cancel", "取消"),
     ("draw.ok_tip", "应用并关闭  [Ctrl+S]"),
     ("draw.cancel_tip", "不应用并关闭  [Esc]"),
+    ("draw.confirm_discard_title", "未保存的更改"),
+    (
+        "draw.confirm_discard_msg",
+        "您有未保存的批注。是否放弃更改并关闭？",
+    ),
+    ("draw.discard", "放弃"),
+    ("draw.keep_editing", "继续编辑"),
     ("draw.col_image", "图像"),
     ("draw.col_zoom", "缩放"),
     ("draw.zoom_fit", "适应"),
@@ -385,6 +396,10 @@ pub const ZH: &[(&str, &str)] = &[
     ),
     ("err.print_failed", "无法打印图像。"),
     ("err.open_last_location_empty", "尚无已保存的文件位置。"),
+    (
+        "err.explorer_not_found",
+        "无法在 Windows 系统目录中找到资源管理器（explorer.exe）。",
+    ),
     ("countdown.cancel_hint", "按 Esc 取消"),
     // --- Accessibility (UI Automation names & live announcements) ---
     ("a11y.more_menu", "更多"),
