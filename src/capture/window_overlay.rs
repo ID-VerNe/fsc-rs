@@ -810,29 +810,40 @@ unsafe fn accept_single(ov: &mut Overlay, backdrop: u32) {
         return;
     }
     // The work DIB covers the virtual desktop; index by screen - origin.
-    let dl = l - ov.desktop.left;
-    let dt = t - ov.desktop.top;
+    let dl = l.saturating_sub(ov.desktop.left);
+    let dt = t.saturating_sub(ov.desktop.top);
+    let dr = r.saturating_sub(ov.desktop.left);
+    let db = b.saturating_sub(ov.desktop.top);
     let stride = ov.work_stride;
 
     // For a plain rect region the crop is a straight memcopy: skip the
     // temp DIB entirely (the common case).
     if item.kind == crate::capture::hit::ShapeKind::Rect {
-        let mut pixels = vec![0u8; (w as usize) * (h as usize) * 3];
-        for row in 0..h as usize {
-            let src = ov
-                .work_bits
-                .add((dt as usize + row) * stride + (dl as usize) * 3);
-            std::ptr::copy_nonoverlapping(
-                src,
-                pixels.as_mut_ptr().add(row * w as usize * 3),
-                w as usize * 3,
-            );
+        if ov.work_bits.is_null() {
+            return;
         }
+        let Some(buf_len) = crate::capture::dib_copy::dib_byte_len(stride, ov.desktop.height)
+        else {
+            return;
+        };
+        let work_slice = std::slice::from_raw_parts(ov.work_bits as *const u8, buf_len);
+        let Some((clamped, pixels)) = crate::capture::dib_copy::crop_dib_rect_24(
+            work_slice,
+            stride,
+            ov.desktop.width,
+            ov.desktop.height,
+            dl,
+            dt,
+            dr,
+            db,
+        ) else {
+            return;
+        };
         ov.result = Some(CaptureResult {
-            left: l,
-            top: t,
-            width: w,
-            height: h,
+            left: ov.desktop.left + clamped.l,
+            top: ov.desktop.top + clamped.t,
+            width: clamped.width(),
+            height: clamped.height(),
             pixels,
         });
         return;

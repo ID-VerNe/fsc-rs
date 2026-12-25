@@ -829,27 +829,36 @@ unsafe fn draw_band_rect(ov: &Overlay, l: i32, t: i32, r: i32, b: i32) {
 /// Restore the label area from the clean master.
 unsafe fn restore_label_area(ov: &mut Overlay) {
     let (l, t, r, b) = ov.label_rect;
+    ov.label_rect = (NOT_SET, NOT_SET, NOT_SET, NOT_SET);
     if l == NOT_SET {
         return;
     }
-    let w = r - l + 1;
-    let h = b - t + 1;
-    if w <= 0 || h <= 0 {
+    if ov.master_bits == 0 || ov.work_bits_ptr.is_null() {
         return;
     }
-    // Copy master pixels back into the work DIB.
-    let src = (ov.master_bits as *const u8).add((t as usize) * ov.master_stride + (l as usize) * 3);
-    let dst = ov
-        .work_bits_ptr
-        .add((t as usize) * ov.work_stride + (l as usize) * 3);
-    for row in 0..h as usize {
-        std::ptr::copy_nonoverlapping(
-            src.add(row * ov.master_stride),
-            dst.add(row * ov.work_stride),
-            (w as usize) * 3,
-        );
-    }
-    ov.label_rect = (NOT_SET, NOT_SET, NOT_SET, NOT_SET);
+    let Some(master_len) =
+        crate::capture::dib_copy::dib_byte_len(ov.master_stride, ov.desktop.height)
+    else {
+        return;
+    };
+    let Some(work_len) = crate::capture::dib_copy::dib_byte_len(ov.work_stride, ov.desktop.height)
+    else {
+        return;
+    };
+    let master = std::slice::from_raw_parts(ov.master_bits as *const u8, master_len);
+    let work = std::slice::from_raw_parts_mut(ov.work_bits_ptr, work_len);
+    let _ = crate::capture::dib_copy::restore_dib_rect_24(
+        master,
+        ov.master_stride,
+        work,
+        ov.work_stride,
+        ov.desktop.width,
+        ov.desktop.height,
+        l,
+        t,
+        r,
+        b,
+    );
 }
 
 /// Size label: "W x H" outside the selection, pale-yellow background,
@@ -925,7 +934,17 @@ unsafe fn draw_size_label(ov: &mut Overlay) {
     windows_sys::Win32::Graphics::Gdi::DeleteObject(grey as _);
 
     windows_sys::Win32::Graphics::Gdi::SelectObject(dc, old_font);
-    ov.label_rect = (lx - 2, ly - 2, lx + tw + 2, ly + th + 2);
+    ov.label_rect = match crate::capture::dib_copy::clamp_inclusive_rect(
+        lx.saturating_sub(2),
+        ly.saturating_sub(2),
+        lx.saturating_add(tw).saturating_add(2),
+        ly.saturating_add(th).saturating_add(2),
+        ov.desktop.width,
+        ov.desktop.height,
+    ) {
+        Some(rect) => rect.as_ltrb(),
+        None => (NOT_SET, NOT_SET, NOT_SET, NOT_SET),
+    };
 }
 
 /// An axis-aligned rectangle in client (= desktop-relative) coordinates.
