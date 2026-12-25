@@ -815,15 +815,13 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     true
                 }
                 b'C' | b'c' if ctrl => {
-                    let had_selection = p.sel.filter(|s| !s.is_empty()).is_some();
                     let copied = p.copy_image_or_selection(false);
                     if !copied {
                         p.notify_copy_failed();
                     }
-                    // Issue #52/#78: close after a selection copy succeeds;
-                    // copying the whole image without a selection keeps the
-                    // preview open so a stray Ctrl+C never dismisses it.
-                    p.request_close_after_copy(copied && had_selection);
+                    // Close the current tab (or the preview window if it is
+                    // the last tab) after copying its image to the clipboard.
+                    p.request_close_after_copy(copied);
                     true
                 }
                 b'X' | b'x' if ctrl => {

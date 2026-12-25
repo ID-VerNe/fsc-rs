@@ -313,9 +313,9 @@ fn preview_for_test(image: Option<RgbaImage>) -> Preview {
     }
 }
 
-/// Issue #52: Ctrl+C closes the preview only after a successful copy. The
-/// close goes through the existing destroy path; a failed copy must leave
-/// the window open.
+/// After a successful Ctrl+C copy, close the current tab; when it is the
+/// last tab (or there are no tabs), close the preview window. A failed copy
+/// must leave the tab and window open.
 #[test]
 fn ctrl_closes_the_preview_only_on_a_successful_copy() {
     let mut p = preview_for_test(Some(RgbaImage::new(8, 4)));
@@ -326,6 +326,20 @@ fn ctrl_closes_the_preview_only_on_a_successful_copy() {
     let mut failed = preview_for_test(None);
     failed.request_close_after_copy(false);
     assert!(!failed.closed, "a failed copy must not close the preview");
+
+    let mut multi = preview_for_test(Some(RgbaImage::new(8, 4)));
+    multi.tabs = vec![
+        Tab::new("t1".into(), RgbaImage::new(8, 4)),
+        Tab::new("t2".into(), RgbaImage::new(4, 4)),
+    ];
+    multi.active_tab = 1;
+    multi.request_close_after_copy(true);
+    assert!(!multi.closed, "closing one of two tabs keeps preview open");
+    assert_eq!(multi.tabs.len(), 1);
+    assert_eq!(multi.active_tab, 0);
+
+    multi.request_close_after_copy(true);
+    assert!(multi.closed, "closing the last tab closes the preview");
 }
 
 /// Issue #52: `copy_selection` reports failure before touching the

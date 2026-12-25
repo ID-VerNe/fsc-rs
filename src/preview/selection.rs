@@ -256,7 +256,9 @@ impl Preview {
         self.tabs.remove(i);
         if self.tabs.is_empty() {
             self.closed = true;
-            unsafe { DestroyWindow(self.hwnd) };
+            if !self.hwnd.is_null() {
+                unsafe { DestroyWindow(self.hwnd) };
+            }
             return;
         }
         let next = self.active_tab.min(self.tabs.len() - 1);

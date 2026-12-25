@@ -509,11 +509,15 @@ impl Preview {
         }
     }
 
-    /// Issue #52: after a Ctrl+C copy, close the preview only when the DIB
-    /// was actually stored. The close reuses the existing `DestroyWindow` /
-    /// `WM_DESTROY` path; no third exit channel is added.
+    /// After a Ctrl+C copy succeeds, close the active tab (switching to an
+    /// adjacent tab if others remain, or destroying the preview window when it
+    /// was the last tab). A failed copy leaves the tab and window open.
     pub(super) fn request_close_after_copy(&mut self, copied: bool) {
         if !copied {
+            return;
+        }
+        if !self.tabs.is_empty() {
+            self.close_tab(self.active_tab);
             return;
         }
         self.closed = true;
