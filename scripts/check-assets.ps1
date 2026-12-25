@@ -80,7 +80,7 @@ foreach ($rel in $files) {
 
     $relFwd = $rel -replace '\\', '/'
     $ext = [System.IO.Path]::GetExtension($relFwd).TrimStart('.').ToLowerInvariant()
-    $item = Get-Item -LiteralPath $full
+    $item = Get-Item -LiteralPath $full -Force
 
     # 扩展名硬拒绝
     if ($ext -in $hardExt) {
@@ -135,15 +135,24 @@ foreach ($rel in $files) {
         $violations++
     }
     foreach ($m in [regex]::Matches($text, $urlRegex)) {
-        $url = $m.Value.TrimEnd('.', ',', ';', ')')
-        $hostName = $url
-        if ($hostName -match '://') { $hostName = ($hostName -split '://', 2)[1] }
-        if ($hostName -match '/') { $hostName = ($hostName -split '/', 2)[0] }
+        $url = $m.Value.TrimEnd('.', ',', ';', ')', ']', ':')
+        [System.Uri]$uri = $null
         $hostOk = $false
-        foreach ($wl in $urlWhitelist) {
-            if ($hostName -eq $wl -or $hostName.EndsWith(".$wl") -or $hostName.EndsWith($wl)) {
-                $hostOk = $true
-                break
+        if (
+            [System.Uri]::TryCreate($url, [System.UriKind]::Absolute, [ref]$uri) -and
+            ($uri.Scheme -eq 'http' -or $uri.Scheme -eq 'https') -and
+            [string]::IsNullOrEmpty($uri.UserInfo) -and
+            -not [string]::IsNullOrEmpty($uri.Host)
+        ) {
+            $hostName = $uri.Host.ToLowerInvariant()
+            foreach ($wl in $urlWhitelist) {
+                $wlLower = $wl.ToLowerInvariant()
+                [System.Net.IPAddress]$wlIp = $null
+                $wlIsIp = [System.Net.IPAddress]::TryParse($wlLower, [ref]$wlIp)
+                if ($hostName -eq $wlLower -or (-not $wlIsIp -and $hostName.EndsWith(".$wlLower"))) {
+                    $hostOk = $true
+                    break
+                }
             }
         }
         if (-not $hostOk) {
