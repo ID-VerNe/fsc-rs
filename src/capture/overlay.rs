@@ -672,6 +672,7 @@ fn crop_rect(
 
 /// Validated, clamped 24-bpp DIB sub-rectangle copy parameters guaranteed to
 /// stay within both source and destination buffer bounds.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ClampedCopy24 {
     x_bytes: usize,
@@ -683,6 +684,7 @@ struct ClampedCopy24 {
 /// Clamp a signed inclusive rectangle `(l, t, r, b)` to a `buf_w x buf_h`
 /// 24-bpp DIB and validate that every copied row stays within `src_stride`,
 /// `dst_stride`, and both full buffer byte extents without overflow.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn clamp_copy_rect_24bpp(
     l: i32,
@@ -1043,26 +1045,29 @@ unsafe fn restore_label_area(ov: &mut Overlay) {
     if l == NOT_SET || ov.master_bits == 0 || ov.work_bits_ptr.is_null() {
         return;
     }
-    let Some(plan) = clamp_copy_rect_24bpp(
+    let Some(master_len) =
+        crate::capture::dib_copy::dib_byte_len(ov.master_stride, ov.desktop.height)
+    else {
+        return;
+    };
+    let Some(work_len) = crate::capture::dib_copy::dib_byte_len(ov.work_stride, ov.desktop.height)
+    else {
+        return;
+    };
+    let master = std::slice::from_raw_parts(ov.master_bits as *const u8, master_len);
+    let work = std::slice::from_raw_parts_mut(ov.work_bits_ptr, work_len);
+    let _ = crate::capture::dib_copy::restore_dib_rect_24(
+        master,
+        ov.master_stride,
+        work,
+        ov.work_stride,
+        ov.desktop.width,
+        ov.desktop.height,
         l,
         t,
         r,
         b,
-        ov.desktop.width,
-        ov.desktop.height,
-        ov.master_stride,
-        ov.work_stride,
-    ) else {
-        return;
-    };
-    // Copy master pixels back into the work DIB (offsets validated by plan).
-    let src_base = ov.master_bits as *const u8;
-    for row in 0..plan.height {
-        let y = plan.top + row;
-        let src = src_base.add(y * ov.master_stride + plan.x_bytes);
-        let dst = ov.work_bits_ptr.add(y * ov.work_stride + plan.x_bytes);
-        std::ptr::copy_nonoverlapping(src, dst, plan.row_bytes);
-    }
+    );
 }
 
 /// Size label: "W x H" outside the selection, pale-yellow background,
@@ -1138,7 +1143,17 @@ unsafe fn draw_size_label(ov: &mut Overlay) {
     windows_sys::Win32::Graphics::Gdi::DeleteObject(grey as _);
 
     windows_sys::Win32::Graphics::Gdi::SelectObject(dc, old_font);
-    ov.label_rect = (lx - 2, ly - 2, lx + tw + 2, ly + th + 2);
+    ov.label_rect = match crate::capture::dib_copy::clamp_inclusive_rect(
+        lx.saturating_sub(2),
+        ly.saturating_sub(2),
+        lx.saturating_add(tw).saturating_add(2),
+        ly.saturating_add(th).saturating_add(2),
+        ov.desktop.width,
+        ov.desktop.height,
+    ) {
+        Some(rect) => rect.as_ltrb(),
+        None => (NOT_SET, NOT_SET, NOT_SET, NOT_SET),
+    };
 }
 
 /// An axis-aligned rectangle in client (= desktop-relative) coordinates.
