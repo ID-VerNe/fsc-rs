@@ -3845,3 +3845,36 @@ fn roi_sampling_objects_4k_performance() {
         elapsed
     );
 }
+
+#[test]
+fn board_handle_tol_meets_24px_minimum_and_handles_small_rects() {
+    let mut b = Board::new();
+    assert!(
+        b.handle_tol() >= crate::dpi::MIN_HANDLE_TOL_F32,
+        "handle_tol {} must be >= 12.0 logical px (24x24 hit box)",
+        b.handle_tol()
+    );
+
+    // Pressing at the outer edge of the 24x24 logical px hit box (±12 px)
+    // must still initiate a handle resize.
+    b.objects.push(rect_obj(100.0, 100.0, 200.0, 200.0));
+    b.selected = vec![0];
+    b.on_pointer_down(egui::pos2(200.0 + 12.0, 200.0 + 12.0), false);
+    assert_eq!(b.state, State::Resizing);
+    b.on_pointer_up(egui::pos2(200.0 + 12.0, 200.0 + 12.0));
+
+    // Small object (20x20 < 48 logical px): clicking each of the 8 handle
+    // centers must grab that exact handle deterministically.
+    let mut small = Board::new();
+    small.objects.push(rect_obj(40.0, 40.0, 60.0, 60.0));
+    small.selected = vec![0];
+    let r = small.selection_rect().unwrap();
+    for (id, &(fx, fy)) in crate::editor::model::HANDLES.iter().enumerate() {
+        let c = egui::pos2(r.min.x + fx * r.width(), r.min.y + fy * r.height());
+        assert_eq!(
+            crate::editor::model::handle_at(r, c, small.handle_tol()),
+            Some(id),
+            "small object handle {id} must resolve to itself"
+        );
+    }
+}

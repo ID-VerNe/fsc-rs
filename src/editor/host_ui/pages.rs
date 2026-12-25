@@ -514,7 +514,7 @@ impl Page {
             {
                 changed = true;
             }
-            let shadow_btn = ui.small_button("…");
+            let shadow_btn = min_target_button(ui, "…");
             let shadow_tip = crate::i18n::t("dlg.shadow_options");
             shadow_btn.widget_info(|| {
                 egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), shadow_tip)
@@ -631,7 +631,7 @@ impl Page {
                 ("C", "align.center", Align::Center),
                 ("R", "align.right", Align::Right),
             ] {
-                let resp = ui.selectable_label(ts.align == a, label);
+                let resp = min_target_toggle(ui, ts.align == a, label);
                 link_labeled_option(&resp, label_id, align_lbl, crate::i18n::t(key));
                 if resp.clicked() {
                     ts.align = a;
@@ -719,7 +719,7 @@ impl Page {
                 ("M", "size.medium", 1),
                 ("L", "size.large", 2),
             ] {
-                let resp = ui.selectable_label(bs.size_level == lvl, label);
+                let resp = min_target_toggle(ui, bs.size_level == lvl, label);
                 link_labeled_option(&resp, label_id, size_lbl, crate::i18n::t(key));
                 if resp.clicked() {
                     bs.size_level = lvl;
@@ -1154,7 +1154,7 @@ impl Page {
                                 let idx = row * 3 + col;
                                 let sel = self.expand.anchor == idx;
                                 let anchor_btn = ui.add_sized(
-                                    [22.0, 18.0],
+                                    EXPAND_ANCHOR_BTN_SIZE,
                                     egui::Button::new(if sel { "*" } else { "." }).selected(sel),
                                 );
                                 let anchor_name = crate::i18n::t(ANCHOR_KEYS[idx as usize]);
@@ -1332,7 +1332,7 @@ impl Page {
                             let name = crate::i18n::t(key);
                             if ui
                                 .add_sized(
-                                    [92.0, 22.0],
+                                    [92.0, crate::dpi::MIN_TARGET_F32],
                                     egui::Button::new(format!("{}  {name}", i + 1)),
                                 )
                                 .clicked()
@@ -1407,6 +1407,28 @@ pub(super) const CURSOR_KEYS: [&str; 19] = [
     "cursor.17",
     "cursor.18",
 ];
+
+/// Minimum target size for Expand Canvas 3×3 anchor grid buttons (WCAG 2.2 SC 2.5.8).
+pub(super) const EXPAND_ANCHOR_BTN_SIZE: [f32; 2] =
+    [crate::dpi::MIN_TARGET_F32, crate::dpi::MIN_TARGET_F32];
+
+/// Compact action button enforcing at least 24×24 logical px pointer target.
+pub(super) fn min_target_button(ui: &mut Ui, label: &str) -> egui::Response {
+    ui.add_sized(
+        [crate::dpi::MIN_TARGET_F32, crate::dpi::MIN_TARGET_F32],
+        egui::Button::new(label),
+    )
+}
+
+/// Compact toggle button enforcing at least 24×24 logical px pointer target.
+pub(super) fn min_target_toggle(ui: &mut Ui, selected: bool, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::selectable(selected, label).min_size(egui::vec2(
+            crate::dpi::MIN_TARGET_F32,
+            crate::dpi::MIN_TARGET_F32,
+        )),
+    )
+}
 
 /// Render a compact 10-pt muted field label and associate it with its paired
 /// input control via `Response::labelled_by`, preserving the 24-px option strip

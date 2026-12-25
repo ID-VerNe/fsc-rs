@@ -35,11 +35,12 @@ impl Board {
         self.objects.iter().rposition(|o| o.hit_test(ip, tol))
     }
 
-    /// Handle hit tolerance in widget points: half the drawn box plus the
-    /// grab margin. The handle box stays a constant screen size, so this
-    /// does not scale with zoom.
-    fn handle_tol(&self) -> f32 {
-        HANDLE_BOX / 2.0 + HANDLE_GRAB
+    /// Handle hit tolerance in logical points: half the drawn box plus the
+    /// grab margin, clamped to at least [`crate::dpi::MIN_HANDLE_TOL_F32`]
+    /// (12.0 logical px -> 24×24 logical px hit box). The handle box stays a
+    /// constant logical screen size, so this does not scale with zoom.
+    pub fn handle_tol(&self) -> f32 {
+        (HANDLE_BOX / 2.0 + HANDLE_GRAB).max(crate::dpi::MIN_HANDLE_TOL_F32)
     }
 
     /// Click-select (spec 05 §3.2): exclusive by default; Ctrl/Shift keeps
@@ -328,14 +329,16 @@ impl Board {
         self.pointer_held = true;
         self.press_local = p;
 
-        // 1. A handle on the current selection beats everything else.
-        if let Some(r) = self.selection_rect() {
-            let sr = self.to_screen_rect(r);
-            if let Some(h) = handle_at(sr, p, self.handle_tol()) {
-                self.resize_handle = h;
-                self.resize_start_bbox = Some(r);
-                self.state = State::Resizing;
-                return;
+        // 1. A handle on the current selection beats everything else in Select mode.
+        if self.tool == Tool::Select {
+            if let Some(r) = self.selection_rect() {
+                let sr = self.to_screen_rect(r);
+                if let Some(h) = handle_at(sr, p, self.handle_tol()) {
+                    self.resize_handle = h;
+                    self.resize_start_bbox = Some(r);
+                    self.state = State::Resizing;
+                    return;
+                }
             }
         }
 
