@@ -126,6 +126,7 @@ fn dummy_dialog_runtime() -> Box<DialogRuntime> {
         error_label: std::ptr::null_mut(),
         bg_brush: std::ptr::null_mut(),
         state: SettingsDialogState::from_settings(&ProgramSettings::default()),
+        hotkey_statuses: [HotkeyRegStatus::Unassigned; 15],
         active_tab: 0,
         tab_pages: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
         capture,
@@ -267,6 +268,7 @@ fn settings_dialog_i18n_keys_resolve_in_both_languages() {
     keys.extend(HOTKEY_SLOT_NAMES.iter().copied());
     keys.push(ValidationError::InvalidDelay.message_key());
     keys.push(ValidationError::EmptyFilenameTemplate.message_key());
+    keys.push(ValidationError::DuplicateHotkey.message_key());
     keys.extend([
         "settings.tab.capture",
         "settings.tab.output",
@@ -278,6 +280,8 @@ fn settings_dialog_i18n_keys_resolve_in_both_languages() {
         "settings.hotkeys.modifiers_group",
         "settings.hotkeys.key_label",
         "settings.hotkeys.none",
+        "settings.hotkeys.status_registered",
+        "settings.hotkeys.status_failed",
         "settings.btn.ok",
         "settings.btn.cancel",
     ]);
@@ -289,4 +293,73 @@ fn settings_dialog_i18n_keys_resolve_in_both_languages() {
             assert_ne!(val, key, "{key} leaked in {lang:?}");
         }
     }
+}
+
+#[test]
+fn find_duplicate_hotkey_ignores_unassigned_and_detects_conflicts() {
+    let mut hotkeys = [(0u8, 0u8); 15];
+    // Multiple unassigned (0, 0) slots must never trigger a duplicate error.
+    assert_eq!(find_duplicate_hotkey(&hotkeys), None);
+
+    // Non-zero modifier with vk == 0 is still unassigned and ignored.
+    hotkeys[0] = (2, 0);
+    hotkeys[1] = (2, 0);
+    assert_eq!(find_duplicate_hotkey(&hotkeys), None);
+
+    // Distinct assigned bindings pass cleanly.
+    hotkeys[0] = (1, 0x41); // Alt+A
+    hotkeys[1] = (2, 0x41); // Ctrl+A
+    hotkeys[2] = (1, 0x42); // Alt+B
+    assert_eq!(find_duplicate_hotkey(&hotkeys), None);
+
+    // Duplicate assigned binding across distinct slots is detected.
+    hotkeys[7] = (1, 0x41); // Alt+A
+    assert_eq!(find_duplicate_hotkey(&hotkeys), Some((0, 7)));
+
+    // Clearing the conflicting slot resolves the duplicate.
+    hotkeys[7] = (0, 0);
+    assert_eq!(find_duplicate_hotkey(&hotkeys), None);
+}
+
+#[test]
+fn duplicate_hotkey_validation_error_routes_to_hotkeys_tab() {
+    let err = ValidationError::DuplicateHotkey;
+    assert_eq!(err.tab_index(), 3);
+    assert_eq!(err.message_key(), "settings.err.duplicate_hotkey");
+}
+
+#[test]
+fn format_hotkey_listbox_row_renders_status_suffixes() {
+    let slot_name = crate::i18n::t(HOTKEY_SLOT_NAMES[0]);
+    let reg_tag = crate::i18n::t("settings.hotkeys.status_registered");
+    let fail_tag = crate::i18n::t("settings.hotkeys.status_failed");
+
+    let unassigned = format_hotkey_listbox_row(0, (0, 0), HotkeyRegStatus::Unassigned);
+    assert!(unassigned.starts_with(slot_name));
+    assert!(!unassigned.contains(reg_tag));
+    assert!(!unassigned.contains(fail_tag));
+
+    // Even if a stale status is passed for an unassigned (0, 0) slot, omit the suffix.
+    let unassigned_stale = format_hotkey_listbox_row(0, (0, 0), HotkeyRegStatus::Registered);
+    assert_eq!(unassigned_stale, unassigned);
+
+    // Edited slot with cleared status omits the suffix until reload confirms registration.
+    let edited = format_hotkey_listbox_row(0, (1, 0x41), HotkeyRegStatus::Unassigned);
+    assert!(edited.contains("Alt+A"));
+    assert!(!edited.contains(reg_tag));
+    assert!(!edited.contains(fail_tag));
+
+    let registered = format_hotkey_listbox_row(0, (1, 0x41), HotkeyRegStatus::Registered);
+    assert!(registered.contains("Alt+A"));
+    assert!(registered.contains(reg_tag));
+
+    let failed_zero = format_hotkey_listbox_row(0, (1, 0x41), HotkeyRegStatus::Failed(0));
+    assert!(failed_zero.contains("Alt+A"));
+    assert!(failed_zero.contains(fail_tag));
+    assert!(!failed_zero.contains("(0)"));
+
+    let failed_code = format_hotkey_listbox_row(0, (1, 0x41), HotkeyRegStatus::Failed(1409));
+    assert!(failed_code.contains("Alt+A"));
+    assert!(failed_code.contains(fail_tag));
+    assert!(failed_code.contains("(1409)"));
 }

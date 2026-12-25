@@ -13,6 +13,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::{IconSize, SingleKeyShortcutMode};
 use crate::i18n::t;
+use crate::shell::HotkeyRegStatus;
 
 use super::controls::{
     add_combo_items, create_ctrl_tracked, get_window_string, is_checked, set_checked,
@@ -22,9 +23,9 @@ use super::controls::{
     LB_GETCURSEL, LB_INSERTSTRING, LB_SETCURSEL,
 };
 use super::model::{
-    destination_from_index, destination_index, format_from_index, format_hotkey_localized,
+    destination_from_index, destination_index, format_from_index, format_hotkey_listbox_row,
     format_index, language_from_index, language_index, validate_inputs, SettingsDialogState,
-    ValidationError, DESTINATIONS, FORMATS, HOTKEY_SLOT_NAMES, LANGUAGES, VK_CHOICES,
+    ValidationError, DESTINATIONS, FORMATS, LANGUAGES, VK_CHOICES,
 };
 use super::DialogRuntime;
 
@@ -55,7 +56,7 @@ pub(super) struct GeneralControls {
 
 #[derive(Clone, Copy)]
 pub(super) struct HotkeyControls {
-    lb_hotkeys: HWND,
+    pub(super) lb_hotkeys: HWND,
     chk_hk_ctrl: HWND,
     chk_hk_alt: HWND,
     chk_hk_shift: HWND,
@@ -551,6 +552,7 @@ pub(super) unsafe fn build_hotkeys_tab(
     font: HFONT,
     dpi: i32,
     init: &SettingsDialogState,
+    hotkey_statuses: &[HotkeyRegStatus; 15],
 ) -> (HotkeyControls, Vec<HWND>) {
     // --- Tab 3: Hotkeys ---
     let lbl_hotkeys = create_ctrl_tracked(
@@ -582,11 +584,7 @@ pub(super) unsafe fn build_hotkeys_tab(
         font,
     );
     for i in 0..15 {
-        let line = format!(
-            "{}  ->  {}",
-            t(HOTKEY_SLOT_NAMES[i]),
-            format_hotkey_localized(init.hotkeys[i].0, init.hotkeys[i].1)
-        );
+        let line = format_hotkey_listbox_row(i, init.hotkeys[i], hotkey_statuses[i]);
         let w = crate::i18n::wide_nul(&line);
         SendMessageW(lb_hotkeys, LB_ADDSTRING, 0, w.as_ptr() as LPARAM);
     }
@@ -891,13 +889,14 @@ pub(super) fn read_hotkey_slot_edit(
     }
 }
 
-pub(super) fn update_hotkey_listbox_row(controls: HotkeyControls, idx: usize, slot: (u8, u8)) {
+pub(super) fn update_hotkey_listbox_row(
+    controls: HotkeyControls,
+    idx: usize,
+    slot: (u8, u8),
+    status: HotkeyRegStatus,
+) {
     unsafe {
-        let line = format!(
-            "{}  ->  {}",
-            t(HOTKEY_SLOT_NAMES[idx]),
-            format_hotkey_localized(slot.0, slot.1)
-        );
+        let line = format_hotkey_listbox_row(idx, slot, status);
         let w = crate::i18n::wide_nul(&line);
         SendMessageW(controls.lb_hotkeys, LB_DELETESTRING, idx, 0);
         SendMessageW(
