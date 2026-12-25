@@ -307,7 +307,7 @@ impl Page {
         col.label(
             RichText::new(crate::i18n::t("draw.col_zoom"))
                 .size(10.0)
-                .color(MUTED),
+                .color(muted),
         );
         let zoom_text = if self.board.fit {
             format!(

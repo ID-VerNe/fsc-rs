@@ -544,6 +544,8 @@ fn headless_page() -> Page {
         theme: Theme::default(),
         icon_size: IconSize::Small,
         themed: true,
+        ui_palette: crate::theme::ThemePalette::light_default(),
+        last_theme_gen: 0,
         canvas_size: Vec2::new(200.0, 200.0),
         emoji_picker: false,
         cursor_picker: false,
