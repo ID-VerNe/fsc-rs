@@ -1,0 +1,719 @@
+use std::mem;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Graphics::Gdi::{
+    DeleteDC, GetDeviceCaps, SetStretchBltMode, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, DIB_RGB_COLORS, HALFTONE, HDC, HORZRES, SRCCOPY, VERTRES,
+};
+use windows_sys::Win32::UI::Controls::Dialogs::{
+    PrintDlgW, PD_NOPAGENUMS, PD_NOSELECTION, PD_RETURNDC, PRINTDLGW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer, MB_ICONERROR};
+
+use crate::config::ProgramSettings;
+use crate::editor::host::{EditorHandle, Result as DrawResult};
+use crate::winvis::{VisState, WinEvent};
+
+use super::dispatch::apply_actions;
+use super::menu::CaptureDest;
+use super::{
+    reacquire_dispatch_after_preview, record_last_saved_path, release_dispatch_for_preview,
+    set_direct_draw_active, show_messagebox, DRAW_POLL_TIMER, LAST_SAVED_PATH,
+};
+
+/// Route an accepted capture according to `settings.capture_destination`,
+/// `settings.auto_copy_to_clipboard`, and `settings.preview_in_editor`
+/// (spec 04 §4.1).
+pub(super) fn route_capture_output(
+    settings: &mut ProgramSettings,
+    db_path: Option<&Path>,
+    r: &crate::capture::overlay::CaptureResult,
+    editor: &Option<EditorHandle>,
+    shell_hwnd: HWND,
+    panel: HWND,
+    vis: &mut VisState,
+) {
+    let image = bgr_to_rgba(r);
+    // Always leave a debug PNG behind for the harness when requested.
+    save_debug_png(r);
+
+    let dest = CaptureDest::from_setting(settings.capture_destination);
+    let auto_copy = settings.auto_copy_to_clipboard.unwrap_or(false);
+    let preview_after = settings.preview_in_editor.unwrap_or(false);
+
+    if auto_copy && dest != CaptureDest::Clipboard {
+        if crate::editor::clipboard::set_image_with_owner(
+            shell_hwnd,
+            &image.data,
+            image.width,
+            image.height,
+        ) {
+            println!(
+                "[output] auto-copied {}x{} to clipboard",
+                image.width, image.height
+            );
+        } else {
+            eprintln!("[output] auto-copy to clipboard failed");
+        }
+    }
+
+    match dest {
+        CaptureDest::Editor => {
+            open_preview_image(settings, image, editor, panel, vis);
+        }
+        CaptureDest::Draw => {
+            if let Some(ed) = editor {
+                println!(
+                    "[output] opening {}x{} directly in Draw host",
+                    image.width, image.height
+                );
+                let _ = vis.plan(WinEvent::DrawRequested);
+                set_direct_draw_active(true);
+                ed.open(image);
+                ed.raise();
+                if !shell_hwnd.is_null() {
+                    unsafe {
+                        SetTimer(shell_hwnd, DRAW_POLL_TIMER, 50, None);
+                    }
+                }
+            } else {
+                eprintln!("[output] Draw host unavailable; falling back to Preview");
+                open_preview_image(settings, image, editor, panel, vis);
+            }
+        }
+        CaptureDest::Clipboard => {
+            if crate::editor::clipboard::set_image_with_owner(
+                shell_hwnd,
+                &image.data,
+                image.width,
+                image.height,
+            ) {
+                println!(
+                    "[output] copied {}x{} to clipboard",
+                    image.width, image.height
+                );
+            } else {
+                eprintln!("[output] clipboard copy failed");
+                show_messagebox(crate::i18n::t("err.copy_failed"), MB_ICONERROR);
+            }
+            if preview_after {
+                open_preview_image(settings, image, editor, panel, vis);
+            } else {
+                apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
+            }
+        }
+        CaptureDest::File => {
+            let initial_dir = auto_save_dir(settings);
+            let serial = (settings.auto_serial.unwrap_or(0).max(0) as u32) + 1;
+            let tpl = settings
+                .filename_template_w
+                .as_deref()
+                .unwrap_or("$Y-$M-$D_#####");
+            let stem = expand_filename_template(tpl, LocalDateTime::now(), serial);
+            let ext = auto_save_extension(settings);
+            let default_name = format!("{stem}.{ext}");
+            if let Some(path) =
+                crate::editor::filedialog::save_image(&default_name, Some(&initial_dir), panel)
+            {
+                let quality = settings.jpeg_quality.unwrap_or(90).clamp(1, 100) as u8;
+                match save_rgba_to_path(&image, &path, quality) {
+                    Ok(()) => {
+                        println!("[output] saved to {}", path.display());
+                        record_last_saved_path(&path, settings, db_path);
+                    }
+                    Err(e) => {
+                        eprintln!("[output] save failed: {e}");
+                        show_messagebox(
+                            &format!("{}\n{e}", crate::i18n::t("err.save")),
+                            MB_ICONERROR,
+                        );
+                    }
+                }
+            }
+            if preview_after {
+                open_preview_image(settings, image, editor, panel, vis);
+            } else {
+                apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
+            }
+        }
+        CaptureDest::AutoSave => {
+            match auto_save_image(&image, settings, db_path) {
+                Ok(path) => {
+                    println!("[output] auto-saved to {}", path.display());
+                }
+                Err(e) => {
+                    eprintln!("[output] auto-save failed: {e}");
+                    show_messagebox(
+                        &format!("{}\n{e}", crate::i18n::t("err.save")),
+                        MB_ICONERROR,
+                    );
+                }
+            }
+            if preview_after {
+                open_preview_image(settings, image, editor, panel, vis);
+            } else {
+                apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
+            }
+        }
+        CaptureDest::Printer => {
+            if let Err(e) = print_image(&image, panel) {
+                eprintln!("[output] print failed: {e}");
+                show_messagebox(
+                    &format!("{}\n{e}", crate::i18n::t("err.print_failed")),
+                    MB_ICONERROR,
+                );
+            }
+            if preview_after {
+                open_preview_image(settings, image, editor, panel, vis);
+            } else {
+                apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
+            }
+        }
+    }
+}
+
+/// Poll direct-to-Draw replies while `CaptureDest::Draw` is active.
+pub(super) fn poll_direct_draw(
+    shell_hwnd: HWND,
+    settings: &ProgramSettings,
+    editor: &Option<EditorHandle>,
+    panel: HWND,
+    vis: &mut VisState,
+) {
+    let Some(ed) = editor else {
+        set_direct_draw_active(false);
+        unsafe {
+            KillTimer(shell_hwnd, DRAW_POLL_TIMER);
+        }
+        return;
+    };
+    for reply in ed.poll() {
+        match reply {
+            DrawResult::Accepted {
+                pixels,
+                width,
+                height,
+            } => {
+                set_direct_draw_active(false);
+                unsafe {
+                    KillTimer(shell_hwnd, DRAW_POLL_TIMER);
+                }
+                if settings.preview_in_editor.unwrap_or(false) {
+                    if let Some(img) =
+                        crate::image::RgbaImage::from_raw(width as usize, height as usize, pixels)
+                    {
+                        open_preview_image(settings, img, editor, panel, vis);
+                        return;
+                    }
+                }
+                apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
+            }
+            DrawResult::Cancelled => {
+                set_direct_draw_active(false);
+                unsafe {
+                    KillTimer(shell_hwnd, DRAW_POLL_TIMER);
+                }
+                apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
+            }
+            DrawResult::Saved(path) => {
+                set_direct_draw_active(false);
+                if let Ok(mut g) = LAST_SAVED_PATH.lock() {
+                    *g = Some(path);
+                }
+                unsafe {
+                    KillTimer(shell_hwnd, DRAW_POLL_TIMER);
+                }
+                apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
+            }
+        }
+    }
+}
+
+/// Hand an `RgbaImage` to the preview window (spec 04 §4.2/§5).
+pub(super) fn open_preview_image(
+    settings: &ProgramSettings,
+    image: crate::image::RgbaImage,
+    editor: &Option<EditorHandle>,
+    panel: HWND,
+    vis: &mut VisState,
+) {
+    if crate::preview::is_open() {
+        // A capture while the editor is open becomes a new tab (spec 04 §11).
+        crate::preview::add_capture(image);
+        println!("[preview] added capture as a new editor tab");
+        return;
+    }
+    // Sync current settings/vis and release `in_dispatch` before entering the
+    // blocking Preview message loop so hotkeys, panel commands, and tray clicks
+    // remain responsive (e.g. taking a 2nd capture into a new tab).
+    release_dispatch_for_preview(settings, *vis);
+    let t = Instant::now();
+    match crate::preview::run_preview(settings.clone(), image, editor.clone()) {
+        Some(preview) => {
+            println!(
+                "[preview] closed after {} ms{}",
+                t.elapsed().as_millis(),
+                if preview.draw_requested {
+                    " (D pressed)"
+                } else {
+                    ""
+                }
+            );
+        }
+        None => eprintln!("[preview] no preview returned (reused tab or creation failed)"),
+    }
+    // Re-acquire dispatch state and pick up any `vis` updates from nested
+    // captures that ran while Preview was open.
+    reacquire_dispatch_after_preview(vis);
+    // Rule 6: the preview loop has ended. Restore the panel and make sure no
+    // orphan Draw page stays on screen.
+    apply_actions(&vis.plan(WinEvent::PreviewClosed), panel, editor);
+}
+
+// ---------------------------------------------------------------------------
+// Auto-Save filename template expansion & format encoding
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LocalDateTime {
+    pub(crate) year: u16,
+    pub(crate) month: u16,
+    pub(crate) day: u16,
+    pub(crate) hour: u16,
+    pub(crate) minute: u16,
+    pub(crate) second: u16,
+}
+
+impl LocalDateTime {
+    fn now() -> Self {
+        unsafe {
+            let mut st: windows_sys::Win32::Foundation::SYSTEMTIME = mem::zeroed();
+            windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut st);
+            Self {
+                year: st.wYear,
+                month: st.wMonth,
+                day: st.wDay,
+                hour: st.wHour,
+                minute: st.wMinute,
+                second: st.wSecond,
+            }
+        }
+    }
+}
+
+/// Expand FastStone Capture filename template tokens (`$Y`, `$y`, `$M`, `$D`,
+/// `$H`, `$N`/`$m`, `$S`/`$s`, and `#` serial runs like `#####`).
+/// Illegal Windows filename characters are replaced with `_`.
+pub(crate) fn expand_filename_template(template: &str, dt: LocalDateTime, serial: u32) -> String {
+    let src = if template.trim().is_empty() {
+        "$Y-$M-$D_#####"
+    } else {
+        template.trim()
+    };
+    let chars: Vec<char> = src.chars().collect();
+    let mut out = String::with_capacity(src.len() + 16);
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '$' && i + 1 < chars.len() {
+            let next = chars[i + 1];
+            match next {
+                'Y' => out.push_str(&format!("{:04}", dt.year)),
+                'y' => out.push_str(&format!("{:02}", dt.year % 100)),
+                'M' => out.push_str(&format!("{:02}", dt.month)),
+                'D' => out.push_str(&format!("{:02}", dt.day)),
+                'H' => out.push_str(&format!("{:02}", dt.hour)),
+                'N' | 'm' => out.push_str(&format!("{:02}", dt.minute)),
+                'S' | 's' => out.push_str(&format!("{:02}", dt.second)),
+                '$' => out.push('$'),
+                other => {
+                    out.push('$');
+                    out.push(sanitize_filename_char(other));
+                }
+            }
+            i += 2;
+        } else if chars[i] == '#' {
+            let start = i;
+            while i < chars.len() && chars[i] == '#' {
+                i += 1;
+            }
+            let width = i - start;
+            out.push_str(&format!("{serial:0width$}"));
+        } else {
+            out.push(sanitize_filename_char(chars[i]));
+            i += 1;
+        }
+    }
+    if out.is_empty() {
+        format!("{:04}-{:02}-{:02}_{serial:05}", dt.year, dt.month, dt.day)
+    } else {
+        out
+    }
+}
+
+fn sanitize_filename_char(c: char) -> char {
+    match c {
+        '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+        _ => c,
+    }
+}
+
+/// Resolve the target directory for Auto Save / Save As.
+fn auto_save_dir(settings: &ProgramSettings) -> PathBuf {
+    if let Some(ref p) = settings.last_save_as_path_w {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+        let pics = home.join("Pictures");
+        if pics.is_dir() {
+            return pics;
+        }
+        let desk = home.join("Desktop");
+        if desk.is_dir() {
+            return desk;
+        }
+    }
+    std::env::temp_dir()
+}
+
+/// Resolve the auto-save image extension from `AutoOutputFormat` / `NewImageSaveFormat`.
+pub(crate) fn auto_save_extension(settings: &ProgramSettings) -> &'static str {
+    match settings.auto_output_format {
+        Some(0) => "bmp",
+        Some(1) => "gif",
+        Some(2) => "jpg",
+        Some(4) => "png",
+        Some(5) => "tif",
+        _ => {
+            if let Some(ref fmt) = settings.new_image_save_format {
+                let norm = fmt.trim().trim_start_matches('.').to_ascii_lowercase();
+                match norm.as_str() {
+                    "bmp" => return "bmp",
+                    "gif" => return "gif",
+                    "jpg" | "jpeg" => return "jpg",
+                    "tif" | "tiff" => return "tif",
+                    "png" => return "png",
+                    _ => {}
+                }
+            }
+            "png"
+        }
+    }
+}
+
+/// Save an `RgbaImage` atomically using the format indicated by `path`'s
+/// extension. Encodes into a sibling temporary file and renames on success so
+/// a 0-byte or half-written target file is never left behind.
+fn save_rgba_to_path(
+    img: &crate::image::RgbaImage,
+    path: &Path,
+    jpeg_quality: u8,
+) -> std::io::Result<()> {
+    let buf: image::ImageBuffer<image::Rgba<u8>, Vec<u8>> =
+        image::ImageBuffer::from_raw(img.width as u32, img.height as u32, img.data.clone())
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "zero-sized image")
+            })?;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "png".to_string());
+    let mut tmp_name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("capture"));
+    tmp_name.push(format!(".tmp.{}", std::process::id()));
+    let tmp_path = path.with_file_name(tmp_name);
+
+    let encode_res = (|| -> std::io::Result<()> {
+        let file = std::fs::File::create(&tmp_path)?;
+        let mut writer = std::io::BufWriter::new(file);
+        match ext.as_str() {
+            "jpg" | "jpeg" => {
+                let rgb = image::DynamicImage::ImageRgba8(buf).to_rgb8();
+                let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(
+                    &mut writer,
+                    jpeg_quality.clamp(1, 100),
+                );
+                enc.encode_image(&rgb)
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+            }
+            "bmp" => {
+                let mut enc = image::codecs::bmp::BmpEncoder::new(&mut writer);
+                enc.encode(
+                    buf.as_raw(),
+                    img.width as u32,
+                    img.height as u32,
+                    image::ExtendedColorType::Rgba8,
+                )
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            }
+            "gif" => {
+                // speed=30 keeps NeuQuant quantization fast even on ultra-wide
+                // multi-monitor screenshots (e.g. 7680x1600) instead of stalling
+                // the UI thread at default speed=1.
+                let mut enc = image::codecs::gif::GifEncoder::new_with_speed(&mut writer, 30);
+                enc.encode_frame(image::Frame::new(buf))
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+            }
+            "tif" | "tiff" => {
+                use image::ImageEncoder as _;
+                let enc = image::codecs::tiff::TiffEncoder::new(&mut writer);
+                enc.write_image(
+                    buf.as_raw(),
+                    img.width as u32,
+                    img.height as u32,
+                    image::ExtendedColorType::Rgba8,
+                )
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            }
+            _ => {
+                use image::ImageEncoder as _;
+                let enc = image::codecs::png::PngEncoder::new(&mut writer);
+                enc.write_image(
+                    buf.as_raw(),
+                    img.width as u32,
+                    img.height as u32,
+                    image::ExtendedColorType::Rgba8,
+                )
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            }
+        }
+        use std::io::Write as _;
+        writer.flush()?;
+        Ok(())
+    })();
+
+    if let Err(e) = encode_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if path.exists() {
+        let _ = std::fs::remove_file(path);
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn auto_save_image(
+    img: &crate::image::RgbaImage,
+    settings: &mut ProgramSettings,
+    db_path: Option<&Path>,
+) -> std::io::Result<PathBuf> {
+    let dir = auto_save_dir(settings);
+    std::fs::create_dir_all(&dir)?;
+    let tpl = settings
+        .filename_template_w
+        .as_deref()
+        .unwrap_or("$Y-$M-$D_#####")
+        .to_string();
+    let ext = auto_save_extension(settings);
+    let dt = LocalDateTime::now();
+    let start_serial = (settings.auto_serial.unwrap_or(0).max(0) as u32) + 1;
+    let mut chosen_serial = start_serial;
+    let mut target = dir.join(format!(
+        "{}.{ext}",
+        expand_filename_template(&tpl, dt, chosen_serial)
+    ));
+    let has_serial = tpl.contains('#');
+    for bump in 0..10_000u32 {
+        let candidate_serial = start_serial + bump;
+        let stem = expand_filename_template(&tpl, dt, candidate_serial);
+        let candidate = if bump == 0 || has_serial {
+            dir.join(format!("{stem}.{ext}"))
+        } else {
+            dir.join(format!("{stem}_{}.{ext}", bump + 1))
+        };
+        if !candidate.exists() {
+            chosen_serial = candidate_serial;
+            target = candidate;
+            break;
+        }
+    }
+    let quality = settings
+        .auto_jpeg_quality
+        .or(settings.jpeg_quality)
+        .unwrap_or(90)
+        .clamp(1, 100) as u8;
+    save_rgba_to_path(img, &target, quality)?;
+    settings.auto_serial = Some((chosen_serial % 127) as i8);
+    record_last_saved_path(&target, settings, db_path);
+    Ok(target)
+}
+
+// ---------------------------------------------------------------------------
+// Win32 Print path (`PrintDlgW` + `StartDocW` + `StretchDIBits`)
+// ---------------------------------------------------------------------------
+
+fn print_image(img: &crate::image::RgbaImage, owner: HWND) -> Result<(), String> {
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct DocInfoW {
+        cbSize: i32,
+        lpszDocName: *const u16,
+        lpszOutput: *const u16,
+        lpszDatatype: *const u16,
+        fwType: u32,
+    }
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn StartDocW(hdc: HDC, lpdi: *const DocInfoW) -> i32;
+        fn EndDoc(hdc: HDC) -> i32;
+        fn StartPage(hdc: HDC) -> i32;
+        fn EndPage(hdc: HDC) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalFree(hmem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    }
+
+    if img.width == 0 || img.height == 0 {
+        return Err("cannot print an empty image".into());
+    }
+    unsafe {
+        let mut pd: PRINTDLGW = mem::zeroed();
+        pd.lStructSize = mem::size_of::<PRINTDLGW>() as u32;
+        pd.hwndOwner = owner;
+        pd.Flags = PD_RETURNDC | PD_NOPAGENUMS | PD_NOSELECTION;
+        pd.nCopies = 1;
+        if PrintDlgW(&mut pd) == 0 {
+            // User cancelled the print dialog.
+            return Ok(());
+        }
+        let hdc = pd.hDC;
+        if !pd.hDevMode.is_null() {
+            GlobalFree(pd.hDevMode);
+        }
+        if !pd.hDevNames.is_null() {
+            GlobalFree(pd.hDevNames);
+        }
+        if hdc.is_null() {
+            return Err("printer device context was null".into());
+        }
+
+        let doc_name = crate::i18n::wide_nul(crate::i18n::t("app.title"));
+        let di = DocInfoW {
+            cbSize: mem::size_of::<DocInfoW>() as i32,
+            lpszDocName: doc_name.as_ptr(),
+            lpszOutput: std::ptr::null(),
+            lpszDatatype: std::ptr::null(),
+            fwType: 0,
+        };
+
+        let job = StartDocW(hdc, &di);
+        if job <= 0 {
+            DeleteDC(hdc);
+            return Err(format!("StartDocW failed ({job})"));
+        }
+        if StartPage(hdc) <= 0 {
+            EndDoc(hdc);
+            DeleteDC(hdc);
+            return Err("StartPage failed".into());
+        }
+
+        let page_w = GetDeviceCaps(hdc, HORZRES as i32).max(1);
+        let page_h = GetDeviceCaps(hdc, VERTRES as i32).max(1);
+        let scale = (page_w as f64 / img.width as f64).min(page_h as f64 / img.height as f64);
+        let dst_w = ((img.width as f64 * scale).round() as i32).clamp(1, page_w);
+        let dst_h = ((img.height as f64 * scale).round() as i32).clamp(1, page_h);
+        let dst_x = (page_w - dst_w) / 2;
+        let dst_y = (page_h - dst_h) / 2;
+
+        // Top-down 32-bit BGRA for StretchDIBits.
+        let mut bgra = vec![0u8; img.width * img.height * 4];
+        for (src, dst) in img.data.chunks_exact(4).zip(bgra.chunks_exact_mut(4)) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = src[3];
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: img.width as i32,
+                biHeight: -(img.height as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                biSizeImage: bgra.len() as u32,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            },
+            bmiColors: [mem::zeroed()],
+        };
+
+        SetStretchBltMode(hdc, HALFTONE as i32);
+        let lines = StretchDIBits(
+            hdc,
+            dst_x,
+            dst_y,
+            dst_w,
+            dst_h,
+            0,
+            0,
+            img.width as i32,
+            img.height as i32,
+            bgra.as_ptr() as *const _,
+            &bmi,
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        );
+        EndPage(hdc);
+        EndDoc(hdc);
+        DeleteDC(hdc);
+        if lines == 0 {
+            return Err("StretchDIBits returned 0".into());
+        }
+        Ok(())
+    }
+}
+
+/// DIB BGR -> RGBA.
+fn bgr_to_rgba(r: &crate::capture::overlay::CaptureResult) -> crate::image::RgbaImage {
+    let mut out = crate::image::RgbaImage::new(r.width as usize, r.height as usize);
+    for (i, px) in r.pixels.chunks_exact(3).enumerate() {
+        let o = i * 4;
+        out.data[o] = px[2];
+        out.data[o + 1] = px[1];
+        out.data[o + 2] = px[0];
+        out.data[o + 3] = 255;
+    }
+    out
+}
+
+fn save_debug_png(r: &crate::capture::overlay::CaptureResult) {
+    use image::ColorType;
+    // FSC_RS_OUT lets the test harness pick a distinct file per run.
+    let path = std::env::var_os("FSC_RS_OUT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("fsc-rs-capture.png"));
+    // Pixels are BGR (DIB order); image crate expects RGB.
+    let mut rgb = r.pixels.clone();
+    for px in rgb.chunks_exact_mut(3) {
+        px.swap(0, 2);
+    }
+    let img = image::RgbaImage::from_raw(r.width as u32, r.height as u32, {
+        let mut out = Vec::with_capacity((r.width * r.height * 4) as usize);
+        for p in rgb.chunks_exact(3) {
+            out.extend_from_slice(&[p[0], p[1], p[2], 255]);
+        }
+        out
+    });
+    if let Some(img) = img {
+        match img.save_with_format(&path, image::ImageFormat::Png) {
+            Ok(_) => println!("[capture] saved debug PNG: {}", path.display()),
+            Err(e) => eprintln!("[capture] PNG save failed: {e}"),
+        }
+    }
+    let _ = ColorType::Rgb8;
+}
