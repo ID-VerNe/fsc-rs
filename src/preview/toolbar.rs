@@ -323,14 +323,13 @@ impl Preview {
     /// and `WM_DROPFILES`.
     pub(super) fn open_path_as_tab(&mut self, path: &std::path::Path) -> Result<(), String> {
         let img = RgbaImage::load_image(path).map_err(|e| e.to_string())?;
-        self.sync_active_tab();
         let raw_name = path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or_else(|| crate::i18n::t("prev.tab_image"));
         let name = ops::truncate_tab_name(raw_name, 16);
         self.tabs.push(Tab::new(name, img));
-        self.load_tab_state(self.tabs.len() - 1);
+        self.activate_tab(self.tabs.len() - 1);
         Ok(())
     }
 
@@ -456,7 +455,7 @@ impl Preview {
 
     /// Quick scale popup menu triggered by `Ctrl+R`.
     pub(super) fn resize_menu(&mut self) {
-        if self.image.is_none() {
+        if self.active_image().is_none() {
             return;
         }
         unsafe {
@@ -496,7 +495,7 @@ impl Preview {
     /// `PopupMenu1Popup` equivalent: every entry is present and enabled
     /// exactly when its precondition holds (spec 04 §7).
     pub(super) fn context_menu(&mut self) {
-        let has_image = self.image.is_some();
+        let has_image = self.active_image().is_some();
         let has_sel = self.sel.filter(|s| !s.is_empty()).is_some();
         let has_tabs = self.tabs.len() > 1;
         let clip =

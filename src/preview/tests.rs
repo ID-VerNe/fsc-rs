@@ -9,15 +9,12 @@ use super::*;
 fn fitted_view_is_centred_and_not_upscaled() {
     let mut p = Preview {
         hwnd: std::ptr::null_mut(),
-        image: Some(RgbaImage::new(100, 50)),
-        tabs: Vec::new(),
+        tabs: vec![Tab::new("Tab1".into(), RgbaImage::new(100, 50))],
         active_tab: 0,
         sel: None,
         sel_mode: SelMode::Rect,
         drag_mode: DragMode::None,
         freehand: Vec::new(),
-        undo: Vec::new(),
-        redo: Vec::new(),
         hbmp: std::ptr::null_mut(),
         mem_dc: std::ptr::null_mut(),
         bits: std::ptr::null_mut(),
@@ -249,15 +246,12 @@ fn saved_result_is_consumed_and_recorded() {
 
     let mut p = Preview {
         hwnd: std::ptr::null_mut(),
-        image: None,
         tabs: Vec::new(),
         active_tab: 0,
         sel: None,
         sel_mode: SelMode::Rect,
         drag_mode: DragMode::None,
         freehand: Vec::new(),
-        undo: Vec::new(),
-        redo: Vec::new(),
         hbmp: std::ptr::null_mut(),
         mem_dc: std::ptr::null_mut(),
         bits: std::ptr::null_mut(),
@@ -276,7 +270,9 @@ fn saved_result_is_consumed_and_recorded() {
     assert!(p.last_saved.is_none());
     p.consume_saved(dir.clone());
     assert_eq!(p.last_saved, Some(dir.clone()));
-    let loaded = p.image.expect("image reloaded from the saved file");
+    let loaded = p
+        .active_image()
+        .expect("image reloaded from the saved file");
     assert_eq!((loaded.width, loaded.height), (8, 4));
 
     let _ = std::fs::remove_file(dir);
@@ -286,17 +282,18 @@ fn saved_result_is_consumed_and_recorded() {
 /// `hwnd` is null, so the destroy call is a no-op; the observable
 /// contract is the `closed` flag.
 fn preview_for_test(image: Option<RgbaImage>) -> Preview {
+    let tabs = image
+        .into_iter()
+        .map(|img| Tab::new("Tab1".into(), img))
+        .collect();
     Preview {
         hwnd: std::ptr::null_mut(),
-        image,
-        tabs: Vec::new(),
+        tabs,
         active_tab: 0,
         sel: None,
         sel_mode: SelMode::Rect,
         drag_mode: DragMode::None,
         freehand: Vec::new(),
-        undo: Vec::new(),
-        redo: Vec::new(),
         hbmp: std::ptr::null_mut(),
         mem_dc: std::ptr::null_mut(),
         bits: std::ptr::null_mut(),
@@ -471,21 +468,18 @@ fn per_tab_undo_redo_tracks_edits_independently() {
     let mut img2 = RgbaImage::new(6, 4);
     img2.put(0, 0, [10, 20, 30, 255]);
 
-    let mut p = preview_for_test(Some(img1.clone()));
-    p.tabs = vec![
-        Tab::new("Tab1".into(), img1.clone()),
-        Tab::new("Tab2".into(), img2.clone()),
-    ];
+    let mut p = preview_for_test(None);
+    p.tabs = vec![Tab::new("Tab1".into(), img1), Tab::new("Tab2".into(), img2)];
     p.active_tab = 0;
 
     // Edit tab 0: invert, then rotate CW.
     p.effect_invert();
     assert!(p.can_undo());
     assert!(!p.can_redo());
-    assert_eq!(p.image.as_ref().unwrap().get(0, 0), [155, 205, 230, 255]);
+    assert_eq!(p.active_image().unwrap().get(0, 0), [155, 205, 230, 255]);
 
     p.rotate_cw();
-    assert_eq!(p.undo.len(), 2);
+    assert_eq!(p.active_tab().unwrap().undo.len(), 2);
 
     // Switch to tab 1: its undo stack is independent and empty.
     p.switch_tab(1);
@@ -495,16 +489,69 @@ fn per_tab_undo_redo_tracks_edits_independently() {
 
     // Switch back to tab 0: both edits are still undoable and redoable.
     p.switch_tab(0);
-    assert_eq!(p.undo.len(), 2);
+    assert_eq!(p.active_tab().unwrap().undo.len(), 2);
     assert!(p.undo());
     assert!(p.can_redo());
-    assert_eq!(p.image.as_ref().unwrap().get(0, 0), [155, 205, 230, 255]);
+    assert_eq!(p.active_image().unwrap().get(0, 0), [155, 205, 230, 255]);
     assert!(p.undo());
-    assert_eq!(p.image.as_ref().unwrap().get(0, 0), [100, 50, 25, 255]);
+    assert_eq!(p.active_image().unwrap().get(0, 0), [100, 50, 25, 255]);
     assert!(!p.undo());
 
     assert!(p.redo());
-    assert_eq!(p.image.as_ref().unwrap().get(0, 0), [155, 205, 230, 255]);
+    assert_eq!(p.active_image().unwrap().get(0, 0), [155, 205, 230, 255]);
+}
+
+#[test]
+fn frames_move_without_cloning_across_edit_undo_redo_and_tab_switch() {
+    let img1 = RgbaImage::new(8, 6);
+    let img2 = RgbaImage::new(4, 4);
+    let edited = RgbaImage::new(8, 6);
+
+    let ptr1 = img1.data.as_ptr();
+    let ptr2 = img2.data.as_ptr();
+    let ptr_edited = edited.data.as_ptr();
+
+    let mut p = preview_for_test(None);
+    p.tabs = vec![Tab::new("Tab1".into(), img1), Tab::new("Tab2".into(), img2)];
+    p.active_tab = 0;
+
+    // Applying an edit moves the old frame into undo and the new frame into active_image.
+    p.apply_image_edit(edited);
+    assert_eq!(p.active_image().unwrap().data.as_ptr(), ptr_edited);
+    assert_eq!(p.active_tab().unwrap().undo[0].data.as_ptr(), ptr1);
+
+    // Switching tabs must not clone or reallocate either tab's buffers.
+    p.switch_tab(1);
+    assert_eq!(p.active_image().unwrap().data.as_ptr(), ptr2);
+    assert_eq!(p.tabs[0].image.data.as_ptr(), ptr_edited);
+    assert_eq!(p.tabs[0].undo[0].data.as_ptr(), ptr1);
+
+    p.switch_tab(0);
+    assert_eq!(p.active_image().unwrap().data.as_ptr(), ptr_edited);
+    assert_eq!(p.active_tab().unwrap().undo[0].data.as_ptr(), ptr1);
+
+    // Undo and redo move frames by value without cloning pixel buffers.
+    assert!(p.undo());
+    assert_eq!(p.active_image().unwrap().data.as_ptr(), ptr1);
+    assert_eq!(p.active_tab().unwrap().redo[0].data.as_ptr(), ptr_edited);
+
+    assert!(p.redo());
+    assert_eq!(p.active_image().unwrap().data.as_ptr(), ptr_edited);
+    assert_eq!(p.active_tab().unwrap().undo[0].data.as_ptr(), ptr1);
+
+    // Verify MAX_UNDO eviction and redo clearing on new edit.
+    assert!(p.undo());
+    assert!(p.can_redo());
+    for _ in 0..(selection::MAX_UNDO + 5) {
+        p.apply_image_edit(RgbaImage::new(2, 2));
+    }
+    assert_eq!(p.active_tab().unwrap().undo.len(), selection::MAX_UNDO);
+    assert!(!p.can_redo());
+
+    // Guard out-of-bounds active_tab in close_other_tabs.
+    let mut empty = preview_for_test(None);
+    empty.close_other_tabs();
+    assert!(empty.tabs.is_empty());
 }
 
 // --- Image Transforms -----------------------------------------------------

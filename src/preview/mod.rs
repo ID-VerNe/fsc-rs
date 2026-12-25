@@ -306,9 +306,9 @@ impl Drop for LiveSessionGuard {
 
 pub struct Preview {
     hwnd: HWND,
-    image: Option<RgbaImage>,
-    /// Multiple captures in one editor window (spec 04 §11 Tabs). `image`
-    /// is the active tab's pixels; the inactive tabs keep their own copy.
+    /// Multiple captures in one editor window (spec 04 §11 Tabs).
+    /// `tabs[active_tab]` is the single owner of the active image and its
+    /// undo/redo stacks.
     tabs: Vec<Tab>,
     active_tab: usize,
     /// Current selection in image pixels, and the mode that created it.
@@ -316,10 +316,7 @@ pub struct Preview {
     sel_mode: SelMode,
     drag_mode: DragMode,
     freehand: Vec<(i32, i32)>,
-    /// Per-tab undo/redo stacks (synced into `Tab` on tab switch).
-    undo: Vec<RgbaImage>,
-    redo: Vec<RgbaImage>,
-    /// DIB section + memory DC wrapping `image`, so painting is one blit.
+    /// DIB section + memory DC wrapping the active tab's image, so painting is one blit.
     hbmp: HBITMAP,
     mem_dc: HDC,
     bits: *mut u8,
@@ -442,15 +439,12 @@ impl Preview {
 
             Some(Preview {
                 hwnd,
-                image: None,
                 tabs: Vec::new(),
                 active_tab: 0,
                 sel: None,
                 sel_mode: SelMode::Rect,
                 drag_mode: DragMode::None,
                 freehand: Vec::new(),
-                undo: Vec::new(),
-                redo: Vec::new(),
                 hbmp: hbmp.0,
                 mem_dc,
                 bits: hbmp.1,
@@ -468,41 +462,47 @@ impl Preview {
         }
     }
 
+    fn active_tab(&self) -> Option<&Tab> {
+        self.tabs.get(self.active_tab)
+    }
+
+    fn active_tab_mut(&mut self) -> Option<&mut Tab> {
+        self.tabs.get_mut(self.active_tab)
+    }
+
+    fn active_image(&self) -> Option<&RgbaImage> {
+        self.active_tab().map(|tab| &tab.image)
+    }
+
     /// Load `image` into the active (or new) tab and invalidate without
     /// invoking synchronous window-activation calls.
     fn load_open_image(&mut self, image: RgbaImage) -> HWND {
-        unsafe {
-            // A second capture into a live editor adds a tab rather than
-            // replacing the first (spec 04 §11 Tabs).
-            if self.image.is_some() && !self.tabs.is_empty() {
-                self.sync_active_tab();
-                let n = self.tabs.len() + 1;
-                self.tabs.push(Tab::new(
-                    crate::i18n::t("prev.tab_capture").replace("{n}", &n.to_string()),
-                    image.clone(),
-                ));
-                self.active_tab = self.tabs.len() - 1;
-            } else {
-                self.tabs = vec![Tab::new(
-                    crate::i18n::t("prev.tab_capture").replace("{n}", "1"),
-                    image.clone(),
-                )];
-                self.active_tab = 0;
-            }
-            self.undo.clear();
-            self.redo.clear();
-            self.drag_mode = DragMode::None;
-            self.sel = None;
-            self.image = Some(image.clone());
-            self.reload_dib(&image);
-            // Spec 04 §7: a freshly loaded image is shown fitted.
-            self.fit = true;
-            self.zoom = 100.0;
-            self.scroll = (0, 0);
-            self.opened_at = Some(std::time::Instant::now());
-            self.invalidate();
-            self.hwnd
+        // A second capture into a live editor adds a tab rather than
+        // replacing the first (spec 04 §11 Tabs).
+        if !self.tabs.is_empty() {
+            let n = self.tabs.len() + 1;
+            self.tabs.push(Tab::new(
+                crate::i18n::t("prev.tab_capture").replace("{n}", &n.to_string()),
+                image,
+            ));
+            self.active_tab = self.tabs.len() - 1;
+        } else {
+            self.tabs = vec![Tab::new(
+                crate::i18n::t("prev.tab_capture").replace("{n}", "1"),
+                image,
+            )];
+            self.active_tab = 0;
         }
+        self.drag_mode = DragMode::None;
+        self.sel = None;
+        self.reload_active_dib();
+        // Spec 04 §7: a freshly loaded image is shown fitted.
+        self.fit = true;
+        self.zoom = 100.0;
+        self.scroll = (0, 0);
+        self.opened_at = Some(std::time::Instant::now());
+        self.invalidate();
+        self.hwnd
     }
 
     /// Show the window with `image` loaded.
@@ -513,37 +513,42 @@ impl Preview {
 
     /// Rewrite the DIB section from `image`, resizing it only when the
     /// image dimensions actually changed.
-    unsafe fn reload_dib(&mut self, image: &RgbaImage) {
+    unsafe fn reload_dib_fields(
+        hbmp: &mut HBITMAP,
+        mem_dc: HDC,
+        bits: &mut *mut u8,
+        image: &RgbaImage,
+    ) {
         if image.width == 0 || image.height == 0 {
             return;
         }
         let mut bmp = BITMAP::default();
         let got = GetObjectA(
-            self.hbmp as *mut std::ffi::c_void,
+            *hbmp as *mut std::ffi::c_void,
             std::mem::size_of::<BITMAP>() as i32,
             &mut bmp as *mut BITMAP as *mut std::ffi::c_void,
         );
         let cur_w = if got > 0 { bmp.bmWidth } else { 0 };
         let cur_h = if got > 0 { bmp.bmHeight.abs() } else { 0 };
         if cur_w != image.width as i32 || cur_h != image.height as i32 {
-            SelectObject(self.mem_dc, std::ptr::null_mut());
-            DeleteObject(self.hbmp as *mut std::ffi::c_void);
-            let dib = make_dib(self.mem_dc, image.width as i32, image.height as i32);
+            SelectObject(mem_dc, std::ptr::null_mut());
+            DeleteObject(*hbmp as *mut std::ffi::c_void);
+            let dib = make_dib(mem_dc, image.width as i32, image.height as i32);
             if dib.0.is_null() {
-                self.hbmp = std::ptr::null_mut();
-                self.bits = std::ptr::null_mut();
+                *hbmp = std::ptr::null_mut();
+                *bits = std::ptr::null_mut();
                 return;
             }
-            self.hbmp = dib.0;
-            self.bits = dib.1;
+            *hbmp = dib.0;
+            *bits = dib.1;
         }
-        if self.bits.is_null() {
+        if (*bits).is_null() {
             return;
         }
         // RGBA -> BGRA. The DIB is top-down (negative biHeight), so no flip.
         let (w, h) = (image.width, image.height);
         let stride = w * 4;
-        let dst = unsafe { std::slice::from_raw_parts_mut(self.bits, stride * h) };
+        let dst = unsafe { std::slice::from_raw_parts_mut(*bits, stride * h) };
         for y in 0..h {
             let src = y * stride;
             let d = y * stride;
@@ -558,6 +563,14 @@ impl Preview {
         }
     }
 
+    fn reload_active_dib(&mut self) {
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            unsafe {
+                Self::reload_dib_fields(&mut self.hbmp, self.mem_dc, &mut self.bits, &tab.image);
+            }
+        }
+    }
+
     pub fn invalidate(&self) {
         unsafe {
             windows_sys::Win32::Graphics::Gdi::InvalidateRect(self.hwnd, std::ptr::null(), TRUE);
@@ -567,10 +580,10 @@ impl Preview {
     /// The image rect inside the client area, plus the scale actually used.
 
     fn image_width(&self) -> i32 {
-        self.image.as_ref().map(|i| i.width as i32).unwrap_or(0)
+        self.active_image().map(|i| i.width as i32).unwrap_or(0)
     }
     fn image_height(&self) -> i32 {
-        self.image.as_ref().map(|i| i.height as i32).unwrap_or(0)
+        self.active_image().map(|i| i.height as i32).unwrap_or(0)
     }
 
     // --- operations from spec 04 §7 ---------------------------------------
@@ -591,7 +604,7 @@ impl Preview {
     }
 
     pub fn fit_to_width(&mut self) {
-        let Some(image) = self.image.as_ref() else {
+        let Some(image) = self.active_image() else {
             return;
         };
         let mut rc = RECT::default();
@@ -616,7 +629,7 @@ impl Preview {
     /// Save the current image to `path`, inferring format from the extension
     /// (PNG / JPEG / BMP / GIF / TIFF, defaulting to PNG).
     pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let Some(image) = self.image.as_ref() else {
+        let Some(image) = self.active_image() else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "nothing to save",
@@ -639,7 +652,7 @@ impl Preview {
             eprintln!("[preview] D pressed but no Draw page was spawned");
             return;
         };
-        let Some(image) = self.image.clone() else {
+        let Some(image) = self.active_image().cloned() else {
             eprintln!("[preview] D pressed with no image loaded");
             return;
         };
@@ -683,8 +696,12 @@ impl Preview {
                     {
                         Some(img) => {
                             println!("[preview] draw accepted {}x{}", img.width, img.height);
-                            self.push_undo();
-                            self.reload_image(img);
+                            self.replace_active_image_with_undo(img);
+                            self.reload_active_dib();
+                            self.fit = true;
+                            self.zoom = 100.0;
+                            self.scroll = (0, 0);
+                            self.invalidate();
                         }
                         None => eprintln!("[preview] draw returned a bad buffer"),
                     }
@@ -733,18 +750,23 @@ impl Preview {
         }
     }
 
-    /// Replace the shown image and repaint. Shared by `open` and the
-    /// draw-accepted path so both reset fit/zoom identically.
+    /// Replace the shown image and repaint. Shared by `consume_saved` and
+    /// headless reload paths so fit/zoom reset identically.
     fn reload_image(&mut self, image: RgbaImage) {
-        unsafe {
-            self.image = Some(image.clone());
-            self.reload_dib(&image);
-            self.sync_active_tab();
-            self.fit = true;
-            self.zoom = 100.0;
-            self.scroll = (0, 0);
-            self.invalidate();
+        if let Some(tab) = self.active_tab_mut() {
+            tab.image = image;
+        } else {
+            self.tabs.push(Tab::new(
+                crate::i18n::t("prev.tab_capture").replace("{n}", "1"),
+                image,
+            ));
+            self.active_tab = self.tabs.len() - 1;
         }
+        self.reload_active_dib();
+        self.fit = true;
+        self.zoom = 100.0;
+        self.scroll = (0, 0);
+        self.invalidate();
     }
 
     /// Service messages until the window closes.
@@ -829,8 +851,7 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 if let Some(t0) = p.opened_at.take() {
                     if std::env::var_os("FSC_RS_TRACE").is_some() {
                         let (w, h) = p
-                            .image
-                            .as_ref()
+                            .active_image()
                             .map(|img| (img.width, img.height))
                             .unwrap_or((0, 0));
                         eprintln!(
@@ -1272,15 +1293,12 @@ mod safety_tests {
     fn with_live_rejects_reentrant_borrow_without_aliasing() {
         let mut p = Preview {
             hwnd: std::ptr::null_mut(),
-            image: None,
             tabs: Vec::new(),
             active_tab: 0,
             sel: None,
             sel_mode: SelMode::Rect,
             drag_mode: DragMode::None,
             freehand: Vec::new(),
-            undo: Vec::new(),
-            redo: Vec::new(),
             hbmp: std::ptr::null_mut(),
             mem_dc: std::ptr::null_mut(),
             bits: std::ptr::null_mut(),

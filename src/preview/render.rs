@@ -24,7 +24,7 @@ pub(super) fn dib_header(width: i32, height: i32, stride: usize) -> [u8; 40] {
 
 impl Preview {
     pub(super) fn view_rect(&self) -> Option<(RECT, f32)> {
-        let image = self.image.as_ref()?;
+        let image = self.active_image()?;
         let mut rc = RECT::default();
         unsafe {
             GetClientRect(self.hwnd, &mut rc);
@@ -404,7 +404,7 @@ impl Preview {
         let Some(sel) = self.sel else {
             return false;
         };
-        let Some(img) = self.image.as_ref() else {
+        let Some(img) = self.active_image() else {
             return false;
         };
         let (w, h) = (img.width as i32, img.height as i32);
@@ -429,7 +429,7 @@ impl Preview {
         if cut {
             return false;
         }
-        let Some(img) = self.image.as_ref() else {
+        let Some(img) = self.active_image() else {
             return false;
         };
         let (w, h) = (img.width as i32, img.height as i32);
@@ -447,7 +447,7 @@ impl Preview {
         y1: i32,
         mask_sel: Option<SelBox>,
     ) -> bool {
-        let Some(img) = self.image.as_ref() else {
+        let Some(img) = self.active_image() else {
             return false;
         };
         let (sw, sh) = (x1 - x0, y1 - y0);
@@ -582,13 +582,12 @@ impl Preview {
                 });
                 return;
             };
-            self.sync_active_tab();
             let n = self.tabs.len() + 1;
             self.tabs.push(Tab::new(
                 crate::i18n::t("prev.tab_clipboard").replace("{n}", &n.to_string()),
-                img.clone(),
+                img,
             ));
-            self.load_tab_state(self.tabs.len() - 1);
+            self.activate_tab(self.tabs.len() - 1);
         }
     }
 
@@ -596,7 +595,7 @@ impl Preview {
     /// page range/orientation). The original's full `Print_*` dialog state is
     /// recorded in spec 04 §7 but its bodies are not recovered (gap #4).
     pub(super) fn print_image(&mut self) {
-        let Some(img) = self.image.as_ref() else {
+        let Some(img) = self.active_image() else {
             return;
         };
         cleanup_stale_print_files(&std::env::temp_dir(), std::time::Duration::from_secs(300));
@@ -635,7 +634,6 @@ impl Preview {
 
     /// Save all open tabs to a chosen base path (`<stem>.png`, `<stem>_2.png`, ...).
     pub(super) fn save_all_tabs(&mut self) {
-        self.sync_active_tab();
         if self.tabs.len() <= 1 {
             self.save_png();
             return;

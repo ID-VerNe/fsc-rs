@@ -220,21 +220,12 @@ impl Tab {
 }
 
 impl Preview {
-    pub(super) fn sync_active_tab(&mut self) {
-        if let (Some(img), Some(tab)) = (&self.image, self.tabs.get_mut(self.active_tab)) {
-            tab.image = img.clone();
-            tab.undo = self.undo.clone();
-            tab.redo = self.redo.clone();
+    pub(super) fn activate_tab(&mut self, i: usize) {
+        if i >= self.tabs.len() {
+            return;
         }
-    }
-
-    pub(super) fn load_tab_state(&mut self, i: usize) {
         self.active_tab = i;
-        let img = self.tabs[i].image.clone();
-        self.undo = self.tabs[i].undo.clone();
-        self.redo = self.tabs[i].redo.clone();
-        self.image = Some(img.clone());
-        unsafe { self.reload_dib(&img) };
+        self.reload_active_dib();
         self.sel = None;
         self.drag_mode = DragMode::None;
         self.invalidate();
@@ -244,17 +235,16 @@ impl Preview {
         if i >= self.tabs.len() || i == self.active_tab {
             return;
         }
-        self.sync_active_tab();
-        self.load_tab_state(i);
+        self.activate_tab(i);
     }
 
     pub(super) fn close_tab(&mut self, i: usize) {
         if i >= self.tabs.len() {
             return;
         }
-        self.sync_active_tab();
         self.tabs.remove(i);
         if self.tabs.is_empty() {
+            self.active_tab = 0;
             self.closed = true;
             if !self.hwnd.is_null() {
                 unsafe { DestroyWindow(self.hwnd) };
@@ -262,11 +252,13 @@ impl Preview {
             return;
         }
         let next = self.active_tab.min(self.tabs.len() - 1);
-        self.load_tab_state(next);
+        self.activate_tab(next);
     }
 
     pub(super) fn close_other_tabs(&mut self) {
-        self.sync_active_tab();
+        if self.active_tab >= self.tabs.len() {
+            return;
+        }
         let keep = self.tabs.remove(self.active_tab);
         self.tabs = vec![keep];
         self.active_tab = 0;
@@ -281,57 +273,62 @@ impl Preview {
     // --- Undo / Redo ------------------------------------------------------
 
     pub(super) fn can_undo(&self) -> bool {
-        !self.undo.is_empty()
+        self.active_tab().is_some_and(|tab| !tab.undo.is_empty())
     }
 
     pub(super) fn can_redo(&self) -> bool {
-        !self.redo.is_empty()
+        self.active_tab().is_some_and(|tab| !tab.redo.is_empty())
     }
 
-    pub(super) fn push_undo(&mut self) {
-        let Some(cur) = self.image.clone() else {
-            return;
-        };
-        if self.undo.len() >= MAX_UNDO {
-            self.undo.remove(0);
+    pub(super) fn replace_active_image_with_undo(&mut self, image: RgbaImage) {
+        if let Some(tab) = self.active_tab_mut() {
+            let prev = std::mem::replace(&mut tab.image, image);
+            if tab.undo.len() >= MAX_UNDO {
+                tab.undo.remove(0);
+            }
+            tab.undo.push(prev);
+            tab.redo.clear();
+        } else {
+            self.tabs.push(Tab::new(
+                crate::i18n::t("prev.tab_capture").replace("{n}", "1"),
+                image,
+            ));
+            self.active_tab = self.tabs.len() - 1;
         }
-        self.undo.push(cur);
-        self.redo.clear();
     }
 
     pub(super) fn undo(&mut self) -> bool {
-        let Some(prev) = self.undo.pop() else {
+        let Some(tab) = self.active_tab_mut() else {
             return false;
         };
-        if let Some(cur) = self.image.clone() {
-            self.redo.push(cur);
-        }
-        self.image = Some(prev.clone());
-        unsafe { self.reload_dib(&prev) };
-        self.sync_active_tab();
+        let Some(prev) = tab.undo.pop() else {
+            return false;
+        };
+        let cur = std::mem::replace(&mut tab.image, prev);
+        tab.redo.push(cur);
+        self.reload_active_dib();
         self.sel = None;
         self.invalidate();
         true
     }
 
     pub(super) fn redo(&mut self) -> bool {
-        let Some(next) = self.redo.pop() else {
+        let Some(tab) = self.active_tab_mut() else {
             return false;
         };
-        if let Some(cur) = self.image.clone() {
-            self.undo.push(cur);
-        }
-        self.image = Some(next.clone());
-        unsafe { self.reload_dib(&next) };
-        self.sync_active_tab();
+        let Some(next) = tab.redo.pop() else {
+            return false;
+        };
+        let cur = std::mem::replace(&mut tab.image, next);
+        tab.undo.push(cur);
+        self.reload_active_dib();
         self.sel = None;
         self.invalidate();
         true
     }
 
     pub(super) fn image_bounds(&self) -> Option<(i32, i32)> {
-        self.image
-            .as_ref()
+        self.active_image()
             .map(|i| (i.width as i32, i.height as i32))
     }
 
@@ -571,7 +568,7 @@ impl Preview {
         let Some(sel) = self.sel else {
             return;
         };
-        let Some(img) = self.image.as_ref() else {
+        let Some(img) = self.active_image() else {
             return;
         };
         if sel.is_empty() {
@@ -605,7 +602,7 @@ impl Preview {
         let Some(sel) = self.sel else {
             return;
         };
-        let Some(img) = self.image.as_ref() else {
+        let Some(img) = self.active_image() else {
             return;
         };
         if sel.is_empty() {
@@ -626,14 +623,8 @@ impl Preview {
 
     /// Push the current image onto the per-tab Undo stack and replace with `image`.
     pub(super) fn apply_image_edit(&mut self, image: RgbaImage) {
-        self.push_undo();
-        self.replace_image(image);
-    }
-
-    pub(super) fn replace_image(&mut self, image: RgbaImage) {
-        self.image = Some(image.clone());
-        unsafe { self.reload_dib(&image) };
-        self.sync_active_tab();
+        self.replace_active_image_with_undo(image);
+        self.reload_active_dib();
         self.sel = None;
         self.invalidate();
     }
@@ -641,42 +632,42 @@ impl Preview {
     // --- Transforms & Effects (all undoable) ------------------------------
 
     pub(super) fn rotate_cw(&mut self) {
-        if let Some(img) = self.image.as_ref() {
+        if let Some(img) = self.active_image() {
             let next = ops::rotate_90_cw(img);
             self.apply_image_edit(next);
         }
     }
 
     pub(super) fn rotate_ccw(&mut self) {
-        if let Some(img) = self.image.as_ref() {
+        if let Some(img) = self.active_image() {
             let next = ops::rotate_90_ccw(img);
             self.apply_image_edit(next);
         }
     }
 
     pub(super) fn rotate_180(&mut self) {
-        if let Some(img) = self.image.as_ref() {
+        if let Some(img) = self.active_image() {
             let next = ops::rotate_180(img);
             self.apply_image_edit(next);
         }
     }
 
     pub(super) fn flip_h(&mut self) {
-        if let Some(img) = self.image.as_ref() {
+        if let Some(img) = self.active_image() {
             let next = ops::flip_horizontal(img);
             self.apply_image_edit(next);
         }
     }
 
     pub(super) fn flip_v(&mut self) {
-        if let Some(img) = self.image.as_ref() {
+        if let Some(img) = self.active_image() {
             let next = ops::flip_vertical(img);
             self.apply_image_edit(next);
         }
     }
 
     pub(super) fn resize_percent(&mut self, percent: u32) {
-        if let Some(img) = self.image.as_ref() {
+        if let Some(img) = self.active_image() {
             let next = ops::scale_percent(img, percent);
             self.apply_image_edit(next);
         }
@@ -686,7 +677,7 @@ impl Preview {
         &mut self,
         f: impl FnOnce(&RgbaImage, &dyn Fn(i32, i32) -> bool) -> RgbaImage,
     ) {
-        let Some(img) = self.image.as_ref() else {
+        let Some(img) = self.active_image() else {
             return;
         };
         let sel = self.sel.filter(|s| !s.is_empty());
@@ -725,7 +716,7 @@ impl Preview {
         let Some(sel) = self.sel.filter(|s| !s.is_empty()) else {
             return;
         };
-        let Some(img) = self.image.as_ref() else {
+        let Some(img) = self.active_image() else {
             return;
         };
         let mode = self.sel_mode;
@@ -735,21 +726,21 @@ impl Preview {
     }
 
     pub(super) fn effect_border(&mut self, thickness: usize, color: [u8; 4]) {
-        if let Some(img) = self.image.as_ref() {
+        if let Some(img) = self.active_image() {
             let next = ops::add_border(img, thickness, color);
             self.apply_image_edit(next);
         }
     }
 
     pub(super) fn effect_drop_shadow(&mut self) {
-        if let Some(img) = self.image.as_ref() {
+        if let Some(img) = self.active_image() {
             let next = ops::add_drop_shadow(img, 10, [255, 255, 255, 255]);
             self.apply_image_edit(next);
         }
     }
 
     pub(super) fn effect_caption(&mut self, text: &str) {
-        if let Some(img) = self.image.as_ref() {
+        if let Some(img) = self.active_image() {
             let next = ops::add_caption_banner(img, text, [242, 242, 242, 255], [32, 32, 32, 255]);
             self.apply_image_edit(next);
         }
