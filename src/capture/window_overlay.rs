@@ -795,6 +795,120 @@ unsafe fn arm_refresh(ov: &mut Overlay) {
 
 // --- accept (spec 03 §5/§8) ------------------------------------------------
 
+/// Validated 24-bpp top-down DIB copy geometry (4-byte-aligned source stride
+/// into tightly packed 3-byte-per-pixel destination buffer).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DibCopyLayout {
+    width: i32,
+    height: i32,
+    row_bytes: usize,
+    dib_stride: usize,
+    dst_len: usize,
+    src_len: usize,
+}
+
+impl DibCopyLayout {
+    fn for_24bpp(width: i32, height: i32) -> Option<Self> {
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        let w = usize::try_from(width).ok()?;
+        let h = usize::try_from(height).ok()?;
+        let row_bytes = w.checked_mul(3)?;
+        let dib_stride = row_bytes.checked_add(3)? & !3;
+        let dst_len = row_bytes.checked_mul(h)?;
+        let src_len = dib_stride.checked_mul(h)?;
+        Some(Self {
+            width,
+            height,
+            row_bytes,
+            dib_stride,
+            dst_len,
+            src_len,
+        })
+    }
+}
+
+/// Validated, desktop-clamped 24-bpp crop geometry from the frozen virtual
+/// desktop DIB into a tightly packed BGR `CaptureResult` buffer.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DesktopCrop24 {
+    screen_left: i32,
+    screen_top: i32,
+    width: i32,
+    height: i32,
+    src_x_bytes: usize,
+    src_y: usize,
+    row_bytes: usize,
+    dst_len: usize,
+}
+
+/// Clamp an inclusive screen-space rectangle `(l, t, r, b)` against the
+/// virtual desktop DIB bounds and validate every offset against `src_stride`.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn clamp_desktop_crop_24bpp(
+    l: i32,
+    t: i32,
+    r: i32,
+    b: i32,
+    desktop_left: i32,
+    desktop_top: i32,
+    desktop_w: i32,
+    desktop_h: i32,
+    src_stride: usize,
+) -> Option<DesktopCrop24> {
+    if desktop_w <= 0 || desktop_h <= 0 || r < l || b < t {
+        return None;
+    }
+    let rel_l = l.checked_sub(desktop_left)?;
+    let rel_t = t.checked_sub(desktop_top)?;
+    let rel_r = r.checked_sub(desktop_left)?;
+    let rel_b = b.checked_sub(desktop_top)?;
+    let max_x = desktop_w - 1;
+    let max_y = desktop_h - 1;
+    if rel_r < 0 || rel_b < 0 || rel_l > max_x || rel_t > max_y {
+        return None;
+    }
+    let cl = rel_l.clamp(0, max_x);
+    let ct = rel_t.clamp(0, max_y);
+    let cr = rel_r.clamp(0, max_x);
+    let cb = rel_b.clamp(0, max_y);
+    if cr < cl || cb < ct {
+        return None;
+    }
+    let w = cr.checked_sub(cl)?.checked_add(1)?;
+    let h = cb.checked_sub(ct)?.checked_add(1)?;
+    let w_us = usize::try_from(w).ok()?;
+    let h_us = usize::try_from(h).ok()?;
+    let src_x = usize::try_from(cl).ok()?;
+    let src_y = usize::try_from(ct).ok()?;
+    let desk_h_us = usize::try_from(desktop_h).ok()?;
+    let src_x_bytes = src_x.checked_mul(3)?;
+    let row_bytes = w_us.checked_mul(3)?;
+    let row_end = src_x_bytes.checked_add(row_bytes)?;
+    if row_end > src_stride {
+        return None;
+    }
+    let src_total = desk_h_us.checked_mul(src_stride)?;
+    let last_row = src_y.checked_add(h_us)?.checked_sub(1)?;
+    if last_row.checked_mul(src_stride)?.checked_add(row_end)? > src_total {
+        return None;
+    }
+    let dst_len = row_bytes.checked_mul(h_us)?;
+    Some(DesktopCrop24 {
+        screen_left: desktop_left.checked_add(cl)?,
+        screen_top: desktop_top.checked_add(ct)?,
+        width: w,
+        height: h,
+        src_x_bytes,
+        src_y,
+        row_bytes,
+        dst_len,
+    })
+}
+
 /// Single-window accept: crop the hovered window's rect from the frozen
 /// snapshot, clipped to its region; backdrop fills the clipped-away area
 /// (spec 03 §8.1). The pixels always come from the snapshot — occlusion
@@ -804,20 +918,29 @@ unsafe fn accept_single(ov: &mut Overlay, backdrop: u32) {
         return;
     };
     let (l, t, r, b) = item.inclusive();
-    let w = r - l + 1;
-    let h = b - t + 1;
+    let Some(w) = r.checked_sub(l).and_then(|d| d.checked_add(1)) else {
+        return;
+    };
+    let Some(h) = b.checked_sub(t).and_then(|d| d.checked_add(1)) else {
+        return;
+    };
     if w <= 0 || h <= 0 {
         return;
     }
     // The work DIB covers the virtual desktop; index by screen - origin.
-    let dl = l.saturating_sub(ov.desktop.left);
-    let dt = t.saturating_sub(ov.desktop.top);
-    let dr = r.saturating_sub(ov.desktop.left);
-    let db = b.saturating_sub(ov.desktop.top);
+    let (Some(dl), Some(dt), Some(dr), Some(db)) = (
+        l.checked_sub(ov.desktop.left),
+        t.checked_sub(ov.desktop.top),
+        r.checked_sub(ov.desktop.left),
+        b.checked_sub(ov.desktop.top),
+    ) else {
+        return;
+    };
     let stride = ov.work_stride;
 
     // For a plain rect region the crop is a straight memcopy: skip the
-    // temp DIB entirely (the common case).
+    // temp DIB entirely (the common case). Clamp to the desktop DIB bounds so
+    // partially off-screen windows never read out of bounds.
     if item.kind == crate::capture::hit::ShapeKind::Rect {
         if ov.work_bits.is_null() {
             return;
@@ -839,9 +962,15 @@ unsafe fn accept_single(ov: &mut Overlay, backdrop: u32) {
         ) else {
             return;
         };
+        let (Some(screen_left), Some(screen_top)) = (
+            ov.desktop.left.checked_add(clamped.l),
+            ov.desktop.top.checked_add(clamped.t),
+        ) else {
+            return;
+        };
         ov.result = Some(CaptureResult {
-            left: ov.desktop.left + clamped.l,
-            top: ov.desktop.top + clamped.t,
+            left: screen_left,
+            top: screen_top,
             width: clamped.width(),
             height: clamped.height(),
             pixels,
@@ -851,12 +980,15 @@ unsafe fn accept_single(ov: &mut Overlay, backdrop: u32) {
 
     // Irregular region: render into a temp DIB pre-filled with the
     // backdrop, clipped to the region (spec 03 §8.1 step 7).
-    let mut pixels = vec![0u8; (w as usize) * (h as usize) * 3];
+    let Some(layout) = DibCopyLayout::for_24bpp(w, h) else {
+        return;
+    };
+    let mut pixels = vec![0u8; layout.dst_len];
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w,
-            biHeight: -h,
+            biWidth: layout.width,
+            biHeight: -layout.height,
             biPlanes: 1,
             biBitCount: 24,
             biCompression: BI_RGB,
@@ -894,8 +1026,8 @@ unsafe fn accept_single(ov: &mut Overlay, backdrop: u32) {
     let rc = RECT {
         left: 0,
         top: 0,
-        right: w,
-        bottom: h,
+        right: layout.width,
+        bottom: layout.height,
     };
     windows_sys::Win32::Graphics::Gdi::FillRect(tdc, &rc, bbrush);
     DeleteObject(bbrush as _);
@@ -912,15 +1044,25 @@ unsafe fn accept_single(ov: &mut Overlay, backdrop: u32) {
     );
     OffsetRgn(tmp, -l, -t);
     SelectClipRgn(tdc, tmp);
-    BitBlt(tdc, 0, 0, w, h, ov.work_dc, dl, dt, SRCCOPY);
+    BitBlt(
+        tdc,
+        0,
+        0,
+        layout.width,
+        layout.height,
+        ov.work_dc,
+        dl,
+        dt,
+        SRCCOPY,
+    );
     SelectClipRgn(tdc, std::ptr::null_mut());
     DeleteObject(tmp as _);
-    let tstride = (w as usize * 3 + 3) & !3;
-    for row in 0..h as usize {
+    debug_assert!(layout.dib_stride * layout.height as usize <= layout.src_len);
+    for row in 0..layout.height as usize {
         std::ptr::copy_nonoverlapping(
-            (bits as *mut u8).add(row * tstride),
-            pixels.as_mut_ptr().add(row * w as usize * 3),
-            w as usize * 3,
+            (bits as *const u8).add(row * layout.dib_stride),
+            pixels.as_mut_ptr().add(row * layout.row_bytes),
+            layout.row_bytes,
         );
     }
     DeleteDC(tdc);
@@ -928,8 +1070,8 @@ unsafe fn accept_single(ov: &mut Overlay, backdrop: u32) {
     ov.result = Some(CaptureResult {
         left: l,
         top: t,
-        width: w,
-        height: h,
+        width: layout.width,
+        height: layout.height,
         pixels,
     });
 }
@@ -1051,9 +1193,13 @@ unsafe fn accept_multi(ov: &mut Overlay) {
     if ur <= ul || ub <= ut {
         return;
     }
-    let w = ur - ul;
-    let h = ub - ut;
-    let mut pixels = vec![0u8; (w as usize) * (h as usize) * 3];
+    let (Some(w), Some(h)) = (ur.checked_sub(ul), ub.checked_sub(ut)) else {
+        return;
+    };
+    let Some(layout) = DibCopyLayout::for_24bpp(w, h) else {
+        return;
+    };
+    let mut pixels = vec![0u8; layout.dst_len];
     let backdrop = ov.backdrop;
 
     // Temp DIB at the union size; pre-fill with backdrop, then clip each
@@ -1061,8 +1207,8 @@ unsafe fn accept_multi(ov: &mut Overlay) {
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w,
-            biHeight: -h,
+            biWidth: layout.width,
+            biHeight: -layout.height,
             biPlanes: 1,
             biBitCount: 24,
             biCompression: BI_RGB,
@@ -1099,13 +1245,19 @@ unsafe fn accept_multi(ov: &mut Overlay) {
     let rc = RECT {
         left: 0,
         top: 0,
-        right: w,
-        bottom: h,
+        right: layout.width,
+        bottom: layout.height,
     };
     windows_sys::Win32::Graphics::Gdi::FillRect(tdc, &rc, bbrush);
     DeleteObject(bbrush as _);
-    let dl = ul - ov.desktop.left;
-    let dt = ut - ov.desktop.top;
+    let (Some(dl), Some(dt)) = (
+        ul.checked_sub(ov.desktop.left),
+        ut.checked_sub(ov.desktop.top),
+    ) else {
+        DeleteDC(tdc);
+        DeleteObject(hbmp as _);
+        return;
+    };
     for item in ov.marked.iter().take(50) {
         // Clone the region and offset it into the temp image. The dst
         // handle is the clone (CombineRgn returns the region type).
@@ -1118,17 +1270,27 @@ unsafe fn accept_multi(ov: &mut Overlay) {
         );
         OffsetRgn(tmp, -ul, -ut);
         SelectClipRgn(tdc, tmp);
-        BitBlt(tdc, 0, 0, w, h, ov.work_dc, dl, dt, SRCCOPY);
+        BitBlt(
+            tdc,
+            0,
+            0,
+            layout.width,
+            layout.height,
+            ov.work_dc,
+            dl,
+            dt,
+            SRCCOPY,
+        );
         SelectClipRgn(tdc, std::ptr::null_mut());
         DeleteObject(tmp as _);
     }
     // Copy the temp DIB back.
-    let tstride = (w as usize * 3 + 3) & !3;
-    for row in 0..h as usize {
+    debug_assert!(layout.dib_stride * layout.height as usize <= layout.src_len);
+    for row in 0..layout.height as usize {
         std::ptr::copy_nonoverlapping(
-            (bits as *mut u8).add(row * tstride),
-            pixels.as_mut_ptr().add(row * w as usize * 3),
-            w as usize * 3,
+            (bits as *const u8).add(row * layout.dib_stride),
+            pixels.as_mut_ptr().add(row * layout.row_bytes),
+            layout.row_bytes,
         );
     }
     DeleteDC(tdc);
@@ -1137,8 +1299,8 @@ unsafe fn accept_multi(ov: &mut Overlay) {
     ov.result = Some(CaptureResult {
         left: ul,
         top: ut,
-        width: w,
-        height: h,
+        width: layout.width,
+        height: layout.height,
         pixels,
     });
 }
@@ -1340,5 +1502,58 @@ unsafe fn handle_key_up(ov: &mut Overlay, vk: u16) {
         repaint(ov);
         // Re-highlight at the current cursor (spec 03 §6).
         update_hover(ov, sx, sy);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dib_copy_layout_aligns_stride_and_rejects_non_positive() {
+        assert!(DibCopyLayout::for_24bpp(0, 10).is_none());
+        assert!(DibCopyLayout::for_24bpp(10, 0).is_none());
+        assert!(DibCopyLayout::for_24bpp(-4, 10).is_none());
+        assert!(DibCopyLayout::for_24bpp(10, -1).is_none());
+
+        // 5 px * 3 = 15 bytes -> 4-byte aligned stride is 16.
+        let layout = DibCopyLayout::for_24bpp(5, 4).expect("valid 5x4 layout");
+        assert_eq!(layout.row_bytes, 15);
+        assert_eq!(layout.dib_stride, 16);
+        assert_eq!(layout.dst_len, 60);
+        assert_eq!(layout.src_len, 64);
+    }
+
+    #[test]
+    fn clamp_desktop_crop_clamps_partially_offscreen_window() {
+        // Virtual desktop at (-1920, 0), 3840x1080; stride aligned to 4 bytes.
+        let stride = (3840usize * 3 + 3) & !3;
+        // Maximized window overhanging left edge by 8 px and top by 4 px.
+        let crop = clamp_desktop_crop_24bpp(-1928, -4, -1821, 95, -1920, 0, 3840, 1080, stride)
+            .expect("partially offscreen window should clamp cleanly");
+        assert_eq!(crop.screen_left, -1920);
+        assert_eq!(crop.screen_top, 0);
+        assert_eq!(crop.width, 100);
+        assert_eq!(crop.height, 96);
+        assert_eq!(crop.src_x_bytes, 0);
+        assert_eq!(crop.src_y, 0);
+        assert_eq!(crop.row_bytes, 300);
+        assert_eq!(crop.dst_len, 300 * 96);
+    }
+
+    #[test]
+    fn clamp_desktop_crop_rejects_offscreen_invalid_and_narrow_stride() {
+        let stride = 300;
+        // Completely offscreen to the left.
+        assert!(clamp_desktop_crop_24bpp(-20, 0, -1, 10, 0, 0, 100, 100, stride).is_none());
+        // Completely offscreen to the right.
+        assert!(clamp_desktop_crop_24bpp(100, 0, 120, 10, 0, 0, 100, 100, stride).is_none());
+        // Non-positive desktop dimensions.
+        assert!(clamp_desktop_crop_24bpp(0, 0, 10, 10, 0, 0, 0, 100, stride).is_none());
+        assert!(clamp_desktop_crop_24bpp(0, 0, 10, 10, 0, 0, 100, -10, stride).is_none());
+        // Stride too narrow for cropped width.
+        assert!(clamp_desktop_crop_24bpp(0, 0, 99, 10, 0, 0, 100, 100, 100).is_none());
+        // Signed subtraction overflow.
+        assert!(clamp_desktop_crop_24bpp(i32::MIN, 0, 0, 10, 10, 0, 100, 100, stride).is_none());
     }
 }
