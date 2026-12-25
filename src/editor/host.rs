@@ -312,6 +312,11 @@ struct Page {
     /// Completion channel for background save worker jobs.
     save_tx: Sender<std::result::Result<PathBuf, ()>>,
     save_rx: Receiver<std::result::Result<PathBuf, ()>>,
+    /// Whether an egui widget held keyboard focus at the end of the previous
+    /// frame. Needed because `egui::Memory::begin_pass` clears focus on `Esc`
+    /// before `page_ui` runs, so checking `egui_wants_keyboard_input()` alone
+    /// would miss that `Esc` was cancelling an active `DragValue`/`TextEdit`.
+    widget_had_focus: bool,
     /// Space/middle-button pan drag is in progress (keeps panning alive when
     /// the pointer leaves the canvas mid-drag).
     panning: bool,
@@ -444,6 +449,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Result>, handle: EditorHandle, theme: Theme
                 object_clipboard: Vec::new(),
                 save_tx,
                 save_rx,
+                widget_had_focus: false,
                 panning: false,
                 session_dirty: SessionDirty::default(),
                 confirm_discard: false,
@@ -1324,6 +1330,9 @@ fn color_swatch(ui: &mut egui::Ui, color: &mut Color32, name: &str) -> egui::Res
         egui::Stroke::new(1.0, Color32::GRAY),
         egui::StrokeKind::Middle,
     );
+    if resp.has_focus() {
+        host_ui::draw_focus_ring(painter, rect, 2.0);
+    }
     // The RGB value as a hover tooltip, so the swatch carries its own
     // colour identity instead of relying on memory. Placement goes through
     // the shared `widget_tooltip` strategy (above, edge-flip, horizontal
@@ -1356,7 +1365,11 @@ fn color_swatch(ui: &mut egui::Ui, color: &mut Color32, name: &str) -> egui::Res
     popup.show(|ui| {
         ui.horizontal_wrapped(|ui| {
             for (i, c) in PALETTE.iter().enumerate() {
-                let (r, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
+                let (r, swatch_resp) =
+                    ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
+                swatch_resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Button, true, PALETTE_NAMES[i])
+                });
                 ui.painter().rect_filled(r, 2.0, *c);
                 ui.painter().rect_stroke(
                     r,
@@ -1364,24 +1377,28 @@ fn color_swatch(ui: &mut egui::Ui, color: &mut Color32, name: &str) -> egui::Res
                     egui::Stroke::new(1.0, Color32::GRAY),
                     egui::StrokeKind::Middle,
                 );
+                if swatch_resp.has_focus() {
+                    host_ui::draw_focus_ring(ui.painter(), r, 2.0);
+                }
                 if trace {
                     eprintln!(
                         "[draw] pal {} {:.2} {:.2} {:.2} {:.2}",
                         PALETTE_NAMES[i], r.min.x, r.min.y, r.max.x, r.max.y
                     );
                 }
-                // `resp.clicked()` needs the pointer to have been hovering
-                // the swatch, but a popup opened this very frame has no
-                // hover history yet — the first click would be lost. Test
-                // the click position against the rect instead.
-                let clicked_here = ui.input(|i| {
+                // `swatch_resp.clicked()` handles Enter, Space, AccessKit
+                // clicks, and standard pointer clicks (WCAG 2.2 SC 2.1.1 /
+                // G202). Retain the pointer-release fallback so a click on the
+                // popup's very first frame (before hover history exists) is
+                // still honoured.
+                let pointer_first_frame_click = ui.input(|i| {
                     i.pointer
                         .button_released(egui::PointerButton::Primary)
                         .then(|| i.pointer.interact_pos())
                         .flatten()
                         .is_some_and(|p| r.contains(p))
                 });
-                if clicked_here {
+                if swatch_resp.clicked() || pointer_first_frame_click {
                     *color = *c;
                     ui.close();
                 }
@@ -1822,6 +1839,7 @@ mod tests {
             object_clipboard: Vec::new(),
             save_tx,
             save_rx,
+            widget_had_focus: false,
             panning: false,
             session_dirty: SessionDirty::default(),
             confirm_discard: false,

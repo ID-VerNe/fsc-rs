@@ -86,6 +86,9 @@ impl Page {
             Color32::from_rgb(0x30, 0x30, 0x30)
         };
         paint_icon(ui.painter(), rect, item, color);
+        if resp.has_focus() {
+            draw_focus_ring(ui.painter(), rect, 2.0);
+        }
 
         // Hover tooltip: DFM Hint vocabulary + shortcut + the honest
         // gesture description.

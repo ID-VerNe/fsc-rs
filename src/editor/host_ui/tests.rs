@@ -553,6 +553,7 @@ fn headless_page() -> Page {
         show_shadow: false,
         last_lang: crate::i18n::Lang::EnUs,
         object_clipboard: Vec::new(),
+        widget_had_focus: false,
         save_tx,
         save_rx,
         panning: false,
@@ -585,7 +586,7 @@ fn press_key(page: &mut Page, key: egui::Key, modifiers: egui::Modifiers) -> (bo
         ..Default::default()
     };
     let mut output = ctx.run_ui(input, |ui| {
-        page.handle_keys(ui, &ctx, &mut accepted, &mut cancel);
+        page.handle_keys(ui, &ctx, &mut accepted, &mut cancel, false, false);
     });
     // Headless: no renderer consumes the atlas delta; clear before drop.
     output.textures_delta.clear();
@@ -697,8 +698,8 @@ fn draw_page_opens_fitting_and_zoom_keys_follow_the_ladder() {
     );
     assert_eq!(page.board.scroll, Vec2::ZERO);
 
-    // `+` steps up to the next standard stop and leaves Fit mode.
-    let (accepted, cancel) = press_key(&mut page, egui::Key::Equals, egui::Modifiers::default());
+    // `Ctrl++` / `Ctrl+=` steps up to the next standard stop and leaves Fit mode.
+    let (accepted, cancel) = press_key(&mut page, egui::Key::Equals, ctrl_mods());
     assert!(!accepted && !cancel);
     assert!(
         (page.board.zoom - 25.0).abs() < 0.01,
@@ -707,22 +708,22 @@ fn draw_page_opens_fitting_and_zoom_keys_follow_the_ladder() {
     );
     assert!(!page.board.fit);
 
-    // `1` = 100 %.
-    let _ = press_key(&mut page, egui::Key::Num1, egui::Modifiers::default());
+    // `Ctrl+1` = 100 %.
+    let _ = press_key(&mut page, egui::Key::Num1, ctrl_mods());
     assert!(
         (page.board.zoom - 100.0).abs() < 0.01,
         "zoom {}",
         page.board.zoom
     );
 
-    // `-` steps down the ladder; `0` returns to Fit.
-    let _ = press_key(&mut page, egui::Key::Minus, egui::Modifiers::default());
+    // `Ctrl+-` steps down the ladder; `Ctrl+0` returns to Fit.
+    let _ = press_key(&mut page, egui::Key::Minus, ctrl_mods());
     assert!(
         (page.board.zoom - 75.0).abs() < 0.01,
         "zoom {}",
         page.board.zoom
     );
-    let _ = press_key(&mut page, egui::Key::Num0, egui::Modifiers::default());
+    let _ = press_key(&mut page, egui::Key::Num0, ctrl_mods());
     assert!(page.board.fit);
     assert!(
         (page.board.zoom - 20.0).abs() < 0.01,
@@ -1003,6 +1004,7 @@ fn sync_base_dimensions_tracks_crop_and_undo_redo() {
         show_shadow: false,
         last_lang: crate::i18n::Lang::EnUs,
         object_clipboard: Vec::new(),
+        widget_had_focus: false,
         save_tx,
         save_rx,
         panning: false,
@@ -1096,6 +1098,7 @@ fn test_page(visible: bool) -> Page {
         show_shadow: false,
         last_lang: crate::i18n::Lang::EnUs,
         object_clipboard: Vec::new(),
+        widget_had_focus: false,
         save_tx,
         save_rx,
         panning: false,
@@ -1239,7 +1242,7 @@ fn feed_events(page: &mut Page, events: Vec<egui::Event>) -> (bool, bool) {
         ..Default::default()
     };
     let mut output = ctx.run_ui(input, |ui| {
-        page.handle_keys(ui, &ctx, &mut accepted, &mut cancel);
+        page.handle_keys(ui, &ctx, &mut accepted, &mut cancel, false, false);
     });
     output.textures_delta.clear();
     (accepted, cancel)
@@ -1411,5 +1414,458 @@ fn idle_visible_draw_editor_schedules_no_polling_repaints() {
     assert_eq!(
         decide_repaint_schedule(false, true, true, true, true),
         RepaintSchedule::OnDemand
+    );
+}
+
+fn make_test_page() -> Page {
+    use std::sync::{mpsc, Arc, Mutex};
+
+    let (tx, rx) = mpsc::channel();
+    let (out_tx, out_rx) = mpsc::channel();
+    let (save_tx, save_rx) = mpsc::channel();
+    let handle = EditorHandle {
+        tx,
+        out: Arc::new(Mutex::new(out_rx)),
+        ctx: Arc::new(std::sync::OnceLock::new()),
+    };
+    Page {
+        rx,
+        tx: out_tx,
+        handle,
+        board: Board::new(),
+        base: Some(RgbaImage::new(200, 120)),
+        base_tex: None,
+        annot_tex: None,
+        chess_tex: None,
+        font: None,
+        opened_at: None,
+        reported_first_paint: false,
+        visible: true,
+        base_dirty: false,
+        annot_dirty: false,
+        uploaded_pixel_version: 0,
+        annot_buf: Vec::new(),
+        log_once: false,
+        trace_ui: false,
+        trace_io: false,
+        countered_show: true,
+        last_image_dir: None,
+        last_save_dir: None,
+        expand: ExpandState::default(),
+        show_expand: false,
+        status: String::new(),
+        theme: Theme::default(),
+        icon_size: IconSize::Small,
+        themed: true,
+        canvas_size: Vec2::new(916.0, 479.0),
+        emoji_picker: false,
+        cursor_picker: false,
+        show_shadow: false,
+        last_lang: crate::i18n::Lang::EnUs,
+        object_clipboard: Vec::new(),
+        save_tx,
+        save_rx,
+        widget_had_focus: false,
+        panning: false,
+        session_dirty: SessionDirty::default(),
+        confirm_discard: false,
+    }
+}
+
+fn key_event(key: egui::Key, ctrl: bool) -> egui::Event {
+    egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers {
+            ctrl,
+            ..Default::default()
+        },
+    }
+}
+
+fn raw_input_with_events(events: Vec<egui::Event>) -> egui::RawInput {
+    egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(1182.0, 572.0),
+        )),
+        events,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn handle_keys_is_gated_while_widget_has_keyboard_focus() {
+    let ctx = egui::Context::default();
+    let mut page = make_test_page();
+    page.board.zoom = 150.0;
+    let mut rect_obj = obj(Kind::Rect);
+    rect_obj.id = 1;
+    page.board.objects.push(rect_obj);
+    page.board.selected = vec![0];
+
+    let mut accepted = false;
+    let mut cancel = false;
+    let events = vec![
+        key_event(egui::Key::Num1, true),
+        key_event(egui::Key::Plus, true),
+        key_event(egui::Key::Minus, true),
+        key_event(egui::Key::Backspace, false),
+        key_event(egui::Key::Delete, false),
+        key_event(egui::Key::ArrowLeft, false),
+        key_event(egui::Key::Enter, false),
+        key_event(egui::Key::Escape, false),
+    ];
+
+    let output = ctx.run_pass(raw_input_with_events(events), |ctx| {
+        let ui = egui::Ui::new(
+            ctx.clone(),
+            egui::Id::unique("kb-gate-test"),
+            egui::UiBuilder::new(),
+        );
+        // Simulate an active DragValue / Hex TextEdit that held focus.
+        page.handle_keys(&ui, ctx, &mut accepted, &mut cancel, false, true);
+    });
+    output.drop_without_applying_deltas();
+
+    assert!(!accepted, "Enter in focused field must not accept/close");
+    assert!(!cancel, "Esc in focused field must not cancel session");
+    assert_eq!(page.board.zoom, 150.0, "zoom must not change while typing");
+    assert_eq!(
+        page.board.objects.len(),
+        1,
+        "Backspace/Delete must not delete selected objects while typing"
+    );
+    assert_eq!(
+        page.board.objects[0].geom.bounding().min,
+        egui::pos2(0.0, 0.0),
+        "Arrow keys must not nudge selected objects while typing"
+    );
+}
+
+#[test]
+fn escape_routes_through_popups_and_modeless_windows_before_canceling() {
+    let ctx = egui::Context::default();
+    let mut page = make_test_page();
+    page.show_expand = true;
+    page.show_shadow = true;
+    page.emoji_picker = true;
+    page.cursor_picker = true;
+
+    let run_esc = |page: &mut Page, popup_open_before: bool| -> (bool, bool) {
+        let mut accepted = false;
+        let mut cancel = false;
+        let output = ctx.run_pass(
+            raw_input_with_events(vec![key_event(egui::Key::Escape, false)]),
+            |ctx| {
+                let ui = egui::Ui::new(
+                    ctx.clone(),
+                    egui::Id::unique("esc-route-test"),
+                    egui::UiBuilder::new(),
+                );
+                page.handle_keys(
+                    &ui,
+                    ctx,
+                    &mut accepted,
+                    &mut cancel,
+                    popup_open_before,
+                    false,
+                );
+            },
+        );
+        output.drop_without_applying_deltas();
+        (accepted, cancel)
+    };
+
+    // 1. Open popup consumes Esc without closing modeless sub-windows or session.
+    let (_, cancel) = run_esc(&mut page, true);
+    assert!(!cancel);
+    assert!(page.show_expand);
+
+    // 2. Next Esc closes expand_window only.
+    let (_, cancel) = run_esc(&mut page, false);
+    assert!(!cancel);
+    assert!(!page.show_expand);
+    assert!(page.show_shadow);
+
+    // 3. Next Esc closes shadow_window only.
+    let (_, cancel) = run_esc(&mut page, false);
+    assert!(!cancel);
+    assert!(!page.show_shadow);
+    assert!(page.emoji_picker);
+
+    // 4. Next Esc closes emoji_window only.
+    let (_, cancel) = run_esc(&mut page, false);
+    assert!(!cancel);
+    assert!(!page.emoji_picker);
+    assert!(page.cursor_picker);
+
+    // 5. Next Esc closes cursor_window only.
+    let (_, cancel) = run_esc(&mut page, false);
+    assert!(!cancel);
+    assert!(!page.cursor_picker);
+
+    // 6. With no popups, sub-windows, or active board state, Esc cancels session.
+    let (_, cancel) = run_esc(&mut page, false);
+    assert!(cancel);
+}
+
+#[test]
+fn zoom_shortcuts_require_ctrl_modifier() {
+    let ctx = egui::Context::default();
+    let mut page = make_test_page();
+    page.board.zoom = 150.0;
+
+    let send = |page: &mut Page, key: egui::Key, ctrl: bool| {
+        let mut accepted = false;
+        let mut cancel = false;
+        let output = ctx.run_pass(raw_input_with_events(vec![key_event(key, ctrl)]), |ctx| {
+            let ui = egui::Ui::new(
+                ctx.clone(),
+                egui::Id::unique("zoom-ctrl-test"),
+                egui::UiBuilder::new(),
+            );
+            page.handle_keys(&ui, ctx, &mut accepted, &mut cancel, false, false);
+        });
+        output.drop_without_applying_deltas();
+    };
+
+    // Unmodified single-character keys must not change zoom (WCAG 2.2 SC 2.1.4).
+    for key in [
+        egui::Key::Num0,
+        egui::Key::Num1,
+        egui::Key::Plus,
+        egui::Key::Equals,
+        egui::Key::Minus,
+    ] {
+        send(&mut page, key, false);
+        assert_eq!(
+            page.board.zoom, 150.0,
+            "unmodified {key:?} must not trigger zoom"
+        );
+    }
+
+    // Ctrl-modified zoom shortcuts must still follow the standard ladder.
+    send(&mut page, egui::Key::Plus, true);
+    assert_eq!(page.board.zoom, 200.0);
+    send(&mut page, egui::Key::Equals, true);
+    assert_eq!(page.board.zoom, 300.0);
+    send(&mut page, egui::Key::Minus, true);
+    assert_eq!(page.board.zoom, 200.0);
+    send(&mut page, egui::Key::Num1, true);
+    assert_eq!(page.board.zoom, 100.0);
+    send(&mut page, egui::Key::Num0, true);
+    assert!(page.board.fit);
+}
+
+#[test]
+fn live_canvas_text_edit_keeps_working_on_text_enter_and_escape() {
+    let ctx = egui::Context::default();
+    let mut page = make_test_page();
+    let mut txt = obj(Kind::Text);
+    txt.id = 1;
+    page.board.objects.push(txt);
+    page.board.begin_text_edit(0);
+    assert!(page.board.text_edit.is_some());
+
+    let mut accepted = false;
+    let mut cancel = false;
+    let output = ctx.run_pass(
+        raw_input_with_events(vec![
+            egui::Event::Text("hi".into()),
+            key_event(egui::Key::Enter, false),
+            egui::Event::Paste("there".into()),
+        ]),
+        |ctx| {
+            let ui = egui::Ui::new(
+                ctx.clone(),
+                egui::Id::unique("text-edit-test"),
+                egui::UiBuilder::new(),
+            );
+            page.handle_keys(&ui, ctx, &mut accepted, &mut cancel, false, false);
+        },
+    );
+    output.drop_without_applying_deltas();
+
+    assert!(!accepted);
+    assert!(!cancel);
+    assert_eq!(
+        page.board.text_edit.as_ref().map(|e| e.draft.as_str()),
+        Some("hi\nthere")
+    );
+
+    // Ctrl+Enter commits the text edit without closing the editor.
+    let output = ctx.run_pass(
+        raw_input_with_events(vec![key_event(egui::Key::Enter, true)]),
+        |ctx| {
+            let ui = egui::Ui::new(
+                ctx.clone(),
+                egui::Id::unique("text-edit-commit"),
+                egui::UiBuilder::new(),
+            );
+            page.handle_keys(&ui, ctx, &mut accepted, &mut cancel, false, false);
+        },
+    );
+    output.drop_without_applying_deltas();
+    assert!(page.board.text_edit.is_none());
+    assert!(!accepted);
+    assert_eq!(page.board.objects[0].text.text, "hi\nthere");
+}
+
+#[test]
+fn draw_focus_ring_paints_dual_tone_high_contrast_strokes() {
+    let ctx = egui::Context::default();
+    let target = Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(26.0, 26.0));
+    let output = ctx.run_ui(raw_input_with_events(vec![]), |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            draw_focus_ring(ui.painter(), target, 2.0);
+        });
+    });
+
+    let mut saw_white_inner = false;
+    let mut saw_dark_outer = false;
+    for clipped in &output.shapes {
+        if let egui::Shape::Rect(r) = &clipped.shape {
+            if r.stroke.color == Color32::WHITE && r.stroke_kind == StrokeKind::Inside {
+                saw_white_inner = true;
+            }
+            if r.stroke.color == FOCUS_RING_OUTER && r.stroke_kind == StrokeKind::Outside {
+                saw_dark_outer = true;
+            }
+        }
+    }
+    output.drop_without_applying_deltas();
+
+    assert!(saw_white_inner, "focus ring must paint inner white halo");
+    assert!(
+        saw_dark_outer,
+        "focus ring must paint outer high-contrast stroke"
+    );
+}
+
+#[test]
+fn palette_swatches_activate_via_enter_and_space_and_draw_focus_ring() {
+    for activate_key in [egui::Key::Enter, egui::Key::Space] {
+        let ctx = egui::Context::default();
+        let mut color = Color32::BLACK;
+        let mut trigger_id = egui::Id::NULL;
+
+        // Frame 1: render the trigger swatch and focus it.
+        let out = ctx.run_ui(raw_input_with_events(vec![]), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let resp = color_swatch(ui, &mut color, "test swatch");
+                trigger_id = resp.id;
+                resp.request_focus();
+            });
+        });
+        out.drop_without_applying_deltas();
+
+        // Frame 2: press Enter on the focused trigger to open the palette popup.
+        let out = ctx.run_ui(
+            raw_input_with_events(vec![key_event(egui::Key::Enter, false)]),
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    color_swatch(ui, &mut color, "test swatch");
+                });
+            },
+        );
+        out.drop_without_applying_deltas();
+        assert!(
+            egui::Popup::is_any_open(&ctx),
+            "Enter on focused swatch trigger must open palette popup"
+        );
+
+        // Frame 3: Tab twice from trigger to reach the second palette swatch (WHITE).
+        for _ in 0..2 {
+            let out = ctx.run_ui(
+                raw_input_with_events(vec![key_event(egui::Key::Tab, false)]),
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        color_swatch(ui, &mut color, "test swatch");
+                    });
+                },
+            );
+            out.drop_without_applying_deltas();
+        }
+        assert_ne!(
+            ctx.memory(|m| m.focused()),
+            Some(trigger_id),
+            "Tab must move focus into the palette swatches"
+        );
+
+        // Frame 4: verify focus ring is painted and activate with Enter/Space.
+        let out = ctx.run_ui(
+            raw_input_with_events(vec![key_event(activate_key, false)]),
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    color_swatch(ui, &mut color, "test swatch");
+                });
+            },
+        );
+        // The popup's fade-in animates layer opacity (< 1.0 on headless
+        // frames without wall-clock time), and premultiplied storage rounds
+        // channels slightly; match the ring's RGB with a small tolerance.
+        let saw_focus_ring = out.shapes.iter().any(|c| {
+            let egui::Shape::Rect(r) = &c.shape else {
+                return false;
+            };
+            let [cr, cg, cb, ca] = r.stroke.color.to_srgba_unmultiplied();
+            let close = |a: u8, b: u8| (a as i32 - b as i32).abs() <= 2;
+            ca > 0
+                && close(cr, FOCUS_RING_OUTER.r())
+                && close(cg, FOCUS_RING_OUTER.g())
+                && close(cb, FOCUS_RING_OUTER.b())
+        });
+        out.drop_without_applying_deltas();
+
+        assert!(
+            saw_focus_ring,
+            "focused palette swatch must paint a visible focus ring"
+        );
+        assert_eq!(
+            color,
+            Color32::WHITE,
+            "activating focused palette swatch with {activate_key:?} must update color"
+        );
+    }
+}
+
+#[test]
+fn tab_order_starts_with_tool_rail_in_visual_panel_sequence() {
+    let ctx = egui::Context::default();
+    let mut page = make_test_page();
+    let vp = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1182.0, 572.0));
+    let (rail_rect, _action_rect, _page_rect, _canvas_rect) = panel_layout(vp, page.icon_size);
+
+    // Frame 1: initial layout pass.
+    let out = ctx.run_ui(raw_input_with_events(vec![]), |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            page.page_ui(ui);
+        });
+    });
+    out.drop_without_applying_deltas();
+
+    // Frame 2: pressing Tab from unfocused state must land on the first tool
+    // rail button (left rail), not the bottom option panel.
+    let out = ctx.run_ui(
+        raw_input_with_events(vec![key_event(egui::Key::Tab, false)]),
+        |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                page.page_ui(ui);
+            });
+        },
+    );
+    let focused_ring_rect = out.shapes.iter().find_map(|c| match &c.shape {
+        egui::Shape::Rect(r) if r.stroke.color == FOCUS_RING_OUTER => Some(r.rect),
+        _ => None,
+    });
+    out.drop_without_applying_deltas();
+
+    let ring = focused_ring_rect.expect("first Tab must focus a rail button with a focus ring");
+    assert!(
+        rail_rect.contains(ring.center()),
+        "first Tab focus {ring:?} must be inside left tool_rail {rail_rect:?}"
     );
 }
