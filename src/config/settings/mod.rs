@@ -64,6 +64,38 @@ impl IconSize {
     }
 }
 
+/// How single-character preview shortcuts (WCAG 2.2 SC 2.1.4) are handled.
+/// Persisted as `SingleKeyShortcutMode` (`Int8`) in `fsc.db`; absent values
+/// fall back to [`Self::Enabled`] so existing `fsc.db` files round-trip
+/// byte-for-byte identically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SingleKeyShortcutMode {
+    /// Unmodified single-character shortcuts active when the image canvas has focus.
+    #[default]
+    Enabled = 0,
+    /// Require the `Alt` modifier for single-character shortcuts.
+    RequireAlt = 1,
+    /// Disable single-character shortcuts completely.
+    Disabled = 2,
+}
+
+impl SingleKeyShortcutMode {
+    pub const ALL: [SingleKeyShortcutMode; 3] = [Self::Enabled, Self::RequireAlt, Self::Disabled];
+
+    pub fn from_i8(v: i8) -> Option<Self> {
+        Some(match v {
+            0 => Self::Enabled,
+            1 => Self::RequireAlt,
+            2 => Self::Disabled,
+            _ => return None,
+        })
+    }
+
+    pub const fn as_i8(self) -> i8 {
+        self as i8
+    }
+}
+
 macro_rules! define_settings {
     ($( $(#[doc = $doc:literal])* $field:ident : $ty:ty => $key:literal ),* $(,)?) => {
         /// Full `TProgramSettings` schema as stored in `fsc.db`.
@@ -111,6 +143,13 @@ macro_rules! define_settings {
             /// default UI language (issue #13).
             pub fn language(&self) -> crate::i18n::Lang {
                 crate::i18n::resolve(self.language_no)
+            }
+
+            /// Resolved single-character shortcut mode for the preview window.
+            pub fn single_key_shortcut_mode(&self) -> SingleKeyShortcutMode {
+                self.single_key_shortcut_mode
+                    .and_then(SingleKeyShortcutMode::from_i8)
+                    .unwrap_or_default()
             }
 
             pub fn to_props(&self) -> Props {
@@ -1129,4 +1168,6 @@ define_settings! {
     open_dialog_preview: bool => b"OpenDialogPreview",
     /// `SaveDialogAltPeek` (True)
     save_dialog_alt_peek: bool => b"SaveDialogAltPeek",
+    /// `SingleKeyShortcutMode` (Int8: 0=Enabled, 1=RequireAlt, 2=Disabled)
+    single_key_shortcut_mode: i8 => b"SingleKeyShortcutMode",
 }

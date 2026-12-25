@@ -14,18 +14,20 @@
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
-use crate::config::{IconSize, ProgramSettings};
+use crate::config::{IconSize, ProgramSettings, SingleKeyShortcutMode};
 use crate::image::RgbaImage;
+use crate::ui_focus::{draw_focus_ring, ZoneFocus};
 use windows_sys::Win32::Foundation::HINSTANCE;
 use windows_sys::Win32::Foundation::{
-    GetLastError, COLORREF, ERROR_CLASS_ALREADY_EXISTS, FALSE, HWND, LPARAM, LRESULT, RECT, TRUE,
-    WPARAM,
+    GetLastError, COLORREF, ERROR_CLASS_ALREADY_EXISTS, FALSE, HWND, LPARAM, LRESULT, POINT, RECT,
+    TRUE, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, Ellipse, FillRect,
-    GetObjectA, GetStockObject, LineTo, MoveToEx, Polyline, Rectangle, ReleaseDC, RoundRect,
-    SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt, TextOutW, BITMAP,
-    DEFAULT_GUI_FONT, HALFTONE, HBITMAP, HDC, NULL_BRUSH, PS_DOT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    ClientToScreen, CreateCompatibleDC, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject,
+    Ellipse, FillRect, GetObjectA, GetStockObject, LineTo, MoveToEx, Polyline, Rectangle,
+    ReleaseDC, RoundRect, SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt,
+    TextOutW, BITMAP, DEFAULT_GUI_FONT, HALFTONE, HBITMAP, HDC, NULL_BRUSH, PS_DOT, PS_SOLID,
+    SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, SetClipboardData,
@@ -33,7 +35,7 @@ use windows_sys::Win32::System::DataExchange::{
 use windows_sys::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows_sys::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, AppendMenuW, CreatePopupMenu, CreateWindowExA, DestroyMenu, DestroyWindow,
@@ -304,6 +306,100 @@ impl Drop for LiveSessionGuard {
     }
 }
 
+/// Focusable regions of the preview window in reading order (`F6` / `Tab`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PreviewZone {
+    Toolbar,
+    Tabs,
+    Canvas,
+}
+
+/// Focusable controls inside the preview tab strip in visual reading order:
+/// each visible tab body, its close button, and the trailing `+` button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TabFocusItem {
+    Tab(usize),
+    CloseTab(usize),
+    NewTab,
+}
+
+pub(super) fn default_preview_focus() -> ZoneFocus<PreviewZone, 3> {
+    ZoneFocus::new(
+        [PreviewZone::Toolbar, PreviewZone::Tabs, PreviewZone::Canvas],
+        2,
+    )
+}
+
+/// Compute the visual tab-strip focus targets and their client-area rects.
+/// Matches the exact layout used by `paint_chrome` and `tab_click`.
+pub(super) fn tab_focus_items(tab_count: usize, client_w: i32) -> Vec<(TabFocusItem, RECT)> {
+    let tab_top = TOOLBAR_H;
+    let mut out = Vec::with_capacity(tab_count * 2 + 1);
+    let mut left = 6;
+    for i in 0..tab_count {
+        let w = 128;
+        if left + w > client_w - 30 {
+            break;
+        }
+        out.push((
+            TabFocusItem::Tab(i),
+            RECT {
+                left,
+                top: tab_top + 2,
+                right: left + w - 18,
+                bottom: tab_top + TAB_H - 1,
+            },
+        ));
+        out.push((
+            TabFocusItem::CloseTab(i),
+            RECT {
+                left: left + w - 18,
+                top: tab_top + 2,
+                right: left + w,
+                bottom: tab_top + TAB_H - 1,
+            },
+        ));
+        left += w + 2;
+    }
+    let plus_left = left.max(6);
+    out.push((
+        TabFocusItem::NewTab,
+        RECT {
+            left: plus_left,
+            top: tab_top + 2,
+            right: plus_left + 22,
+            bottom: tab_top + TAB_H - 1,
+        },
+    ));
+    out
+}
+
+/// Whether a single-character preview shortcut (WCAG 2.2 SC 2.1.4) should fire
+/// given the configured mode, active focus zone, and modifier keys.
+pub(super) fn should_fire_single_char_shortcut(
+    mode: SingleKeyShortcutMode,
+    zone: PreviewZone,
+    ctrl: bool,
+    alt: bool,
+) -> bool {
+    if zone != PreviewZone::Canvas {
+        return false;
+    }
+    match mode {
+        SingleKeyShortcutMode::Disabled => false,
+        SingleKeyShortcutMode::Enabled => !ctrl && !alt,
+        SingleKeyShortcutMode::RequireAlt => alt && !ctrl,
+    }
+}
+
+pub(super) fn is_zoom_in_vk(vk: u32) -> bool {
+    matches!(vk, 0xBB /* VK_OEM_PLUS */ | 0x6B /* VK_ADD */)
+}
+
+pub(super) fn is_zoom_out_vk(vk: u32) -> bool {
+    matches!(vk, 0xBD /* VK_OEM_MINUS */ | 0x6D /* VK_SUBTRACT */)
+}
+
 pub struct Preview {
     hwnd: HWND,
     image: Option<RgbaImage>,
@@ -328,8 +424,9 @@ pub struct Preview {
     fit: bool,
     /// Top-left of the visible region in image px, when not fitted.
     scroll: (i32, i32),
-    #[allow(dead_code)]
     settings: ProgramSettings,
+    /// Keyboard focus zone and roving item indices across toolbar, tabs, and canvas.
+    focus: ZoneFocus<PreviewZone, 3>,
     /// Set when the user pressed `D`; the shell drains it after `run`.
     pub draw_requested: bool,
     pub closed: bool,
@@ -440,7 +537,7 @@ impl Preview {
 
             toolbar::install_menu_bar(hwnd);
 
-            Some(Preview {
+            let p = Preview {
                 hwnd,
                 image: None,
                 tabs: Vec::new(),
@@ -458,13 +555,16 @@ impl Preview {
                 fit: true,
                 scroll: (0, 0),
                 settings,
+                focus: default_preview_focus(),
                 draw_requested: false,
                 closed: false,
                 editor,
                 last_saved: None,
                 vis: VisState::new(),
                 opened_at: None,
-            })
+            };
+            p.sync_menu_checks();
+            Some(p)
         }
     }
 
@@ -611,6 +711,335 @@ impl Preview {
         self.scroll.0 = (self.scroll.0 + dx).max(0);
         self.scroll.1 = (self.scroll.1 + dy).max(0);
         self.invalidate();
+    }
+
+    pub(super) fn client_width(&self) -> i32 {
+        if self.hwnd.is_null() {
+            return 994;
+        }
+        let mut rc = RECT::default();
+        unsafe {
+            if GetClientRect(self.hwnd, &mut rc) == 0 {
+                994
+            } else {
+                rc.right.max(1)
+            }
+        }
+    }
+
+    pub(super) fn focus_zone_counts(&self) -> [usize; 3] {
+        let cw = self.client_width();
+        let tb_count = toolbar_layout(active_tier(), cw, &Self::toolbar_buttons()).len();
+        let tab_count = tab_focus_items(self.tabs.len(), cw).len();
+        [tb_count, tab_count, 1]
+    }
+
+    fn client_point_to_screen(&self, pt: POINT) -> POINT {
+        let mut out = pt;
+        if !self.hwnd.is_null() {
+            unsafe {
+                ClientToScreen(self.hwnd, &mut out);
+            }
+        }
+        out
+    }
+
+    /// Anchor point for keyboard-invoked `WM_CONTEXTMENU` (`lp == -1`):
+    /// active selection center if a non-empty selection exists, otherwise
+    /// canvas center, converted to screen coordinates.
+    pub(super) fn keyboard_context_menu_anchor(&self) -> POINT {
+        if let (Some(sel), Some((dst, z))) = (self.sel.filter(|s| !s.is_empty()), self.view_rect())
+        {
+            let cx = dst.left + (((sel.l + sel.r) as f32 * 0.5) * z).round() as i32;
+            let cy = dst.top + (((sel.t + sel.b) as f32 * 0.5) * z).round() as i32;
+            return self.client_point_to_screen(POINT { x: cx, y: cy });
+        }
+        let mut rc = RECT::default();
+        if !self.hwnd.is_null() {
+            unsafe {
+                GetClientRect(self.hwnd, &mut rc);
+            }
+        }
+        let cx = (rc.left + rc.right) / 2;
+        let top = TOOLBAR_H + TAB_H;
+        let bottom = (rc.bottom - STATUS_H).max(top);
+        let cy = (top + bottom) / 2;
+        self.client_point_to_screen(POINT { x: cx, y: cy })
+    }
+
+    pub(super) fn activate_focused_chrome(&mut self) -> bool {
+        let cw = self.client_width();
+        match self.focus.zone() {
+            PreviewZone::Toolbar => {
+                let layout = toolbar_layout(active_tier(), cw, &Self::toolbar_buttons());
+                let idx = self.focus.index_for(PreviewZone::Toolbar);
+                if let Some(tr) = layout.get(idx) {
+                    let anchor = self.client_point_to_screen(POINT {
+                        x: tr.left,
+                        y: tr.top + tr.h,
+                    });
+                    self.activate_toolbar_button(tr.idx, Some(anchor));
+                    return true;
+                }
+                false
+            }
+            PreviewZone::Tabs => {
+                let items = tab_focus_items(self.tabs.len(), cw);
+                let idx = self.focus.index_for(PreviewZone::Tabs);
+                if let Some(&(item, _)) = items.get(idx) {
+                    match item {
+                        TabFocusItem::Tab(i) => self.switch_tab(i),
+                        TabFocusItem::CloseTab(i) => {
+                            self.close_tab(i);
+                            let new_len = tab_focus_items(self.tabs.len(), cw).len();
+                            if let Some(list) = self.focus.list_mut(PreviewZone::Tabs) {
+                                list.clamp(new_len);
+                            }
+                        }
+                        TabFocusItem::NewTab => self.open_file_tab(),
+                    }
+                    self.invalidate();
+                    return true;
+                }
+                false
+            }
+            PreviewZone::Canvas => false,
+        }
+    }
+
+    pub(super) fn handle_key_event(&mut self, vk: u32, ctrl: bool, shift: bool, alt: bool) -> bool {
+        const VK_TAB_U32: u32 = 0x09;
+        const VK_RETURN_U32: u32 = 0x0D;
+        const VK_ESCAPE_U32: u32 = 0x1B;
+        const VK_SPACE_U32: u32 = 0x20;
+        const VK_END_U32: u32 = 0x23;
+        const VK_HOME_U32: u32 = 0x24;
+        const VK_LEFT_U32: u32 = 0x25;
+        const VK_UP_U32: u32 = 0x26;
+        const VK_RIGHT_U32: u32 = 0x27;
+        const VK_DOWN_U32: u32 = 0x28;
+        const VK_DELETE_U32: u32 = 0x2E;
+        const VK_F6_U32: u32 = 0x75;
+
+        let counts = self.focus_zone_counts();
+
+        // F6 / Shift+F6 cycles focus zones (Toolbar <-> Tabs <-> Canvas).
+        if vk == VK_F6_U32 && !ctrl && !alt {
+            self.focus.has_focus = true;
+            self.focus.cycle_zone(!shift, &counts);
+            self.invalidate();
+            return true;
+        }
+
+        // Ctrl+Tab cycles open image tabs; unmodified Tab / Shift+Tab traverses
+        // focusable controls in visual reading order.
+        if vk == VK_TAB_U32 && ctrl && !alt {
+            self.cycle_tab();
+            return true;
+        }
+        if vk == VK_TAB_U32 && !ctrl && !alt {
+            self.focus.has_focus = true;
+            self.focus.tab_step(!shift, &counts);
+            self.invalidate();
+            return true;
+        }
+
+        // Chrome-zone arrow / Home / End / Enter / Space navigation.
+        if !ctrl && !alt && self.focus.zone() != PreviewZone::Canvas {
+            let zone_len = match self.focus.zone() {
+                PreviewZone::Toolbar => counts[0],
+                PreviewZone::Tabs => counts[1],
+                PreviewZone::Canvas => counts[2],
+            };
+            match vk {
+                VK_LEFT_U32 | VK_UP_U32 => {
+                    self.focus.has_focus = true;
+                    self.focus.active_list_mut().prev(zone_len);
+                    self.invalidate();
+                    return true;
+                }
+                VK_RIGHT_U32 | VK_DOWN_U32 => {
+                    self.focus.has_focus = true;
+                    self.focus.active_list_mut().next(zone_len);
+                    self.invalidate();
+                    return true;
+                }
+                VK_HOME_U32 => {
+                    self.focus.has_focus = true;
+                    self.focus.active_list_mut().set(0, zone_len);
+                    self.invalidate();
+                    return true;
+                }
+                VK_END_U32 => {
+                    self.focus.has_focus = true;
+                    if zone_len > 0 {
+                        self.focus.active_list_mut().set(zone_len - 1, zone_len);
+                    }
+                    self.invalidate();
+                    return true;
+                }
+                VK_RETURN_U32 | VK_SPACE_U32 => {
+                    self.focus.has_focus = true;
+                    return self.activate_focused_chrome();
+                }
+                _ => {}
+            }
+        }
+
+        // Standard Ctrl+<key> accelerators (always active regardless of focus zone).
+        if ctrl && !alt {
+            match vk as u8 {
+                b'Z' | b'z' if shift => {
+                    self.redo();
+                    return true;
+                }
+                b'Z' | b'z' => {
+                    self.undo();
+                    return true;
+                }
+                b'Y' | b'y' => {
+                    self.redo();
+                    return true;
+                }
+                b'A' | b'a' => {
+                    self.select_all();
+                    return true;
+                }
+                b'R' | b'r' => {
+                    self.resize_menu();
+                    return true;
+                }
+                b'C' | b'c' => {
+                    let copied = self.copy_image_or_selection(false);
+                    if !copied {
+                        self.notify_copy_failed();
+                    }
+                    self.request_close_after_copy(copied);
+                    return true;
+                }
+                b'X' | b'x' => {
+                    self.copy_selection(true);
+                    return true;
+                }
+                b'V' | b'v' => {
+                    self.paste_clipboard();
+                    return true;
+                }
+                b'P' | b'p' => {
+                    self.print_image();
+                    return true;
+                }
+                b'S' | b's' => {
+                    self.save_png();
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
+        // Zoom shortcuts advertised in `&View` menu: `+` and `-` (both main
+        // keyboard OEM keys and numpad Add/Subtract).
+        if !alt && is_zoom_in_vk(vk) {
+            let z = self.effective_zoom_percent();
+            self.zoom_to(z * 1.25);
+            return true;
+        }
+        if !alt && is_zoom_out_vk(vk) {
+            let z = self.effective_zoom_percent();
+            self.zoom_to(z / 1.25);
+            return true;
+        }
+
+        if !ctrl && !alt {
+            match vk {
+                VK_DELETE_U32 => {
+                    self.delete_selection();
+                    return true;
+                }
+                VK_LEFT_U32 => {
+                    self.scroll_by(-20, 0);
+                    return true;
+                }
+                VK_RIGHT_U32 => {
+                    self.scroll_by(20, 0);
+                    return true;
+                }
+                VK_UP_U32 => {
+                    self.scroll_by(0, -20);
+                    return true;
+                }
+                VK_DOWN_U32 => {
+                    self.scroll_by(0, 20);
+                    return true;
+                }
+                VK_ESCAPE_U32 => {
+                    self.closed = true;
+                    defer_action(DeferredAction::DestroyWindow(self.hwnd));
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
+        // Single-character shortcuts (WCAG 2.2 SC 2.1.4): suppressed whenever
+        // toolbar or tab chrome has focus, or according to the user's
+        // `SingleKeyShortcutMode` preference.
+        let mode = self.settings.single_key_shortcut_mode();
+        if !should_fire_single_char_shortcut(mode, self.focus.zone(), ctrl, alt) {
+            return false;
+        }
+        match vk as u8 {
+            b'X' | b'x' => {
+                self.crop_selection();
+                true
+            }
+            b'D' | b'd' => {
+                self.open_draw();
+                true
+            }
+            b'F' | b'f' => {
+                self.fit_to_window();
+                true
+            }
+            b'W' | b'w' => {
+                self.fit_to_width();
+                true
+            }
+            b'A' | b'a' => {
+                self.actual_size();
+                true
+            }
+            b'Z' | b'z' => {
+                self.zoom_selection();
+                true
+            }
+            b'R' | b'r' => {
+                self.rotate_cw();
+                true
+            }
+            b'L' | b'l' => {
+                self.rotate_ccw();
+                true
+            }
+            b'J' | b'j' => {
+                self.flip_h();
+                true
+            }
+            b'V' | b'v' => {
+                self.flip_v();
+                true
+            }
+            b'1'..=b'9' => {
+                let idx = (vk - b'0' as u32) as usize;
+                if let Some(&z) = ZOOM_STEPS.get(idx.wrapping_sub(1)) {
+                    self.zoom_to(z);
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
     }
 
     /// Save the current image to `path`, inferring format from the extension
@@ -898,10 +1327,23 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
             let _ = with_live_dispatch(|p| {
                 if y < TOOLBAR_H {
+                    p.focus.set_zone(PreviewZone::Toolbar);
+                    if let Some(hit_idx) = Preview::toolbar_hit(x, y) {
+                        let cw = p.client_width();
+                        let layout = toolbar_layout(active_tier(), cw, &Preview::toolbar_buttons());
+                        if let Some(pos) = layout.iter().position(|r| r.idx == hit_idx) {
+                            if let Some(list) = p.focus.list_mut(PreviewZone::Toolbar) {
+                                list.set(pos, layout.len());
+                            }
+                        }
+                    }
                     p.toolbar_click(x, y);
                 } else if y < TOOLBAR_H + TAB_H {
+                    p.focus.set_zone(PreviewZone::Tabs);
                     p.tab_click(x, y);
                 } else {
+                    p.focus.set_zone(PreviewZone::Canvas);
+                    p.invalidate();
                     p.start_selection(x, y);
                 }
             });
@@ -925,160 +1367,54 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             });
             0
         }
-        // TIMGFRAME.PopupMenu: full PopupMenu1 surface, presence-aware
-        // enablement for image / selection / clipboard / tabs.
-        WM_RBUTTONUP => {
-            let _ = with_live_dispatch(|p| p.context_menu());
+        WM_SETFOCUS => {
+            let _ = with_live(|p| {
+                p.focus.has_focus = true;
+                p.invalidate();
+            });
             0
         }
-        WM_KEYDOWN => {
+        WM_KILLFOCUS => {
+            let _ = with_live(|p| {
+                p.focus.has_focus = false;
+                p.invalidate();
+            });
+            0
+        }
+        WM_INITMENUPOPUP => {
+            let _ = with_live(|p| {
+                p.sync_menu_checks();
+            });
+            0
+        }
+        // TIMGFRAME.PopupMenu: full PopupMenu1 surface, reachable via both
+        // mouse right-click and keyboard Shift+F10 / VK_APPS (`lp == -1`).
+        WM_CONTEXTMENU => {
+            let _ = with_live_dispatch(|p| {
+                let anchor = if lp == -1 {
+                    Some(p.keyboard_context_menu_anchor())
+                } else {
+                    Some(POINT {
+                        x: (lp & 0xFFFF) as i16 as i32,
+                        y: ((lp >> 16) & 0xFFFF) as i16 as i32,
+                    })
+                };
+                p.context_menu_at(anchor);
+            });
+            0
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = wp as u32;
             if tracing() {
                 trace(
                     true,
-                    format_args!("WM_KEYDOWN vk={vk:#04x} wp={wp:#x} lp={lp:#x}"),
+                    format_args!("key msg={msg:#x} vk={vk:#04x} wp={wp:#x} lp={lp:#x}"),
                 );
             }
             let ctrl = GetKeyState(VK_CONTROL as i32) as u32 & 0x8000 != 0;
             let shift = GetKeyState(VK_SHIFT as i32) as u32 & 0x8000 != 0;
-            // windows-sys exposes the VK codes as `i32` consts, which Rust
-            // does not allow in patterns; the literal values are stable and
-            // documented in winuser.h.
-            const VK_LEFT_U8: u8 = 0x25;
-            const VK_RIGHT_U8: u8 = 0x27;
-            const VK_UP_U8: u8 = 0x26;
-            const VK_DOWN_U8: u8 = 0x28;
-            const VK_ESCAPE_U8: u8 = 0x1B;
-            const VK_DELETE_U8: u8 = 0x2E;
-            const VK_TAB_U8: u8 = 0x09;
-            let handled = with_live_dispatch(|p| match vk as u8 {
-                b'Z' | b'z' if ctrl && shift => {
-                    p.redo();
-                    true
-                }
-                b'Z' | b'z' if ctrl => {
-                    p.undo();
-                    true
-                }
-                b'Y' | b'y' if ctrl => {
-                    p.redo();
-                    true
-                }
-                b'A' | b'a' if ctrl => {
-                    p.select_all();
-                    true
-                }
-                b'R' | b'r' if ctrl => {
-                    p.resize_menu();
-                    true
-                }
-                b'C' | b'c' if ctrl => {
-                    let copied = p.copy_image_or_selection(false);
-                    if !copied {
-                        p.notify_copy_failed();
-                    }
-                    // Close the current tab (or the preview window if it is
-                    // the last tab) after copying its image to the clipboard.
-                    p.request_close_after_copy(copied);
-                    true
-                }
-                b'X' | b'x' if ctrl => {
-                    p.copy_selection(true);
-                    true
-                }
-                b'V' | b'v' if ctrl => {
-                    p.paste_clipboard();
-                    true
-                }
-                b'P' | b'p' if ctrl => {
-                    p.print_image();
-                    true
-                }
-                b'X' | b'x' => {
-                    p.crop_selection();
-                    true
-                }
-                VK_DELETE_U8 => {
-                    p.delete_selection();
-                    true
-                }
-                VK_TAB_U8 if ctrl => {
-                    p.cycle_tab();
-                    true
-                }
-                // `D` opens the Draw page.
-                b'D' | b'd' => {
-                    p.open_draw();
-                    true
-                }
-                b'S' | b's' if ctrl => {
-                    p.save_png();
-                    true
-                }
-                b'F' | b'f' => {
-                    p.fit_to_window();
-                    true
-                }
-                b'W' | b'w' => {
-                    p.fit_to_width();
-                    true
-                }
-                b'A' | b'a' => {
-                    p.actual_size();
-                    true
-                }
-                b'Z' | b'z' => {
-                    p.zoom_selection();
-                    true
-                }
-                b'R' | b'r' => {
-                    p.rotate_cw();
-                    true
-                }
-                b'L' | b'l' => {
-                    p.rotate_ccw();
-                    true
-                }
-                b'J' | b'j' => {
-                    p.flip_h();
-                    true
-                }
-                b'V' | b'v' => {
-                    p.flip_v();
-                    true
-                }
-                b'1'..=b'9' => {
-                    let idx = (vk - b'0' as u32) as usize;
-                    if let Some(&z) = ZOOM_STEPS.get(idx.wrapping_sub(1)) {
-                        p.zoom_to(z);
-                        true
-                    } else {
-                        false
-                    }
-                }
-                VK_LEFT_U8 => {
-                    p.scroll_by(-20, 0);
-                    true
-                }
-                VK_RIGHT_U8 => {
-                    p.scroll_by(20, 0);
-                    true
-                }
-                VK_UP_U8 => {
-                    p.scroll_by(0, -20);
-                    true
-                }
-                VK_DOWN_U8 => {
-                    p.scroll_by(0, 20);
-                    true
-                }
-                VK_ESCAPE_U8 => {
-                    p.closed = true;
-                    defer_action(DeferredAction::DestroyWindow(hwnd));
-                    true
-                }
-                _ => false,
-            });
+            let alt = msg == WM_SYSKEYDOWN || (GetKeyState(VK_MENU as i32) as u32 & 0x8000 != 0);
+            let handled = with_live_dispatch(|p| p.handle_key_event(vk, ctrl, shift, alt));
             if handled.unwrap_or(false) {
                 return 0;
             }
@@ -1288,6 +1624,7 @@ mod safety_tests {
             fit: true,
             scroll: (0, 0),
             settings: crate::config::ProgramSettings::default(),
+            focus: default_preview_focus(),
             draw_requested: false,
             closed: false,
             editor: None,

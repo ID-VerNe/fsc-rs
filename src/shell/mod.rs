@@ -18,11 +18,12 @@ use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExA, DefWindowProcA, DestroyWindow, DispatchMessageA, GetMessageA, MessageBoxW,
-    RegisterClassExA, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, MB_ICONWARNING, MB_OK,
-    SW_HIDE, SW_SHOW, WM_DESTROY, WM_HOTKEY, WM_TIMER, WNDCLASSEXA, WS_EX_NOACTIVATE, WS_POPUP,
+    RegisterClassExA, SetForegroundWindow, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
+    MB_ICONWARNING, MB_OK, SW_HIDE, SW_SHOW, WM_DESTROY, WM_HOTKEY, WM_TIMER, WNDCLASSEXA,
+    WS_EX_NOACTIVATE, WS_POPUP,
 };
 
-use crate::config::{IconSize, ProgramSettings};
+use crate::config::{IconSize, ProgramSettings, SingleKeyShortcutMode};
 use crate::editor::host::EditorHandle;
 use crate::winvis::VisState;
 
@@ -57,7 +58,10 @@ use hotkeys::{
 };
 use menu::{tray_menu, TRAY_ICON_BASE, TRAY_LANG_BASE};
 use output::poll_direct_draw;
-use tray::{add_tray, apply_icon_size_change, WinTraySink, WM_USER_FSC_TRAY};
+use tray::{
+    add_tray, apply_icon_size_change, decode_tray_event, refresh_tray_tooltip,
+    resolve_tray_menu_anchor, tray_v4_active, TrayAction, WinTraySink, WM_USER_FSC_TRAY,
+};
 
 /// Visible non-blocking message box for a capture failure.
 pub(super) fn show_messagebox(text: &str, icon: u32) {
@@ -273,6 +277,18 @@ pub(super) fn persist_settings(db_path: Option<&Path>, settings: &ProgramSetting
     }
 }
 
+/// Update and persist `SingleKeyShortcutMode` when toggled from the preview `&View` menu.
+pub(crate) fn persist_single_key_shortcut_mode(mode: SingleKeyShortcutMode) {
+    SHELL.with(|c| {
+        if let Ok(mut slot) = c.try_borrow_mut() {
+            if let Some(st) = slot.as_mut() {
+                st.settings.single_key_shortcut_mode = Some(mode.as_i8());
+                persist_settings(Some(&st.db_path), &st.settings, "single-key shortcuts");
+            }
+        }
+    });
+}
+
 pub(super) fn record_last_saved_path(
     path: &Path,
     settings: &mut ProgramSettings,
@@ -472,78 +488,87 @@ fn handle_shell_message(msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
             true
         }
         WM_USER_FSC_TRAY => {
-            let event = (lp & 0xFFFF) as u32;
-            if event == 0x0202 || event == 0x0203 {
-                // Left click / double click on the tray icon restores the
-                // capture panel; it must not terminate the process (the
-                // old placeholder did).
-                let panel = SHELL.with(|c| c.borrow().as_ref().map(|s| s.panel));
-                if let Some(panel) = panel {
-                    if !panel.is_null() {
-                        unsafe { ShowWindow(panel, SW_SHOW) };
-                    }
-                }
-            } else if event == 0x0205 {
-                let snapshot = SHELL.with(|c| {
-                    let mut b = c.borrow_mut();
-                    let st = b.as_mut()?;
-                    if st.in_dispatch {
-                        return None;
-                    }
-                    st.in_dispatch = true;
-                    Some((
-                        st.hwnd,
-                        st.panel,
-                        st.db_path.clone(),
-                        st.editor.clone(),
-                        st.settings.clone(),
-                        st.vis,
-                    ))
-                });
-                let Some((hwnd, panel, db_path, editor, mut settings, mut vis)) = snapshot else {
-                    return true;
-                };
-                let _guard = DispatchGuard;
-                let sink = WinTraySink { hwnd };
-                if let Some(cmd) = tray_menu(hwnd, panel, &mut settings, &db_path) {
-                    if cmd == crate::main_panel::CMD_EXIT {
-                        request_shell_exit();
-                        return true;
-                    }
-                    if let Some(tier) = IconSize::ALL
-                        .iter()
-                        .find(|t| TRAY_ICON_BASE + t.as_i8() as usize == cmd as usize)
-                    {
-                        settings.icon_size = Some(tier.as_i8());
-                        persist_settings(Some(&db_path), &settings, "icon size");
-                        apply_icon_size_change(panel, &editor, &sink, *tier);
-                    } else {
-                        let lang_idx = (cmd as usize).wrapping_sub(TRAY_LANG_BASE);
-                        if (1..=2).contains(&lang_idx) {
-                            if let Some(lang) = crate::i18n::Lang::from_i8(lang_idx as i8) {
-                                crate::i18n::set_current(lang);
-                                settings.language_no = Some(lang.as_i8());
-                                persist_settings(Some(&db_path), &settings, "language");
+            match decode_tray_event(wp, lp, tray_v4_active()) {
+                Some(TrayAction::Activate) => {
+                    // Left click / double click / NIN_SELECT / NIN_KEYSELECT
+                    // restores and focuses the capture panel.
+                    let panel = SHELL.with(|c| c.borrow().as_ref().map(|s| s.panel));
+                    if let Some(panel) = panel {
+                        if !panel.is_null() {
+                            unsafe {
+                                ShowWindow(panel, SW_SHOW);
+                                SetForegroundWindow(panel);
                             }
-                        } else {
-                            run_panel_command(
-                                cmd,
-                                &mut settings,
-                                Some(&db_path),
-                                &editor,
-                                hwnd,
-                                panel,
-                                &mut vis,
-                            );
                         }
                     }
                 }
-                SHELL.with(|c| {
-                    if let Some(st) = c.borrow_mut().as_mut() {
-                        st.settings = settings;
-                        st.vis = vis;
+                Some(TrayAction::ContextMenu { anchor }) => {
+                    let snapshot = SHELL.with(|c| {
+                        let mut b = c.borrow_mut();
+                        let st = b.as_mut()?;
+                        if st.in_dispatch {
+                            return None;
+                        }
+                        st.in_dispatch = true;
+                        Some((
+                            st.hwnd,
+                            st.panel,
+                            st.db_path.clone(),
+                            st.editor.clone(),
+                            st.settings.clone(),
+                            st.vis,
+                        ))
+                    });
+                    let Some((hwnd, panel, db_path, editor, mut settings, mut vis)) = snapshot
+                    else {
+                        return true;
+                    };
+                    let _guard = DispatchGuard;
+                    let sink = WinTraySink { hwnd };
+                    let menu_anchor = resolve_tray_menu_anchor(hwnd, anchor);
+                    if let Some(cmd) = tray_menu(hwnd, panel, &mut settings, &db_path, menu_anchor)
+                    {
+                        if cmd == crate::main_panel::CMD_EXIT {
+                            request_shell_exit();
+                            return true;
+                        }
+                        if let Some(tier) = IconSize::ALL
+                            .iter()
+                            .find(|t| TRAY_ICON_BASE + t.as_i8() as usize == cmd as usize)
+                        {
+                            settings.icon_size = Some(tier.as_i8());
+                            persist_settings(Some(&db_path), &settings, "icon size");
+                            apply_icon_size_change(panel, &editor, &sink, *tier);
+                        } else {
+                            let lang_idx = (cmd as usize).wrapping_sub(TRAY_LANG_BASE);
+                            if (1..=2).contains(&lang_idx) {
+                                if let Some(lang) = crate::i18n::Lang::from_i8(lang_idx as i8) {
+                                    crate::i18n::set_current(lang);
+                                    settings.language_no = Some(lang.as_i8());
+                                    persist_settings(Some(&db_path), &settings, "language");
+                                    refresh_tray_tooltip(hwnd);
+                                }
+                            } else {
+                                run_panel_command(
+                                    cmd,
+                                    &mut settings,
+                                    Some(&db_path),
+                                    &editor,
+                                    hwnd,
+                                    panel,
+                                    &mut vis,
+                                );
+                            }
+                        }
                     }
-                });
+                    SHELL.with(|c| {
+                        if let Some(st) = c.borrow_mut().as_mut() {
+                            st.settings = settings;
+                            st.vis = vis;
+                        }
+                    });
+                }
+                None => {}
             }
             true
         }

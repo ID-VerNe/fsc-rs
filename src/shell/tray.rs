@@ -1,24 +1,131 @@
 use std::mem;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
-use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
 use windows_sys::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFYICONDATAW,
+    Shell_NotifyIconGetRect, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NINF_KEY, NIN_SELECT, NOTIFYICONDATAW,
+    NOTIFYICONIDENTIFIER, NOTIFYICON_VERSION_4,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateIconIndirect, DestroyIcon, HICON, ICONINFO,
+    CreateIconIndirect, DestroyIcon, HICON, ICONINFO, WM_CONTEXTMENU, WM_LBUTTONDBLCLK,
+    WM_LBUTTONUP, WM_RBUTTONUP,
 };
 
 use crate::config::IconSize;
 use crate::editor::host::EditorHandle;
 
 const TRAY_ICON_UID: u32 = 1;
+/// `NIN_KEYSELECT = NIN_SELECT | NINF_KEY` from `shellapi.h` (not re-exported
+/// as a standalone constant by `windows-sys` 0.101).
+pub(super) const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 
 /// Owned handle of the currently active tray icon so icon refreshes can
 /// destroy the previous `HICON` and shell teardown can destroy the final one.
 static ACTIVE_TRAY_ICON: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
+static TRAY_V4_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Decoded action from a `WM_USER_FSC_TRAY` callback message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TrayAction {
+    /// Restore and focus the main capture panel (`NIN_SELECT`, `NIN_KEYSELECT`,
+    /// or left-click / double-click).
+    Activate,
+    /// Open the tray context menu (`WM_CONTEXTMENU`, or `WM_RBUTTONUP` when
+    /// `NOTIFYICON_VERSION_4` is unavailable).
+    ContextMenu { anchor: Option<(i32, i32)> },
+}
+
+/// Decode a tray callback `(wParam, lParam)` under `NOTIFYICON_VERSION_4` (or
+/// legacy fallback when `v4_active` is false).
+pub(super) fn decode_tray_event(wp: WPARAM, lp: LPARAM, v4_active: bool) -> Option<TrayAction> {
+    let event = (lp & 0xFFFF) as u32;
+    match event {
+        e if e == NIN_SELECT || e == NIN_KEYSELECT => Some(TrayAction::Activate),
+        WM_LBUTTONUP | WM_LBUTTONDBLCLK => Some(TrayAction::Activate),
+        WM_CONTEXTMENU => {
+            let x = (wp & 0xFFFF) as i16 as i32;
+            let y = ((wp >> 16) & 0xFFFF) as i16 as i32;
+            let anchor = if v4_active && (x != 0 || y != 0) {
+                Some((x, y))
+            } else {
+                None
+            };
+            Some(TrayAction::ContextMenu { anchor })
+        }
+        WM_RBUTTONUP if !v4_active => Some(TrayAction::ContextMenu { anchor: None }),
+        _ => None,
+    }
+}
+
+pub(super) fn tray_v4_active() -> bool {
+    TRAY_V4_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Localized tooltip text for the system tray notification icon.
+pub(super) fn tray_tooltip_text() -> &'static str {
+    crate::i18n::t("app.title")
+}
+
+/// Query the bounding screen rectangle of the system tray icon via
+/// `Shell_NotifyIconGetRect` for keyboard-triggered menu anchoring.
+pub(super) fn tray_icon_rect(hwnd: HWND) -> Option<RECT> {
+    if hwnd.is_null() {
+        return None;
+    }
+    let mut id: NOTIFYICONIDENTIFIER = unsafe { mem::zeroed() };
+    id.cbSize = mem::size_of::<NOTIFYICONIDENTIFIER>() as u32;
+    id.hWnd = hwnd;
+    id.uID = TRAY_ICON_UID;
+    let mut rc = RECT::default();
+    let hr = unsafe { Shell_NotifyIconGetRect(&id, &mut rc) };
+    if hr >= 0 && (rc.right > rc.left || rc.bottom > rc.top) {
+        Some(rc)
+    } else {
+        None
+    }
+}
+
+/// Resolve the screen anchor point for a tray context menu. Prefers the exact
+/// pointer coordinate when inside the tray icon rectangle, and uses the tray
+/// icon rectangle center from `Shell_NotifyIconGetRect` for keyboard triggers.
+pub(super) fn resolve_tray_menu_anchor(
+    hwnd: HWND,
+    event_anchor: Option<(i32, i32)>,
+) -> Option<POINT> {
+    if let Some(rc) = tray_icon_rect(hwnd) {
+        if let Some((x, y)) = event_anchor {
+            if x >= rc.left && x <= rc.right && y >= rc.top && y <= rc.bottom {
+                return Some(POINT { x, y });
+            }
+        }
+        return Some(POINT {
+            x: (rc.left + rc.right) / 2,
+            y: (rc.top + rc.bottom) / 2,
+        });
+    }
+    event_anchor.map(|(x, y)| POINT { x, y })
+}
+
+/// Update the tray icon tooltip text in place (e.g. after switching UI language).
+pub(super) fn refresh_tray_tooltip(hwnd: HWND) {
+    if hwnd.is_null() {
+        return;
+    }
+    let mut nid: NOTIFYICONDATAW = unsafe { mem::zeroed() };
+    nid.cbSize = mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = TRAY_ICON_UID;
+    nid.uFlags = NIF_TIP;
+    let tip = tray_tooltip_text();
+    for (dst, ch) in nid.szTip.iter_mut().take(127).zip(tip.encode_utf16()) {
+        *dst = ch;
+    }
+    unsafe {
+        Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
 
 /// Swap in `new_icon` as the active tray `HICON`, destroying any previous
 /// owned handle.
@@ -164,17 +271,25 @@ pub(super) fn add_tray(hwnd: HWND, tier: IconSize) -> TrayGuard {
     nid.uFlags = NIF_MESSAGE | NIF_TIP | NIF_ICON;
     nid.hIcon = hicon;
     nid.uCallbackMessage = WM_USER_FSC_TRAY;
-    let tip = "FastStone Capture (Rust skeleton)";
+    let tip = tray_tooltip_text();
     for (dst, ch) in nid.szTip.iter_mut().take(127).zip(tip.encode_utf16()) {
         *dst = ch;
     }
     let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) != 0 };
     if added {
+        let mut ver_nid: NOTIFYICONDATAW = unsafe { mem::zeroed() };
+        ver_nid.cbSize = mem::size_of::<NOTIFYICONDATAW>() as u32;
+        ver_nid.hWnd = hwnd;
+        ver_nid.uID = TRAY_ICON_UID;
+        ver_nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+        let v4_ok = unsafe { Shell_NotifyIconW(NIM_SETVERSION, &ver_nid) != 0 };
+        TRAY_V4_ACTIVE.store(v4_ok, Ordering::Release);
         unsafe {
             replace_active_tray_icon(hicon);
         }
         TrayGuard { hwnd, active: true }
     } else {
+        TRAY_V4_ACTIVE.store(false, Ordering::Release);
         if !hicon.is_null() {
             unsafe {
                 DestroyIcon(hicon);

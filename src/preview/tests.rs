@@ -31,6 +31,7 @@ fn fitted_view_is_centred_and_not_upscaled() {
         last_saved: None,
         vis: VisState::new(),
         opened_at: None,
+        focus: default_preview_focus(),
     };
     // Without a real window GetClientRect fails, so exercise the maths
     // through a fake rect by checking the pure part: zoom selection.
@@ -265,6 +266,7 @@ fn saved_result_is_consumed_and_recorded() {
         fit: true,
         scroll: (0, 0),
         settings: crate::config::ProgramSettings::default(),
+        focus: default_preview_focus(),
         draw_requested: false,
         closed: false,
         editor: None,
@@ -304,6 +306,7 @@ fn preview_for_test(image: Option<RgbaImage>) -> Preview {
         fit: true,
         scroll: (0, 0),
         settings: crate::config::ProgramSettings::default(),
+        focus: default_preview_focus(),
         draw_requested: false,
         closed: false,
         editor: None,
@@ -742,4 +745,167 @@ fn save_all_to_base_writes_every_tab_to_disk() {
         let _ = std::fs::remove_file(f);
     }
     let _ = std::fs::remove_dir(&dir);
+}
+
+#[test]
+fn tab_focus_items_include_each_tab_close_button_and_plus_in_visual_order() {
+    let items = tab_focus_items(2, 600);
+    let kinds: Vec<_> = items.iter().map(|(k, _)| *k).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            TabFocusItem::Tab(0),
+            TabFocusItem::CloseTab(0),
+            TabFocusItem::Tab(1),
+            TabFocusItem::CloseTab(1),
+            TabFocusItem::NewTab,
+        ]
+    );
+    for (_, rc) in &items {
+        assert!(rc.right > rc.left && rc.bottom > rc.top);
+    }
+    for pair in items.windows(2) {
+        assert!(
+            pair[0].1.right <= pair[1].1.left + 2,
+            "tab focus items must progress left-to-right"
+        );
+    }
+}
+
+#[test]
+fn preview_focus_navigation_traverses_zones_and_gates_single_char_shortcuts() {
+    let mut p = preview_for_test(Some(RgbaImage::new(200, 100)));
+    p.tabs = vec![
+        Tab::new("T1".into(), RgbaImage::new(200, 100)),
+        Tab::new("T2".into(), RgbaImage::new(200, 100)),
+    ];
+
+    // Default zone is Canvas.
+    assert_eq!(p.focus.zone(), PreviewZone::Canvas);
+
+    // F6 cycles Canvas -> Toolbar -> Tabs -> Canvas.
+    assert!(p.handle_key_event(0x75 /* VK_F6 */, false, false, false));
+    assert_eq!(p.focus.zone(), PreviewZone::Toolbar);
+    assert!(p.handle_key_event(0x75 /* VK_F6 */, false, false, false));
+    assert_eq!(p.focus.zone(), PreviewZone::Tabs);
+    // Shift+F6 cycles back to Toolbar.
+    assert!(p.handle_key_event(0x75 /* VK_F6 */, false, true, false));
+    assert_eq!(p.focus.zone(), PreviewZone::Toolbar);
+
+    // While Toolbar has focus, single-character shortcuts like 'D' or '2' must NOT fire.
+    assert!(!p.handle_key_event(b'D' as u32, false, false, false));
+    assert!(!p.draw_requested);
+    assert!(!p.handle_key_event(b'2' as u32, false, false, false));
+    assert!(p.fit);
+
+    // Arrow navigation in Toolbar wraps around cleanly.
+    assert!(p.handle_key_event(0x25 /* VK_LEFT */, false, false, false));
+    assert_eq!(
+        p.focus.index_for(PreviewZone::Toolbar),
+        p.focus_zone_counts()[0] - 1
+    );
+    assert!(p.handle_key_event(0x27 /* VK_RIGHT */, false, false, false));
+    assert_eq!(p.focus.index_for(PreviewZone::Toolbar), 0);
+
+    // Return to Canvas via Shift+Tab from Toolbar(0).
+    assert!(p.handle_key_event(0x09 /* VK_TAB */, false, true, false));
+    assert_eq!(p.focus.zone(), PreviewZone::Canvas);
+
+    // Disabled mode blocks unmodified and Alt single-character shortcuts on Canvas.
+    p.settings.single_key_shortcut_mode = Some(SingleKeyShortcutMode::Disabled.as_i8());
+    assert!(!p.handle_key_event(b'2' as u32, false, false, false));
+    assert!(!p.handle_key_event(b'2' as u32, false, false, true));
+    assert!(p.fit);
+
+    // RequireAlt mode blocks unmodified press and accepts Alt+<key>.
+    p.settings.single_key_shortcut_mode = Some(SingleKeyShortcutMode::RequireAlt.as_i8());
+    assert!(!p.handle_key_event(b'2' as u32, false, false, false));
+    assert!(p.fit);
+    assert!(p.handle_key_event(b'2' as u32, false, false, true));
+    assert!(!p.fit);
+    assert!((p.zoom - 200.0).abs() < 0.01);
+
+    // Enabled mode fires unmodified press on Canvas.
+    p.settings.single_key_shortcut_mode = Some(SingleKeyShortcutMode::Enabled.as_i8());
+    assert!(p.handle_key_event(b'F' as u32, false, false, false));
+    assert!(p.fit);
+}
+
+#[test]
+fn preview_plus_and_minus_keys_zoom_in_and_out() {
+    let mut p = preview_for_test(Some(RgbaImage::new(200, 100)));
+    p.zoom_to(100.0);
+
+    assert!(p.handle_key_event(0xBB /* VK_OEM_PLUS */, false, false, false));
+    assert!((p.zoom - 125.0).abs() < 0.01);
+
+    assert!(p.handle_key_event(0xBD /* VK_OEM_MINUS */, false, false, false));
+    assert!((p.zoom - 100.0).abs() < 0.01);
+
+    assert!(p.handle_key_event(0x6B /* VK_ADD */, false, false, false));
+    assert!((p.zoom - 125.0).abs() < 0.01);
+
+    assert!(p.handle_key_event(0x6D /* VK_SUBTRACT */, false, false, false));
+    assert!((p.zoom - 100.0).abs() < 0.01);
+}
+
+#[test]
+fn single_char_shortcut_gating_matrix() {
+    use SingleKeyShortcutMode::*;
+    // Non-canvas zones always suppress single-character shortcuts.
+    for zone in [PreviewZone::Toolbar, PreviewZone::Tabs] {
+        for mode in SingleKeyShortcutMode::ALL {
+            assert!(!should_fire_single_char_shortcut(mode, zone, false, false));
+            assert!(!should_fire_single_char_shortcut(mode, zone, false, true));
+        }
+    }
+    // Canvas zone follows mode rules.
+    assert!(should_fire_single_char_shortcut(
+        Enabled,
+        PreviewZone::Canvas,
+        false,
+        false
+    ));
+    assert!(!should_fire_single_char_shortcut(
+        Enabled,
+        PreviewZone::Canvas,
+        true,
+        false
+    ));
+    assert!(!should_fire_single_char_shortcut(
+        Enabled,
+        PreviewZone::Canvas,
+        false,
+        true
+    ));
+    assert!(!should_fire_single_char_shortcut(
+        RequireAlt,
+        PreviewZone::Canvas,
+        false,
+        false
+    ));
+    assert!(should_fire_single_char_shortcut(
+        RequireAlt,
+        PreviewZone::Canvas,
+        false,
+        true
+    ));
+    assert!(!should_fire_single_char_shortcut(
+        RequireAlt,
+        PreviewZone::Canvas,
+        true,
+        true
+    ));
+    assert!(!should_fire_single_char_shortcut(
+        Disabled,
+        PreviewZone::Canvas,
+        false,
+        false
+    ));
+    assert!(!should_fire_single_char_shortcut(
+        Disabled,
+        PreviewZone::Canvas,
+        false,
+        true
+    ));
 }

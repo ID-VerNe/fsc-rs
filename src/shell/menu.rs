@@ -98,6 +98,7 @@ pub(super) fn tray_menu(
     panel: HWND,
     settings: &mut ProgramSettings,
     db_path: &Path,
+    anchor: Option<POINT>,
 ) -> Option<i32> {
     unsafe {
         let menu = CreatePopupMenu();
@@ -383,8 +384,14 @@ pub(super) fn tray_menu(
             crate::i18n::t("cmd.exit"),
         );
 
-        let mut pt = mem::zeroed();
-        GetCursorPos(&mut pt);
+        let pt = match anchor {
+            Some(p) => p,
+            None => {
+                let mut cur = mem::zeroed();
+                GetCursorPos(&mut cur);
+                cur
+            }
+        };
         SetForegroundWindow(owner);
         let cmd = TrackPopupMenu(
             menu,

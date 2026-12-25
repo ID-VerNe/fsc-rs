@@ -5,7 +5,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_VSCROLL,
 };
 
-use crate::config::IconSize;
+use crate::config::{IconSize, SingleKeyShortcutMode};
 
 use super::controls::{
     add_combo_items, create_ctrl, get_window_string, is_checked, set_checked, BS_AUTOCHECKBOX,
@@ -43,6 +43,7 @@ pub(super) struct OutputControls {
 pub(super) struct GeneralControls {
     cmb_lang: HWND,
     cmb_icon: HWND,
+    cmb_shortcuts: HWND,
 }
 
 #[derive(Clone, Copy)]
@@ -393,8 +394,49 @@ pub(super) unsafe fn build_general_tab(
         &["Small (16px)", "Medium (20px)", "Large (24px)", "XL (32px)"],
         init.icon_size.as_i8() as usize,
     );
-    let page = vec![lbl_lang, cmb_lang, lbl_icon, cmb_icon];
-    let controls = GeneralControls { cmb_lang, cmb_icon };
+
+    let lbl_shortcuts = create_ctrl(
+        hwnd,
+        "STATIC",
+        "Single-key shortcuts:",
+        0,
+        s(20),
+        s(146),
+        s(140),
+        s(22),
+        0,
+        font,
+    );
+    let cmb_shortcuts = create_ctrl(
+        hwnd,
+        "COMBOBOX",
+        "",
+        WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+        s(170),
+        s(142),
+        s(220),
+        s(140),
+        0,
+        font,
+    );
+    add_combo_items(
+        cmb_shortcuts,
+        &["Enabled (Canvas Focus)", "Require Alt Modifier", "Disabled"],
+        init.single_key_shortcuts.as_i8() as usize,
+    );
+    let page = vec![
+        lbl_lang,
+        cmb_lang,
+        lbl_icon,
+        cmb_icon,
+        lbl_shortcuts,
+        cmb_shortcuts,
+    ];
+    let controls = GeneralControls {
+        cmb_lang,
+        cmb_icon,
+        cmb_shortcuts,
+    };
     (controls, page)
 }
 
@@ -676,6 +718,7 @@ pub(super) struct ControlsSnapshot {
     output_format: i8,
     language_no: i8,
     icon_size: IconSize,
+    single_key_shortcuts: SingleKeyShortcutMode,
 }
 
 pub(super) fn read_controls_snapshot(
@@ -703,6 +746,10 @@ pub(super) fn read_controls_snapshot(
         let language_no = language_from_index(lang_idx);
         let icon_idx = SendMessageW(general.cmb_icon, CB_GETCURSEL, 0, 0).clamp(0, 3) as i8;
         let icon_size = IconSize::from_i8(icon_idx).unwrap_or_default();
+        let shortcuts_idx =
+            SendMessageW(general.cmb_shortcuts, CB_GETCURSEL, 0, 0).clamp(0, 2) as i8;
+        let single_key_shortcuts =
+            SingleKeyShortcutMode::from_i8(shortcuts_idx).unwrap_or_default();
 
         let _ = SetWindowTextW(
             capture.edit_delay,
@@ -722,6 +769,7 @@ pub(super) fn read_controls_snapshot(
             output_format,
             language_no,
             icon_size,
+            single_key_shortcuts,
         }
     }
 }
@@ -741,4 +789,5 @@ pub(super) fn apply_controls_snapshot(state: &mut SettingsDialogState, snap: Con
     state.output_format = snap.output_format;
     state.language_no = snap.language_no;
     state.icon_size = snap.icon_size;
+    state.single_key_shortcuts = snap.single_key_shortcuts;
 }

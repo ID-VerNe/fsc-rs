@@ -1,4 +1,4 @@
-use crate::config::IconSize;
+use crate::config::{IconSize, SingleKeyShortcutMode};
 
 use super::*;
 
@@ -17,6 +17,7 @@ fn settings_dialog_state_round_trips_all_fields() {
     s.auto_output_format = Some(2); // JPEG
     s.language_no = Some(2); // ZhCn
     s.icon_size = Some(IconSize::Large.as_i8());
+    s.single_key_shortcut_mode = Some(SingleKeyShortcutMode::RequireAlt.as_i8());
     s.hotkey_ctrl3 = Some(1); // Alt
     s.hotkey_code3 = Some(0x41); // 'A'
 
@@ -33,6 +34,7 @@ fn settings_dialog_state_round_trips_all_fields() {
     assert_eq!(st.output_format, 2);
     assert_eq!(st.language_no, 2);
     assert_eq!(st.icon_size, IconSize::Large);
+    assert_eq!(st.single_key_shortcuts, SingleKeyShortcutMode::RequireAlt);
     assert_eq!(st.hotkeys[2], (1, 0x41));
 
     // Mutate and apply back to a fresh ProgramSettings.
@@ -41,6 +43,7 @@ fn settings_dialog_state_round_trips_all_fields() {
     st.output_format = 4; // PNG
     st.language_no = 1; // English
     st.icon_size = IconSize::XL;
+    st.single_key_shortcuts = SingleKeyShortcutMode::Disabled;
     st.hotkeys[4] = (2 | 4, 0x2C); // Ctrl+Shift+PrintScreen
 
     let mut out = ProgramSettings::default();
@@ -51,6 +54,10 @@ fn settings_dialog_state_round_trips_all_fields() {
     assert_eq!(out.new_image_save_format.as_deref(), Some("PNG"));
     assert_eq!(out.language_no, Some(1));
     assert_eq!(out.icon_size, Some(IconSize::XL.as_i8()));
+    assert_eq!(
+        out.single_key_shortcut_mode,
+        Some(SingleKeyShortcutMode::Disabled.as_i8())
+    );
     assert_eq!(out.hotkey_ctrl5, Some(6));
     assert_eq!(out.hotkey_code5, Some(0x2C));
 }

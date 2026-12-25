@@ -219,7 +219,12 @@ impl Preview {
         let tier = active_tier();
         let slots = Self::toolbar_buttons();
         let (_, _, inset) = toolbar_metrics(tier);
-        for r in toolbar_layout(tier, rc.right, &slots) {
+        let tb_focused_pos = (self.focus.has_focus && self.focus.zone() == PreviewZone::Toolbar)
+            .then(|| self.focus.index_for(PreviewZone::Toolbar));
+        for (pos, r) in toolbar_layout(tier, rc.right, &slots)
+            .into_iter()
+            .enumerate()
+        {
             let label = slots[r.idx].0;
             let rect = RECT {
                 left: r.left,
@@ -242,6 +247,9 @@ impl Preview {
                 text.as_ptr(),
                 (text.len() - 1) as i32,
             );
+            if tb_focused_pos == Some(pos) {
+                draw_focus_ring(hdc, &rect);
+            }
         }
         // Row 3 carries the image dimensions, like the third dock's
         // read-only info panel. The dimension segment reuses the
@@ -343,6 +351,22 @@ impl Preview {
         DeleteObject(brush as *mut _);
         let plus_w = wide("+");
         TextOutW(hdc, plus.left + 6, tab_top + 3, plus_w.as_ptr(), 1);
+
+        if self.focus.has_focus && self.focus.zone() == PreviewZone::Tabs {
+            let items = tab_focus_items(self.tabs.len(), rc.right);
+            if let Some(&(_, focus_rc)) = items.get(self.focus.index_for(PreviewZone::Tabs)) {
+                draw_focus_ring(hdc, &focus_rc);
+            }
+        }
+        if self.focus.has_focus && self.focus.zone() == PreviewZone::Canvas {
+            let canvas_rc = RECT {
+                left: 1,
+                top: TOOLBAR_H + TAB_H + 1,
+                right: rc.right - 1,
+                bottom: rc.bottom - STATUS_H - 1,
+            };
+            draw_focus_ring(hdc, &canvas_rc);
+        }
 
         // Bottom status bar with `1/N` tab counter, dimensions, zoom %, and selection W×H.
         let sb = RECT {
