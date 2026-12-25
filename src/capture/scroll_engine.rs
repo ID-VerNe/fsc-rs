@@ -258,7 +258,7 @@ impl ChunkedAccumulator {
         self.height
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn max_height(&self) -> i32 {
         self.max_height
     }
@@ -267,7 +267,7 @@ impl ChunkedAccumulator {
         self.height >= self.max_height
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn chunk_count(&self) -> usize {
         self.chunks.len()
     }

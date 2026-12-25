@@ -360,8 +360,6 @@ pub struct Preview {
     fit: bool,
     /// Top-left of the visible region in image px, when not fitted.
     scroll: (i32, i32),
-    #[allow(dead_code)]
-    settings: ProgramSettings,
     /// Set when the user pressed `D`; the shell drains it after `run`.
     pub draw_requested: bool,
     pub closed: bool,
@@ -489,7 +487,6 @@ impl Preview {
                 zoom: 100.0,
                 fit: true,
                 scroll: (0, 0),
-                settings,
                 draw_requested: false,
                 closed: false,
                 editor,
@@ -1351,7 +1348,6 @@ mod safety_tests {
             zoom: 100.0,
             fit: true,
             scroll: (0, 0),
-            settings: crate::config::ProgramSettings::default(),
             draw_requested: false,
             closed: false,
             editor: None,
