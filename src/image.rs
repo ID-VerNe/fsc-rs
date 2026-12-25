@@ -271,6 +271,106 @@ fn encode_rgba_atomic(
     })
 }
 
+/// Minimum DIB header size (`BITMAPINFOHEADER`).
+const BITMAP_INFO_HEADER_SIZE: usize = 40;
+/// Uncompressed RGB DIB compression value (`BI_RGB`).
+const BI_RGB: u32 = 0;
+/// Bitfields DIB compression value (`BI_BITFIELDS`).
+const BI_BITFIELDS: u32 = 3;
+
+/// Decode a `CF_DIB` or `CF_DIBV5` buffer (`BI_RGB` or `BI_BITFIELDS`, 24/32-bpp,
+/// bottom-up or top-down) into a top-down [`RgbaImage`].
+///
+/// - When `preserve_alpha` is `true`, 32-bpp inputs keep their 4th channel as
+///   alpha; otherwise alpha is forced to `255` (24-bpp always produces `255`).
+/// - When `max_dim` is `Some(limit)`, widths or heights exceeding `limit` are
+///   rejected.
+pub(crate) fn decode_dib(
+    bytes: &[u8],
+    preserve_alpha: bool,
+    max_dim: Option<usize>,
+) -> Option<RgbaImage> {
+    if bytes.len() < BITMAP_INFO_HEADER_SIZE {
+        return None;
+    }
+    let header_size = u32::from_le_bytes(bytes[0..4].try_into().ok()?) as usize;
+    if header_size < BITMAP_INFO_HEADER_SIZE || header_size > bytes.len() {
+        return None;
+    }
+    let bi_width = i32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    let bi_height = i32::from_le_bytes(bytes[8..12].try_into().ok()?);
+    let bit_count = u16::from_le_bytes(bytes[14..16].try_into().ok()?);
+    let compression = u32::from_le_bytes(bytes[16..20].try_into().ok()?);
+
+    // Only uncompressed BI_RGB (0) and BI_BITFIELDS (3) are supported;
+    // reject compressed formats such as BI_RLE8, BI_RLE4, BI_JPEG, BI_PNG.
+    if compression != BI_RGB && compression != BI_BITFIELDS {
+        return None;
+    }
+    if bi_width <= 0 || bi_height == 0 {
+        return None;
+    }
+    let bytes_per_px = match bit_count {
+        24 => 3usize,
+        32 => 4usize,
+        _ => return None,
+    };
+
+    let width = bi_width as usize;
+    let height = bi_height.unsigned_abs() as usize;
+    if let Some(limit) = max_dim {
+        if width > limit || height > limit {
+            return None;
+        }
+    }
+
+    // For BITMAPINFOHEADER (40 bytes) with BI_BITFIELDS (3), three 4-byte
+    // channel masks immediately follow the header before pixel data.
+    // BITMAPV4/V5 (>= 108 bytes) embed those masks inside the header itself.
+    let mask_bytes = if header_size == BITMAP_INFO_HEADER_SIZE && compression == BI_BITFIELDS {
+        12
+    } else {
+        0
+    };
+    let pixel_offset = header_size.checked_add(mask_bytes)?;
+    let stride = width.checked_mul(bytes_per_px)?.checked_add(3)? & !3;
+    let payload_bytes = stride.checked_mul(height)?;
+    if pixel_offset.checked_add(payload_bytes)? > bytes.len() {
+        return None;
+    }
+
+    let rgba_len = width.checked_mul(height)?.checked_mul(4)?;
+    let mut data = vec![0u8; rgba_len];
+    let top_down = bi_height < 0;
+    for y in 0..height {
+        let src_row = if top_down { y } else { height - 1 - y };
+        let row_base = pixel_offset + src_row * stride;
+        let dst_row = y * width * 4;
+        for x in 0..width {
+            let s = row_base + x * bytes_per_px;
+            let d = dst_row + x * 4;
+            let b = bytes[s];
+            let g = bytes[s + 1];
+            let r = bytes[s + 2];
+            let a = if preserve_alpha && bytes_per_px == 4 {
+                bytes[s + 3]
+            } else {
+                255
+            };
+            data[d] = r;
+            data[d + 1] = g;
+            data[d + 2] = b;
+            data[d + 3] = a;
+        }
+    }
+
+    Some(RgbaImage {
+        width,
+        height,
+        data,
+    })
+}
+
 /// Convert a bottom-up 24-bit DIB (what `CreateDIBSection` with a negative
 /// `biHeight` gives, and what the capture path produces) into top-down RGBA.
 ///
@@ -438,6 +538,153 @@ mod tests {
             let loaded = RgbaImage::load_image(&path).expect("load back");
             assert_eq!((loaded.width, loaded.height), (4, 3), "size for {name}");
             let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    fn make_dib_header(
+        header_size: u32,
+        width: i32,
+        height: i32,
+        bit_count: u16,
+        compression: u32,
+    ) -> Vec<u8> {
+        let mut hdr = vec![0u8; header_size as usize];
+        hdr[0..4].copy_from_slice(&header_size.to_le_bytes());
+        hdr[4..8].copy_from_slice(&width.to_le_bytes());
+        hdr[8..12].copy_from_slice(&height.to_le_bytes());
+        hdr[12..14].copy_from_slice(&1u16.to_le_bytes()); // biPlanes
+        hdr[14..16].copy_from_slice(&bit_count.to_le_bytes());
+        hdr[16..20].copy_from_slice(&compression.to_le_bytes());
+        hdr
+    }
+
+    #[test]
+    fn decode_dib_24bpp_bottom_up_with_stride_padding() {
+        // 3x2 24-bpp DIB: 3 * 3 = 9 bytes per row, padded to 12 bytes stride.
+        let mut dib = make_dib_header(40, 3, 2, 24, BI_RGB);
+        // Bottom row (y=1): (0,1)=red, (1,1)=green, (2,1)=blue, plus 3 junk padding bytes.
+        dib.extend_from_slice(&[
+            0, 0, 255, // B,G,R -> red
+            0, 255, 0, // B,G,R -> green
+            255, 0, 0, // B,G,R -> blue
+            0xDE, 0xAD, 0xBE, // 4-byte row padding
+        ]);
+        // Top row (y=0): (0,0)=custom, (1,0)=white, (2,0)=black, plus 3 junk padding bytes.
+        dib.extend_from_slice(&[
+            30, 20, 10, // B,G,R -> RGB(10, 20, 30)
+            255, 255, 255, // white
+            0, 0, 0, // black
+            0xAA, 0xBB, 0xCC,
+        ]);
+
+        // Even with preserve_alpha=true, 24-bpp always outputs alpha 255.
+        let img = decode_dib(&dib, true, None).expect("valid 24-bpp DIB");
+        assert_eq!((img.width, img.height), (3, 2));
+        assert_eq!(img.get(0, 0), [10, 20, 30, 255]);
+        assert_eq!(img.get(1, 0), [255, 255, 255, 255]);
+        assert_eq!(img.get(2, 0), [0, 0, 0, 255]);
+        assert_eq!(img.get(0, 1), [255, 0, 0, 255]);
+        assert_eq!(img.get(1, 1), [0, 255, 0, 255]);
+        assert_eq!(img.get(2, 1), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn decode_dib_32bpp_alpha_modes() {
+        let mut dib = make_dib_header(40, 2, 1, 32, BI_RGB);
+        // BGRA pixels with non-opaque alpha values.
+        dib.extend_from_slice(&[
+            10, 20, 30, 0, // alpha = 0
+            40, 50, 60, 128, // alpha = 128
+        ]);
+
+        let preserved = decode_dib(&dib, true, None).expect("32-bpp preserve_alpha=true");
+        assert_eq!(preserved.get(0, 0), [30, 20, 10, 0]);
+        assert_eq!(preserved.get(1, 0), [60, 50, 40, 128]);
+
+        let opaque = decode_dib(&dib, false, None).expect("32-bpp preserve_alpha=false");
+        assert_eq!(opaque.get(0, 0), [30, 20, 10, 255]);
+        assert_eq!(opaque.get(1, 0), [60, 50, 40, 255]);
+    }
+
+    #[test]
+    fn decode_dib_bi_bitfields_12_byte_mask_offset_and_v5() {
+        // 40-byte BITMAPINFOHEADER + BI_BITFIELDS requires 12 bytes of colour masks.
+        let mut dib = make_dib_header(40, 1, 1, 32, BI_BITFIELDS);
+        // 3 DWORD masks; missing pixel payload must be rejected.
+        dib.extend_from_slice(&[0xFF; 12]);
+        assert!(decode_dib(&dib, true, None).is_none());
+
+        dib.extend_from_slice(&[11, 22, 33, 44]); // BGRA
+        let img = decode_dib(&dib, true, None).expect("valid 40-byte BI_BITFIELDS DIB");
+        assert_eq!(img.get(0, 0), [33, 22, 11, 44]);
+
+        // 124-byte BITMAPV5HEADER + BI_BITFIELDS embeds masks in the header (no +12 offset).
+        let mut v5 = make_dib_header(124, 1, 1, 32, BI_BITFIELDS);
+        v5.extend_from_slice(&[77, 88, 99, 200]); // BGRA at offset 124
+        let img_v5 = decode_dib(&v5, true, None).expect("valid 124-byte V5 BI_BITFIELDS DIB");
+        assert_eq!(img_v5.get(0, 0), [99, 88, 77, 200]);
+    }
+
+    #[test]
+    fn decode_dib_negative_height_is_top_down() {
+        let mut dib = make_dib_header(40, 1, -2, 32, BI_RGB);
+        // Row 0 (top): red; Row 1 (bottom): blue
+        dib.extend_from_slice(&[0, 0, 255, 180]);
+        dib.extend_from_slice(&[255, 0, 0, 90]);
+
+        let img = decode_dib(&dib, true, None).expect("top-down 32-bpp DIB");
+        assert_eq!((img.width, img.height), (1, 2));
+        assert_eq!(img.get(0, 0), [255, 0, 0, 180]);
+        assert_eq!(img.get(0, 1), [0, 0, 255, 90]);
+    }
+
+    #[test]
+    fn decode_dib_enforces_max_dim_and_rejects_invalid_inputs() {
+        // Valid 4x2 32-bpp DIB.
+        let mut dib = make_dib_header(40, 4, 2, 32, BI_RGB);
+        dib.extend_from_slice(&[0u8; 4 * 2 * 4]);
+        assert!(decode_dib(&dib, true, Some(4)).is_some());
+        assert!(decode_dib(&dib, true, Some(3)).is_none());
+        assert!(decode_dib(&dib, true, None).is_some());
+
+        // Height exceeding max_dim is rejected.
+        let mut tall = make_dib_header(40, 1, -5, 32, BI_RGB);
+        tall.extend_from_slice(&[0u8; 5 * 4]);
+        assert!(decode_dib(&tall, true, Some(4)).is_none());
+        assert!(decode_dib(&tall, true, Some(5)).is_some());
+
+        // Truncated header and invalid biSize.
+        assert!(decode_dib(&[0u8; 39], true, None).is_none());
+        let mut bad_size = make_dib_header(40, 1, 1, 32, BI_RGB);
+        bad_size[0..4].copy_from_slice(&32u32.to_le_bytes());
+        bad_size.extend_from_slice(&[0u8; 16]);
+        assert!(decode_dib(&bad_size, true, None).is_none());
+
+        // Negative or zero width, zero height, i32::MIN height.
+        for (w, h) in [(0, 1), (-1, 1), (1, 0), (1, i32::MIN)] {
+            let mut invalid = make_dib_header(40, w, h, 32, BI_RGB);
+            invalid.extend_from_slice(&[0u8; 16]);
+            assert!(
+                decode_dib(&invalid, true, None).is_none(),
+                "dims ({w}, {h}) must be rejected"
+            );
+        }
+
+        // Unsupported compressions (BI_RLE8=1, BI_RLE4=2, BI_JPEG=4, BI_PNG=5).
+        for comp in [1u32, 2, 4, 5] {
+            let mut invalid = make_dib_header(40, 1, 1, 32, comp);
+            invalid.extend_from_slice(&[0u8; 16]);
+            assert!(decode_dib(&invalid, true, None).is_none());
+        }
+
+        // Unsupported bit depths (including values whose `/ 8` would be 3 or 4).
+        for bpp in [0u16, 1, 8, 16, 25, 31, 33, 64] {
+            let mut invalid = make_dib_header(40, 1, 1, bpp, BI_RGB);
+            invalid.extend_from_slice(&[0u8; 16]);
+            assert!(
+                decode_dib(&invalid, true, None).is_none(),
+                "bpp {bpp} must be rejected"
+            );
         }
     }
 }
