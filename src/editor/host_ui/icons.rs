@@ -415,7 +415,7 @@ pub(super) fn paint_icon(p: &egui::Painter, rect: Rect, item: RailItem, c: Color
             line(p, tip, tip + Vec2::new(4.0 * flip, -1.0), c, w);
             line(p, tip, tip + Vec2::new(-flip, -4.0), c, w);
         }
-        ZoomIn => {
+        ZoomIn | ZoomOut => {
             p.circle_stroke(Pos2::new(l + 7.0, t + 6.0), 5.0, Stroke::new(w, c));
             line(
                 p,
@@ -431,13 +431,15 @@ pub(super) fn paint_icon(p: &egui::Painter, rect: Rect, item: RailItem, c: Color
                 c,
                 w,
             );
-            line(
-                p,
-                Pos2::new(l + 7.0, t + 3.5),
-                Pos2::new(l + 7.0, t + 8.5),
-                c,
-                w,
-            );
+            if matches!(item, ZoomIn) {
+                line(
+                    p,
+                    Pos2::new(l + 7.0, t + 3.5),
+                    Pos2::new(l + 7.0, t + 8.5),
+                    c,
+                    w,
+                );
+            }
         }
         ActualSize => {
             p.text(
