@@ -27,7 +27,14 @@ pub const EN: &[(&str, &str)] = &[
     ("panel.more_tip", "More Options"),
     ("panel.close_tip", "Close / Exit"),
     // --- Tray menu ---
+    ("tray.show_panel", "Show / Focus Capture Panel"),
     ("tray.minimize", "Minimize"),
+    // --- Main panel dock / pin menu ---
+    ("panel.dock_top", "Dock to Top Edge"),
+    ("panel.dock_left", "Dock to Left Edge"),
+    ("panel.dock_right", "Dock to Right Edge"),
+    ("panel.undock", "Undock Panel"),
+    ("panel.pin", "Keep Expanded (Pin)"),
     ("tray.options", "Options"),
     ("tray.dest_caption", "Destination:"),
     ("tray.delay_auto_reset", "Auto-Reset to 0"),
@@ -140,6 +147,10 @@ pub const EN: &[(&str, &str)] = &[
     ("prev.sel_menu", "Selection: {name}"),
     ("prev.tab_close_tip", "Close Tab"),
     ("prev.tab_new_tip", "Open File in New Tab"),
+    (
+        "prev.confirm_discard_msg",
+        "You have unsaved edits in open tabs. Discard changes and close?",
+    ),
     // --- Error messages ---
     ("err.open_file", "Could not open"),
     ("err.open_image", "Could not open the image:\n"),
@@ -153,6 +164,13 @@ pub const EN: &[(&str, &str)] = &[
     ("draw.cancel", "Cancel"),
     ("draw.ok_tip", "Apply and close  [Ctrl+S]"),
     ("draw.cancel_tip", "Close without applying  [Esc]"),
+    ("draw.confirm_discard_title", "Unsaved Changes"),
+    (
+        "draw.confirm_discard_msg",
+        "You have unsaved annotations. Discard changes and close?",
+    ),
+    ("draw.discard", "Discard"),
+    ("draw.keep_editing", "Keep Editing"),
     ("draw.col_image", "Image"),
     ("draw.col_zoom", "Zoom"),
     ("draw.zoom_fit", "Fit"),
@@ -403,5 +421,6 @@ pub const EN: &[(&str, &str)] = &[
     ("err.capture_start_failed", "{mode} failed to start:\n{err}\n\nPlease make sure the foreground window is interactive and retry."),
     ("err.print_failed", "Could not print the image."),
     ("err.open_last_location_empty", "No saved file location is available yet."),
+    ("err.explorer_not_found", "Could not locate Windows Explorer in the Windows system directory."),
     ("countdown.cancel_hint", "Esc to cancel"),
 ];

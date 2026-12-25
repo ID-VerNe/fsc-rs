@@ -1,10 +1,19 @@
-use super::dispatch::{explorer_exe_path, plan_capture_outcome, resolve_explorer_path_from};
-use super::hotkeys::{mode_for_slot, mode_label, vk_label};
-use super::output::{
-    debug_dump_path, find_next_available_path, is_debug_dump_enabled, sanitize_filename_stem,
-    save_rgba_to_path, spawn_background_save,
+use super::dispatch::{
+    explorer_exe_path, explorer_path_from_windows_dir, plan_capture_outcome, resolve_explorer_path,
+    resolve_explorer_path_from, windows_directory_with,
 };
-use super::tray::{render_tray_bgra, tray_icon_for, TrayLifecycle};
+use super::hotkeys::{
+    mode_for_slot, mode_label, vk_label, MODE_ACTIVE_WINDOW, MODE_CROSSHAIR, MODE_FIXED_REGION,
+    MODE_FOCUS, MODE_FREEHAND, MODE_FULL_SCREEN, MODE_MAGNIFIER, MODE_PASTE_CLIPBOARD, MODE_PICKER,
+    MODE_REPEAT, MODE_RULER, MODE_SETTINGS,
+};
+use super::menu::{delay_menu_index, delay_secs_from_menu_index, CaptureDest};
+use super::output::{
+    auto_save_extension, debug_dump_path, decide_direct_draw_route, expand_filename_template,
+    find_next_available_path, is_debug_dump_enabled, sanitize_filename_stem, save_rgba_to_path,
+    spawn_background_save, DirectDrawRoute, LocalDateTime,
+};
+use super::tray::{render_tray_bgra, tray_icon_for, TrayIconSink, TrayLifecycle};
 use super::*;
 use crate::winvis::{Action, Role, WinEvent};
 
@@ -564,6 +573,105 @@ fn sanitize_filename_strips_control_chars_traversal_trailing_dots_and_reserved_n
 }
 
 #[test]
+fn explorer_path_from_windows_dir_rejects_empty_relative_and_missing_paths() {
+    assert_eq!(explorer_path_from_windows_dir(Path::new("")), None);
+    assert_eq!(explorer_path_from_windows_dir(Path::new(".")), None);
+    assert_eq!(explorer_path_from_windows_dir(Path::new("Windows")), None);
+    assert_eq!(
+        explorer_path_from_windows_dir(Path::new("..\\Windows")),
+        None
+    );
+    assert_eq!(explorer_path_from_windows_dir(Path::new("\\Windows")), None);
+    assert_eq!(explorer_path_from_windows_dir(Path::new("C:Windows")), None);
+
+    let dir =
+        std::env::temp_dir().join(format!("fsc_rs_explorer_path_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    // Absolute directory without explorer.exe must fail closed.
+    assert_eq!(explorer_path_from_windows_dir(&dir), None);
+
+    // A directory named explorer.exe is not a file and must be rejected.
+    let fake_dir = dir.join("explorer.exe");
+    std::fs::create_dir(&fake_dir).expect("create fake explorer.exe dir");
+    assert_eq!(explorer_path_from_windows_dir(&dir), None);
+    std::fs::remove_dir(&fake_dir).expect("remove fake explorer.exe dir");
+
+    // A regular file named explorer.exe inside an absolute directory is accepted.
+    let fake_exe = dir.join("explorer.exe");
+    std::fs::write(&fake_exe, b"stub").expect("create stub explorer.exe");
+    let resolved = explorer_path_from_windows_dir(&dir).expect("valid explorer path");
+    assert!(
+        resolved.is_absolute(),
+        "path must be absolute: {resolved:?}"
+    );
+    assert_eq!(resolved, fake_exe);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn windows_directory_with_handles_zero_retry_and_failure() {
+    // Returning 0 signals GetWindowsDirectoryW failure.
+    assert_eq!(windows_directory_with(|_| 0), None);
+
+    // Fits in the initial buffer on the first call.
+    let mut calls = 0usize;
+    let short = windows_directory_with(|buf| {
+        calls += 1;
+        let units: Vec<u16> = "C:\\Windows".encode_utf16().collect();
+        buf[..units.len()].copy_from_slice(&units);
+        units.len() as u32
+    });
+    assert_eq!(calls, 1);
+    assert_eq!(short, Some(PathBuf::from("C:\\Windows")));
+
+    // Requires a larger buffer than INITIAL_LEN (260): first call returns the
+    // required length including NUL, second call fills the resized buffer.
+    let long_path = format!("C:\\{}", "w".repeat(300));
+    let long_units: Vec<u16> = long_path.encode_utf16().collect();
+    let mut retry_calls = 0usize;
+    let retried = windows_directory_with(|buf| {
+        retry_calls += 1;
+        let required = long_units.len() + 1;
+        if buf.len() < required {
+            required as u32
+        } else {
+            buf[..long_units.len()].copy_from_slice(&long_units);
+            long_units.len() as u32
+        }
+    });
+    assert_eq!(retry_calls, 2);
+    assert_eq!(retried, Some(PathBuf::from(&long_path)));
+
+    // Fails closed if the retry still fails or returns an oversized length.
+    assert_eq!(windows_directory_with(|buf| (buf.len() + 10) as u32), None);
+}
+
+#[test]
+#[cfg(windows)]
+fn resolve_explorer_path_returns_absolute_existing_system_explorer() {
+    let resolved = resolve_explorer_path().expect("system explorer.exe must resolve on Windows");
+    assert!(
+        resolved.is_absolute(),
+        "resolved explorer path must be absolute: {resolved:?}"
+    );
+    assert!(
+        resolved.is_file(),
+        "resolved explorer path must exist as a file: {resolved:?}"
+    );
+    assert_eq!(
+        resolved
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("explorer.exe")
+    );
+}
+
+#[test]
 fn resolve_explorer_path_prefers_windows_dir_and_falls_back_to_system_root() {
     let win_dir = Path::new(r"C:\Windows");
     assert_eq!(
@@ -650,6 +758,39 @@ fn debug_dump_is_disabled_by_default_and_requires_explicit_opt_in() {
             .expect("blank FSC_RS_OUT should fall back to temp dir");
         assert_eq!(blank_out, std::env::temp_dir().join("fsc-rs-capture.png"));
     }
+}
+
+#[test]
+fn direct_draw_routing_copies_to_clipboard_or_falls_back_to_preview() {
+    // When preview_in_editor is true, open Preview directly without touching clipboard.
+    let mut copy_called = false;
+    let route = decide_direct_draw_route(true, || {
+        copy_called = true;
+        true
+    });
+    assert_eq!(route, DirectDrawRoute::OpenPreview);
+    assert!(
+        !copy_called,
+        "preview_in_editor=true must not invoke clipboard copy"
+    );
+
+    // When preview_in_editor is false and clipboard succeeds, route to clipboard.
+    let mut copy_called = false;
+    let route = decide_direct_draw_route(false, || {
+        copy_called = true;
+        true
+    });
+    assert_eq!(route, DirectDrawRoute::CopiedToClipboard);
+    assert!(copy_called);
+
+    // When preview_in_editor is false and clipboard fails, fall back to Preview so edits are kept.
+    let mut copy_called = false;
+    let route = decide_direct_draw_route(false, || {
+        copy_called = true;
+        false
+    });
+    assert_eq!(route, DirectDrawRoute::ClipboardFailedFallbackPreview);
+    assert!(copy_called);
 }
 
 #[test]

@@ -37,3 +37,10 @@
 - 每个 issue 必须有独立断言与证据映射；批量运行不能替代单 issue 证据。需要重启、切换语言、icon size 或独立 profile 的项，使用独立配置或独立会话。
 - 批量中 FAIL 的项拆出单独复现，再按 issue → worktree → plan → PR → 独立评审修复；PASS 才允许 close。
 
+## 本地检查
+
+提交 PR 前建议在本地运行与 CI 一致的最小门禁：
+
+- 格式检查：`cargo fmt --all -- --check`
+- Lint 检查：`cargo clippy --all-targets`（deny 级 `rustc` / `clippy::correctness` 告警会直接失败；历史 warn 级告警在 #75 清零后将升级为 `-- -D warnings`）
+- 全目标测试：`cargo test --all-targets`

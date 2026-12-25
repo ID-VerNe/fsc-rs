@@ -125,6 +125,7 @@ impl Board {
     }
 
     /// Explicitly enable or disable Eraser axis-lock (spec 07 §6.3, `Ctrl`).
+    #[cfg(test)]
     pub fn set_eraser_axis_lock(&mut self, locked: bool) {
         if locked {
             if self.eraser_axis_lock.is_none() {
@@ -343,6 +344,12 @@ impl Board {
 
     /// Mouse-move. Returns true when something changed.
     pub fn on_pointer_drag(&mut self, p: Pos2) -> bool {
+        self.on_pointer_drag_with_modifiers(p, false)
+    }
+
+    /// Mouse-move with optional geometry constraint modifier (Shift or Ctrl).
+    /// Returns true when something changed.
+    pub fn on_pointer_drag_with_modifiers(&mut self, p: Pos2, constrain: bool) -> bool {
         if !self.threshold_passed {
             if (p - self.drag_origin_screen).length() <= DRAG_THRESHOLD {
                 return false;
@@ -461,7 +468,7 @@ impl Board {
                     } else {
                         let blur = self.objects.get(i).map(|o| o.kind == Kind::Blur) == Some(true);
                         if let Some(o) = self.objects.get_mut(i) {
-                            apply_create(o, self.drag_origin_image, ip, self.tool);
+                            apply_create(o, self.drag_origin_image, ip, self.tool, constrain);
                         }
                         // The blur region keeps its live box updated and
                         // blurs the pixels beneath it on the fly, so the
@@ -674,6 +681,7 @@ impl Board {
             object_id: o.id,
             before: Box::new(o.clone()),
             draft: o.text.text.clone(),
+            cursor: o.text.text.len(),
         });
         self.state = State::TextEditing;
     }
