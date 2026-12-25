@@ -13,13 +13,13 @@
 //! Returns `true` if the user clicked OK (having mutated `settings`), or
 //! `false` on Cancel / close.
 
-use std::cell::UnsafeCell;
+use std::cell::RefCell;
 use std::mem;
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, PAINTSTRUCT,
+    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, HFONT, PAINTSTRUCT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
@@ -45,10 +45,10 @@ use controls::{
     ID_TAB_HOTKEYS, ID_TAB_OUTPUT, LBN_SELCHANGE,
 };
 use tabs::{
-    apply_hotkey_slot_edit, build_action_buttons, build_capture_tab, build_general_tab,
-    build_hotkeys_tab, build_output_tab, build_tab_bar, read_controls_into_state, switch_tab,
-    sync_hotkey_editor_from_selection, CaptureControls, GeneralControls, HotkeyControls,
-    OutputControls,
+    apply_controls_snapshot, apply_show_ops, build_action_buttons, build_capture_tab,
+    build_general_tab, build_hotkeys_tab, build_output_tab, build_tab_bar, collect_tab_show_ops,
+    read_controls_snapshot, read_hotkey_slot_edit, sync_hotkey_editor_controls,
+    update_hotkey_listbox_row, CaptureControls, GeneralControls, HotkeyControls, OutputControls,
 };
 
 // --- Win32 modal dialog runtime ---
@@ -66,15 +66,174 @@ struct DialogRuntime {
     done: bool,
 }
 
+/// Win32 operations that can synchronously re-enter `wnd_proc` (e.g.
+/// `ShowWindow`, `SendMessageW`, `SetWindowTextW`) or post messages while
+/// `DLG` is borrowed. Queued inside `with_dlg_dispatch` and drained
+/// immediately after the `RefCell` borrow ends.
+enum DeferredAction {
+    ShowControls(Vec<(HWND, i32)>),
+    SyncHotkeyEditor {
+        controls: HotkeyControls,
+        hotkeys: [(u8, u8); 15],
+    },
+    ApplyHotkeySlotEdit {
+        controls: HotkeyControls,
+        clear: bool,
+    },
+    AcceptAndClose {
+        hwnd: HWND,
+        capture: CaptureControls,
+        output: OutputControls,
+        general: GeneralControls,
+    },
+    WakeLoop(HWND),
+}
+
 thread_local! {
-    static DLG: UnsafeCell<Option<Box<DialogRuntime>>> = const { UnsafeCell::new(None) };
+    static DLG: RefCell<Option<Box<DialogRuntime>>> = const { RefCell::new(None) };
+    static PENDING_ACTIONS: RefCell<Vec<DeferredAction>> = const { RefCell::new(Vec::new()) };
+}
+
+fn defer_action(action: DeferredAction) {
+    PENDING_ACTIONS.with(|q| {
+        if let Ok(mut v) = q.try_borrow_mut() {
+            v.push(action);
+        }
+    });
 }
 
 fn with_dlg<R>(f: impl FnOnce(&mut DialogRuntime) -> R) -> Option<R> {
     DLG.with(|cell| {
-        let slot = unsafe { &mut *cell.get() };
+        let mut slot = cell.try_borrow_mut().ok()?;
         slot.as_mut().map(|d| f(d))
     })
+}
+
+fn with_dlg_dispatch<R>(f: impl FnOnce(&mut DialogRuntime) -> R) -> Option<R> {
+    let res = with_dlg(f);
+    drain_deferred_actions();
+    res
+}
+
+fn drain_deferred_actions() {
+    loop {
+        let batch: Vec<DeferredAction> = PENDING_ACTIONS.with(|q| {
+            let Ok(mut v) = q.try_borrow_mut() else {
+                return Vec::new();
+            };
+            mem::take(&mut *v)
+        });
+        if batch.is_empty() {
+            break;
+        }
+        for action in batch {
+            match action {
+                DeferredAction::ShowControls(ops) => {
+                    apply_show_ops(&ops);
+                }
+                DeferredAction::SyncHotkeyEditor { controls, hotkeys } => {
+                    sync_hotkey_editor_controls(controls, &hotkeys);
+                }
+                DeferredAction::ApplyHotkeySlotEdit { controls, clear } => {
+                    if let Some((idx, new_val)) = read_hotkey_slot_edit(controls, clear) {
+                        let updated = with_dlg(|d| {
+                            d.state.hotkeys[idx] = new_val;
+                            d.state.hotkeys
+                        });
+                        if let Some(hotkeys) = updated {
+                            if clear {
+                                sync_hotkey_editor_controls(controls, &hotkeys);
+                            }
+                            update_hotkey_listbox_row(controls, idx, hotkeys[idx]);
+                        }
+                    }
+                }
+                DeferredAction::AcceptAndClose {
+                    hwnd,
+                    capture,
+                    output,
+                    general,
+                } => {
+                    let snap = read_controls_snapshot(capture, output, general);
+                    let _ = with_dlg(|d| {
+                        apply_controls_snapshot(&mut d.state, snap);
+                        d.accepted = true;
+                        d.done = true;
+                    });
+                    if !hwnd.is_null() {
+                        unsafe {
+                            PostMessageW(hwnd, WM_NULL, 0, 0);
+                        }
+                    }
+                }
+                DeferredAction::WakeLoop(hwnd) => {
+                    if !hwnd.is_null() {
+                        unsafe {
+                            PostMessageW(hwnd, WM_NULL, 0, 0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// RAII guard that installs `DLG` on entry and guarantees `DLG`,
+/// `PENDING_ACTIONS`, and associated Win32 dialog resources are cleaned up on
+/// normal exit or panic unwind.
+struct DialogSessionGuard {
+    hwnd: HWND,
+    font: HFONT,
+}
+
+impl DialogSessionGuard {
+    #[cfg(test)]
+    fn enter(rt: Box<DialogRuntime>) -> Self {
+        Self::enter_with_resources(rt, ptr::null_mut(), ptr::null_mut())
+    }
+
+    fn enter_with_resources(rt: Box<DialogRuntime>, hwnd: HWND, font: HFONT) -> Self {
+        PENDING_ACTIONS.with(|q| {
+            if let Ok(mut v) = q.try_borrow_mut() {
+                v.clear();
+            }
+        });
+        DLG.with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut() {
+                *slot = Some(rt);
+            }
+        });
+        Self { hwnd, font }
+    }
+
+    fn take(self) -> Option<Box<DialogRuntime>> {
+        DLG.with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+    }
+}
+
+impl Drop for DialogSessionGuard {
+    fn drop(&mut self) {
+        DLG.with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut() {
+                *slot = None;
+            }
+        });
+        PENDING_ACTIONS.with(|q| {
+            if let Ok(mut v) = q.try_borrow_mut() {
+                v.clear();
+            }
+        });
+        unsafe {
+            if !self.hwnd.is_null() {
+                DestroyWindow(self.hwnd);
+                self.hwnd = ptr::null_mut();
+            }
+            if !self.font.is_null() {
+                DeleteObject(self.font as _);
+                self.font = ptr::null_mut();
+            }
+        }
+    }
 }
 
 /// Open the modal Settings dialog. Returns `true` if the user clicked OK
@@ -161,10 +320,11 @@ pub fn show(settings: &mut ProgramSettings) -> bool {
         accepted: false,
         done: false,
     });
-    sync_hotkey_editor_from_selection(&rt);
-    switch_tab(&mut rt, 0);
+    sync_hotkey_editor_controls(rt.hotkeys, &rt.state.hotkeys);
+    let initial_ops = collect_tab_show_ops(&mut rt, 0);
+    apply_show_ops(&initial_ops);
 
-    DLG.with(|cell| unsafe { *cell.get() = Some(rt) });
+    let guard = DialogSessionGuard::enter_with_resources(rt, hwnd, font);
 
     unsafe {
         ShowWindow(hwnd, SW_SHOW);
@@ -189,17 +349,7 @@ pub fn show(settings: &mut ProgramSettings) -> bool {
         }
     }
 
-    let result = DLG.with(|cell| {
-        let slot = unsafe { &mut *cell.get() };
-        slot.take()
-    });
-
-    unsafe {
-        DestroyWindow(hwnd);
-        if !font.is_null() {
-            DeleteObject(font as _);
-        }
-    }
+    let result = guard.take();
 
     if let Some(rt) = result {
         if rt.accepted {
@@ -230,39 +380,68 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let notify = ((wp >> 16) & 0xFFFF) as u16;
             match id {
                 ID_TAB_CAPTURE => {
-                    with_dlg(|d| switch_tab(d, 0));
+                    with_dlg_dispatch(|d| {
+                        let ops = collect_tab_show_ops(d, 0);
+                        defer_action(DeferredAction::ShowControls(ops));
+                    });
                 }
                 ID_TAB_OUTPUT => {
-                    with_dlg(|d| switch_tab(d, 1));
+                    with_dlg_dispatch(|d| {
+                        let ops = collect_tab_show_ops(d, 1);
+                        defer_action(DeferredAction::ShowControls(ops));
+                    });
                 }
                 ID_TAB_GENERAL => {
-                    with_dlg(|d| switch_tab(d, 2));
+                    with_dlg_dispatch(|d| {
+                        let ops = collect_tab_show_ops(d, 2);
+                        defer_action(DeferredAction::ShowControls(ops));
+                    });
                 }
                 ID_TAB_HOTKEYS => {
-                    with_dlg(|d| switch_tab(d, 3));
+                    with_dlg_dispatch(|d| {
+                        let ops = collect_tab_show_ops(d, 3);
+                        defer_action(DeferredAction::ShowControls(ops));
+                    });
                 }
                 ID_HK_LIST if notify == LBN_SELCHANGE => {
-                    with_dlg(|d| sync_hotkey_editor_from_selection(d));
+                    with_dlg_dispatch(|d| {
+                        defer_action(DeferredAction::SyncHotkeyEditor {
+                            controls: d.hotkeys,
+                            hotkeys: d.state.hotkeys,
+                        });
+                    });
                 }
                 ID_HK_APPLY => {
-                    with_dlg(|d| apply_hotkey_slot_edit(d, false));
+                    with_dlg_dispatch(|d| {
+                        defer_action(DeferredAction::ApplyHotkeySlotEdit {
+                            controls: d.hotkeys,
+                            clear: false,
+                        });
+                    });
                 }
                 ID_HK_CLEAR => {
-                    with_dlg(|d| apply_hotkey_slot_edit(d, true));
+                    with_dlg_dispatch(|d| {
+                        defer_action(DeferredAction::ApplyHotkeySlotEdit {
+                            controls: d.hotkeys,
+                            clear: true,
+                        });
+                    });
                 }
                 ID_OK => {
-                    with_dlg(|d| {
-                        read_controls_into_state(d);
-                        d.accepted = true;
-                        d.done = true;
-                        PostMessageW(d.hwnd, WM_NULL, 0, 0);
+                    with_dlg_dispatch(|d| {
+                        defer_action(DeferredAction::AcceptAndClose {
+                            hwnd: d.hwnd,
+                            capture: d.capture,
+                            output: d.output,
+                            general: d.general,
+                        });
                     });
                 }
                 ID_CANCEL => {
-                    with_dlg(|d| {
+                    with_dlg_dispatch(|d| {
                         d.accepted = false;
                         d.done = true;
-                        PostMessageW(d.hwnd, WM_NULL, 0, 0);
+                        defer_action(DeferredAction::WakeLoop(d.hwnd));
                     });
                 }
                 _ => {}
@@ -271,19 +450,19 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_KEYDOWN => {
             if wp as u16 == VK_ESCAPE {
-                with_dlg(|d| {
+                with_dlg_dispatch(|d| {
                     d.accepted = false;
                     d.done = true;
-                    PostMessageW(d.hwnd, WM_NULL, 0, 0);
+                    defer_action(DeferredAction::WakeLoop(d.hwnd));
                 });
             }
             0
         }
         WM_CLOSE => {
-            with_dlg(|d| {
+            with_dlg_dispatch(|d| {
                 d.accepted = false;
                 d.done = true;
-                PostMessageW(d.hwnd, WM_NULL, 0, 0);
+                defer_action(DeferredAction::WakeLoop(d.hwnd));
             });
             0
         }
