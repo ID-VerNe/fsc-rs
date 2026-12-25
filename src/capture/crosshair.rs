@@ -323,9 +323,32 @@ unsafe extern "system" fn mouse_ll_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
 unsafe extern "system" fn kbd_ll_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let info = lp as *const KBDLLHOOKSTRUCT;
-        if !info.is_null() && wp as u32 == 0x0100 && (*info).vkCode == 0x1B {
-            close_crosshair();
-            return 1;
+        if !info.is_null() && wp as u32 == 0x0100 {
+            if crate::capture::a11y::has_screen_reader_or_os_modifier() {
+                return CallNextHookEx(ptr::null_mut(), code, wp, lp);
+            }
+            let vk = (*info).vkCode as u16;
+            match vk {
+                0x1B => {
+                    close_crosshair();
+                    return 1;
+                }
+                0x23..=0x28 => {
+                    // VK_END, VK_HOME, VK_LEFT..VK_DOWN
+                    let (shift, ctrl) = crate::capture::a11y::current_modifiers();
+                    let desktop = crate::capture::freeze::DesktopRect::virtual_screen();
+                    if let Some((nx, ny)) =
+                        crate::capture::a11y::move_cursor_by_key(vk, shift, ctrl, desktop)
+                    {
+                        with_state(|st| {
+                            st.cursor = POINT { x: nx, y: ny };
+                            InvalidateRect(st.hwnd, ptr::null(), 0);
+                        });
+                        return 1;
+                    }
+                }
+                _ => {}
+            }
         }
     }
     CallNextHookEx(ptr::null_mut(), code, wp, lp)

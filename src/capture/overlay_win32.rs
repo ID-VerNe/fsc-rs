@@ -154,6 +154,17 @@ impl WindowGrid {
         self.cells.get(idx).copied().flatten()
     }
 
+    /// Deduplicated non-empty HWNDs in grid scan order (for Tab cycling).
+    pub(crate) fn unique_targets(&self) -> Vec<HWND> {
+        let mut out = Vec::new();
+        for item in self.cells.iter().flatten() {
+            if !out.contains(item) {
+                out.push(*item);
+            }
+        }
+        out
+    }
+
     /// Resolve the object under a screen point via the precomputed grid.
     pub(crate) fn pick_object(
         &self,

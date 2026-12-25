@@ -938,6 +938,82 @@ fn preview_tooltip_specs_match_toolbar_layout_and_handle_narrow_truncation() {
 }
 
 #[test]
+fn preview_two_click_selection_and_click_grab_move_resize() {
+    let mut p = preview_for_test(Some(RgbaImage::new(200, 120)));
+    p.fit = false;
+    p.zoom = 100.0;
+
+    // Without a Win32 HWND, test direct DragMode transitions and keyboard helpers.
+    p.drag_mode = DragMode::NewSelection {
+        origin: (10, 10),
+        press_client: (10, 10),
+        moved: false,
+    };
+    p.finish_selection();
+    assert_eq!(p.drag_mode, DragMode::ClickSelect { origin: (10, 10) });
+    assert!(p.is_dragging());
+
+    // Cancel clears the in-flight click-select without closing the preview.
+    assert!(p.cancel_active_interaction());
+    assert_eq!(p.drag_mode, DragMode::None);
+    assert!(p.sel.is_none());
+
+    // Set a selection and verify keyboard nudge & resize helpers.
+    p.sel = Some(SelBox {
+        l: 10,
+        t: 20,
+        r: 60,
+        b: 70,
+    });
+    assert!(p.nudge_selection(5, -10));
+    assert_eq!(
+        p.sel,
+        Some(SelBox {
+            l: 15,
+            t: 10,
+            r: 65,
+            b: 60,
+        })
+    );
+    assert!(p.resize_selection_by(10, 15));
+    assert_eq!(
+        p.sel,
+        Some(SelBox {
+            l: 15,
+            t: 10,
+            r: 75,
+            b: 75,
+        })
+    );
+
+    // Click-grab handle resize transitions on release without drag, and Esc restores orig.
+    let orig = p.sel.unwrap();
+    p.drag_mode = DragMode::ResizeHandle {
+        handle: SelHandle::Se,
+        orig,
+        press_client: (75, 75),
+        moved: false,
+    };
+    p.finish_selection();
+    assert_eq!(
+        p.drag_mode,
+        DragMode::ClickResize {
+            handle: SelHandle::Se,
+            orig,
+        }
+    );
+    p.sel = Some(SelBox {
+        l: 15,
+        t: 10,
+        r: 120,
+        b: 100,
+    });
+    assert!(p.cancel_active_interaction());
+    assert_eq!(p.sel, Some(orig));
+    assert_eq!(p.drag_mode, DragMode::None);
+}
+
+#[test]
 fn per_tab_dirty_tracks_preview_edits_draw_accept_paste_and_save_clearing() {
     let img1 = RgbaImage::new(8, 6);
     let img2 = RgbaImage::new(6, 4);

@@ -1204,24 +1204,36 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                         false
                     }
                 }
-                VK_LEFT_U8 => {
-                    p.scroll_by(-20, 0);
-                    true
-                }
-                VK_RIGHT_U8 => {
-                    p.scroll_by(20, 0);
-                    true
-                }
-                VK_UP_U8 => {
-                    p.scroll_by(0, -20);
-                    true
-                }
-                VK_DOWN_U8 => {
-                    p.scroll_by(0, 20);
+                VK_LEFT_U8 | VK_RIGHT_U8 | VK_UP_U8 | VK_DOWN_U8 => {
+                    let (dx, dy) = match vk as u8 {
+                        VK_LEFT_U8 => (-1, 0),
+                        VK_RIGHT_U8 => (1, 0),
+                        VK_UP_U8 => (0, -1),
+                        _ => (0, 1),
+                    };
+                    if p.sel.is_some() && p.sel_mode != SelMode::Pan {
+                        let step = if ctrl { 10 } else { 1 };
+                        if shift {
+                            p.resize_selection_by(dx * step, dy * step);
+                        } else {
+                            p.nudge_selection(dx * step, dy * step);
+                        }
+                    } else {
+                        let pan_step = if ctrl {
+                            100
+                        } else if shift {
+                            50
+                        } else {
+                            20
+                        };
+                        p.scroll_by(dx * pan_step, dy * pan_step);
+                    }
                     true
                 }
                 VK_ESCAPE_U8 => {
-                    p.request_close_window();
+                    if !p.cancel_active_interaction() {
+                        p.request_close_window();
+                    }
                     true
                 }
                 _ => false,

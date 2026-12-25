@@ -336,6 +336,14 @@ pub struct Board {
     press_local: Pos2,
     /// True while building a multi-point `PLine` or `Polygon` click-by-click.
     multipoint_active: bool,
+    /// First-click origin in image coordinates for non-drag two-click creation
+    /// of rectangular, ellipse, line, arrow, and text shapes (WCAG 2.2 SC 2.5.7).
+    two_click_origin: Option<Pos2>,
+    /// True after a plain click on a resize handle (click-to-grab resize mode).
+    handle_grab_active: bool,
+    /// Tracks whether an undo snapshot has already been pushed for the active
+    /// click-to-grab handle resize.
+    handle_grab_undo_pushed: bool,
     /// Optional Ctrl axis-lock for an in-flight Eraser stroke (spec 07 §6.3).
     eraser_axis_lock: Option<EraserAxisLock>,
 }
@@ -533,6 +541,9 @@ impl Board {
             pointer_held: false,
             press_local: Pos2::ZERO,
             multipoint_active: false,
+            two_click_origin: None,
+            handle_grab_active: false,
+            handle_grab_undo_pushed: false,
             eraser_axis_lock: None,
         }
     }
@@ -768,6 +779,9 @@ impl Board {
         self.text_edit = None;
         self.creating_index = None;
         self.multipoint_active = false;
+        self.two_click_origin = None;
+        self.handle_grab_active = false;
+        self.handle_grab_undo_pushed = false;
         self.eraser_axis_lock = None;
         self.stroke_dirty_bbox = None;
         self.state = State::Idle;
@@ -852,6 +866,9 @@ impl Board {
         self.text_edit = None;
         self.creating_index = None;
         self.multipoint_active = false;
+        self.two_click_origin = None;
+        self.handle_grab_active = false;
+        self.handle_grab_undo_pushed = false;
         self.eraser_axis_lock = None;
         self.stroke_dirty_bbox = None;
         self.state = State::Idle;
