@@ -553,6 +553,9 @@ fn tooltip_rect(anchor: Pos2, align: egui::RectAlign, size: Vec2) -> Rect {
 /// screen rect used for placement. Shared with the host's colour swatch so
 /// every hover tooltip uses the same placement strategy (issue #49).
 pub(super) fn widget_tooltip(ui: &Ui, resp: &egui::Response, text: &str, widget_rect: Rect) {
+    if !resp.hovered() {
+        return;
+    }
     let ctx = ui.ctx();
     let screen = ctx.viewport_rect();
 
@@ -602,6 +605,10 @@ impl Page {
         if !self.visible && !self.countered_show {
             self.countered_show = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+
+        if !self.visible {
+            return;
         }
 
         let mut cancel = false;
@@ -689,8 +696,9 @@ impl Page {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
 
-        let tick = if self.visible { 16 } else { 80 };
-        ctx.request_repaint_after(std::time::Duration::from_millis(tick));
+        if self.visible && self.board.text_edit.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        }
     }
 
     /// Light Windows look + Tahoma, matching `Color = clBtnFace` and the

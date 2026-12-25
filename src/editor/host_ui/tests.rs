@@ -651,6 +651,7 @@ fn sync_base_dimensions_tracks_crop_and_undo_redo() {
     let handle = EditorHandle {
         tx,
         out: Arc::new(Mutex::new(out_rx)),
+        ctx: Arc::new(std::sync::OnceLock::new()),
     };
     let mut page = Page {
         rx,
@@ -660,6 +661,7 @@ fn sync_base_dimensions_tracks_crop_and_undo_redo() {
         base: Some(RgbaImage::new(20, 10)),
         base_tex: None,
         annot_tex: None,
+        chess_tex: None,
         font: None,
         opened_at: None,
         reported_first_paint: false,
@@ -726,5 +728,179 @@ fn sync_base_dimensions_tracks_crop_and_undo_redo() {
     assert_eq!(
         page.base.as_ref().map(|b| (b.width, b.height)),
         Some((cropped_w, cropped_h))
+    );
+}
+
+fn test_page(visible: bool) -> Page {
+    use std::sync::{mpsc, Arc, Mutex};
+
+    let (tx, rx) = mpsc::channel();
+    let (out_tx, out_rx) = mpsc::channel();
+    let handle = EditorHandle {
+        tx,
+        out: Arc::new(Mutex::new(out_rx)),
+        ctx: Arc::new(std::sync::OnceLock::new()),
+    };
+    Page {
+        rx,
+        tx: out_tx,
+        handle,
+        board: Board::new(),
+        base: Some(RgbaImage::new(32, 24)),
+        base_tex: None,
+        annot_tex: None,
+        chess_tex: None,
+        font: None,
+        opened_at: None,
+        reported_first_paint: false,
+        visible,
+        base_dirty: false,
+        annot_dirty: false,
+        uploaded_pixel_version: 0,
+        annot_buf: Vec::new(),
+        log_once: false,
+        trace_ui: false,
+        trace_io: false,
+        countered_show: true,
+        last_image_dir: None,
+        last_save_dir: None,
+        expand: ExpandState::default(),
+        show_expand: false,
+        status: String::new(),
+        theme: Theme::default(),
+        icon_size: IconSize::Small,
+        themed: true,
+        canvas_size: Vec2::new(200.0, 200.0),
+        emoji_picker: false,
+        cursor_picker: false,
+        show_shadow: false,
+        save_then_close: SaveThenClose::default(),
+        last_lang: crate::i18n::Lang::EnUs,
+        object_clipboard: Vec::new(),
+    }
+}
+
+#[test]
+fn widget_tooltip_skips_layout_when_unhovered() {
+    let _ = take_tooltip_calls();
+    let ctx = egui::Context::default();
+    let mut btn_rect = Rect::NOTHING;
+
+    // Pass 1: unhovered widget must return early before layout/recording.
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::click());
+        btn_rect = rect;
+        widget_tooltip(ui, &resp, "Hover tip", rect);
+    });
+    out.textures_delta.clear();
+    assert!(
+        take_tooltip_calls().is_empty(),
+        "unhovered widget_tooltip must skip layout and placement"
+    );
+
+    // Pass 2: hovered widget runs layout and placement.
+    let hover_input = egui::RawInput {
+        events: vec![egui::Event::PointerMoved(btn_rect.center())],
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(hover_input, |ui| {
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::click());
+        widget_tooltip(ui, &resp, "Hover tip", rect);
+    });
+    out.textures_delta.clear();
+    let calls = take_tooltip_calls();
+    assert_eq!(
+        calls.len(),
+        1,
+        "hovered widget_tooltip must record exactly one placement call"
+    );
+    assert_eq!(calls[0].0, "Hover tip");
+}
+
+#[test]
+fn page_ui_hidden_schedules_no_repaint() {
+    let ctx = egui::Context::default();
+    let mut page = test_page(false);
+    let input = |time: f64| egui::RawInput {
+        time: Some(time),
+        ..Default::default()
+    };
+    // Warm up 3 passes so initial egui context setup settles.
+    for t in [1.0, 2.0, 3.0] {
+        let mut out = ctx.run_ui(input(t), |ui| page.page_ui(ui));
+        out.textures_delta.clear();
+    }
+
+    // Steady-state hidden frame must short-circuit and schedule no repaint.
+    let mut out = ctx.run_ui(input(4.0), |ui| page.page_ui(ui));
+    out.textures_delta.clear();
+    let delay = out
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .map(|v| v.repaint_delay)
+        .unwrap_or(std::time::Duration::MAX);
+    assert_eq!(
+        delay,
+        std::time::Duration::MAX,
+        "hidden page_ui must not schedule a repaint, got {delay:?}"
+    );
+    assert!(
+        out.shapes.is_empty(),
+        "hidden page_ui must short-circuit before painting panels"
+    );
+}
+
+#[test]
+fn page_ui_visible_idle_schedules_repaint_only_for_text_edit() {
+    let ctx = egui::Context::default();
+    let mut page = test_page(true);
+    let vp_input = |time: f64| egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(1182.0, 572.0),
+        )),
+        time: Some(time),
+        ..Default::default()
+    };
+
+    // Warm up 3 passes so first-frame layout settles.
+    for t in [1.0, 2.0, 3.0] {
+        let mut out = ctx.run_ui(vp_input(t), |ui| page.page_ui(ui));
+        out.textures_delta.clear();
+    }
+
+    // Idle visible frame without text_edit: no timed repaint scheduled.
+    let mut out = ctx.run_ui(vp_input(4.0), |ui| page.page_ui(ui));
+    out.textures_delta.clear();
+    let idle_delay = out
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .map(|v| v.repaint_delay)
+        .unwrap_or(std::time::Duration::MAX);
+    assert_eq!(
+        idle_delay,
+        std::time::Duration::MAX,
+        "visible idle page_ui without text_edit must not schedule a repaint, got {idle_delay:?}"
+    );
+
+    // Active text_edit: schedules the 500 ms caret blink repaint.
+    let mut text_obj = obj(Kind::Text);
+    text_obj.id = 42;
+    page.board.objects.push(text_obj.clone());
+    page.board.text_edit = Some(board::TextEdit {
+        object_id: 42,
+        before: Box::new(text_obj),
+        draft: "hello".into(),
+    });
+    let mut out = ctx.run_ui(vp_input(5.0), |ui| page.page_ui(ui));
+    out.textures_delta.clear();
+    let edit_delay = out
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .map(|v| v.repaint_delay)
+        .unwrap_or(std::time::Duration::MAX);
+    assert!(
+        edit_delay <= std::time::Duration::from_millis(500),
+        "visible page_ui with text_edit must schedule a 500 ms repaint, got {edit_delay:?}"
     );
 }
