@@ -1113,21 +1113,26 @@ unsafe fn run_loop_detached(
     // Settle after Hide (spec 02 §12).
     std::thread::sleep(std::time::Duration::from_millis(300));
 
-    // Frame buffers: previous and current, 24-bit.
-    let frame_stride = (w as usize * 3 + 3) & !3;
-    let mut prev = vec![0u8; frame_stride * h as usize];
-    let mut cur = vec![0u8; frame_stride * h as usize];
+    // Ping-pong 24-bit DIB sections reused across frames to avoid per-frame
+    // GDI CreateDIBSection / DeleteObject churn and extra row copies.
+    let Some(mut dib_prev) = crate::win32_gdi::DibSection::new_24_top_down(w, h) else {
+        return None;
+    };
+    let Some(mut dib_cur) = crate::win32_gdi::DibSection::new_24_top_down(w, h) else {
+        return None;
+    };
+    let frame_stride = dib_cur.stride();
+    let frame_bytes = frame_stride * h as usize;
 
-    // Accumulator in document coordinates: starts at the region size.
-    let acc_stride = frame_stride;
-    let mut acc_h = h;
-    let mut acc = vec![0u8; acc_stride * acc_h as usize];
+    // Chunked accumulator in document coordinates with height/memory cap.
+    let mut acc = eng::ChunkedAccumulator::new(w, frame_stride, h);
 
     // First frame.
-    if !grab_region_into(req.region, &mut cur, frame_stride, w, h) {
+    if !grab_region_into_dib(req.region, &dib_cur, w, h) {
         return None;
     }
-    acc.copy_from_slice(&cur[..acc_stride * h as usize]);
+    let cur_slice = std::slice::from_raw_parts(dib_cur.bits(), frame_bytes);
+    acc.write_initial_frame(cur_slice, frame_stride, h);
 
     let mut max_d: i32 = -1;
     let mut prev_delta: i32 = 0;
@@ -1139,8 +1144,8 @@ unsafe fn run_loop_detached(
     let mut first = true;
 
     loop {
-        // Swap frames (spec 02 §7.2).
-        std::mem::swap(&mut prev, &mut cur);
+        // Ping-pong swap DIB buffers (spec 02 §7.2).
+        std::mem::swap(&mut dib_prev, &mut dib_cur);
 
         // First iteration: scroll, then extra settle (spec 02 §7.2).
         if first {
@@ -1156,8 +1161,8 @@ unsafe fn run_loop_detached(
         // Settle before the grab (spec 02 §12).
         std::thread::sleep(std::time::Duration::from_millis(50));
 
-        // Grab the new frame (spec 02 §7.3).
-        if !grab_region_into(req.region, &mut cur, frame_stride, w, h) {
+        // Grab the new frame directly into the reused DIB (spec 02 §7.3).
+        if !grab_region_into_dib(req.region, &dib_cur, w, h) {
             break;
         }
 
@@ -1169,24 +1174,28 @@ unsafe fn run_loop_detached(
         scroll_batch(req.target, count, mode, req.use_wheel);
         std::thread::sleep(std::time::Duration::from_millis(delay as u64));
 
-        // Delta detection (spec 02 §8, simplified) with prev_delta hint.
+        // Delta detection (spec 02 §8) + blank-frame detection in one pass.
         let search = (max_d.max(0) * 2 + 64).max(64);
+        let prev_slice = std::slice::from_raw_parts(dib_prev.bits(), frame_bytes);
+        let cur_slice = std::slice::from_raw_parts(dib_cur.bits(), frame_bytes);
         let prev_frame = Frame {
-            bits: &prev,
+            bits: prev_slice,
             w,
             h,
             stride: frame_stride,
         };
         let cur_frame = Frame {
-            bits: &cur,
+            bits: cur_slice,
             w,
             h,
             stride: frame_stride,
         };
-        let delta = eng::detect_delta_with_hint(&prev_frame, &cur_frame, search, prev_delta);
+        let (delta, is_blank) =
+            eng::detect_delta_and_blank(&prev_frame, &cur_frame, search, prev_delta);
 
         // Stall accounting (spec 02 §9.2): blank frames relax stall limit to 20.
-        let stall_limit = eng::stall_limit_for_frame(&cur_frame);
+        let stall_limit = if is_blank { 20 } else { 5 };
+        let mut cap_reached = false;
         if delta < 1 {
             stall += 1;
         } else if eng::micro_stall(step_cnt, delta, max_d, 1, 2) {
@@ -1196,22 +1205,16 @@ unsafe fn run_loop_detached(
             prev_delta = delta;
             max_d = max_d.max(delta);
             step_cnt += 1;
-            // Stitch (spec 02 §9.1).
+            // Stitch (spec 02 §9.1) into chunked accumulator with height/memory cap.
             d8 += delta;
-            let new_h = acc_h + delta;
-            acc.resize(acc_stride * new_h as usize, 0);
-            acc_h = new_h;
+            cap_reached = acc.grow_by(delta);
             if let Some(blk) = eng::stitch_block(h, d8, max_d) {
-                eng::copy_block(
-                    cur.as_ptr(),
-                    frame_stride,
-                    h,
-                    acc.as_mut_ptr(),
-                    acc_stride,
-                    acc_h,
-                    blk,
-                );
+                acc.copy_block(cur_slice, frame_stride, h, blk);
             }
+        }
+
+        if cap_reached {
+            break;
         }
 
         // Minimum frame spacing (spec 02 §12).
@@ -1249,31 +1252,18 @@ unsafe fn run_loop_detached(
         }
     }
 
-    // Patch the tail on stop (both ESC/SPACE and natural stall) so the
-    // bottom of the stitched image ends flush (spec 02 §10.2).
+    // Patch the tail on stop (both ESC/SPACE, cap stop, and natural stall) so
+    // the bottom of the stitched image ends flush (spec 02 §10.2).
     if step_cnt > 0 {
         if let Some(blk) = eng::tail_block(h, d8, h) {
-            eng::copy_block(
-                cur.as_ptr(),
-                frame_stride,
-                h,
-                acc.as_mut_ptr(),
-                acc_stride,
-                acc_h,
-                blk,
-            );
+            let cur_slice = std::slice::from_raw_parts(dib_cur.bits(), frame_bytes);
+            acc.copy_block(cur_slice, frame_stride, h, blk);
         }
     }
 
     // Build the result (BGR pixels, inclusive rect).
-    let mut pixels = vec![0u8; (w as usize) * (acc_h as usize) * 3];
-    for row in 0..acc_h as usize {
-        std::ptr::copy_nonoverlapping(
-            acc.as_ptr().add(row * acc_stride),
-            pixels.as_mut_ptr().add(row * w as usize * 3),
-            w as usize * 3,
-        );
-    }
+    let acc_h = acc.height();
+    let pixels = acc.into_packed_bgr();
     Some(CaptureResult {
         left: l,
         top: t,
@@ -1284,11 +1274,10 @@ unsafe fn run_loop_detached(
 }
 
 /// Grab the capture region (in screen coordinates) from the live desktop
-/// into `bits`.
-unsafe fn grab_region_into(
+/// directly into a pre-allocated `DibSection`.
+unsafe fn grab_region_into_dib(
     region: (i32, i32, i32, i32),
-    bits: &mut [u8],
-    stride: usize,
+    dib: &crate::win32_gdi::DibSection,
     w: i32,
     h: i32,
 ) -> bool {
@@ -1297,25 +1286,7 @@ unsafe fn grab_region_into(
     if hdc.is_null() {
         return false;
     }
-    // Blit into a temporary DIB, then copy the rows out (the caller's
-    // buffer may have a different stride than the DIB's). `region` is
-    // already in virtual-screen coordinates; do not add `desktop.left/top`.
-    let Some(tmp_dib) = crate::win32_gdi::DibSection::new_24_top_down(w, h) else {
-        windows_sys::Win32::Graphics::Gdi::ReleaseDC(desktop_hwnd, hdc);
-        return false;
-    };
-    let ok = BitBlt(tmp_dib.dc(), 0, 0, w, h, hdc, region.0, region.1, SRCCOPY) != 0;
-    // Copy rows out.
-    let tmp_stride = tmp_dib.stride();
-    if ok {
-        for row in 0..h as usize {
-            std::ptr::copy_nonoverlapping(
-                tmp_dib.bits().add(row * tmp_stride),
-                bits.as_mut_ptr().add(row * stride),
-                w as usize * 3,
-            );
-        }
-    }
+    let ok = BitBlt(dib.dc(), 0, 0, w, h, hdc, region.0, region.1, SRCCOPY) != 0;
     windows_sys::Win32::Graphics::Gdi::ReleaseDC(desktop_hwnd, hdc);
     ok
 }

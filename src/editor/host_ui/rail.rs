@@ -164,17 +164,17 @@ impl Page {
                 ExpandCanvas => self.show_expand = !self.show_expand,
                 Delete => {
                     self.board.delete_selected();
-                    self.dirty = true;
+                    self.mark_annot_dirty();
                 }
                 Undo => {
                     self.board.undo_step();
                     self.sync_base_dimensions();
-                    self.dirty = true;
+                    self.mark_annot_dirty();
                 }
                 Redo => {
                     self.board.redo_step();
                     self.sync_base_dimensions();
-                    self.dirty = true;
+                    self.mark_annot_dirty();
                 }
                 ZoomIn => {
                     self.board.zoom_to((self.board.zoom * 1.25).min(1600.0));

@@ -2837,3 +2837,128 @@ fn undo_and_redo_clear_active_text_edit_session() {
     assert_eq!(b.state, State::Idle);
     assert_eq!(b.objects.len(), 1);
 }
+
+#[test]
+fn spotlight_partial_blur_keeps_selection_sharp_and_blurs_background() {
+    let (w, h) = (32usize, 32usize);
+    let mut data = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 4;
+            let v = if (x + y) % 2 == 0 { 220 } else { 40 };
+            data[i] = v;
+            data[i + 1] = v;
+            data[i + 2] = v;
+            data[i + 3] = 255;
+        }
+    }
+    let mut b = Board::new();
+    b.init_pixel_layer(&data, w, h);
+    b.canvas_selection = Some(vec![SelRegion::new_rect(egui::Rect::from_two_pos(
+        egui::pos2(10.0, 10.0),
+        egui::pos2(20.0, 20.0),
+    ))]);
+    b.spotlight_dark = 0;
+    b.spotlight_blur = 50; // k = 6
+    b.spotlight_edge = 25; // feather = 3
+    assert!(b.spotlight());
+    let px = b.pixels.as_ref().unwrap();
+    // Deep inside selection (15, 15) must remain sharp and unmodified.
+    let inside = (15 * w + 15) * 4;
+    assert_eq!(px[inside], data[inside]);
+    let inside_adj = (15 * w + 16) * 4;
+    assert_eq!(px[inside_adj], data[inside_adj]);
+    // Background checkerboard at (2, 2) must be blurred toward the midpoint (~130).
+    let bg = (2 * w + 2) * 4;
+    assert!(
+        (px[bg] as i32 - 130).abs() < 30,
+        "background must be blurred, got {}",
+        px[bg]
+    );
+}
+
+#[test]
+fn pixel_patch_undo_redo_roundtrips_and_saves_memory() {
+    let (w, h) = (128usize, 128usize);
+    let mut data = vec![0u8; w * h * 4];
+    for (idx, chunk) in data.chunks_exact_mut(4).enumerate() {
+        chunk[0] = (idx % 251) as u8;
+        chunk[1] = ((idx * 3) % 251) as u8;
+        chunk[2] = ((idx * 7) % 251) as u8;
+        chunk[3] = 255;
+    }
+    let full_bytes = data.len();
+    let mut b = Board::new();
+    b.init_pixel_layer(&data, w, h);
+
+    // 1. Localized fill_selection stores a compact PixelPatch.
+    b.canvas_selection = Some(vec![SelRegion::new_rect(egui::Rect::from_two_pos(
+        egui::pos2(10.0, 10.0),
+        egui::pos2(19.0, 19.0),
+    ))]);
+    assert!(b.fill_selection(Color32::from_rgb(10, 20, 30)));
+    let after_fill = b.pixels.clone().unwrap();
+    assert!(
+        matches!(b.undo.last(), Some(UndoSnapshot::PixelPatch(_))),
+        "fill_selection must push a PixelPatch"
+    );
+    assert!(
+        b.undo_memory_bytes() < full_bytes / 10,
+        "patch memory {} must be much smaller than full image {}",
+        b.undo_memory_bytes(),
+        full_bytes
+    );
+
+    // 2. Undo restores exact original pixels; redo restores exact filled pixels.
+    b.undo_step();
+    assert_eq!(b.pixels.as_ref().unwrap(), &data);
+    b.redo_step();
+    assert_eq!(b.pixels.as_ref().unwrap(), &after_fill);
+
+    // 3. Localized blur drag compacts Composite -> CompositePatch on pointer up.
+    b.tool = Tool::Blur;
+    b.on_pointer_down(Pos2::new(40.0, 40.0), false);
+    b.on_pointer_drag(Pos2::new(55.0, 55.0));
+    b.on_pointer_up(Pos2::new(55.0, 55.0));
+    let after_blur = b.pixels.clone().unwrap();
+    assert!(
+        matches!(b.undo.last(), Some(UndoSnapshot::CompositePatch { .. })),
+        "blur stroke must compact to CompositePatch on pointer up"
+    );
+    b.undo_step();
+    assert_eq!(b.pixels.as_ref().unwrap(), &after_fill);
+    b.redo_step();
+    assert_eq!(b.pixels.as_ref().unwrap(), &after_blur);
+}
+
+#[test]
+fn undo_memory_budget_evicts_oldest_entries() {
+    let (w, h) = (32usize, 32usize);
+    let data = vec![128u8; w * h * 4]; // 4096 bytes per full snapshot
+    let mut b = Board::new();
+    b.init_pixel_layer(&data, w, h);
+    // Allow at most ~2 full snapshots in the undo stack.
+    b.undo_budget_bytes = 9000;
+    b.canvas_selection = Some(vec![SelRegion::new_rect(egui::Rect::from_two_pos(
+        egui::pos2(0.0, 0.0),
+        egui::pos2(31.0, 31.0),
+    ))]);
+
+    for step in 0..5u8 {
+        b.spotlight_dark = 10 + step * 10;
+        assert!(b.spotlight());
+    }
+    assert!(
+        b.undo.len() <= 2,
+        "oldest entries must be evicted to stay within budget, got len={}",
+        b.undo.len()
+    );
+    assert!(
+        b.undo_memory_bytes() <= b.undo_budget_bytes,
+        "undo memory {} must not exceed budget {}",
+        b.undo_memory_bytes(),
+        b.undo_budget_bytes
+    );
+    // At least the most recent edit must remain undoable.
+    assert!(b.can_undo());
+}

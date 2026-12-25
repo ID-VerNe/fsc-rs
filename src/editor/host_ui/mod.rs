@@ -675,8 +675,10 @@ impl Page {
                     self.base_tex = Some(upload(&ctx, "base", &img));
                     self.base = Some(img);
                     self.board = Board::new();
+                    self.uploaded_pixel_version = self.board.pixel_version;
                 }
-                self.dirty = false;
+                self.base_dirty = false;
+                self.annot_dirty = false;
             }
             self.visible = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -814,7 +816,7 @@ impl Page {
                 }
             }
             if typed {
-                self.dirty = true;
+                self.mark_annot_dirty();
             }
             let _ = ui;
             return;
@@ -839,12 +841,12 @@ impl Page {
                     egui::Key::Z if ctrl => {
                         self.board.undo_step();
                         self.sync_base_dimensions();
-                        self.dirty = true;
+                        self.mark_annot_dirty();
                     }
                     egui::Key::Y if ctrl => {
                         self.board.redo_step();
                         self.sync_base_dimensions();
-                        self.dirty = true;
+                        self.mark_annot_dirty();
                     }
                     egui::Key::C if ctrl => {
                         if !self.board.selected.is_empty() {
@@ -865,7 +867,7 @@ impl Page {
                                 self.board.init_pixel_layer(&b.data, b.width, b.height);
                             }
                             if self.board.cut_selection() {
-                                self.dirty = true;
+                                self.mark_base_dirty();
                                 self.status = crate::i18n::t("status.cut").into();
                             }
                         }
@@ -881,7 +883,7 @@ impl Page {
                                 let x = (self.board.pixel_w as i64 - img.width as i64) / 2;
                                 let y = (self.board.pixel_h as i64 - img.height as i64) / 2;
                                 if self.board.paste_at(&img, x.max(0), y.max(0)) {
-                                    self.dirty = true;
+                                    self.mark_base_dirty();
                                     self.status = crate::i18n::t("status.pasted").into();
                                 }
                             }
@@ -905,7 +907,7 @@ impl Page {
                     egui::Key::Delete | egui::Key::Backspace => {
                         if !self.board.selected.is_empty() {
                             self.board.delete_selected();
-                            self.dirty = true;
+                            self.mark_annot_dirty();
                         }
                     }
                     egui::Key::Num1 if !ctrl => {
@@ -1021,7 +1023,7 @@ impl Page {
                     if let Some(hit) = self.board.object_at(local) {
                         if !self.board.selected.contains(&hit) {
                             self.board.selected = vec![hit];
-                            self.dirty = true;
+                            self.mark_annot_dirty();
                         }
                     }
                 }
@@ -1091,7 +1093,7 @@ impl Page {
                 .clicked()
             {
                 self.board.delete_selected();
-                self.dirty = true;
+                self.mark_annot_dirty();
                 ui.close();
             }
         });
@@ -1106,7 +1108,7 @@ impl Page {
             }
             if self.board.crop_selection() {
                 self.sync_base_dimensions();
-                self.dirty = true;
+                self.mark_base_dirty();
                 cropped_by_dblclick = true;
             }
         }
@@ -1154,7 +1156,7 @@ impl Page {
                 }
             }
             self.board.on_pointer_down(local, shift || ctrl);
-            self.dirty = true;
+            self.mark_annot_dirty();
         }
 
         if released && self.board.is_pointer_held() {
@@ -1175,7 +1177,7 @@ impl Page {
                 );
             }
             self.board.on_pointer_up(local);
-            self.dirty = true;
+            self.mark_annot_dirty();
         } else if !pressed && self.board.is_pointer_held() && c_resp.dragged() {
             if let Some(p) = ctx
                 .input(|i| i.pointer.latest_pos())
@@ -1183,7 +1185,7 @@ impl Page {
             {
                 let local = (p - canvas_rect.min).to_pos2();
                 if self.board.on_pointer_drag(local) {
-                    self.dirty = true;
+                    self.mark_annot_dirty();
                 }
             }
         }
@@ -1201,7 +1203,7 @@ impl Page {
                     if matches!(self.board.objects[idx].kind, Kind::Text | Kind::TextBox) {
                         self.board.selected = vec![idx];
                         self.board.begin_text_edit(idx);
-                        self.dirty = true;
+                        self.mark_annot_dirty();
                     }
                 }
             }
@@ -1219,7 +1221,7 @@ impl Page {
             }
         }
 
-        if self.dirty {
+        if self.is_dirty() {
             self.retexture(ctx);
         }
         self.draw_canvas(&mut canvas_ui, ctx, canvas_rect);
