@@ -28,6 +28,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::capture::freeze::{DesktopRect, FrozenDesktop};
 use crate::capture::overlay::CaptureResult;
+use crate::capture::overlay_win32::{hiword_i16, loword_i16};
 use crate::config::ProgramSettings;
 use crate::win32_gdi::DibSection;
 
@@ -264,14 +265,6 @@ pub fn crop_polygon_bgr(
         }
     }
     Some((x0, y0, w, h, out))
-}
-
-fn loword_i16(lp: LPARAM) -> i32 {
-    (lp as usize & 0xFFFF) as u16 as i16 as i32
-}
-
-fn hiword_i16(lp: LPARAM) -> i32 {
-    ((lp as usize >> 16) & 0xFFFF) as u16 as i16 as i32
 }
 
 /// Entry point for Freehand Region capture.
