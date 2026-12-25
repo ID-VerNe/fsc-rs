@@ -1205,7 +1205,7 @@ impl Board {
             _ => 8,
         };
         let mut c = raster::Canvas::from_rgba(self.pixel_w, self.pixel_h, std::mem::take(pixels));
-        c.blur_region(l, t, r, b, k, style.blur_style, style.blur_shape, None);
+        c.blur_region((l, t, r, b), k, style.blur_style, style.blur_shape, None);
         *pixels = c.data;
         self.bump_pixel_version();
         self.modified = true;

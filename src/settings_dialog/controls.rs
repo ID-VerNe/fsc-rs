@@ -46,10 +46,7 @@ pub(super) unsafe fn create_ctrl(
     class: &str,
     text: &str,
     style: u32,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
+    (x, y, w, h): (i32, i32, i32, i32),
     id: usize,
     font: HFONT,
 ) -> HWND {

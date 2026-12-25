@@ -207,7 +207,7 @@ pub(super) fn paint_object(
                 if o.style.shadow.on {
                     fill_soft_shadow(canvas, li, ti, ri, bi, o, alpha);
                 }
-                canvas.fill_rect(li, ti, ri, bi, to_ab(bg), alpha, 0.0, false);
+                canvas.fill_rect((li, ti, ri, bi), to_ab(bg), alpha, 0.0, false);
                 if let Some(pic) = &o.picture {
                     canvas.blit(li, ti, ri, bi, &pic.rgba, pic.width, pic.height, alpha);
                 }
@@ -265,10 +265,7 @@ pub(super) fn paint_object(
                         {
                             let mut tmp = Canvas::from_rgba(w, h, comp);
                             tmp.blur_region(
-                                0,
-                                0,
-                                w as i64 - 1,
-                                h as i64 - 1,
+                                (0, 0, w as i64 - 1, h as i64 - 1),
                                 8,
                                 false,
                                 shape,
@@ -296,10 +293,12 @@ pub(super) fn paint_object(
                         }
                     } else {
                         canvas.blur_region(
-                            li.max(0),
-                            ti.max(0),
-                            ri.min(canvas.width as i64 - 1),
-                            bi.min(canvas.height as i64 - 1),
+                            (
+                                li.max(0),
+                                ti.max(0),
+                                ri.min(canvas.width as i64 - 1),
+                                bi.min(canvas.height as i64 - 1),
+                            ),
                             8,
                             false,
                             shape,
@@ -308,17 +307,13 @@ pub(super) fn paint_object(
                     }
                 }
                 let fill = o.style.fill.unwrap_or(o.style.pen_color);
-                canvas.fill_rect(li, ti, ri, bi, to_ab(fill), alpha, *round, *oval);
+                canvas.fill_rect((li, ti, ri, bi), to_ab(fill), alpha, *round, *oval);
                 if o.style.style_index & 0x10 != 0 || o.style.outline_width > 0 {
                     canvas.stroke_rect(
-                        li,
-                        ti,
-                        ri,
-                        bi,
+                        (li, ti, ri, bi),
                         to_ab(o.style.pen_color),
                         alpha,
-                        o.style.outline_width.max(1) as f32,
-                        &[],
+                        (o.style.outline_width.max(1) as f32, &[]),
                         *round,
                         *oval,
                     );
@@ -328,14 +323,10 @@ pub(super) fn paint_object(
                     // toggle draws.
                     let d = 4.0_f32;
                     canvas.stroke_rect(
-                        li + d as i64,
-                        ti + d as i64,
-                        ri - d as i64,
-                        bi - d as i64,
+                        (li + d as i64, ti + d as i64, ri - d as i64, bi - d as i64),
                         to_ab(o.style.pen_color),
                         alpha,
-                        1.0,
-                        &[],
+                        (1.0, &[]),
                         *round,
                         *oval,
                     );
@@ -409,10 +400,7 @@ pub(super) fn paint_object(
                 paint_cursor(
                     canvas,
                     o.style.style_index.min(18) as u8 + 1,
-                    li,
-                    ti,
-                    ri,
-                    bi,
+                    (li, ti, ri, bi),
                     to_ab(o.style.pen_color),
                     alpha,
                 );
@@ -427,7 +415,7 @@ pub(super) fn paint_object(
                 fill_soft_shadow(canvas, li, ti, ri, bi, o, alpha);
             }
             if let Some(fill) = o.style.fill {
-                canvas.fill_rect(li, ti, ri, bi, to_ab(fill), alpha, eff_round, *oval);
+                canvas.fill_rect((li, ti, ri, bi), to_ab(fill), alpha, eff_round, *oval);
             }
             let width = o.style.effective_width();
             if width > 0.0 {
@@ -435,27 +423,24 @@ pub(super) fn paint_object(
                     // Outline first, stroke on top (spec 06 §4 / FUN_005a0a38
                     // order: outer contour then the line itself).
                     canvas.stroke_rect(
-                        li - o.style.outline_width as i64,
-                        ti - o.style.outline_width as i64,
-                        ri + o.style.outline_width as i64,
-                        bi + o.style.outline_width as i64,
+                        (
+                            li - o.style.outline_width as i64,
+                            ti - o.style.outline_width as i64,
+                            ri + o.style.outline_width as i64,
+                            bi + o.style.outline_width as i64,
+                        ),
                         to_ab(o.style.outline_color),
                         alpha,
-                        o.style.outline_width as f32,
-                        &[],
+                        (o.style.outline_width as f32, &[]),
                         eff_round,
                         *oval,
                     );
                 }
                 canvas.stroke_rect(
-                    li,
-                    ti,
-                    ri,
-                    bi,
+                    (li, ti, ri, bi),
                     to_ab(o.style.pen_color),
                     alpha,
-                    width,
-                    o.style.dash.pattern(),
+                    (width, o.style.dash.pattern()),
                     eff_round,
                     *oval,
                 );
@@ -472,10 +457,7 @@ pub(super) fn paint_object(
                 // Background first, then the text block on top.
                 if o.text.bg {
                     canvas.fill_rect(
-                        li,
-                        ti,
-                        ri,
-                        bi,
+                        (li, ti, ri, bi),
                         to_ab(o.text.bg_color),
                         alpha,
                         eff_round,
@@ -532,10 +514,7 @@ pub(super) fn paint_object(
                             {
                                 let mut tmp = Canvas::from_rgba(w, h, comp);
                                 tmp.blur_region(
-                                    0,
-                                    0,
-                                    w as i64 - 1,
-                                    h as i64 - 1,
+                                    (0, 0, w as i64 - 1, h as i64 - 1),
                                     8,
                                     false,
                                     0,
@@ -560,7 +539,7 @@ pub(super) fn paint_object(
                                 );
                             }
                         } else {
-                            canvas.blur_region(cl, ct, cr, cb, 8, false, 0, None);
+                            canvas.blur_region((cl, ct, cr, cb), 8, false, 0, None);
                         }
                     }
                 }
@@ -679,10 +658,7 @@ fn fill_soft_shadow(
         let grow = i;
         let a = base * (1.0 - i as f32 / (steps + 1) as f32).powi(2);
         canvas.fill_rect(
-            l + dx - grow,
-            t + dy - grow,
-            r + dx + grow,
-            b + dy + grow,
+            (l + dx - grow, t + dy - grow, r + dx + grow, b + dy + grow),
             c,
             a,
             round + grow as f32,
@@ -730,7 +706,7 @@ fn paint_bracket_color(
     };
     let (lf, tf, rf, bf) = (l as f32, t as f32, r as f32, b as f32);
     let seg = |canvas: &mut Canvas, x1: f32, y1: f32, x2: f32, y2: f32| {
-        canvas.stroke_line(x1, y1, x2, y2, c, alpha, w, &[]);
+        canvas.stroke_line((x1, y1), (x2, y2), c, alpha, w, &[]);
     };
     if left {
         seg(canvas, lf, tf, lf, tf + arm);
@@ -782,10 +758,7 @@ fn cursor_cell(id: u8) -> usize {
 fn paint_cursor(
     canvas: &mut Canvas,
     id: u8,
-    l: i64,
-    t: i64,
-    r: i64,
-    b: i64,
+    (l, t, r, b): (i64, i64, i64, i64),
     c: [u8; 4],
     alpha: f32,
 ) {
@@ -815,7 +788,7 @@ fn paint_cursor(
     let w = (r - l) as f32;
     let h = (b - t) as f32;
     let line = |canvas: &mut Canvas, x1: f32, y1: f32, x2: f32, y2: f32, width: f32| {
-        canvas.stroke_line(x1, y1, x2, y2, c, alpha, width, &[]);
+        canvas.stroke_line((x1, y1), (x2, y2), c, alpha, width, &[]);
     };
     let bar = 2.0_f32.max(w.min(h) * 0.06);
     match id {
@@ -876,10 +849,12 @@ fn paint_cursor(
         2 => {
             // Hand: palm plus four fingers.
             canvas.fill_rect(
-                (x + w * 0.28) as i64,
-                (y + h * 0.45) as i64,
-                (x + w * 0.72) as i64,
-                (y + h * 0.86) as i64,
+                (
+                    (x + w * 0.28) as i64,
+                    (y + h * 0.45) as i64,
+                    (x + w * 0.72) as i64,
+                    (y + h * 0.86) as i64,
+                ),
                 c,
                 alpha,
                 3.0,
@@ -1091,14 +1066,15 @@ fn paint_cursor(
         }
         11 | 15 => {
             canvas.stroke_rect(
-                (x + w * 0.15) as i64,
-                (y + h * 0.15) as i64,
-                (x + w * 0.85) as i64,
-                (y + h * 0.85) as i64,
+                (
+                    (x + w * 0.15) as i64,
+                    (y + h * 0.15) as i64,
+                    (x + w * 0.85) as i64,
+                    (y + h * 0.85) as i64,
+                ),
                 c,
                 alpha,
-                bar,
-                &[],
+                (bar, &[]),
                 2.0,
                 true,
             );
@@ -1121,14 +1097,15 @@ fn paint_cursor(
         }
         12 => {
             canvas.stroke_rect(
-                (x + w * 0.18) as i64,
-                (y + h * 0.18) as i64,
-                (x + w * 0.82) as i64,
-                (y + h * 0.82) as i64,
+                (
+                    (x + w * 0.18) as i64,
+                    (y + h * 0.18) as i64,
+                    (x + w * 0.82) as i64,
+                    (y + h * 0.82) as i64,
+                ),
                 c,
                 alpha,
-                bar,
-                &[],
+                (bar, &[]),
                 4.0,
                 true,
             );
@@ -1167,14 +1144,15 @@ fn paint_cursor(
         }
         13 => {
             canvas.stroke_rect(
-                (x + w * 0.18) as i64,
-                (y + h * 0.18) as i64,
-                (x + w * 0.82) as i64,
-                (y + h * 0.82) as i64,
+                (
+                    (x + w * 0.18) as i64,
+                    (y + h * 0.18) as i64,
+                    (x + w * 0.82) as i64,
+                    (y + h * 0.82) as i64,
+                ),
                 c,
                 alpha,
-                bar,
-                &[],
+                (bar, &[]),
                 4.0,
                 true,
             );
@@ -1223,10 +1201,12 @@ fn paint_cursor(
         }
         16 => {
             canvas.fill_rect(
-                (x + w * 0.12) as i64,
-                (y + h * 0.18) as i64,
-                (x + w * 0.88) as i64,
-                (y + h * 0.66) as i64,
+                (
+                    (x + w * 0.12) as i64,
+                    (y + h * 0.18) as i64,
+                    (x + w * 0.88) as i64,
+                    (y + h * 0.66) as i64,
+                ),
                 c,
                 alpha,
                 3.0,
@@ -1251,14 +1231,15 @@ fn paint_cursor(
         }
         17 => {
             canvas.stroke_rect(
-                (x + w * 0.14) as i64,
-                (y + h * 0.14) as i64,
-                (x + w * 0.86) as i64,
-                (y + h * 0.86) as i64,
+                (
+                    (x + w * 0.14) as i64,
+                    (y + h * 0.14) as i64,
+                    (x + w * 0.86) as i64,
+                    (y + h * 0.86) as i64,
+                ),
                 c,
                 alpha,
-                bar,
-                &[],
+                (bar, &[]),
                 6.0,
                 true,
             );
@@ -1454,14 +1435,10 @@ fn paint_magnifier(canvas: &mut Canvas, o: &DrawObject, alpha: f32, base: Option
         o.style.pen_color.a(),
     ];
     canvas.stroke_rect(
-        li,
-        ti,
-        ri,
-        bi,
+        (li, ti, ri, bi),
         ring,
         alpha,
-        o.style.effective_width().max(2.0),
-        &[],
+        (o.style.effective_width().max(2.0), &[]),
         8.0,
         *oval,
     );
@@ -1587,14 +1564,10 @@ mod local_composite_tests {
             mag.style.pen_color.a(),
         ];
         expected_canvas.stroke_rect(
-            20,
-            16,
-            68,
-            60,
+            (20, 16, 68, 60),
             ring,
             1.0,
-            mag.style.effective_width().max(2.0),
-            &[],
+            (mag.style.effective_width().max(2.0), &[]),
             8.0,
             true,
         );
@@ -1621,16 +1594,13 @@ mod local_composite_tests {
 
         let full2 = full_composite_reference(&ref2, &base2);
         let mut tmp = Canvas::from_rgba(w, h, full2);
-        tmp.blur_region(12, 14, 58, 48, 8, false, 0, None);
+        tmp.blur_region((12, 14, 58, 48), 8, false, 0, None);
         ref2.blit_region_shaped(
             12, 14, 58, 48, &tmp.data, w, h, 12.0, 14.0, 59.0, 49.0, 1.0, 0.0, false,
         );
         let fill = hl.style.fill.unwrap_or(hl.style.pen_color);
         ref2.fill_rect(
-            12,
-            14,
-            58,
-            48,
+            (12, 14, 58, 48),
             [fill.r(), fill.g(), fill.b(), fill.a()],
             0.5,
             0.0,
@@ -1656,7 +1626,7 @@ mod local_composite_tests {
 
         let full3 = full_composite_reference(&ref3, &base3);
         let mut tmp3 = Canvas::from_rgba(w, h, full3);
-        tmp3.blur_region(12, 14, 58, 48, 8, false, 0, None);
+        tmp3.blur_region((12, 14, 58, 48), 8, false, 0, None);
         ref3.blit_region(
             12, 14, 58, 48, &tmp3.data, w, h, 12.0, 14.0, 59.0, 49.0, 1.0,
         );

@@ -279,6 +279,7 @@ enum PageId {
 
 impl PageId {
     /// The 27 `TTntPageControl.Pages` tabs of TTEXTBOARD, in DFM order.
+    #[cfg(test)]
     const ALL: [PageId; 27] = [
         PageId::Ready,
         PageId::TextBox,
@@ -554,6 +555,9 @@ fn tooltip_rect(anchor: Pos2, align: egui::RectAlign, size: Vec2) -> Rect {
 /// screen rect used for placement. Shared with the host's colour swatch so
 /// every hover tooltip uses the same placement strategy (issue #49).
 pub(super) fn widget_tooltip(ui: &Ui, resp: &egui::Response, text: &str, widget_rect: Rect) {
+    if !resp.hovered() {
+        return;
+    }
     let ctx = ui.ctx();
     let screen = ctx.viewport_rect();
 
@@ -603,6 +607,10 @@ impl Page {
         if !self.visible && !self.countered_show {
             self.countered_show = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+
+        if !self.visible {
+            return;
         }
 
         let mut cancel = false;
@@ -696,6 +704,7 @@ impl Page {
             self.is_dirty(),
             self.board.is_pointer_held(),
             awaiting_first_paint,
+            self.board.text_edit.is_some(),
         ) {
             RepaintSchedule::Immediate => ctx.request_repaint(),
             RepaintSchedule::After(d) => ctx.request_repaint_after(d),
@@ -1422,38 +1431,41 @@ impl Page {
     // ------------------------------------------------------------------
 }
 
-/// Background poll interval while the Draw viewport is hidden so inbound
-/// `Cmd::Open` messages on the mpsc channel are still observed without
-/// high-frequency polling.
-pub(super) const HIDDEN_POLL_MS: u64 = 250;
+/// Caret blink interval (2 Hz) while an inline text object is being edited.
+pub(super) const TEXT_CARET_BLINK_MS: u64 = 500;
 
 /// Event-driven repaint decision for [`Page::page_ui`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RepaintSchedule {
     /// Active interaction, dirty texture, or pending first paint.
     Immediate,
-    /// Low-frequency fallback timer while the viewport is hidden.
+    /// Timed repaint (e.g. 2 Hz text caret blink while editing text).
     After(std::time::Duration),
-    /// Visible and idle: schedule no timer and wake purely on OS input events.
+    /// Hidden or visible-and-idle: schedule no timer and wake purely on OS
+    /// input events or explicit `EditorHandle` command wakeups.
     OnDemand,
 }
 
 /// Decide whether the Draw editor needs to schedule another repaint after the
 /// current frame.
 ///
-/// When visible and idle, returns [`RepaintSchedule::OnDemand`] (0 Hz polling)
-/// so egui/winit sleeps until the next mouse, keyboard, or window event.
+/// Both hidden and visible-idle states return [`RepaintSchedule::OnDemand`]
+/// (0 Hz polling) because `EditorHandle` wakes the bound `egui::Context`
+/// directly whenever a command is sent.
 pub(super) fn decide_repaint_schedule(
     visible: bool,
     is_dirty: bool,
     pointer_held: bool,
     awaiting_first_paint: bool,
+    text_edit_active: bool,
 ) -> RepaintSchedule {
     if !visible {
-        return RepaintSchedule::After(std::time::Duration::from_millis(HIDDEN_POLL_MS));
+        return RepaintSchedule::OnDemand;
     }
     if is_dirty || pointer_held || awaiting_first_paint {
         RepaintSchedule::Immediate
+    } else if text_edit_active {
+        RepaintSchedule::After(std::time::Duration::from_millis(TEXT_CARET_BLINK_MS))
     } else {
         RepaintSchedule::OnDemand
     }

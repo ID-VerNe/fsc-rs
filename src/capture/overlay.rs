@@ -30,15 +30,15 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExA, DefWindowProcA, DestroyWindow, DispatchMessageA, GetCursorPos,
-    GetForegroundWindow, GetMessageA, GetWindowThreadProcessId, LoadCursorA, RegisterClassExA,
-    SetCursor, SetForegroundWindow, ShowWindow, TranslateMessage, WindowFromPoint, CS_DBLCLKS,
+    CreateWindowExA, DefWindowProcA, DestroyWindow, DispatchMessageA, GetCursorPos, GetMessageA,
+    LoadCursorA, RegisterClassExA, SetCursor, ShowWindow, TranslateMessage, CS_DBLCLKS,
     IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, OCR_CROSS, SW_SHOW, WM_CLOSE,
     WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
     WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSEXA, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::capture::freeze::{DesktopRect, FrozenDesktop};
+use crate::capture::overlay_win32::force_foreground;
 use crate::capture::tips::{
     draw_tips, make_tips_fonts, monitor_at, place_tips_panels, scale, screen_dpi,
     update_tips_visibility,
@@ -410,7 +410,7 @@ fn create_and_run_overlay(t_start: std::time::Instant) -> bool {
             hCursor: std::ptr::null_mut(),
             hbrBackground: std::ptr::null_mut(),
             lpszMenuName: std::ptr::null(),
-            lpszClassName: class_name.as_ptr() as *const u8,
+            lpszClassName: class_name.as_ptr(),
             hIconSm: std::ptr::null_mut(),
         };
         if RegisterClassExA(&wc) == 0 && windows_sys::Win32::Foundation::GetLastError() != 1410 {
@@ -421,8 +421,8 @@ fn create_and_run_overlay(t_start: std::time::Instant) -> bool {
         let d = with_overlay(|o| o.desktop).expect("overlay missing");
         let hwnd = CreateWindowExA(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-            class_name.as_ptr() as *const u8,
-            b"FSCaptureRect\0".as_ptr() as *const u8,
+            class_name.as_ptr(),
+            c"FSCaptureRect".as_ptr().cast(),
             WS_POPUP,
             d.left,
             d.top,
@@ -453,7 +453,9 @@ fn create_and_run_overlay(t_start: std::time::Instant) -> bool {
 
         // Force-foreground loop (spec 01 §2.1: poll WindowFromPoint at the
         // window's bottom-right corner, <=1000 ms, pumping messages).
-        force_foreground(hwnd, d);
+        force_foreground(hwnd, d, true, || {
+            with_overlay(|o| o.state == State::Done).unwrap_or(false)
+        });
         eprintln!(
             "[bench] window shown + foreground {} us",
             t_start.elapsed().as_micros()
@@ -490,55 +492,6 @@ fn create_and_run_overlay(t_start: std::time::Instant) -> bool {
         }
         DestroyWindow(hwnd);
         true
-    }
-}
-
-/// Force-foreground loop (spec 01 §2.1, `0x88b6d8`): poll
-/// WindowFromPoint at the overlay's top-left corner until it returns
-/// our handle, <=1000 ms, pumping messages (attaching to the foreground
-/// thread's input queue so SetForegroundWindow succeeds).
-unsafe fn force_foreground(hwnd: HWND, d: DesktopRect) {
-    let fg = GetForegroundWindow();
-    let fg_tid = GetWindowThreadProcessId(fg, std::ptr::null_mut());
-    let my_tid = windows_sys::Win32::System::Threading::GetCurrentThreadId();
-    if fg_tid != 0 && fg_tid != my_tid {
-        windows_sys::Win32::System::Threading::AttachThreadInput(my_tid, fg_tid, 1);
-    }
-
-    let start = windows_sys::Win32::System::SystemInformation::GetTickCount();
-    let mut msg = mem::zeroed();
-    loop {
-        if with_overlay(|o| o.state == State::Done).unwrap_or(false) {
-            break;
-        }
-        let pt = POINT {
-            x: d.left + 5,
-            y: d.top + 5,
-        };
-        if WindowFromPoint(pt) == hwnd {
-            break;
-        }
-        if windows_sys::Win32::System::SystemInformation::GetTickCount() - start > 1000 {
-            break;
-        }
-        // Pump messages to keep the UI responsive.
-        if windows_sys::Win32::UI::WindowsAndMessaging::PeekMessageA(
-            &mut msg,
-            std::ptr::null_mut(),
-            0,
-            0,
-            1, /* PM_REMOVE */
-        ) != 0
-        {
-            TranslateMessage(&msg);
-            DispatchMessageA(&msg);
-        }
-    }
-    if !with_overlay(|o| o.state == State::Done).unwrap_or(false) {
-        SetForegroundWindow(hwnd);
-    }
-    if fg_tid != 0 && fg_tid != my_tid {
-        windows_sys::Win32::System::Threading::AttachThreadInput(my_tid, fg_tid, 0);
     }
 }
 
@@ -1630,7 +1583,7 @@ unsafe fn draw_size_label(ov: &mut Overlay) {
     let mut sz = windows_sys::Win32::Foundation::SIZE { cx: 0, cy: 0 };
     windows_sys::Win32::Graphics::Gdi::GetTextExtentPoint32A(
         dc,
-        bytes.as_ptr() as *const u8,
+        bytes.as_ptr(),
         bytes.len() as i32,
         &mut sz,
     );
@@ -1668,13 +1621,7 @@ unsafe fn draw_size_label(ov: &mut Overlay) {
     // Text in dark blue.
     let old_text = windows_sys::Win32::Graphics::Gdi::SetTextColor(dc, 0x4D1100u32);
     let old_bk = windows_sys::Win32::Graphics::Gdi::SetBkMode(dc, 2 /* OPAQUE */);
-    windows_sys::Win32::Graphics::Gdi::TextOutA(
-        dc,
-        lx,
-        ly,
-        bytes.as_ptr() as *const u8,
-        bytes.len() as i32,
-    );
+    windows_sys::Win32::Graphics::Gdi::TextOutA(dc, lx, ly, bytes.as_ptr(), bytes.len() as i32);
     windows_sys::Win32::Graphics::Gdi::SetBkMode(dc, old_bk);
     windows_sys::Win32::Graphics::Gdi::SetTextColor(dc, old_text);
 

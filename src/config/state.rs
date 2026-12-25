@@ -46,6 +46,7 @@ pub struct PanelState {
     pub y: Option<i32>,
     pub dock_edge: Option<SavedDockEdge>,
     pub dock_hidden: bool,
+    pub dock_pinned: bool,
 }
 
 impl PanelState {
@@ -68,6 +69,9 @@ impl PanelState {
                 "panel_dock_hidden" => {
                     st.dock_hidden = matches!(val.to_ascii_lowercase().as_str(), "true" | "1");
                 }
+                "panel_dock_pinned" => {
+                    st.dock_pinned = matches!(val.to_ascii_lowercase().as_str(), "true" | "1");
+                }
                 _ => {}
             }
         }
@@ -85,6 +89,7 @@ impl PanelState {
         let edge_str = self.dock_edge.map(SavedDockEdge::as_str).unwrap_or("none");
         out.push_str(&format!("panel_dock_edge={edge_str}\n"));
         out.push_str(&format!("panel_dock_hidden={}\n", self.dock_hidden));
+        out.push_str(&format!("panel_dock_pinned={}\n", self.dock_pinned));
         out
     }
 }
@@ -184,6 +189,7 @@ mod tests {
             y: Some(0),
             dock_edge: Some(SavedDockEdge::Top),
             dock_hidden: true,
+            dock_pinned: false,
         };
         let text = st.serialize();
         assert_eq!(PanelState::parse(&text), st);
@@ -193,8 +199,34 @@ mod tests {
             y: Some(120),
             dock_edge: None,
             dock_hidden: false,
+            dock_pinned: false,
         };
         assert_eq!(PanelState::parse(&free.serialize()), free);
+    }
+
+    #[test]
+    fn panel_dock_pinned_roundtrip_and_default() {
+        let pinned = PanelState {
+            x: Some(0),
+            y: Some(200),
+            dock_edge: Some(SavedDockEdge::Left),
+            dock_hidden: false,
+            dock_pinned: true,
+        };
+        let text = pinned.serialize();
+        assert!(text.contains("panel_dock_pinned=true\n"));
+        assert_eq!(PanelState::parse(&text), pinned);
+
+        let numeric = PanelState::parse("panel_dock_edge=right\npanel_dock_pinned=1\n");
+        assert_eq!(numeric.dock_edge, Some(SavedDockEdge::Right));
+        assert!(numeric.dock_pinned);
+
+        // Legacy state.ini without panel_dock_pinned defaults to false.
+        let legacy = PanelState::parse(
+            "panel_x=10\npanel_y=0\npanel_dock_edge=top\npanel_dock_hidden=true\n",
+        );
+        assert!(!legacy.dock_pinned);
+        assert!(legacy.dock_hidden);
     }
 
     #[test]
@@ -220,6 +252,7 @@ mod tests {
             y: Some(0),
             dock_edge: Some(SavedDockEdge::Right),
             dock_hidden: true,
+            dock_pinned: true,
         };
         save_panel_state_to(&path, &st).expect("save state");
         assert_eq!(load_panel_state_from(&path), st);

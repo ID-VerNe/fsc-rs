@@ -488,7 +488,10 @@ pub unsafe fn make_tips_fonts(dpi: i32) -> (HFONT, HFONT) {
     )
 }
 
+// Retain Win32 GDI handle naming convention to match windows_sys signatures.
+#[allow(clippy::upper_case_acronyms)]
 type HDC = *mut std::ffi::c_void;
+#[allow(clippy::upper_case_acronyms)]
 type HFONT = *mut std::ffi::c_void;
 
 #[cfg(test)]

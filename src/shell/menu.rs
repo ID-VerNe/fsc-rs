@@ -119,6 +119,12 @@ pub(super) fn tray_menu(
         item(
             menu,
             MF_STRING,
+            TRAY_SHOW_PANEL,
+            crate::i18n::t("tray.show_panel"),
+        );
+        item(
+            menu,
+            MF_STRING,
             TRAY_MINIMIZE,
             crate::i18n::t("tray.minimize"),
         );
@@ -551,6 +557,7 @@ pub(super) fn show_delay_popup(
 }
 
 /// DFM tray-menu command ids that do not go through `run_panel_command`.
+const TRAY_SHOW_PANEL: usize = 1001;
 const TRAY_MINIMIZE: usize = 1002;
 pub(super) const TRAY_OPEN_FILE_OPEN: usize = 1501;
 pub(super) const TRAY_OPEN_FILE_CLIPBOARD: usize = 1502;
@@ -605,6 +612,10 @@ fn tray_local_command(
     db_path: Option<&Path>,
 ) -> bool {
     match cmd as usize {
+        TRAY_SHOW_PANEL => {
+            crate::main_panel::reveal_and_focus(panel);
+            true
+        }
         TRAY_MINIMIZE => {
             if !panel.is_null() {
                 unsafe { ShowWindow(panel, SW_HIDE) };
