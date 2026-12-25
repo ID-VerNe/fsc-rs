@@ -551,6 +551,8 @@ fn headless_page() -> Page {
         last_lang: crate::i18n::Lang::EnUs,
         object_clipboard: Vec::new(),
         panning: false,
+        session_dirty: SessionDirty::default(),
+        confirm_discard: false,
     }
 }
 
@@ -994,6 +996,8 @@ fn sync_base_dimensions_tracks_crop_and_undo_redo() {
         last_lang: crate::i18n::Lang::EnUs,
         object_clipboard: Vec::new(),
         panning: false,
+        session_dirty: SessionDirty::default(),
+        confirm_discard: false,
     };
 
     assert_eq!(page.active_size(), Some((20, 10)));
@@ -1034,6 +1038,47 @@ fn sync_base_dimensions_tracks_crop_and_undo_redo() {
         page.base.as_ref().map(|b| (b.width, b.height)),
         Some((cropped_w, cropped_h))
     );
+}
+
+#[test]
+fn escape_cancels_active_operation_then_guards_dirty_close_with_modal() {
+    let mut page = headless_page();
+    page.mark_session_clean();
+
+    // Clean canvas: Esc requests cancel, and request_cancel() allows immediate close.
+    let (accepted, cancel) = press_key(&mut page, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(!accepted);
+    assert!(cancel);
+    assert!(page.request_cancel());
+    assert!(!page.confirm_discard);
+
+    // Dirty canvas with a committed object: Esc triggers cancel -> request_cancel()
+    // opens confirmation modal instead of closing immediately.
+    page.board.add_object(model::DrawObject::new(
+        1,
+        model::Kind::Rect,
+        Geom::Box {
+            l: 10.0,
+            t: 10.0,
+            r: 50.0,
+            b: 40.0,
+            round: 0.0,
+            oval: false,
+        },
+    ));
+    let (accepted, cancel) = press_key(&mut page, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(!accepted);
+    assert!(cancel);
+    assert!(!page.request_cancel());
+    assert!(page.confirm_discard);
+
+    // While the modal is open, pressing Esc dismisses the modal ("Keep Editing")
+    // without closing Draw or discarding the annotation.
+    let (accepted, cancel) = press_key(&mut page, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(!accepted);
+    assert!(!cancel);
+    assert!(!page.confirm_discard);
+    assert_eq!(page.board.objects.len(), 1);
 }
 
 #[test]

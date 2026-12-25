@@ -301,6 +301,37 @@ struct Page {
     /// Space/middle-button pan drag is in progress (keeps panning alive when
     /// the pointer leaves the canvas mid-drag).
     panning: bool,
+    /// Tracks whether the active Draw session has unsaved edits since the last
+    /// clean baseline (`Cmd::Open`, `Result::Accepted`, or `Result::Saved`).
+    session_dirty: SessionDirty,
+    /// True while the in-page discard-confirmation modal is open.
+    confirm_discard: bool,
+}
+
+/// Session-level dirty baseline for the Draw page.
+///
+/// The session is dirty whenever `board.objects` is non-empty (or changed
+/// since the last clean baseline), `board.undo` is non-empty (or changed),
+/// or `board.pixel_version` increased after `Cmd::Open` / `Accepted` / `Saved`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SessionDirty {
+    baseline_objects: usize,
+    baseline_undo: usize,
+    baseline_pixel_version: u64,
+}
+
+impl SessionDirty {
+    fn mark_clean(&mut self, board: &Board) {
+        self.baseline_objects = board.objects.len();
+        self.baseline_undo = board.undo.len();
+        self.baseline_pixel_version = board.pixel_version;
+    }
+
+    fn is_dirty(&self, board: &Board) -> bool {
+        board.objects.len() != self.baseline_objects
+            || board.undo.len() != self.baseline_undo
+            || board.pixel_version != self.baseline_pixel_version
+    }
 }
 
 /// The Expand Canvas panel's live state (spec 07 §12).
@@ -395,6 +426,8 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Result>, handle: EditorHandle, theme: Theme
                 last_lang: crate::i18n::current(),
                 object_clipboard: Vec::new(),
                 panning: false,
+                session_dirty: SessionDirty::default(),
+                confirm_discard: false,
             };
             Ok(Box::new(page) as Box<dyn eframe::App>)
         }),
@@ -423,6 +456,8 @@ impl Page {
                     self.base_tex = Some(upload(ctx, "base", &image));
                     self.base = Some(image);
                     self.board = Board::new();
+                    self.session_dirty.mark_clean(&self.board);
+                    self.confirm_discard = false;
                     self.uploaded_pixel_version = self.board.pixel_version;
                     self.base_dirty = false;
                     self.annot_dirty = true;
@@ -444,6 +479,7 @@ impl Page {
                 }
                 Cmd::Close => {
                     self.visible = false;
+                    self.confirm_discard = false;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 }
                 Cmd::Raise => {
@@ -468,6 +504,7 @@ impl Page {
     fn complete_save(&mut self, path: PathBuf, ok: bool) {
         if ok {
             self.last_save_dir = parent_dir(&path);
+            self.mark_session_clean();
             self.status =
                 crate::i18n::t("status.saved_to").replace("{path}", &path.display().to_string());
             let _ = self.tx.send(Result::Saved(path));
@@ -763,6 +800,31 @@ impl Page {
         self.base_dirty
             || self.annot_dirty
             || self.board.pixel_version != self.uploaded_pixel_version
+    }
+
+    /// True when the active Draw session has unsaved edits since the last
+    /// `Cmd::Open`, `Result::Accepted`, or `Result::Saved`.
+    pub(super) fn has_unsaved_edits(&self) -> bool {
+        self.session_dirty.is_dirty(&self.board)
+    }
+
+    /// Record the current board state as clean and dismiss any discard modal.
+    pub(super) fn mark_session_clean(&mut self) {
+        self.session_dirty.mark_clean(&self.board);
+        self.confirm_discard = false;
+    }
+
+    /// Handle an Esc/Cancel close request. Returns `true` when the session is
+    /// clean and can close immediately, or `false` after arming the in-page
+    /// discard-confirmation modal.
+    pub(super) fn request_cancel(&mut self) -> bool {
+        if self.has_unsaved_edits() {
+            self.confirm_discard = true;
+            false
+        } else {
+            self.confirm_discard = false;
+            true
+        }
     }
 
     /// Re-rasterise only the dirty layer(s) and upload them.
@@ -1379,8 +1441,8 @@ fn apply_save_target_with(handle: &EditorHandle, status: &mut String, target: Sa
 mod tests {
     use super::{
         end_label, end_label_for, parent_dir, resolve_save_target, save_dialog_seed, Board, Cmd,
-        EditorHandle, ExpandState, Geom, IconSize, Page, Result, RgbaImage, SaveTarget, Theme,
-        Vec2,
+        EditorHandle, ExpandState, Geom, IconSize, Page, Result, RgbaImage, SaveTarget,
+        SessionDirty, Theme, Vec2,
     };
     use crate::editor::{model, raster};
     use crate::i18n::Lang;
@@ -1663,6 +1725,8 @@ mod tests {
             last_lang: crate::i18n::current(),
             object_clipboard: Vec::new(),
             panning: false,
+            session_dirty: SessionDirty::default(),
+            confirm_discard: false,
         }
     }
 
@@ -1729,6 +1793,74 @@ mod tests {
             base_id_1,
             "pixel edit must trigger a fresh base texture upload"
         );
+    }
+
+    #[test]
+    fn draw_session_dirty_tracks_objects_undo_pixels_and_resets_on_clean_events() {
+        let ctx = egui::Context::default();
+        let mut page = test_page_with_base(32, 24);
+        page.mark_session_clean();
+        assert!(!page.has_unsaved_edits(), "fresh session must be clean");
+        assert!(
+            page.request_cancel(),
+            "clean session must close immediately on Esc/Cancel"
+        );
+        assert!(!page.confirm_discard);
+
+        // Adding an annotation marks the session dirty and arms confirmation.
+        page.board.add_object(model::DrawObject::new(
+            1,
+            model::Kind::Rect,
+            Geom::Box {
+                l: 2.0,
+                t: 2.0,
+                r: 20.0,
+                b: 16.0,
+                round: 0.0,
+                oval: false,
+            },
+        ));
+        assert!(page.has_unsaved_edits());
+        assert!(
+            !page.request_cancel(),
+            "dirty session must require confirmation before closing"
+        );
+        assert!(page.confirm_discard);
+
+        // Saving clears the dirty flag and dismisses confirmation without
+        // removing existing objects from the board.
+        let path =
+            std::env::temp_dir().join(format!("fsc-rs-draw-dirty-test-{}.png", std::process::id()));
+        if page.font.is_some() {
+            if let Some(worker) = page.service_save_async(path.clone(), Some(ctx.clone())) {
+                worker.join().expect("background save thread panicked");
+                page.drain(&ctx);
+            }
+            let replies = page.handle.poll();
+            assert!(
+                matches!(&replies[..], [Result::Saved(p)] if *p == path),
+                "expected Result::Saved({path:?})"
+            );
+            let _ = std::fs::remove_file(&path);
+        } else {
+            page.mark_session_clean();
+        }
+        assert!(!page.has_unsaved_edits(), "Saved must clear dirty state");
+        assert!(!page.confirm_discard);
+        assert!(page.request_cancel());
+
+        // A subsequent pixel edit (pixel_version increase) marks dirty again.
+        page.board.blur_rect(0, 0, 10, 10, &model::Style::default());
+        assert!(page.has_unsaved_edits());
+        assert!(!page.request_cancel());
+        assert!(page.confirm_discard);
+
+        // Accepting / reopening resets board and clears dirty state.
+        page.board = Board::new();
+        page.mark_session_clean();
+        assert!(!page.has_unsaved_edits());
+        assert!(!page.confirm_discard);
+        assert!(page.request_cancel());
     }
 
     #[test]

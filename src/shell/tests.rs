@@ -4,8 +4,8 @@ use super::dispatch::{
 };
 use super::hotkeys::{mode_for_slot, mode_label, vk_label};
 use super::output::{
-    debug_dump_path, find_next_available_path, is_debug_dump_enabled, sanitize_filename_stem,
-    save_rgba_to_path, spawn_background_save,
+    debug_dump_path, decide_direct_draw_route, find_next_available_path, is_debug_dump_enabled,
+    sanitize_filename_stem, save_rgba_to_path, spawn_background_save, DirectDrawRoute,
 };
 use super::tray::{render_tray_bgra, tray_icon_for, TrayLifecycle};
 use super::*;
@@ -752,6 +752,39 @@ fn debug_dump_is_disabled_by_default_and_requires_explicit_opt_in() {
             .expect("blank FSC_RS_OUT should fall back to temp dir");
         assert_eq!(blank_out, std::env::temp_dir().join("fsc-rs-capture.png"));
     }
+}
+
+#[test]
+fn direct_draw_routing_copies_to_clipboard_or_falls_back_to_preview() {
+    // When preview_in_editor is true, open Preview directly without touching clipboard.
+    let mut copy_called = false;
+    let route = decide_direct_draw_route(true, || {
+        copy_called = true;
+        true
+    });
+    assert_eq!(route, DirectDrawRoute::OpenPreview);
+    assert!(
+        !copy_called,
+        "preview_in_editor=true must not invoke clipboard copy"
+    );
+
+    // When preview_in_editor is false and clipboard succeeds, route to clipboard.
+    let mut copy_called = false;
+    let route = decide_direct_draw_route(false, || {
+        copy_called = true;
+        true
+    });
+    assert_eq!(route, DirectDrawRoute::CopiedToClipboard);
+    assert!(copy_called);
+
+    // When preview_in_editor is false and clipboard fails, fall back to Preview so edits are kept.
+    let mut copy_called = false;
+    let route = decide_direct_draw_route(false, || {
+        copy_called = true;
+        false
+    });
+    assert_eq!(route, DirectDrawRoute::ClipboardFailedFallbackPreview);
+    assert!(copy_called);
 }
 
 #[test]
