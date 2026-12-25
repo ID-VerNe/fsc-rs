@@ -36,7 +36,7 @@ pub(super) fn route_capture_output(
     vis: &mut VisState,
 ) {
     let image = bgr_to_rgba(r);
-    // Leave a debug PNG behind only when FSC_RS_OUT is explicitly set.
+    // Leave a debug PNG behind only when FSC_RS_DEBUG_DUMP is explicitly enabled.
     save_debug_png(&image);
 
     let dest = CaptureDest::from_setting(settings.capture_destination);
@@ -741,13 +741,34 @@ fn bgr_to_rgba(r: &crate::capture::overlay::CaptureResult) -> crate::image::Rgba
     out
 }
 
-/// Normalise `FSC_RS_OUT` for capture debug PNG output: unset, empty, or
-/// whitespace-only values are treated as disabled so normal captures never
-/// write a debug PNG to disk.
-pub(super) fn resolve_debug_png_path(env: Option<&str>) -> Option<PathBuf> {
-    env.map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
+/// Return true only when `FSC_RS_DEBUG_DUMP` is explicitly set to a truthy
+/// value (`1`, `true`, `yes`, `on`, case-insensitive). Defaults to disabled.
+pub(super) fn is_debug_dump_enabled(val: Option<&str>) -> bool {
+    let Some(raw) = val else {
+        return false;
+    };
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// Resolve the debug PNG dump path when `FSC_RS_DEBUG_DUMP` is enabled.
+/// Returns `None` when debug dumping is disabled (the default).
+pub(super) fn debug_dump_path(
+    debug_dump_env: Option<&str>,
+    out_env: Option<&str>,
+) -> Option<PathBuf> {
+    if !is_debug_dump_enabled(debug_dump_env) {
+        return None;
+    }
+    if let Some(out) = out_env {
+        let trimmed = out.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    Some(std::env::temp_dir().join("fsc-rs-capture.png"))
 }
 
 /// Synchronously encode `image` as PNG to `path` when enabled, borrowing
@@ -778,9 +799,9 @@ pub(super) fn save_debug_png_to(
 }
 
 fn save_debug_png(image: &crate::image::RgbaImage) {
-    // FSC_RS_OUT lets the test harness pick a distinct file per run.
-    let env = std::env::var_os("FSC_RS_OUT").and_then(|s| s.into_string().ok());
-    let path = resolve_debug_png_path(env.as_deref());
+    let dump_env = std::env::var_os("FSC_RS_DEBUG_DUMP").and_then(|s| s.into_string().ok());
+    let out_env = std::env::var_os("FSC_RS_OUT").and_then(|s| s.into_string().ok());
+    let path = debug_dump_path(dump_env.as_deref(), out_env.as_deref());
     match save_debug_png_to(image, path.as_deref()) {
         Ok(true) => {
             if let Some(path) = path {
