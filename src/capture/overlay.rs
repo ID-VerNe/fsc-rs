@@ -163,6 +163,8 @@ pub struct Overlay {
     pub dpi: i32,
     /// 8-pt Tahoma for the tips hint lines.
     pub hint_font: windows_sys::Win32::Graphics::Gdi::HFONT,
+    /// 8-pt bold Tahoma for the loupe readout bar.
+    pub readout_font: windows_sys::Win32::Graphics::Gdi::HFONT,
     /// Clean master as a DIB section, so the loupe can StretchBlt from it.
     pub master_dc: HdcAlias,
     pub master_hbmp: windows_sys::Win32::Graphics::Gdi::HBITMAP,
@@ -285,9 +287,6 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
         let dpi = screen_dpi();
         let font = crate::win32_gdi::create_dpi_font(dpi, 11, 400, b"Tahoma\0");
         let (hint_font, readout_font) = make_tips_fonts(dpi);
-        if !readout_font.is_null() {
-            DeleteObject(readout_font as _);
-        }
 
         let mut ov = Box::new(Overlay {
             master_bits: master_bits as usize,
@@ -318,6 +317,7 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
             thick: false, // set below after DPI query
             dpi,
             hint_font,
+            readout_font,
             result: None,
             hwnd: std::ptr::null_mut(),
             font,
@@ -378,6 +378,9 @@ fn destroy_overlay_resources(ov: &mut Overlay) {
         }
         if !ov.hint_font.is_null() {
             DeleteObject(ov.hint_font as _);
+        }
+        if !ov.readout_font.is_null() {
+            DeleteObject(ov.readout_font as _);
         }
         if !ov.master_dc.is_null() {
             windows_sys::Win32::Graphics::Gdi::DeleteDC(ov.master_dc);
