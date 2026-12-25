@@ -17,12 +17,13 @@
 //! corner. The spec calls this a defect and asks a rewrite to feed the
 //! cursor position; that is what this does.
 
-use windows_sys::Win32::Foundation::{POINT, RECT, SIZE};
+use windows_sys::Win32::Foundation::{HWND, POINT, RECT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateSolidBrush, DeleteObject, FillRect, GetDeviceCaps, GetMonitorInfoA, MonitorFromPoint,
-    SelectObject, SetBkMode, SetTextColor, StretchBlt, TextOutA, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, SRCCOPY,
+    CreateSolidBrush, DeleteObject, FillRect, GetDeviceCaps, GetMonitorInfoA,
+    GetTextExtentPoint32A, MonitorFromPoint, SelectObject, SetBkMode, SetTextColor, StretchBlt,
+    TextOutA, MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY,
 };
+use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
 use super::overlay::{Overlay, Rect, TipsPanel};
@@ -50,6 +51,140 @@ pub fn screen_dpi() -> i32 {
             d
         }
     }
+}
+
+/// Query the effective DPI for `hwnd` via `GetDpiForWindow`, falling back to
+/// `screen_dpi()` when `hwnd` is null or the call returns 0.
+pub unsafe fn window_dpi(hwnd: HWND) -> i32 {
+    if !hwnd.is_null() {
+        let d = GetDpiForWindow(hwnd) as i32;
+        if d > 0 {
+            return d;
+        }
+    }
+    screen_dpi()
+}
+
+/// Query the effective DPI for the monitor containing screen point `(x, y)`
+/// via `GetDpiForMonitor`, falling back to `screen_dpi()` on failure.
+pub unsafe fn monitor_dpi_at(x: i32, y: i32) -> i32 {
+    let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+    if !hmon.is_null() {
+        let mut dpi_x: u32 = 0;
+        let mut dpi_y: u32 = 0;
+        if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) == 0 && dpi_y > 0 {
+            return dpi_y as i32;
+        }
+    }
+    screen_dpi()
+}
+
+/// Computed screen-space geometry for a floating steel-blue tip panel
+/// (`window_overlay.rs` and `scroll.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TipBoxLayout {
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+    pub pad_x: i32,
+    pub pad_y: i32,
+    pub line_h: i32,
+}
+
+/// Compute a dynamically sized tip box that fits `measured_w` and `line_count`
+/// lines of height `line_h` with DPI-scaled margins, placed on the opposite
+/// half of `mon` from `cursor` and clamped strictly inside `mon`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_tip_box_layout(
+    cursor: (i32, i32),
+    mon: &MonitorInfo,
+    min_w_96: i32,
+    min_h_96: i32,
+    measured_w: i32,
+    line_h: i32,
+    line_count: usize,
+    dpi: i32,
+) -> TipBoxLayout {
+    let dpi = if dpi > 0 { dpi } else { 96 };
+    let pad_x = scale(10, dpi).max(4);
+    let pad_y = scale(6, dpi).max(4);
+    let line_h = line_h.max(scale(13, dpi)).max(1);
+    let mon_w = (mon.right - mon.left).max(1);
+    let mon_h = (mon.bottom - mon.top).max(1);
+
+    let min_w = scale(min_w_96, dpi);
+    let min_h = scale(min_h_96, dpi);
+    let req_w = measured_w.max(0) + pad_x * 2;
+    let req_h = line_count as i32 * line_h + pad_y * 2;
+
+    let width = min_w.max(req_w).min(mon_w);
+    let height = min_h.max(req_h).min(mon_h);
+
+    let off = scale(50, dpi);
+    let mid_x = (mon.left + mon.right) / 2;
+    let mid_y = (mon.top + mon.bottom) / 2;
+    let mut lx = if cursor.0 < mid_x {
+        mon.right - width - off
+    } else {
+        mon.left + off
+    };
+    let mut ly = if cursor.1 < mid_y {
+        mon.bottom - height - off
+    } else {
+        mon.top + off
+    };
+    let max_x = (mon.right - width).max(mon.left);
+    let max_y = (mon.bottom - height).max(mon.top);
+    lx = lx.clamp(mon.left, max_x);
+    ly = ly.clamp(mon.top, max_y);
+
+    TipBoxLayout {
+        left: lx,
+        top: ly,
+        width,
+        height,
+        pad_x,
+        pad_y,
+        line_h,
+    }
+}
+
+/// Measure `(max_line_width, line_height)` in pixels for `lines` using `font`
+/// selected into `dc`. Falls back to DPI-scaled estimates if measurement fails.
+pub unsafe fn measure_tip_lines(dc: HDC, font: HFONT, lines: &[&str], dpi: i32) -> (i32, i32) {
+    let dpi = if dpi > 0 { dpi } else { 96 };
+    let min_lh = scale(13, dpi);
+    if dc.is_null() {
+        return (0, min_lh);
+    }
+    let old_font = if !font.is_null() {
+        SelectObject(dc, font as _)
+    } else {
+        std::ptr::null_mut()
+    };
+    let mut max_w = 0i32;
+    let mut max_h = 0i32;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let mut sz = SIZE { cx: 0, cy: 0 };
+        let bytes = line.as_bytes();
+        if GetTextExtentPoint32A(dc, bytes.as_ptr(), bytes.len() as i32, &mut sz) != 0 {
+            max_w = max_w.max(sz.cx);
+            max_h = max_h.max(sz.cy);
+        }
+    }
+    if !old_font.is_null() {
+        SelectObject(dc, old_font);
+    }
+    let line_h = if max_h > 0 {
+        (max_h + scale(2, dpi)).max(min_lh)
+    } else {
+        min_lh
+    };
+    (max_w, line_h)
 }
 
 /// Monitor info cached for tips placement.
@@ -566,5 +701,55 @@ mod tests {
         assert_eq!(p2, (5760 - PANEL_W, 1080 - PANEL_H));
         assert!(p2.0 + PANEL_W <= desktop.width);
         assert!(p2.1 + PANEL_H <= desktop.height);
+    }
+
+    #[test]
+    fn tip_box_layout_scales_and_fits_all_lines_across_dpis() {
+        let mon = MonitorInfo {
+            index: 1,
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        for dpi in [96, 144, 192] {
+            let line_h = scale(15, dpi);
+            let measured_w = scale(260, dpi);
+            let layout =
+                compute_tip_box_layout((100, 100), &mon, 252, 103, measured_w, line_h, 5, dpi);
+            assert!(
+                layout.width >= measured_w + layout.pad_x * 2,
+                "dpi={dpi}: width {} too narrow for text {}",
+                layout.width,
+                measured_w
+            );
+            assert!(
+                layout.height >= 5 * layout.line_h + layout.pad_y * 2,
+                "dpi={dpi}: height {} too short for 5 lines",
+                layout.height
+            );
+            assert!(layout.left >= mon.left);
+            assert!(layout.top >= mon.top);
+            assert!(layout.left + layout.width <= mon.right);
+            assert!(layout.top + layout.height <= mon.bottom);
+        }
+    }
+
+    #[test]
+    fn tip_box_layout_clamps_long_text_inside_small_monitor() {
+        let small_mon = MonitorInfo {
+            index: 2,
+            left: 1920,
+            top: 0,
+            right: 2560,
+            bottom: 480,
+        };
+        let layout = compute_tip_box_layout((2000, 100), &small_mon, 252, 103, 1200, 40, 20, 192);
+        assert_eq!(layout.width, 640);
+        assert_eq!(layout.height, 480);
+        assert_eq!(layout.left, small_mon.left);
+        assert_eq!(layout.top, small_mon.top);
+        assert!(layout.left + layout.width <= small_mon.right);
+        assert!(layout.top + layout.height <= small_mon.bottom);
     }
 }

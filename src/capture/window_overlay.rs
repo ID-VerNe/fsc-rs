@@ -40,7 +40,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::capture::freeze::{DesktopRect, FrozenDesktop};
 use crate::capture::hit::{self, WindowItem};
 use crate::capture::overlay::CaptureResult;
-use crate::capture::tips::{monitor_at, scale, screen_dpi};
+use crate::capture::tips::{
+    compute_tip_box_layout, measure_tip_lines, monitor_at, monitor_dpi_at, screen_dpi, TipBoxLayout,
+};
 use crate::config::ProgramSettings;
 
 const WM_FSC_REFRESH: u32 = WM_USER + 1;
@@ -120,8 +122,8 @@ struct Overlay {
     /// Which panel was visible before Shift (spec 03 §6 `+0x360`).
     panel_before_shift: Panel,
     panel: Panel,
-    /// Panel origin in client coords; None = hidden.
-    panel_rect: Option<(i32, i32)>,
+    /// Panel geometry in client coords (left, top, layout); None = hidden.
+    panel_rect: Option<(i32, i32, TipBoxLayout)>,
     tips_font: windows_sys::Win32::Graphics::Gdi::HFONT,
     result: Option<CaptureResult>,
     done: bool,
@@ -597,28 +599,47 @@ unsafe fn handle_wheel(ov: &mut Overlay, delta: i32) {
 /// Place the panel near the cursor, on the opposite side of the screen
 /// half, avoiding the cursor rect (spec 03 §4, offset ~Scale(50)).
 unsafe fn place_panel(ov: &mut Overlay, sx: i32, sy: i32) {
-    if ov.panel == Panel::None {
+    let lines = match ov.panel {
+        Panel::Tips => &TIPS_LINES[..],
+        Panel::Info => &INFO_LINES[..],
+        Panel::None => {
+            ov.panel_rect = None;
+            return;
+        }
+    };
+    let mon = monitor_at(sx, sy);
+    if mon.index < 0 {
         ov.panel_rect = None;
         return;
     }
-    let mon = monitor_at(sx, sy);
-    let off = scale(50, ov.dpi);
-    let mid_x = (mon.left + mon.right) / 2;
-    let mid_y = (mon.top + mon.bottom) / 2;
-    // Opposite side of the cursor within the monitor.
-    let mut lx = if sx < mid_x {
-        mon.right - PANEL_W - off
-    } else {
-        mon.left + off
-    };
-    let mut ly = if sy < mid_y {
-        mon.bottom - PANEL_H - off
-    } else {
-        mon.top + off
-    };
-    lx = lx.clamp(mon.left, mon.right - PANEL_W);
-    ly = ly.clamp(mon.top, mon.bottom - PANEL_H);
-    ov.panel_rect = Some((lx - ov.desktop.left, ly - ov.desktop.top));
+    let active_dpi = monitor_dpi_at(sx, sy);
+    if active_dpi != ov.dpi {
+        ov.dpi = active_dpi;
+        ov.frame_extra = if active_dpi >= 144 { 1 } else { 0 };
+        let new_font = crate::win32_gdi::create_dpi_font(active_dpi, 11, 400, b"Tahoma\0");
+        if !new_font.is_null() {
+            if !ov.tips_font.is_null() {
+                DeleteObject(ov.tips_font as _);
+            }
+            ov.tips_font = new_font;
+        }
+    }
+    let (measured_w, line_h) = measure_tip_lines(ov.work_dc, ov.tips_font, lines, ov.dpi);
+    let layout = compute_tip_box_layout(
+        (sx, sy),
+        &mon,
+        PANEL_W,
+        PANEL_H,
+        measured_w,
+        line_h,
+        lines.len(),
+        ov.dpi,
+    );
+    ov.panel_rect = Some((
+        layout.left - ov.desktop.left,
+        layout.top - ov.desktop.top,
+        layout,
+    ));
 }
 
 // --- repaint (spec 03 §4 FUN_006b1ac4) ------------------------------------
@@ -680,8 +701,8 @@ unsafe fn repaint_on_dc(ov: &mut Overlay, dc: HDC) {
     }
 
     // 4. Tips panel.
-    if let Some((px, py)) = ov.panel_rect {
-        draw_panel(ov, dc, px, py);
+    if let Some((px, py, layout)) = ov.panel_rect {
+        draw_panel(ov, dc, px, py, layout);
     }
 
     // Multi-select drives a self-rearming 10 fps refresh (spec 03 §7):
@@ -734,26 +755,28 @@ unsafe fn blit_region_clipped(ov: &Overlay, dc: HDC, region: HRGN, rect: RECT, r
 }
 
 /// Draw the steel-blue tips/info panel (spec 03 §2.1).
-unsafe fn draw_panel(ov: &Overlay, dc: HDC, px: i32, py: i32) {
+unsafe fn draw_panel(ov: &Overlay, dc: HDC, px: i32, py: i32, layout: TipBoxLayout) {
+    let pw = layout.width;
+    let ph = layout.height;
     let brush = CreateSolidBrush(PANEL_COLOR);
     let rc = RECT {
         left: px,
         top: py,
-        right: px + PANEL_W,
-        bottom: py + PANEL_H,
+        right: px + pw,
+        bottom: py + ph,
     };
     windows_sys::Win32::Graphics::Gdi::FillRect(dc, &rc, brush);
     // Lowered bevel: dark top/left, light bottom/right (2 px, DFM bevels).
     let dark = CreatePen(PS_SOLID, 2, 0x00333333);
     let light = CreatePen(PS_SOLID, 2, 0x00FFFFFF);
     let old_pen = SelectObject(dc, dark as _);
-    windows_sys::Win32::Graphics::Gdi::MoveToEx(dc, px, py + PANEL_H - 1, std::ptr::null_mut());
+    windows_sys::Win32::Graphics::Gdi::MoveToEx(dc, px, py + ph - 1, std::ptr::null_mut());
     windows_sys::Win32::Graphics::Gdi::LineTo(dc, px, py);
-    windows_sys::Win32::Graphics::Gdi::LineTo(dc, px + PANEL_W - 1, py);
+    windows_sys::Win32::Graphics::Gdi::LineTo(dc, px + pw - 1, py);
     SelectObject(dc, light as _);
-    windows_sys::Win32::Graphics::Gdi::MoveToEx(dc, px + PANEL_W - 1, py, std::ptr::null_mut());
-    windows_sys::Win32::Graphics::Gdi::LineTo(dc, px + PANEL_W - 1, py + PANEL_H - 1);
-    windows_sys::Win32::Graphics::Gdi::LineTo(dc, px, py + PANEL_H - 1);
+    windows_sys::Win32::Graphics::Gdi::MoveToEx(dc, px + pw - 1, py, std::ptr::null_mut());
+    windows_sys::Win32::Graphics::Gdi::LineTo(dc, px + pw - 1, py + ph - 1);
+    windows_sys::Win32::Graphics::Gdi::LineTo(dc, px, py + ph - 1);
     SelectObject(dc, old_pen);
     DeleteObject(dark as _);
     DeleteObject(light as _);
@@ -767,15 +790,23 @@ unsafe fn draw_panel(ov: &Overlay, dc: HDC, px: i32, py: i32) {
     let old_font = SelectObject(dc, ov.tips_font as _);
     let old_text = windows_sys::Win32::Graphics::Gdi::SetTextColor(dc, 0x00FFFFFF); // clWhite
     let old_bk = windows_sys::Win32::Graphics::Gdi::SetBkMode(dc, 1 /* TRANSPARENT */);
-    let lh = scale(13, ov.dpi);
+    let clip_rc = RECT {
+        left: px + 2,
+        top: py + 2,
+        right: (px + pw - 2).max(px + 2),
+        bottom: (py + ph - 2).max(py + 2),
+    };
     for (i, line) in lines.iter().enumerate() {
         let bytes = line.as_bytes();
-        windows_sys::Win32::Graphics::Gdi::TextOutA(
+        windows_sys::Win32::Graphics::Gdi::ExtTextOutA(
             dc,
-            px + scale(10, ov.dpi),
-            py + scale(6, ov.dpi) + i as i32 * lh,
-            bytes.as_ptr() as *const u8,
-            bytes.len() as i32,
+            px + layout.pad_x,
+            py + layout.pad_y + i as i32 * layout.line_h,
+            windows_sys::Win32::Graphics::Gdi::ETO_CLIPPED,
+            &clip_rc,
+            bytes.as_ptr(),
+            bytes.len() as u32,
+            std::ptr::null(),
         );
     }
     windows_sys::Win32::Graphics::Gdi::SetBkMode(dc, old_bk);

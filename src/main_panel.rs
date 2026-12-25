@@ -17,9 +17,9 @@ use std::sync::Mutex;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreatePen, CreateSolidBrush, DeleteObject, Ellipse as GdiEllipse, EndPaint,
-    FillRect, GetDC, GetMonitorInfoW, LineTo, MonitorFromWindow, MoveToEx, Polygon, ReleaseDC,
-    SelectObject, SetBkMode, SetTextColor, TextOutA, MONITORINFO, MONITOR_DEFAULTTONEAREST, PS_DOT,
-    PS_SOLID, TRANSPARENT,
+    FillRect, GetDC, GetMonitorInfoW, InvalidateRect, LineTo, MonitorFromWindow, MoveToEx, Polygon,
+    ReleaseDC, SelectObject, SetBkMode, SetTextColor, TextOutA, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, PS_DOT, PS_SOLID, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -28,8 +28,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     PostMessageA, RegisterClassExA, SetForegroundWindow, SetTimer, SetWindowLongPtrA, SetWindowPos,
     ShowWindow, TrackPopupMenu, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCLIENT, IDC_ARROW,
     MF_GRAYED, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DESTROY, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_LBUTTONUP,
-    WM_NCHITTEST, WM_PAINT, WM_TIMER, WNDCLASSEXA, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE,
+    WM_LBUTTONUP, WM_NCHITTEST, WM_PAINT, WM_TIMER, WNDCLASSEXA, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
 use crate::config::state::{load_panel_state, save_panel_state, PanelState, SavedDockEdge};
@@ -75,14 +76,58 @@ pub const fn panel_metrics(icon: IconSize) -> PanelMetrics {
     }
 }
 
+const fn scale_dpi(v: i32, dpi: i32) -> i32 {
+    (v as i64 * dpi as i64 / 96) as i32
+}
+
+/// Derive panel dimensions for an icon tier at `dpi` (96 = 100%). At 96 DPI
+/// this is identical to [`panel_metrics`].
+pub const fn panel_metrics_for_dpi(icon: IconSize, dpi: i32) -> PanelMetrics {
+    let dpi = if dpi > 0 { dpi } else { 96 };
+    let base = panel_metrics(icon);
+    if dpi == 96 {
+        return base;
+    }
+    let icon = scale_dpi(base.icon, dpi);
+    let btn = scale_dpi(base.btn, dpi);
+    let gap = scale_dpi(base.gap, dpi);
+    let left = scale_dpi(base.left, dpi);
+    let header_h = scale_dpi(base.header_h, dpi);
+    let toolbar_top = scale_dpi(base.toolbar_top, dpi);
+    let panel_w =
+        left + TOOLBAR.len() as i32 * btn + (TOOLBAR.len() as i32 - 1) * gap + scale_dpi(6, dpi);
+    let panel_h = toolbar_top + btn + scale_dpi(11, dpi);
+    PanelMetrics {
+        panel_w,
+        panel_h,
+        header_h,
+        toolbar_top,
+        btn,
+        gap,
+        left,
+        icon,
+    }
+}
+
 /// Tier the visible panel was created with. The panel is a single
 /// process-wide instance, so one slot is enough; `wnd_proc` rebuilds the
 /// layout from it without threading state through Win32 messages.
 static ACTIVE_ICON: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+/// Per-window DPI for the floating panel, updated on creation and `WM_DPICHANGED`.
+static ACTIVE_DPI: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(96);
+
+pub fn active_dpi() -> i32 {
+    let d = ACTIVE_DPI.load(std::sync::atomic::Ordering::Relaxed);
+    if d > 0 {
+        d
+    } else {
+        96
+    }
+}
 
 fn active_metrics() -> PanelMetrics {
     let tier = active_tier();
-    panel_metrics(tier)
+    panel_metrics_for_dpi(tier, active_dpi())
 }
 
 /// Tier the visible panel currently follows. Reads the shared slot without
@@ -461,7 +506,7 @@ pub fn apply_tier(hwnd: HWND, tier: IconSize) {
     if hwnd.is_null() {
         return;
     }
-    let m = panel_metrics(tier);
+    let m = panel_metrics_for_dpi(tier, active_dpi());
     unsafe {
         let mut rc = RECT::default();
         GetWindowRect(hwnd, &mut rc);
@@ -694,13 +739,18 @@ fn hit(x: i32, y: i32, m: &PanelMetrics) -> Option<i32> {
         .map(|(_, cmd)| cmd)
 }
 
+fn title_button_width(m: &PanelMetrics) -> i32 {
+    (m.header_h * 22 / 24).max(22)
+}
+
 fn title_hit(x: i32, y: i32, m: &PanelMetrics) -> Option<i32> {
     if y >= m.header_h {
         return None;
     }
-    if x >= m.panel_w - 22 {
+    let btn_w = title_button_width(m);
+    if x >= m.panel_w - btn_w {
         Some(CMD_EXIT)
-    } else if x >= m.panel_w - 44 {
+    } else if x >= m.panel_w - btn_w * 2 {
         // Minimise is panel-local, not a capture command.
         Some(CMD_MORE + 1)
     } else {
@@ -877,8 +927,9 @@ unsafe fn icon(hdc: *mut core::ffi::c_void, cmd: i32, x: i32, y: i32, ink: u32) 
     DeleteObject(pen as *mut _);
 }
 
-fn paint(hwnd: HWND, m: &PanelMetrics) {
+fn paint(hwnd: HWND, m: &PanelMetrics, dpi: i32) {
     unsafe {
+        let s = |v: i32| crate::capture::tips::scale(v, dpi);
         let mut rc = RECT::default();
         GetClientRect(hwnd, &mut rc);
         let hdc = GetDC(hwnd);
@@ -890,12 +941,19 @@ fn paint(hwnd: HWND, m: &PanelMetrics) {
         DeleteObject(bg as *mut _);
 
         // Title row: silver gradient approximated with three bands.
+        let band_h = (m.header_h / 3).max(1);
         for (i, c) in [0x00F4F4F4u32, 0x00E9E9E9, 0x00DCDCDC].iter().enumerate() {
+            let top = i as i32 * band_h;
+            let bottom = if i == 2 {
+                m.header_h
+            } else {
+                (i as i32 + 1) * band_h
+            };
             let band = RECT {
                 left: 0,
-                top: i as i32 * 8,
+                top,
                 right: rc.right,
-                bottom: (i as i32 + 1) * 8,
+                bottom,
             };
             let br = CreateSolidBrush(*c);
             FillRect(hdc, &band, br);
@@ -915,9 +973,9 @@ fn paint(hwnd: HWND, m: &PanelMetrics) {
         let red = CreateSolidBrush(rgb(0xD8, 0x10, 0x10));
         let old = SelectObject(hdc, red as *mut _);
         let mut tri = [
-            POINT { x: 7, y: 18 },
-            POINT { x: 7, y: 6 },
-            POINT { x: 17, y: 10 },
+            POINT { x: s(7), y: s(18) },
+            POINT { x: s(7), y: s(6) },
+            POINT { x: s(17), y: s(10) },
         ];
         Polygon(hdc, tri.as_mut_ptr(), 3);
         SelectObject(hdc, old);
@@ -925,25 +983,38 @@ fn paint(hwnd: HWND, m: &PanelMetrics) {
         let green = CreateSolidBrush(rgb(0x20, 0x90, 0x30));
         let old = SelectObject(hdc, green as *mut _);
         let mut tri = [
-            POINT { x: 7, y: 18 },
-            POINT { x: 17, y: 10 },
-            POINT { x: 14, y: 19 },
+            POINT { x: s(7), y: s(18) },
+            POINT { x: s(17), y: s(10) },
+            POINT { x: s(14), y: s(19) },
         ];
         Polygon(hdc, tri.as_mut_ptr(), 3);
         SelectObject(hdc, old);
         DeleteObject(green as *mut _);
 
+        let title_font = crate::win32_gdi::create_dpi_font(dpi, 13, 400, b"Segoe UI\0");
+        let old_font = if !title_font.is_null() {
+            SelectObject(hdc, title_font as *mut _)
+        } else {
+            std::ptr::null_mut()
+        };
         SetBkMode(hdc, TRANSPARENT as i32);
         SetTextColor(hdc, rgb(0x20, 0x20, 0x20));
         let title = b"FastStone Capture";
-        TextOutA(hdc, 22, 5, title.as_ptr(), title.len() as i32);
+        let title_y = ((m.header_h - s(13)) / 2).max(1);
+        TextOutA(hdc, s(22), title_y, title.as_ptr(), title.len() as i32);
+        if !old_font.is_null() {
+            SelectObject(hdc, old_font);
+        }
+        if !title_font.is_null() {
+            DeleteObject(title_font as *mut _);
+        }
 
         // Minimise and close glyphs.
-        let ink = CreatePen(PS_SOLID, 1, rgb(0x30, 0x30, 0x30));
+        let ink = CreatePen(PS_SOLID, s(1).max(1), rgb(0x30, 0x30, 0x30));
         let oldp = SelectObject(hdc, ink as *mut _);
-        line(hdc, m.panel_w - 36, 12, m.panel_w - 28, 12);
-        line(hdc, m.panel_w - 17, 9, m.panel_w - 10, 16);
-        line(hdc, m.panel_w - 10, 9, m.panel_w - 17, 16);
+        line(hdc, m.panel_w - s(36), s(12), m.panel_w - s(28), s(12));
+        line(hdc, m.panel_w - s(17), s(9), m.panel_w - s(10), s(16));
+        line(hdc, m.panel_w - s(10), s(9), m.panel_w - s(17), s(16));
         SelectObject(hdc, oldp);
         DeleteObject(ink as *mut _);
 
@@ -1060,8 +1131,42 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_PAINT => {
             let mut ps = mem::zeroed();
             BeginPaint(hwnd, &mut ps);
-            paint(hwnd, &active_metrics());
+            let dpi = crate::capture::tips::window_dpi(hwnd);
+            if dpi != active_dpi() {
+                ACTIVE_DPI.store(dpi, std::sync::atomic::Ordering::Relaxed);
+            }
+            let m = panel_metrics_for_dpi(active_tier(), dpi);
+            paint(hwnd, &m, dpi);
             EndPaint(hwnd, &ps);
+            0
+        }
+        WM_DPICHANGED => {
+            let new_dpi = (wp & 0xFFFF) as i32;
+            let dpi = if new_dpi > 0 {
+                new_dpi
+            } else {
+                crate::capture::tips::window_dpi(hwnd)
+            };
+            ACTIVE_DPI.store(dpi, std::sync::atomic::Ordering::Relaxed);
+            let m = panel_metrics_for_dpi(active_tier(), dpi);
+            let (x, y) = if lp != 0 {
+                let suggested = *(lp as *const RECT);
+                (suggested.left, suggested.top)
+            } else {
+                let mut wr = RECT::default();
+                GetWindowRect(hwnd, &mut wr);
+                (wr.left, wr.top)
+            };
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                x,
+                y,
+                m.panel_w,
+                m.panel_h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            InvalidateRect(hwnd, std::ptr::null(), 1);
             0
         }
         m if m == WM_USER_FSC_PANEL => {
@@ -1109,7 +1214,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let cx = x - wr.left;
             let cy = y - wr.top;
             let m = active_metrics();
-            if cy < m.header_h && cx < m.panel_w - 44 {
+            if cy < m.header_h && cx < m.panel_w - title_button_width(&m) * 2 {
                 windows_sys::Win32::UI::WindowsAndMessaging::HTCAPTION as LRESULT
             } else {
                 HTCLIENT as LRESULT
@@ -1142,7 +1247,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 
 /// Create the panel and show it at the upper-right of the primary work area.
 pub fn create(parent: HWND, icon: IconSize) -> HWND {
-    let m = panel_metrics(icon);
+    let saved = load_panel_state();
+    let initial_dpi = unsafe {
+        if let (Some(sx), Some(sy)) = (saved.x, saved.y) {
+            crate::capture::tips::monitor_dpi_at(sx, sy)
+        } else {
+            crate::capture::tips::monitor_dpi_at(0, 0)
+        }
+    };
+    ACTIVE_DPI.store(initial_dpi, std::sync::atomic::Ordering::Relaxed);
+    let m = panel_metrics_for_dpi(icon, initial_dpi);
     ACTIVE_ICON.store(icon.as_i8() as i32, std::sync::atomic::Ordering::Relaxed);
     let class = b"FSCaptureMainPanel\0";
     let hinst = unsafe { GetModuleHandleA(std::ptr::null()) };
@@ -1163,7 +1277,6 @@ pub fn create(parent: HWND, icon: IconSize) -> HWND {
     unsafe {
         RegisterClassExA(&wc);
     }
-    let saved = load_panel_state();
     let (x, y, edge, hidden) = restore_initial_placement(saved, &m);
     let hwnd = unsafe {
         CreateWindowExA(
@@ -1183,6 +1296,22 @@ pub fn create(parent: HWND, icon: IconSize) -> HWND {
     };
     if hwnd.is_null() {
         return hwnd;
+    }
+    unsafe {
+        let actual_dpi = crate::capture::tips::window_dpi(hwnd);
+        if actual_dpi != initial_dpi {
+            ACTIVE_DPI.store(actual_dpi, std::sync::atomic::Ordering::Relaxed);
+            let m2 = panel_metrics_for_dpi(icon, actual_dpi);
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                x,
+                y,
+                m2.panel_w,
+                m2.panel_h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
     }
     if let Ok(mut st) = DOCK_STATE.lock() {
         *st = DockState {
@@ -1218,6 +1347,24 @@ mod tests {
         assert_eq!(m.left, 5);
         assert_eq!(m.toolbar_top, 26);
         assert_eq!(m.header_h, 24);
+    }
+
+    #[test]
+    fn panel_metrics_for_dpi_scales_cleanly_and_preserves_96_dpi_baseline() {
+        let m96 = panel_metrics_for_dpi(IconSize::Small, 96);
+        assert_eq!(m96, panel_metrics(IconSize::Small));
+
+        let m144 = panel_metrics_for_dpi(IconSize::Small, 144);
+        assert_eq!(m144.header_h, 36);
+        assert!(m144.panel_w > m96.panel_w);
+        assert!(m144.panel_h > m96.panel_h);
+
+        let m192 = panel_metrics_for_dpi(IconSize::Small, 192);
+        assert_eq!(m192.header_h, 48);
+        assert_eq!(m192.panel_w, m96.panel_w * 2);
+        assert_eq!(m192.panel_h, m96.panel_h * 2);
+        assert_eq!(title_hit(m192.panel_w - 10, 10, &m192), Some(CMD_EXIT));
+        assert_eq!(title_hit(m192.panel_w - 60, 10, &m192), Some(CMD_MORE + 1));
     }
 
     #[test]

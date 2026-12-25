@@ -46,7 +46,9 @@ use crate::capture::freeze::{DesktopRect, FrozenDesktop};
 use crate::capture::hit::{self, WindowItem};
 use crate::capture::overlay::CaptureResult;
 use crate::capture::scroll_engine::{self as eng, Frame};
-use crate::capture::tips::{monitor_at, scale, screen_dpi};
+use crate::capture::tips::{
+    compute_tip_box_layout, measure_tip_lines, monitor_at, monitor_dpi_at, scale, screen_dpi,
+};
 use crate::config::ProgramSettings;
 
 /// Stop hotkey ids: GlobalAddAtomA handles, per spec 02 §5.4.
@@ -606,7 +608,7 @@ fn hint_lines(ov: &Overlay) -> Option<&'static [&'static str]> {
 }
 
 unsafe fn draw_hint_panel(
-    ov: &Overlay,
+    ov: &mut Overlay,
     dc: windows_sys::Win32::Graphics::Gdi::HDC,
     lines: &[&'static str],
 ) {
@@ -615,30 +617,39 @@ unsafe fn draw_hint_panel(
     if mon.index < 0 {
         return;
     }
-    let off = scale(50, ov.dpi);
-    let mid_x = (mon.left + mon.right) / 2;
-    let mid_y = (mon.top + mon.bottom) / 2;
-    let mut lx = if sx < mid_x {
-        mon.right - PANEL_W - off
-    } else {
-        mon.left + off
-    };
-    let mut ly = if sy < mid_y {
-        mon.bottom - PANEL_H - off
-    } else {
-        mon.top + off
-    };
-    lx = lx.clamp(mon.left, mon.right - PANEL_W);
-    ly = ly.clamp(mon.top, mon.bottom - PANEL_H);
-    let px = lx - ov.desktop.left;
-    let py = ly - ov.desktop.top;
+    let active_dpi = monitor_dpi_at(sx, sy);
+    if active_dpi != ov.dpi {
+        ov.dpi = active_dpi;
+        let new_font = crate::win32_gdi::create_dpi_font(active_dpi, 11, 400, b"Tahoma\0");
+        if !new_font.is_null() {
+            if !ov.tips_font.is_null() {
+                DeleteObject(ov.tips_font as _);
+            }
+            ov.tips_font = new_font;
+        }
+    }
+    let (measured_w, line_h) = measure_tip_lines(dc, ov.tips_font, lines, ov.dpi);
+    let layout = compute_tip_box_layout(
+        (sx, sy),
+        &mon,
+        PANEL_W,
+        PANEL_H,
+        measured_w,
+        line_h,
+        lines.len(),
+        ov.dpi,
+    );
+    let px = layout.left - ov.desktop.left;
+    let py = layout.top - ov.desktop.top;
+    let pw = layout.width;
+    let ph = layout.height;
 
     let brush = CreateSolidBrush(PANEL_COLOR);
     let rc = RECT {
         left: px,
         top: py,
-        right: px + PANEL_W,
-        bottom: py + PANEL_H,
+        right: px + pw,
+        bottom: py + ph,
     };
     windows_sys::Win32::Graphics::Gdi::FillRect(dc, &rc, brush);
     DeleteObject(brush as _);
@@ -646,15 +657,23 @@ unsafe fn draw_hint_panel(
     let old_font = SelectObject(dc, ov.tips_font as _);
     let old_text = windows_sys::Win32::Graphics::Gdi::SetTextColor(dc, 0x00FFFFFF);
     let old_bk = windows_sys::Win32::Graphics::Gdi::SetBkMode(dc, 1);
-    let lh = scale(13, ov.dpi);
+    let clip_rc = RECT {
+        left: px + 2,
+        top: py + 2,
+        right: (px + pw - 2).max(px + 2),
+        bottom: (py + ph - 2).max(py + 2),
+    };
     for (i, line) in lines.iter().enumerate() {
         let bytes = line.as_bytes();
-        windows_sys::Win32::Graphics::Gdi::TextOutA(
+        windows_sys::Win32::Graphics::Gdi::ExtTextOutA(
             dc,
-            px + scale(10, ov.dpi),
-            py + scale(6, ov.dpi) + i as i32 * lh,
-            bytes.as_ptr() as *const u8,
-            bytes.len() as i32,
+            px + layout.pad_x,
+            py + layout.pad_y + i as i32 * layout.line_h,
+            windows_sys::Win32::Graphics::Gdi::ETO_CLIPPED,
+            &clip_rc,
+            bytes.as_ptr(),
+            bytes.len() as u32,
+            std::ptr::null(),
         );
     }
     windows_sys::Win32::Graphics::Gdi::SetBkMode(dc, old_bk);

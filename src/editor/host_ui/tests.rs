@@ -39,6 +39,51 @@ fn panel_layout_matches_the_dfm_rectangles() {
 }
 
 #[test]
+fn panel_layout_scaled_fits_compact_viewport_at_200_percent_text_scale() {
+    let vp = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(640.0, 400.0));
+    for tier in IconSize::ALL {
+        let (rail, action, page, canvas) = panel_layout_scaled(vp, tier, 2.0);
+        assert!(rail.width() >= 44.0 && rail.max.x <= vp.max.x);
+        assert!(action.width() >= 150.0 && action.max.x <= vp.max.x);
+        assert!(page.height() >= 60.0 && page.max.y <= vp.max.y);
+        assert!(
+            canvas.width() > 200.0 && canvas.height() > 150.0,
+            "tier {tier:?}: canvas too small at 640x400@200%: {:?}",
+            canvas.size()
+        );
+        assert!(rail.max.x <= canvas.min.x);
+        assert!(canvas.max.x <= action.min.x);
+        assert!(canvas.max.y < page.min.y);
+    }
+}
+
+#[test]
+fn apply_ui_text_scale_doubles_text_styles_and_spacing_at_200_percent() {
+    let mut base = egui::Style::default();
+    apply_ui_text_scale(&mut base, 1.0);
+    let mut scaled = egui::Style::default();
+    apply_ui_text_scale(&mut scaled, 2.0);
+
+    assert_eq!(
+        scaled.text_styles[&egui::TextStyle::Body].size,
+        base.text_styles[&egui::TextStyle::Body].size * 2.0
+    );
+    assert_eq!(
+        scaled.text_styles[&egui::TextStyle::Small].size,
+        base.text_styles[&egui::TextStyle::Small].size * 2.0
+    );
+    assert_eq!(
+        scaled.text_styles[&egui::TextStyle::Button].size,
+        base.text_styles[&egui::TextStyle::Button].size * 2.0
+    );
+    assert_eq!(
+        scaled.spacing.interact_size.y,
+        base.spacing.interact_size.y * 2.0
+    );
+    assert_eq!(scaled.spacing.item_spacing, base.spacing.item_spacing * 2.0);
+}
+
+#[test]
 fn action_column_buttons_match_the_dfm_rectangles() {
     // Issue #9 NIT-1: DFM `BntOK` 73×30 @ (997,38), `BntCancel`
     // 73×25 @ (997,73). The action column left edge is x=977, so the
@@ -687,6 +732,8 @@ fn sync_base_dimensions_tracks_crop_and_undo_redo() {
         save_then_close: SaveThenClose::default(),
         last_lang: crate::i18n::Lang::EnUs,
         object_clipboard: Vec::new(),
+        ui_text_scale: 1.0,
+        applied_text_scale: 1.0,
     };
 
     assert_eq!(page.active_size(), Some((20, 10)));
