@@ -1,4 +1,5 @@
 pub mod settings;
+pub mod state;
 pub mod tpf0;
 
 pub use settings::{IconSize, ProgramSettings};

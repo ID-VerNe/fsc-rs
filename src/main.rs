@@ -90,15 +90,23 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let verify = args.iter().any(|a| a == "--verify");
 
-    let path: PathBuf = args
-        .iter()
-        .rev()
-        .find(|a| a.ends_with(".db"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Users\VerNe\Desktop\FSCapture\fsc.db"));
+    let explicit_db = args.iter().rev().find(|a| a.ends_with(".db")).map(PathBuf::from);
+    let path: PathBuf = match explicit_db.clone() {
+        Some(p) => p,
+        None => {
+            config::state::migrate_legacy_db_if_needed();
+            config::state::default_db_path()
+        }
+    };
 
     let settings = match config::load(&path) {
         Ok(s) => s,
+        Err(config::LoadError::Io(e))
+            if explicit_db.is_none() && e.kind() == std::io::ErrorKind::NotFound =>
+        {
+            eprintln!("no fsc.db at {}; starting with defaults", path.display());
+            config::ProgramSettings::default()
+        }
         Err(e) => {
             eprintln!("load failed: {e}");
             std::process::exit(1);

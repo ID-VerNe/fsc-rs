@@ -33,6 +33,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_POPUP,
 };
 
+use crate::config::state::{load_panel_state, save_panel_state, PanelState, SavedDockEdge};
 use crate::config::IconSize;
 use crate::shell::WM_USER_FSC_PANEL;
 
@@ -314,7 +315,117 @@ fn poll_edge_hide(hwnd: HWND) {
     if let Some((edge, hidden)) = action {
         let (x, y) = dock_origin(edge, hidden, rc, work, m.panel_w, m.panel_h);
         move_panel_pos(hwnd, x, y);
+        persist_panel_state(hwnd);
     }
+}
+
+impl DockEdge {
+    fn to_saved(self) -> SavedDockEdge {
+        match self {
+            Self::Top => SavedDockEdge::Top,
+            Self::Left => SavedDockEdge::Left,
+            Self::Right => SavedDockEdge::Right,
+        }
+    }
+
+    fn from_saved(s: SavedDockEdge) -> Self {
+        match s {
+            SavedDockEdge::Top => Self::Top,
+            SavedDockEdge::Left => Self::Left,
+            SavedDockEdge::Right => Self::Right,
+        }
+    }
+}
+
+fn persist_panel_state(hwnd: HWND) {
+    let mut rc = RECT::default();
+    unsafe {
+        if GetWindowRect(hwnd, &mut rc) == 0 {
+            return;
+        }
+    }
+    let work = work_area_for(hwnd);
+    let m = active_metrics();
+    let (edge, hidden) = match DOCK_STATE.lock() {
+        Ok(st) => (st.edge, st.hidden),
+        Err(_) => return,
+    };
+    let (x, y) = if let Some(edge) = edge {
+        // Always persist the expanded anchor origin so restoring onto a
+        // resized monitor or different icon tier keeps the panel aligned.
+        dock_origin(edge, false, rc, work, m.panel_w, m.panel_h)
+    } else {
+        (rc.left, rc.top)
+    };
+    let _ = save_panel_state(&PanelState {
+        x: Some(x),
+        y: Some(y),
+        dock_edge: edge.map(DockEdge::to_saved),
+        dock_hidden: edge.is_some() && hidden,
+    });
+}
+
+fn work_area_for_point(x: i32, y: i32) -> RECT {
+    unsafe {
+        let mon = windows_sys::Win32::Graphics::Gdi::MonitorFromPoint(
+            POINT { x, y },
+            MONITOR_DEFAULTTONEAREST,
+        );
+        if !mon.is_null() {
+            let mut info = MONITORINFO {
+                cbSize: mem::size_of::<MONITORINFO>() as u32,
+                rcMonitor: RECT::default(),
+                rcWork: RECT::default(),
+                dwFlags: 0,
+            };
+            if GetMonitorInfoW(mon, &mut info) != 0 {
+                return info.rcWork;
+            }
+        }
+        let sw = windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics(0);
+        let sh = windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics(1);
+        RECT {
+            left: 0,
+            top: 0,
+            right: sw,
+            bottom: sh,
+        }
+    }
+}
+
+fn restore_initial_placement(
+    saved: PanelState,
+    m: &PanelMetrics,
+) -> (i32, i32, Option<DockEdge>, bool) {
+    let sw = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics(0) };
+    let default_x = (sw - m.panel_w - 24).max(0);
+    let default_y = 24;
+
+    let (Some(sx), Some(sy)) = (saved.x, saved.y) else {
+        return (default_x, default_y, None, false);
+    };
+    let work = work_area_for_point(sx + m.panel_w / 2, sy + m.panel_h / 2);
+    let rc = RECT {
+        left: sx,
+        top: sy,
+        right: sx + m.panel_w,
+        bottom: sy + m.panel_h,
+    };
+
+    if let Some(edge) = saved.dock_edge.map(DockEdge::from_saved) {
+        let hidden = saved.dock_hidden;
+        let (x, y) = dock_origin(edge, hidden, rc, work, m.panel_w, m.panel_h);
+        return (x, y, Some(edge), hidden);
+    }
+
+    let max_x = (work.right - m.panel_w).max(work.left);
+    let max_y = (work.bottom - m.panel_h).max(work.top);
+    (
+        sx.clamp(work.left, max_x),
+        sy.clamp(work.top, max_y),
+        None,
+        false,
+    )
 }
 
 fn on_drag_finished(hwnd: HWND) {
@@ -339,6 +450,7 @@ fn on_drag_finished(hwnd: HWND) {
         let (x, y) = dock_origin(edge, false, rc, work, m.panel_w, m.panel_h);
         move_panel_pos(hwnd, x, y);
     }
+    persist_panel_state(hwnd);
 }
 
 /// Re-apply a tier to the already-created panel: refresh the shared slot,
@@ -1021,6 +1133,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             0
         }
         WM_DESTROY => {
+            persist_panel_state(hwnd);
             KillTimer(hwnd, TIMER_EDGE_HIDE);
             0
         }
@@ -1051,8 +1164,8 @@ pub fn create(parent: HWND, icon: IconSize) -> HWND {
     unsafe {
         RegisterClassExA(&wc);
     }
-    let sw = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics(0) };
-    let x = (sw - m.panel_w - 24).max(0);
+    let saved = load_panel_state();
+    let (x, y, edge, hidden) = restore_initial_placement(saved, &m);
     let hwnd = unsafe {
         CreateWindowExA(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
@@ -1060,7 +1173,7 @@ pub fn create(parent: HWND, icon: IconSize) -> HWND {
             b"FastStone Capture\0".as_ptr() as *const u8,
             WS_POPUP,
             x,
-            24,
+            y,
             m.panel_w,
             m.panel_h,
             std::ptr::null_mut(),
@@ -1073,7 +1186,13 @@ pub fn create(parent: HWND, icon: IconSize) -> HWND {
         return hwnd;
     }
     if let Ok(mut st) = DOCK_STATE.lock() {
-        *st = DockState::default();
+        *st = DockState {
+            edge,
+            hidden,
+            dragging: false,
+            menu_open: false,
+            leave_ticks: 0,
+        };
     }
     unsafe {
         SetWindowLongPtrA(hwnd, GWLP_USERDATA, parent as isize);
