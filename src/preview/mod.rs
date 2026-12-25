@@ -13,6 +13,7 @@
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::Arc;
 
 use crate::config::{IconSize, ProgramSettings};
 use crate::image::RgbaImage;
@@ -23,9 +24,9 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, Ellipse, FillRect,
-    GetObjectA, GetStockObject, LineTo, MoveToEx, Polyline, Rectangle, ReleaseDC, RoundRect,
-    SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt, TextOutW, BITMAP,
-    DEFAULT_GUI_FONT, HALFTONE, HBITMAP, HDC, NULL_BRUSH, PS_DOT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    GetObjectA, GetStockObject, LineTo, MoveToEx, Polyline, Rectangle, RoundRect, SelectObject,
+    SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt, TextOutW, BITMAP, DEFAULT_GUI_FONT,
+    HALFTONE, HBITMAP, HDC, NULL_BRUSH, PS_DOT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, SetClipboardData,
@@ -132,7 +133,7 @@ mod selection;
 mod tests;
 mod toolbar;
 
-use render::make_dib;
+use render::{make_dib, GdiCache};
 use selection::{DragMode, SelBox, SelMode, Tab};
 pub use toolbar::toolbar_metrics;
 use toolbar::{active_tier, toolbar_layout};
@@ -340,9 +341,10 @@ impl Drop for LiveSessionGuard {
 
 pub struct Preview {
     hwnd: HWND,
-    image: Option<RgbaImage>,
+    image: Option<Arc<RgbaImage>>,
     /// Multiple captures in one editor window (spec 04 §11 Tabs). `image`
-    /// is the active tab's pixels; the inactive tabs keep their own copy.
+    /// is the active tab's pixels; the inactive tabs share immutable frames
+    /// via `Arc<RgbaImage>`.
     tabs: Vec<Tab>,
     active_tab: usize,
     /// Current selection in image pixels, and the mode that created it.
@@ -350,13 +352,15 @@ pub struct Preview {
     sel_mode: SelMode,
     drag_mode: DragMode,
     freehand: Vec<(i32, i32)>,
-    /// Per-tab undo/redo stacks (synced into `Tab` on tab switch).
-    undo: Vec<RgbaImage>,
-    redo: Vec<RgbaImage>,
+    /// Per-tab undo/redo stacks (synced into `Tab` via cheap `Arc` clones).
+    undo: Vec<Arc<RgbaImage>>,
+    redo: Vec<Arc<RgbaImage>>,
     /// DIB section + memory DC wrapping `image`, so painting is one blit.
     hbmp: HBITMAP,
     mem_dc: HDC,
     bits: *mut u8,
+    /// Cached GDI brushes/pens reused across `WM_PAINT` frames.
+    gdi: GdiCache,
     zoom: f32,
     /// True while the view is fit-to-window.
     fit: bool,
@@ -488,6 +492,7 @@ impl Preview {
                 hbmp: hbmp.0,
                 mem_dc,
                 bits: hbmp.1,
+                gdi: GdiCache::create(),
                 zoom: 100.0,
                 fit: true,
                 scroll: (0, 0),
@@ -506,6 +511,7 @@ impl Preview {
     /// invoking synchronous window-activation calls.
     fn load_open_image(&mut self, image: RgbaImage) -> HWND {
         unsafe {
+            let shared = Arc::new(image);
             // A second capture into a live editor adds a tab rather than
             // replacing the first (spec 04 §11 Tabs).
             if self.image.is_some() && !self.tabs.is_empty() {
@@ -513,13 +519,13 @@ impl Preview {
                 let n = self.tabs.len() + 1;
                 self.tabs.push(Tab::new(
                     crate::i18n::t("prev.tab_capture").replace("{n}", &n.to_string()),
-                    image.clone(),
+                    Arc::clone(&shared),
                 ));
                 self.active_tab = self.tabs.len() - 1;
             } else {
                 self.tabs = vec![Tab::new(
                     crate::i18n::t("prev.tab_capture").replace("{n}", "1"),
-                    image.clone(),
+                    Arc::clone(&shared),
                 )];
                 self.active_tab = 0;
             }
@@ -527,8 +533,8 @@ impl Preview {
             self.redo.clear();
             self.drag_mode = DragMode::None;
             self.sel = None;
-            self.image = Some(image.clone());
-            self.reload_dib(&image);
+            self.image = Some(Arc::clone(&shared));
+            self.reload_dib(&shared);
             // Spec 04 §7: a freshly loaded image is shown fitted.
             self.fit = true;
             self.zoom = 100.0;
@@ -698,7 +704,7 @@ impl Preview {
             eprintln!("[preview] D pressed but no Draw page was spawned");
             return;
         };
-        let Some(image) = self.image.clone() else {
+        let Some(image) = self.image.as_ref().map(|img| (**img).clone()) else {
             eprintln!("[preview] D pressed with no image loaded");
             return;
         };
@@ -796,8 +802,9 @@ impl Preview {
     /// draw-accepted path so both reset fit/zoom identically.
     fn reload_image(&mut self, image: RgbaImage) {
         unsafe {
-            self.image = Some(image.clone());
-            self.reload_dib(&image);
+            let shared = Arc::new(image);
+            self.image = Some(Arc::clone(&shared));
+            self.reload_dib(&shared);
             self.sync_active_tab();
             self.fit = true;
             self.zoom = 100.0;
@@ -881,29 +888,29 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     }
     match msg {
         WM_PAINT => {
-            let _ = with_live(|p| unsafe {
-                p.paint();
-                if let Some(t0) = p.opened_at.take() {
-                    if std::env::var_os("FSC_RS_TRACE").is_some() {
-                        let (w, h) = p
-                            .image
-                            .as_ref()
-                            .map(|img| (img.width, img.height))
-                            .unwrap_or((0, 0));
-                        eprintln!(
-                            "[preview] first_paint_ms={:.2} size={}x{}",
-                            t0.elapsed().as_secs_f64() * 1000.0,
-                            w,
-                            h
-                        );
+            let mut ps: windows_sys::Win32::Graphics::Gdi::PAINTSTRUCT = std::mem::zeroed();
+            let hdc = windows_sys::Win32::Graphics::Gdi::BeginPaint(hwnd, &mut ps);
+            if !hdc.is_null() {
+                let _ = with_live(|p| unsafe {
+                    p.paint(hdc, &ps.rcPaint);
+                    if let Some(t0) = p.opened_at.take() {
+                        if std::env::var_os("FSC_RS_TRACE").is_some() {
+                            let (w, h) = p
+                                .image
+                                .as_ref()
+                                .map(|img| (img.width, img.height))
+                                .unwrap_or((0, 0));
+                            eprintln!(
+                                "[preview] first_paint_ms={:.2} size={}x{}",
+                                t0.elapsed().as_secs_f64() * 1000.0,
+                                w,
+                                h
+                            );
+                        }
                     }
-                }
-            });
-            // The paint above used GetDC/ReleaseDC, so the update region is
-            // still valid; EndPaint clears it.
-            let mut ps = std::mem::zeroed();
-            windows_sys::Win32::Graphics::Gdi::BeginPaint(hwnd, &mut ps);
-            windows_sys::Win32::Graphics::Gdi::EndPaint(hwnd, &ps);
+                });
+                windows_sys::Win32::Graphics::Gdi::EndPaint(hwnd, &ps);
+            }
             0
         }
         // paint() fills the whole client area, so erasing is wasted work.
@@ -1181,6 +1188,7 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     p.hbmp = std::ptr::null_mut();
                 }
                 p.bits = std::ptr::null_mut();
+                p.gdi.destroy();
             });
             LIVE.with(|c| {
                 if let Ok(mut slot) = c.try_borrow_mut() {
@@ -1346,6 +1354,7 @@ mod safety_tests {
             hbmp: std::ptr::null_mut(),
             mem_dc: std::ptr::null_mut(),
             bits: std::ptr::null_mut(),
+            gdi: GdiCache::empty(),
             zoom: 100.0,
             fit: true,
             scroll: (0, 0),
