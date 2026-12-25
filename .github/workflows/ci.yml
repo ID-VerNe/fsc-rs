@@ -6,6 +6,10 @@ on:
     branches: [master]
   workflow_dispatch:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
 permissions:
   contents: read
 
@@ -15,6 +19,7 @@ jobs:
   build:
     name: build
     runs-on: windows-latest
+    timeout-minutes: 20
     permissions:
       contents: read
       actions: read
@@ -27,6 +32,9 @@ jobs:
       - name: rustfmt --check
         shell: pwsh
         run: cargo fmt --all -- --check
+
+      - name: cache rust build
+        uses: Swatinem/rust-cache@v2
 
       # lint：warn 级，不加 `-D warnings`。
       # #38 已清零 `#[cfg(test)]` 测试代码里 13 条 correctness 组（deny-by-default）
