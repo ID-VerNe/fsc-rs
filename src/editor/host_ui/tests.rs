@@ -1755,7 +1755,7 @@ fn palette_swatches_activate_via_enter_and_space_and_draw_focus_ring() {
         // Frame 1: render the trigger swatch and focus it.
         let out = ctx.run_ui(raw_input_with_events(vec![]), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                let resp = color_swatch(ui, &mut color, "test swatch");
+                let resp = color_swatch(ui, &mut color, "test swatch", crate::i18n::t("fld.color"));
                 trigger_id = resp.id;
                 resp.request_focus();
             });
@@ -1767,7 +1767,7 @@ fn palette_swatches_activate_via_enter_and_space_and_draw_focus_ring() {
             raw_input_with_events(vec![key_event(egui::Key::Enter, false)]),
             |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    color_swatch(ui, &mut color, "test swatch");
+                    color_swatch(ui, &mut color, "test swatch", crate::i18n::t("fld.color"));
                 });
             },
         );
@@ -1783,7 +1783,7 @@ fn palette_swatches_activate_via_enter_and_space_and_draw_focus_ring() {
                 raw_input_with_events(vec![key_event(egui::Key::Tab, false)]),
                 |ui| {
                     egui::CentralPanel::default().show(ui, |ui| {
-                        color_swatch(ui, &mut color, "test swatch");
+                        color_swatch(ui, &mut color, "test swatch", crate::i18n::t("fld.color"));
                     });
                 },
             );
@@ -1800,7 +1800,7 @@ fn palette_swatches_activate_via_enter_and_space_and_draw_focus_ring() {
             raw_input_with_events(vec![key_event(activate_key, false)]),
             |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    color_swatch(ui, &mut color, "test swatch");
+                    color_swatch(ui, &mut color, "test swatch", crate::i18n::t("fld.color"));
                 });
             },
         );
@@ -1867,5 +1867,343 @@ fn tab_order_starts_with_tool_rail_in_visual_panel_sequence() {
     assert!(
         rail_rect.contains(ring.center()),
         "first Tab focus {ring:?} must be inside left tool_rail {rail_rect:?}"
+    );
+}
+
+fn make_a11y_test_page() -> Page {
+    use std::sync::{mpsc, Arc, Mutex};
+
+    let (tx, rx) = mpsc::channel();
+    let (out_tx, out_rx) = mpsc::channel();
+    let (save_tx, save_rx) = mpsc::channel();
+    let handle = EditorHandle {
+        tx,
+        out: Arc::new(Mutex::new(out_rx)),
+        ctx: Arc::new(std::sync::OnceLock::new()),
+    };
+    Page {
+        rx,
+        tx: out_tx,
+        handle,
+        board: Board::new(),
+        base: Some(RgbaImage::new(200, 120)),
+        base_tex: None,
+        annot_tex: None,
+        chess_tex: None,
+        font: None,
+        opened_at: None,
+        reported_first_paint: false,
+        visible: true,
+        base_dirty: false,
+        annot_dirty: false,
+        uploaded_pixel_version: 0,
+        annot_buf: Vec::new(),
+        log_once: false,
+        trace_ui: false,
+        trace_io: false,
+        countered_show: true,
+        last_image_dir: None,
+        last_save_dir: None,
+        expand: ExpandState::default(),
+        show_expand: false,
+        status: String::new(),
+        theme: Theme::default(),
+        icon_size: IconSize::Small,
+        themed: true,
+        canvas_size: Vec2::new(600.0, 400.0),
+        emoji_picker: false,
+        cursor_picker: false,
+        show_shadow: false,
+        last_lang: crate::i18n::Lang::EnUs,
+        object_clipboard: Vec::new(),
+        save_tx,
+        save_rx,
+        widget_had_focus: false,
+        panning: false,
+        session_dirty: SessionDirty::default(),
+        confirm_discard: false,
+    }
+}
+
+#[test]
+fn rail_buttons_expose_accesskit_names_roles_and_states() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut page = make_a11y_test_page();
+    page.board.set_tool(Tool::Marker);
+
+    let rail_rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(60.0, 600.0));
+    let raw = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(1182.0, 600.0),
+        )),
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(raw, |ui| {
+        page.tool_rail(ui, rail_rect);
+    });
+    out.textures_delta.clear();
+
+    let update = out
+        .platform_output
+        .accesskit_update
+        .expect("accesskit_update must be produced when accesskit is enabled");
+    let buttons: Vec<_> = update
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.role() == egui::accesskit::Role::Button)
+        .collect();
+    let expected_buttons: usize = RAIL.iter().map(|g| g.len()).sum();
+    assert_eq!(
+        buttons.len(),
+        expected_buttons,
+        "all {expected_buttons} rail buttons must be exposed"
+    );
+    assert!(
+        buttons
+            .iter()
+            .all(|(_, n)| n.label().is_some_and(|l| !l.is_empty())),
+        "no rail button may be unlabeled"
+    );
+
+    let active_highlighter = buttons.iter().find(|(_, n)| {
+        n.label()
+            .is_some_and(|l| l.contains(Tool::Marker.short_name()))
+            && n.toggled() == Some(egui::accesskit::Toggled::True)
+    });
+    assert!(
+        active_highlighter.is_some(),
+        "active Highlighter tool must expose Toggled::True"
+    );
+
+    let disabled_delete = buttons
+        .iter()
+        .find(|(_, n)| n.label() == Some(crate::i18n::t("rail.delete")) && n.is_disabled());
+    assert!(
+        disabled_delete.is_some(),
+        "Delete rail button must be disabled when no object is selected"
+    );
+}
+
+#[test]
+fn option_panel_header_and_labeled_fields_expose_accesskit_relations() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut page = make_a11y_test_page();
+    page.board.set_tool(Tool::Marker);
+
+    let page_rect = Rect::from_min_size(egui::pos2(61.0, 482.0), egui::vec2(1119.0, 80.0));
+    let raw = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(1182.0, 572.0),
+        )),
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(raw, |ui| {
+        page.option_panel(ui, page_rect, Vec2::new(916.0, 479.0));
+    });
+    out.textures_delta.clear();
+
+    let update = out
+        .platform_output
+        .accesskit_update
+        .expect("accesskit_update must be produced");
+
+    let heading = update.nodes.iter().find(|(_, n)| {
+        n.role() == egui::accesskit::Role::Heading && n.label() == Some(PageId::Highlighter.title())
+    });
+    assert!(
+        heading.is_some(),
+        "option panel header must expose Role::Heading with localized page title"
+    );
+
+    let slider = update
+        .nodes
+        .iter()
+        .find(|(_, n)| n.role() == egui::accesskit::Role::Slider);
+    let (_, slider_node) = slider.expect("Highlighter page must expose Opacity slider");
+    assert!(
+        !slider_node.labelled_by().is_empty(),
+        "Opacity slider must be linked to its visible label via labelled_by"
+    );
+}
+
+#[test]
+fn symbol_only_controls_and_canvas_expose_accesskit_metadata() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut page = make_a11y_test_page();
+    page.board.set_tool(Tool::Rectangle1);
+
+    let vp = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1182.0, 572.0));
+    let raw = egui::RawInput {
+        screen_rect: Some(vp),
+        ..Default::default()
+    };
+    let render = |ctx: &egui::Context, page: &mut Page, raw: egui::RawInput| {
+        ctx.run_ui(raw, |ui| {
+            page.option_panel(
+                ui,
+                Rect::from_min_size(egui::pos2(61.0, 482.0), egui::vec2(1119.0, 80.0)),
+                Vec2::new(916.0, 479.0),
+            );
+            page.expand_window(ui, vp);
+            page.emoji_window(ctx);
+            page.canvas_panel(
+                ui,
+                ctx,
+                Rect::from_min_size(egui::pos2(61.0, 0.0), egui::vec2(916.0, 479.0)),
+            );
+        })
+    };
+    // New egui windows/areas finalize their layout on the first pass and
+    // only publish their widget metadata on the following pass.
+    let mut out = render(&ctx, &mut page, raw.clone());
+    out.textures_delta.clear();
+    out = render(&ctx, &mut page, raw);
+    out.textures_delta.clear();
+
+    let update = out
+        .platform_output
+        .accesskit_update
+        .expect("accesskit_update must be produced");
+
+    assert!(
+        update.nodes.iter().any(|(_, n)| {
+            n.role() == egui::accesskit::Role::Button
+                && n.label() == Some(crate::i18n::t("dlg.shadow_options"))
+        }),
+        "shadow ellipsis button must expose localized Shadow Options label"
+    );
+    assert!(
+        update.nodes.iter().any(|(_, n)| {
+            n.role() == egui::accesskit::Role::Button
+                && n.label() == Some(crate::i18n::t("anchor.4"))
+                && n.toggled() == Some(egui::accesskit::Toggled::True)
+        }),
+        "default center expand anchor must expose localized position and Toggled::True"
+    );
+    for key in pages::EMOJI_KEYS {
+        let expected = crate::i18n::t(key);
+        assert!(
+            update.nodes.iter().any(|(_, n)| {
+                n.role() == egui::accesskit::Role::Button && n.label() == Some(expected)
+            }),
+            "emoji button for {key} ({expected}) missing from AccessKit tree"
+        );
+    }
+
+    let canvas = update
+        .nodes
+        .iter()
+        .find(|(_, n)| n.role() == egui::accesskit::Role::Canvas);
+    let (_, canvas_node) = canvas.expect("drawing canvas must expose Role::Canvas");
+    assert_eq!(canvas_node.label(), Some(crate::i18n::t("draw.canvas")));
+    let value = canvas_node
+        .value()
+        .expect("canvas must report active tool, zoom, and selection count");
+    assert!(value.contains(Tool::Rectangle1.short_name()));
+    assert!(value.contains("100%"));
+}
+
+#[test]
+fn color_swatch_and_palette_support_accesskit_and_invoke() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut color = Color32::RED;
+    let label = crate::i18n::t("fld.color");
+
+    // Frame 1: render trigger swatch and verify its AccessKit label and RGB value.
+    let mut trigger_id = None;
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let resp = super::color_swatch(ui, &mut color, "test", label);
+        trigger_id = Some(resp.id);
+    });
+    out.textures_delta.clear();
+    let update = out
+        .platform_output
+        .accesskit_update
+        .expect("accesskit_update must be produced");
+    let trigger_node = update
+        .nodes
+        .iter()
+        .find(|(id, _)| *id == trigger_id.unwrap().accesskit_id())
+        .map(|(_, n)| n)
+        .expect("color swatch trigger must be in AccessKit tree");
+    assert_eq!(trigger_node.role(), egui::accesskit::Role::Button);
+    assert_eq!(trigger_node.label(), Some(label));
+    assert!(
+        trigger_node
+            .value()
+            .is_some_and(|v| v.contains("255, 0, 0")),
+        "trigger swatch must expose RGB value"
+    );
+
+    // Frame 2: invoke the trigger via AccessKit Action::Click to open the palette popup.
+    let click_trigger = egui::RawInput {
+        events: vec![egui::Event::AccessKitActionRequest(
+            egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::Click,
+                target_tree: egui::accesskit::TreeId::ROOT,
+                target_node: trigger_id.unwrap().accesskit_id(),
+                data: None,
+            },
+        )],
+        ..Default::default()
+    };
+    let mut out2 = ctx.run_ui(click_trigger, |ui| {
+        super::color_swatch(ui, &mut color, "test", label);
+    });
+    out2.textures_delta.clear();
+
+    // Frame 3: popup is open; verify all 19 palette swatches are exposed and invoke Blue.
+    let mut out3 = ctx.run_ui(egui::RawInput::default(), |ui| {
+        super::color_swatch(ui, &mut color, "test", label);
+    });
+    out3.textures_delta.clear();
+    let update3 = out3
+        .platform_output
+        .accesskit_update
+        .expect("accesskit_update must be produced for open palette");
+    for key in super::PALETTE_KEYS {
+        let expected = crate::i18n::t(key);
+        assert!(
+            update3.nodes.iter().any(|(_, n)| {
+                n.role() == egui::accesskit::Role::Button && n.label() == Some(expected)
+            }),
+            "palette swatch {key} ({expected}) missing from AccessKit tree"
+        );
+    }
+    let (blue_id, _) = update3
+        .nodes
+        .iter()
+        .find(|(_, n)| {
+            n.role() == egui::accesskit::Role::Button
+                && n.label() == Some(crate::i18n::t("pal.blue"))
+        })
+        .expect("Blue palette swatch must exist");
+
+    // Frame 4: invoke Blue via AccessKit Action::Click and confirm color updates.
+    let click_blue = egui::RawInput {
+        events: vec![egui::Event::AccessKitActionRequest(
+            egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::Click,
+                target_tree: egui::accesskit::TreeId::ROOT,
+                target_node: *blue_id,
+                data: None,
+            },
+        )],
+        ..Default::default()
+    };
+    let mut out4 = ctx.run_ui(click_blue, |ui| {
+        super::color_swatch(ui, &mut color, "test", label);
+    });
+    out4.textures_delta.clear();
+    assert_eq!(
+        color,
+        Color32::BLUE,
+        "palette swatch must activate via AccessKit / UIA Invoke"
     );
 }
