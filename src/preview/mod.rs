@@ -815,13 +815,15 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     true
                 }
                 b'C' | b'c' if ctrl => {
-                    let copied = p.copy_selection(false);
+                    let had_selection = p.sel.filter(|s| !s.is_empty()).is_some();
+                    let copied = p.copy_image_or_selection(false);
                     if !copied {
                         p.notify_copy_failed();
                     }
-                    // Issue #52: a stored DIB closes the preview through the
-                    // existing destroy path; a failed copy keeps it open.
-                    p.request_close_after_copy(copied);
+                    // Issue #52/#78: close after a selection copy succeeds;
+                    // copying the whole image without a selection keeps the
+                    // preview open so a stray Ctrl+C never dismisses it.
+                    p.request_close_after_copy(copied && had_selection);
                     true
                 }
                 b'X' | b'x' if ctrl => {

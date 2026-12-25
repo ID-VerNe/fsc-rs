@@ -345,10 +345,10 @@ fn copy_selection_reports_failure_without_an_image_or_an_empty_selection() {
     assert!(!empty_sel.copy_selection(false));
 }
 
-/// Issue #78: Ctrl+C without a picked selection must not fall back to
-/// copying the whole image and must not close the preview. The gesture
-/// stays on the preview (copy-failed prompt), so the process cannot exit
-/// behind an empty selection.
+/// `copy_selection` without a picked selection returns `false` and must not
+/// close the preview. For `Ctrl+C`, `mod.rs` falls back to
+/// `copy_image_or_selection(false)` so the whole image is copied while keeping
+/// the preview open (see issue #78).
 #[test]
 fn copy_without_selection_reports_failure_and_keeps_preview_open() {
     let mut p = preview_for_test(Some(RgbaImage::new(8, 4)));

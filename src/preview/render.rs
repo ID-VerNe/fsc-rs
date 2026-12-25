@@ -396,11 +396,10 @@ impl Preview {
         SelectObject(hdc, old);
     }
 
-    /// Copy the active selection (used by `Ctrl+C` / `Ctrl+X`).
+    /// Copy the active selection (used by `Ctrl+X` and selection copies).
     ///
-    /// Issue #78: without an explicit selection there is nothing to copy, so
-    /// `Ctrl+C` returns `false` and keeps the preview open instead of closing
-    /// behind an unselected shortcut.
+    /// Returns `false` without touching the clipboard when there is no image
+    /// or the selection box is empty.
     pub(super) fn copy_selection(&mut self, cut: bool) -> bool {
         let Some(sel) = self.sel else {
             return false;
@@ -422,7 +421,7 @@ impl Preview {
     }
 
     /// Copy the selection if one is active, or the whole image if no selection
-    /// exists (used by toolbar `Copy`, context menu `Copy`, and menu bar).
+    /// exists (used by `Ctrl+C`, toolbar `Copy`, context menu `Copy`, and menu bar).
     pub(super) fn copy_image_or_selection(&mut self, cut: bool) -> bool {
         if self.sel.filter(|s| !s.is_empty()).is_some() {
             return self.copy_selection(cut);
