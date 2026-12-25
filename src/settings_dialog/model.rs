@@ -71,14 +71,16 @@ pub const HOTKEY_SLOT_KEYS: [&str; 15] = [
 pub enum ValidationError {
     InvalidDelay,
     EmptyFilenameTemplate,
+    DuplicateHotkey { ctrl_mask: u8, vk: u8 },
 }
 
 impl ValidationError {
-    /// Tab index containing the invalid control (`0 = Capture`, `1 = Output`).
+    /// Tab index containing the invalid control (`0 = Capture`, `1 = Output`, `3 = Hotkeys`).
     pub const fn tab_index(self) -> usize {
         match self {
             Self::InvalidDelay => 0,
             Self::EmptyFilenameTemplate => 1,
+            Self::DuplicateHotkey { .. } => 3,
         }
     }
 
@@ -87,8 +89,40 @@ impl ValidationError {
         match self {
             Self::InvalidDelay => "settings.err.invalid_delay",
             Self::EmptyFilenameTemplate => "settings.err.empty_template",
+            Self::DuplicateHotkey { .. } => "settings.err.duplicate_hotkey",
         }
     }
+
+    /// Render the localized inline error message for this validation error.
+    pub fn format_message(self) -> String {
+        match self {
+            Self::InvalidDelay | Self::EmptyFilenameTemplate => {
+                crate::i18n::t(self.message_key()).to_string()
+            }
+            Self::DuplicateHotkey { ctrl_mask, vk } => crate::i18n::t(self.message_key())
+                .replace("{combo}", &format_hotkey_localized(ctrl_mask, vk)),
+        }
+    }
+}
+
+/// Validate that no two assigned hotkey slots share the same `(ctrl_mask, vk)` combination.
+/// Unassigned slots (`vk == 0`) are ignored.
+pub fn validate_hotkeys(hotkeys: &[(u8, u8); 15]) -> Result<(), ValidationError> {
+    for i in 0..hotkeys.len() {
+        let (ctrl, vk) = hotkeys[i];
+        if vk == 0 {
+            continue;
+        }
+        for &(other_ctrl, other_vk) in &hotkeys[i + 1..] {
+            if other_vk == vk && other_ctrl == ctrl {
+                return Err(ValidationError::DuplicateHotkey {
+                    ctrl_mask: ctrl,
+                    vk,
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Pure validation helper for the Settings Dialog text inputs.
@@ -191,6 +225,8 @@ pub struct SettingsDialogState {
     pub language_no: i8,
     pub icon_size: IconSize,
     pub single_key_shortcuts: SingleKeyShortcutMode,
+    /// Suppress startup hotkey conflict warning dialogs (`NotShowHotkeyConflict` in `fsc.db`).
+    pub not_show_hotkey_conflict: bool,
     /// `(ctrl_mask, vk_code)` for hotkey slots 1..=15.
     /// `ctrl_mask` bits: 1=Alt, 2=Ctrl, 4=Shift, 8=Win.
     pub hotkeys: [(u8, u8); 15],
@@ -249,6 +285,7 @@ impl SettingsDialogState {
             language_no: lang,
             icon_size: s.icon_size(),
             single_key_shortcuts: s.single_key_shortcut_mode(),
+            not_show_hotkey_conflict: s.not_show_hotkey_conflict.unwrap_or(false),
             hotkeys,
         }
     }
@@ -273,6 +310,7 @@ impl SettingsDialogState {
         s.language_no = Some(self.language_no);
         s.icon_size = Some(self.icon_size.as_i8());
         s.single_key_shortcut_mode = Some(self.single_key_shortcuts.as_i8());
+        s.not_show_hotkey_conflict = Some(self.not_show_hotkey_conflict);
         for (i, &(mods, vk)) in self.hotkeys.iter().enumerate() {
             write_hotkey_slot(s, i + 1, mods, vk);
         }
@@ -358,6 +396,20 @@ pub fn format_hotkey_localized(ctrl_mask: u8, vk: u8) -> String {
         return crate::i18n::t("settings.hotkeys.none").to_string();
     }
     format_hotkey(ctrl_mask, vk)
+}
+
+/// Format a hotkey listbox row with an optional localized conflict marker.
+pub fn format_hotkey_row(slot_idx: usize, ctrl_mask: u8, vk: u8, conflicted: bool) -> String {
+    let name = crate::i18n::t(HOTKEY_SLOT_NAMES[slot_idx]);
+    let combo = format_hotkey_localized(ctrl_mask, vk);
+    if conflicted && vk != 0 {
+        format!(
+            "{name}  ->  {combo}  {}",
+            crate::i18n::t("settings.hotkeys.conflict_badge")
+        )
+    } else {
+        format!("{name}  ->  {combo}")
+    }
 }
 
 fn read_hotkey_slot(s: &ProgramSettings, slot: usize) -> (u8, u8) {

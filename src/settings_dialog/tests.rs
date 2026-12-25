@@ -18,6 +18,7 @@ fn settings_dialog_state_round_trips_all_fields() {
         language_no: Some(2),        // ZhCn
         icon_size: Some(IconSize::Large.as_i8()),
         single_key_shortcut_mode: Some(SingleKeyShortcutMode::RequireAlt.as_i8()),
+        not_show_hotkey_conflict: Some(true),
         hotkey_ctrl3: Some(1),    // Alt
         hotkey_code3: Some(0x41), // 'A'
         ..Default::default()
@@ -37,6 +38,7 @@ fn settings_dialog_state_round_trips_all_fields() {
     assert_eq!(st.language_no, 2);
     assert_eq!(st.icon_size, IconSize::Large);
     assert_eq!(st.single_key_shortcuts, SingleKeyShortcutMode::RequireAlt);
+    assert!(st.not_show_hotkey_conflict);
     assert_eq!(st.hotkeys[2], (1, 0x41));
 
     // Mutate and apply back to a fresh ProgramSettings.
@@ -46,6 +48,7 @@ fn settings_dialog_state_round_trips_all_fields() {
     st.language_no = 1; // English
     st.icon_size = IconSize::XL;
     st.single_key_shortcuts = SingleKeyShortcutMode::Disabled;
+    st.not_show_hotkey_conflict = false;
     st.hotkeys[4] = (2 | 4, 0x2C); // Ctrl+Shift+PrintScreen
 
     let mut out = ProgramSettings::default();
@@ -60,6 +63,7 @@ fn settings_dialog_state_round_trips_all_fields() {
         out.single_key_shortcut_mode,
         Some(SingleKeyShortcutMode::Disabled.as_i8())
     );
+    assert_eq!(out.not_show_hotkey_conflict, Some(false));
     assert_eq!(out.hotkey_ctrl5, Some(6));
     assert_eq!(out.hotkey_code5, Some(0x2C));
 }
@@ -126,6 +130,9 @@ fn dummy_dialog_runtime() -> Box<DialogRuntime> {
         error_label: std::ptr::null_mut(),
         bg_brush: std::ptr::null_mut(),
         state: SettingsDialogState::from_settings(&ProgramSettings::default()),
+        initial_hotkeys: [(0, 0); 15],
+        initial_conflicts: [false; 15],
+        hotkey_editor_dirty: false,
         active_tab: 0,
         tab_pages: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
         capture,
@@ -267,17 +274,32 @@ fn settings_dialog_i18n_keys_resolve_in_both_languages() {
     keys.extend(HOTKEY_SLOT_NAMES.iter().copied());
     keys.push(ValidationError::InvalidDelay.message_key());
     keys.push(ValidationError::EmptyFilenameTemplate.message_key());
+    keys.push(
+        ValidationError::DuplicateHotkey {
+            ctrl_mask: 2,
+            vk: 0x41,
+        }
+        .message_key(),
+    );
     keys.extend([
         "settings.tab.capture",
         "settings.tab.output",
         "settings.tab.general",
         "settings.tab.hotkeys",
         "settings.capture.delay",
+        "settings.output.browse",
+        "settings.output.browse_title",
         "settings.output.template_hint",
+        "settings.general.single_key_shortcuts",
+        "settings.shortcuts.enabled",
+        "settings.shortcuts.require_alt",
+        "settings.shortcuts.disabled",
         "settings.hotkeys.list_label",
         "settings.hotkeys.modifiers_group",
         "settings.hotkeys.key_label",
         "settings.hotkeys.none",
+        "settings.hotkeys.conflict_badge",
+        "settings.hotkeys.warn_conflict",
         "settings.btn.ok",
         "settings.btn.cancel",
     ]);
@@ -289,4 +311,58 @@ fn settings_dialog_i18n_keys_resolve_in_both_languages() {
             assert_ne!(val, key, "{key} leaked in {lang:?}");
         }
     }
+}
+
+#[test]
+fn not_show_hotkey_conflict_defaults_to_false_in_dialog_state() {
+    let st = SettingsDialogState::from_settings(&ProgramSettings::default());
+    assert!(
+        !st.not_show_hotkey_conflict,
+        "startup hotkey conflict warning should be enabled by default"
+    );
+}
+
+#[test]
+fn validate_hotkeys_allows_unique_and_unassigned_slots() {
+    let mut hotkeys = [(0u8, 0u8); 15];
+    hotkeys[0] = (1, 0x41); // Alt+A
+    hotkeys[1] = (2, 0x41); // Ctrl+A
+    hotkeys[2] = (1, 0x42); // Alt+B
+    assert_eq!(validate_hotkeys(&hotkeys), Ok(()));
+}
+
+#[test]
+fn validate_hotkeys_rejects_duplicate_non_empty_shortcut() {
+    let mut hotkeys = [(0u8, 0u8); 15];
+    hotkeys[1] = (2 | 4, 0x53); // Ctrl+Shift+S
+    hotkeys[6] = (2 | 4, 0x53); // Ctrl+Shift+S
+    let err = validate_hotkeys(&hotkeys).unwrap_err();
+    assert_eq!(
+        err,
+        ValidationError::DuplicateHotkey {
+            ctrl_mask: 6,
+            vk: 0x53
+        }
+    );
+    assert_eq!(err.tab_index(), 3);
+    assert_eq!(err.message_key(), "settings.err.duplicate_hotkey");
+    let msg = err.format_message();
+    assert!(
+        msg.contains("Ctrl+Shift+S"),
+        "duplicate error message should name the shortcut: {msg}"
+    );
+}
+
+#[test]
+fn format_hotkey_row_includes_conflict_badge_only_when_conflicted_and_assigned() {
+    let normal = format_hotkey_row(0, 1, 0x41, false);
+    assert!(normal.contains("Alt+A"));
+    assert!(!normal.contains(crate::i18n::t("settings.hotkeys.conflict_badge")));
+
+    let conflicted = format_hotkey_row(0, 1, 0x41, true);
+    assert!(conflicted.contains("Alt+A"));
+    assert!(conflicted.contains(crate::i18n::t("settings.hotkeys.conflict_badge")));
+
+    let unassigned = format_hotkey_row(0, 0, 0, true);
+    assert!(!unassigned.contains(crate::i18n::t("settings.hotkeys.conflict_badge")));
 }
