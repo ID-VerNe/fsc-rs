@@ -155,10 +155,16 @@ impl Overlay {
     /// # Safety
     /// The pointer comes from a DIB section we own and outlive this call.
     pub unsafe fn master_slice(&self) -> &[u8] {
-        std::slice::from_raw_parts(
-            self.master_bits as *const u8,
-            self.master_stride * self.desktop.height as usize,
-        )
+        let Ok(h) = usize::try_from(self.desktop.height) else {
+            return &[];
+        };
+        let Some(len) = self.master_stride.checked_mul(h) else {
+            return &[];
+        };
+        if self.master_bits == 0 || len == 0 {
+            return &[];
+        }
+        std::slice::from_raw_parts(self.master_bits as *const u8, len)
     }
 }
 
@@ -631,20 +637,105 @@ fn crop_rect(
     let top = ay.min(by);
     let right = ax.max(bx);
     let bottom = ay.max(by);
-    let w = right - left + 1;
-    let h = bottom - top + 1;
+    if left < 0 || top < 0 {
+        return None;
+    }
+    let w = right.checked_sub(left)?.checked_add(1)?;
+    let h = bottom.checked_sub(top)?.checked_add(1)?;
     if w <= 0 || h <= 0 {
         return None;
     }
-    let w_us = w as usize;
-    let h_us = h as usize;
-    let mut pixels = vec![0u8; w_us * h_us * 3];
+    let w_us = usize::try_from(w).ok()?;
+    let h_us = usize::try_from(h).ok()?;
+    let left_us = usize::try_from(left).ok()?;
+    let top_us = usize::try_from(top).ok()?;
+    let row_bytes = w_us.checked_mul(3)?;
+    let x_bytes = left_us.checked_mul(3)?;
+    if x_bytes.checked_add(row_bytes)? > stride {
+        return None;
+    }
+    let total_bytes = row_bytes.checked_mul(h_us)?;
+    let mut pixels = vec![0u8; total_bytes];
     for row in 0..h_us {
-        let start = (top as usize + row) * stride + (left as usize) * 3;
-        let src = master.get(start..start + w_us * 3)?;
-        pixels[row * w_us * 3..(row + 1) * w_us * 3].copy_from_slice(src);
+        let start = top_us
+            .checked_add(row)?
+            .checked_mul(stride)?
+            .checked_add(x_bytes)?;
+        let end = start.checked_add(row_bytes)?;
+        let src = master.get(start..end)?;
+        let dst_start = row.checked_mul(row_bytes)?;
+        let dst_end = dst_start.checked_add(row_bytes)?;
+        pixels[dst_start..dst_end].copy_from_slice(src);
     }
     Some((left, top, w, h, pixels))
+}
+
+/// Validated, clamped 24-bpp DIB sub-rectangle copy parameters guaranteed to
+/// stay within both source and destination buffer bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ClampedCopy24 {
+    x_bytes: usize,
+    top: usize,
+    row_bytes: usize,
+    height: usize,
+}
+
+/// Clamp a signed inclusive rectangle `(l, t, r, b)` to a `buf_w x buf_h`
+/// 24-bpp DIB and validate that every copied row stays within `src_stride`,
+/// `dst_stride`, and both full buffer byte extents without overflow.
+#[allow(clippy::too_many_arguments)]
+fn clamp_copy_rect_24bpp(
+    l: i32,
+    t: i32,
+    r: i32,
+    b: i32,
+    buf_w: i32,
+    buf_h: i32,
+    src_stride: usize,
+    dst_stride: usize,
+) -> Option<ClampedCopy24> {
+    if buf_w <= 0 || buf_h <= 0 || r < l || b < t {
+        return None;
+    }
+    let max_x = buf_w - 1;
+    let max_y = buf_h - 1;
+    if r < 0 || b < 0 || l > max_x || t > max_y {
+        return None;
+    }
+    let cl = l.clamp(0, max_x);
+    let ct = t.clamp(0, max_y);
+    let cr = r.clamp(0, max_x);
+    let cb = b.clamp(0, max_y);
+    if cr < cl || cb < ct {
+        return None;
+    }
+    let w = usize::try_from(cr.checked_sub(cl)?.checked_add(1)?).ok()?;
+    let h = usize::try_from(cb.checked_sub(ct)?.checked_add(1)?).ok()?;
+    let top = usize::try_from(ct).ok()?;
+    let left = usize::try_from(cl).ok()?;
+    let buf_h_us = usize::try_from(buf_h).ok()?;
+    let x_bytes = left.checked_mul(3)?;
+    let row_bytes = w.checked_mul(3)?;
+    let row_end = x_bytes.checked_add(row_bytes)?;
+    if row_end > src_stride || row_end > dst_stride {
+        return None;
+    }
+    // Verify total buffer byte sizes and last row offsets do not overflow.
+    let src_total = buf_h_us.checked_mul(src_stride)?;
+    let dst_total = buf_h_us.checked_mul(dst_stride)?;
+    let last_row = top.checked_add(h)?.checked_sub(1)?;
+    if last_row.checked_mul(src_stride)?.checked_add(row_end)? > src_total {
+        return None;
+    }
+    if last_row.checked_mul(dst_stride)?.checked_add(row_end)? > dst_total {
+        return None;
+    }
+    Some(ClampedCopy24 {
+        x_bytes,
+        top,
+        row_bytes,
+        height: h,
+    })
 }
 
 #[cfg(test)]
@@ -701,6 +792,46 @@ mod tests {
         let (_, _, w, h, px) = crop_rect(&m, s, 0, 0, 3, 2).expect("crop failed");
         assert_eq!((w, h), (4, 3));
         assert_eq!(px, m); // entire buffer, row-for-row
+    }
+
+    #[test]
+    fn crop_rejects_negative_coordinates_and_short_stride() {
+        let (m, s) = sample_master();
+        assert!(crop_rect(&m, s, -2, 0, 1, 1).is_none());
+        assert!(crop_rect(&m, s, 0, -1, 1, 1).is_none());
+        // Stride too narrow for requested width (4 px = 12 bytes, stride = 9).
+        assert!(crop_rect(&m, 9, 0, 0, 3, 1).is_none());
+    }
+
+    #[test]
+    fn clamp_copy_rect_clamps_negative_and_oversized_bounds() {
+        // Simulates label_rect = (lx - 2, ly - 2, ...) when lx = 0, ly = 0.
+        let plan = clamp_copy_rect_24bpp(-2, -2, 10, 8, 8, 6, 24, 24)
+            .expect("clamped rect should be valid");
+        assert_eq!(
+            plan,
+            ClampedCopy24 {
+                x_bytes: 0,
+                top: 0,
+                row_bytes: 8 * 3,
+                height: 6,
+            }
+        );
+    }
+
+    #[test]
+    fn clamp_copy_rect_rejects_invalid_dimensions_offscreen_and_small_stride() {
+        // Non-positive buffer dimensions.
+        assert!(clamp_copy_rect_24bpp(0, 0, 1, 1, 0, 10, 32, 32).is_none());
+        assert!(clamp_copy_rect_24bpp(0, 0, 1, 1, 10, -5, 32, 32).is_none());
+        // Completely outside buffer.
+        assert!(clamp_copy_rect_24bpp(-10, -10, -1, -1, 10, 10, 32, 32).is_none());
+        assert!(clamp_copy_rect_24bpp(10, 0, 15, 5, 10, 10, 32, 32).is_none());
+        // Inverted rect.
+        assert!(clamp_copy_rect_24bpp(5, 2, 3, 4, 10, 10, 32, 32).is_none());
+        // Stride smaller than clamped row extent.
+        assert!(clamp_copy_rect_24bpp(0, 0, 3, 1, 10, 10, 9, 32).is_none());
+        assert!(clamp_copy_rect_24bpp(0, 0, 3, 1, 10, 10, 32, 9).is_none());
     }
 
     #[test]
@@ -900,27 +1031,30 @@ unsafe fn draw_band_rect(ov: &Overlay, l: i32, t: i32, r: i32, b: i32) {
 /// Restore the label area from the clean master.
 unsafe fn restore_label_area(ov: &mut Overlay) {
     let (l, t, r, b) = ov.label_rect;
-    if l == NOT_SET {
-        return;
-    }
-    let w = r - l + 1;
-    let h = b - t + 1;
-    if w <= 0 || h <= 0 {
-        return;
-    }
-    // Copy master pixels back into the work DIB.
-    let src = (ov.master_bits as *const u8).add((t as usize) * ov.master_stride + (l as usize) * 3);
-    let dst = ov
-        .work_bits_ptr
-        .add((t as usize) * ov.work_stride + (l as usize) * 3);
-    for row in 0..h as usize {
-        std::ptr::copy_nonoverlapping(
-            src.add(row * ov.master_stride),
-            dst.add(row * ov.work_stride),
-            (w as usize) * 3,
-        );
-    }
     ov.label_rect = (NOT_SET, NOT_SET, NOT_SET, NOT_SET);
+    if l == NOT_SET || ov.master_bits == 0 || ov.work_bits_ptr.is_null() {
+        return;
+    }
+    let Some(plan) = clamp_copy_rect_24bpp(
+        l,
+        t,
+        r,
+        b,
+        ov.desktop.width,
+        ov.desktop.height,
+        ov.master_stride,
+        ov.work_stride,
+    ) else {
+        return;
+    };
+    // Copy master pixels back into the work DIB (offsets validated by plan).
+    let src_base = ov.master_bits as *const u8;
+    for row in 0..plan.height {
+        let y = plan.top + row;
+        let src = src_base.add(y * ov.master_stride + plan.x_bytes);
+        let dst = ov.work_bits_ptr.add(y * ov.work_stride + plan.x_bytes);
+        std::ptr::copy_nonoverlapping(src, dst, plan.row_bytes);
+    }
 }
 
 /// Size label: "W x H" outside the selection, pale-yellow background,
