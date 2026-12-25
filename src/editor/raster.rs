@@ -301,7 +301,7 @@ impl Canvas {
                 }
             }
             xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            for pair in xs.chunks_exact(2) {
+            for pair in xs.as_chunks::<2>().0 {
                 let l = pair[0].ceil() as i64;
                 let r = pair[1].floor() as i64;
                 for x in l..=r {
@@ -900,8 +900,8 @@ impl Canvas {
                             n += 1;
                         }
                     }
-                    if n > 0 {
-                        let ar = (sr / n) as u8;
+                    if let Some(ar) = sr.checked_div(n) {
+                        let ar = ar as u8;
                         let ag = (sg / n) as u8;
                         let ab = (sb / n) as u8;
                         for yy in by..ey {
@@ -1232,7 +1232,7 @@ pub fn selection_mask(shape: u8, pts: &[(f32, f32)], w: usize, h: usize) -> Vec<
                     }
                 }
                 xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                for pair in xs.chunks_exact(2) {
+                for pair in xs.as_chunks::<2>().0 {
                     let l = pair[0].ceil() as i64;
                     let r = pair[1].floor() as i64;
                     for x in l..=r {

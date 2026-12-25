@@ -403,7 +403,7 @@ fn paint_overlay(st: &FixedState) {
 
         // Draw crisp red frame around the fixed-size box.
         let pen_w = if st.dpi >= 192 { 3 } else { 2 };
-        let pen = CreatePen(PS_SOLID as i32, pen_w, FRAME_COLOR);
+        let pen = CreatePen(PS_SOLID, pen_w, FRAME_COLOR);
         if !pen.is_null() {
             let old_pen = SelectObject(st.work.dc(), pen as _);
             let old_brush = SelectObject(st.work.dc(), GetStockObject(NULL_BRUSH));

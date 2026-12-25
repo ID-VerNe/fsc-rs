@@ -335,7 +335,7 @@ impl Board {
         let pixels = self.pixels.as_mut().unwrap();
         let mut out = vec![0u8; (nw * nh * 4) as usize];
         // Fill the whole new canvas with the background colour.
-        for p in out.chunks_exact_mut(4) {
+        for p in out.as_chunks_mut::<4>().0 {
             p.copy_from_slice(&fill);
         }
         // Paste the old image at the anchored position, clipped to the new
