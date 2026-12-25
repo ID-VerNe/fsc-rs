@@ -157,6 +157,10 @@ pub struct Board {
     pub zoom: f32,
     /// View origin in image px.
     pub scroll: Vec2,
+    /// Fit mode: the whole image is scaled to the live canvas and stays
+    /// fitted across resizes until a manual zoom (button, key, Ctrl+wheel)
+    /// takes over.
+    pub fit: bool,
     /// Canvas-local offset of image pixel (0,0), recorded from the host's
     /// shared layout each frame. Painting and hit-testing must share this
     /// origin (issue #10). Default `ZERO` keeps the pre-fix behaviour for
@@ -385,6 +389,7 @@ impl Board {
             state: State::Idle,
             zoom: 100.0,
             scroll: Vec2::ZERO,
+            fit: false,
             origin: Pos2::ZERO,
             pixels_per_point: 1.0,
             next_id: 1,
@@ -1089,29 +1094,115 @@ impl Board {
 
     // --- zoom / view (spec 05 §6) ----------------------------------------
 
-    pub fn zoom_to(&mut self, percent: f32) {
-        self.zoom = percent.clamp(1.0, 1600.0);
+    /// Zoom percent that makes an `iw × ih` image fully visible inside
+    /// `viewport`, capped at 100 % so a small image is never upscaled (the
+    /// same rule as the preview window's Fit). `None` for a degenerate
+    /// image or viewport.
+    pub fn fit_percent(iw: u32, ih: u32, viewport: Vec2) -> Option<f32> {
+        if iw == 0 || ih == 0 || viewport.x <= 0.0 || viewport.y <= 0.0 {
+            return None;
+        }
+        let z = (viewport.x / iw as f32)
+            .min(viewport.y / ih as f32)
+            .min(1.0)
+            * 100.0;
+        Some(z.clamp(ZOOM_MIN, ZOOM_MAX))
     }
 
+    /// Fit the whole image into `viewport`, centred, and enter Fit mode.
+    /// The host re-runs this every frame while `fit` is set, so the image
+    /// stays fitted across window resizes and crop/expand until the user
+    /// zooms manually.
     pub fn fit(&mut self, iw: u32, ih: u32, viewport: Vec2) {
-        if iw == 0 || ih == 0 || viewport.x <= 0.0 || viewport.y <= 0.0 {
+        let Some(z) = Self::fit_percent(iw, ih, viewport) else {
             return;
-        }
-        let z = (viewport.x / iw as f32).min(viewport.y / ih as f32) * 100.0;
-        self.zoom = z.clamp(1.0, 1600.0);
+        };
+        self.zoom = z;
+        self.fit = true;
         self.scroll = Vec2::ZERO;
     }
 
-    /// Ctrl+wheel toggles Fit <-> 100 % (spec 05 §6).
-    pub fn toggle_fit_100(&mut self, iw: u32, ih: u32, viewport: Vec2) {
-        if (self.zoom - 100.0).abs() < 0.5 {
-            self.fit(iw, ih, viewport);
-        } else {
-            self.zoom_to(100.0);
-        }
+    /// Change the zoom to `percent` while keeping the image point under
+    /// `anchor` (canvas-local points) fixed on screen. Leaves Fit mode.
+    pub fn zoom_at(&mut self, percent: f32, iw: u32, ih: u32, view: Vec2, anchor: Vec2) {
+        let new_zoom = percent.clamp(ZOOM_MIN, ZOOM_MAX);
+        let old_z = (self.zoom / 100.0).max(f32::EPSILON);
+        let new_z = new_zoom / 100.0;
+        // Image pixel currently under `anchor`, via the shared layout so
+        // Fit's centring offset on the non-binding axis is accounted for.
+        let (off, _) = Self::image_layout(
+            Vec2::new(iw as f32, ih as f32),
+            self.zoom,
+            view,
+            self.scroll,
+        );
+        let anchor_img = (anchor - off) / old_z;
+        self.zoom = new_zoom;
+        self.fit = false;
+        self.scroll = anchor_img - anchor / new_z;
+        self.clamp_scroll(iw, ih, view);
     }
 
-    pub fn wheel_scroll(&mut self, lines: f32) {
-        self.scroll.y += lines * 40.0 / (self.zoom / 100.0);
+    /// Continuous zoom by `factor` (Ctrl+wheel / pinch) around `anchor`.
+    pub fn zoom_by(&mut self, factor: f32, iw: u32, ih: u32, view: Vec2, anchor: Vec2) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        self.zoom_at(self.zoom * factor, iw, ih, view, anchor);
+    }
+
+    /// Step to the next (`dir > 0`) or previous (`dir < 0`) standard zoom
+    /// stop around `anchor`; does nothing at the bounds.
+    pub fn zoom_step(&mut self, dir: i32, iw: u32, ih: u32, view: Vec2, anchor: Vec2) {
+        let Some(target) = next_zoom_step(self.zoom, dir) else {
+            return;
+        };
+        self.zoom_at(target, iw, ih, view, anchor);
+    }
+
+    /// Clamp `scroll` so the view stays over the image: `scroll` is the
+    /// image-px coordinate at the canvas' top-left, and an axis that fits
+    /// entirely inside the canvas has no scroll (it is centred by
+    /// [`Self::image_layout`]).
+    pub fn clamp_scroll(&mut self, iw: u32, ih: u32, view: Vec2) {
+        let z = (self.zoom / 100.0).max(f32::EPSILON);
+        let max_x = (iw as f32 - view.x / z).max(0.0);
+        let max_y = (ih as f32 - view.y / z).max(0.0);
+        self.scroll.x = self.scroll.x.clamp(0.0, max_x);
+        self.scroll.y = self.scroll.y.clamp(0.0, max_y);
+    }
+
+    /// Wheel scrolling in notches: `dx_lines` / `dy_lines` move the view
+    /// horizontally / vertically (positive = towards the image end).
+    pub fn wheel_scroll(&mut self, dx_lines: f32, dy_lines: f32) {
+        let z = (self.zoom / 100.0).max(f32::EPSILON);
+        self.scroll.x += dx_lines * 40.0 / z;
+        self.scroll.y += dy_lines * 40.0 / z;
+    }
+}
+
+/// Zoom bounds, percent. Fit is clamped to the same range.
+pub const ZOOM_MIN: f32 = 1.0;
+pub const ZOOM_MAX: f32 = 1600.0;
+
+/// Standard zoom stops walked by `+` / `-` and the rail zoom buttons.
+pub const ZOOM_STEPS: [f32; 15] = [
+    10.0, 25.0, 33.0, 50.0, 67.0, 75.0, 100.0, 125.0, 150.0, 200.0, 300.0, 400.0, 600.0, 800.0,
+    1600.0,
+];
+
+/// Next (`dir > 0`) or previous (`dir < 0`) standard zoom stop relative to
+/// `current`; `None` at the bound in that direction.
+pub fn next_zoom_step(current: f32, dir: i32) -> Option<f32> {
+    if dir > 0 {
+        ZOOM_STEPS.iter().copied().find(|&s| s > current + 0.5)
+    } else if dir < 0 {
+        ZOOM_STEPS
+            .iter()
+            .rev()
+            .copied()
+            .find(|&s| s < current - 0.5)
+    } else {
+        None
     }
 }

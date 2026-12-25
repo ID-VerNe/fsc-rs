@@ -51,6 +51,42 @@ $urlWhitelist = @(
     'raw.githubusercontent.com'
 )
 
+function Test-AllowedUrl {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$RawUrl,
+        [Parameter(Mandatory = $true)]
+        [string[]]$Whitelist
+    )
+    $trimmed = $RawUrl.TrimEnd('.', ',', ';', ')', '。', '，', '）')
+    [System.Uri]$uri = $null
+    if (-not [System.Uri]::TryCreate($trimmed, [System.UriKind]::Absolute, [ref]$uri)) {
+        return $false
+    }
+    if ($uri.Scheme -ne 'https') {
+        return $false
+    }
+    if (-not [string]::IsNullOrEmpty($uri.UserInfo)) {
+        return $false
+    }
+    $hostName = $uri.DnsSafeHost.ToLowerInvariant().TrimEnd('.')
+    if ([string]::IsNullOrWhiteSpace($hostName)) {
+        return $false
+    }
+    foreach ($entry in $Whitelist) {
+        $wl = $entry.ToLowerInvariant().TrimEnd('.')
+        if ($hostName -eq $wl) {
+            return $true
+        }
+        [System.Net.IPAddress]$ip = $null
+        $isIp = [System.Net.IPAddress]::TryParse($wl, [ref]$ip)
+        if (-not $isIp -and $wl.Contains('.') -and $hostName.EndsWith(".$wl")) {
+            return $true
+        }
+    }
+    return $false
+}
+
 $repoRoot = (& git rev-parse --show-toplevel).Trim()
 Push-Location -LiteralPath $repoRoot
 try {
@@ -135,18 +171,8 @@ foreach ($rel in $files) {
         $violations++
     }
     foreach ($m in [regex]::Matches($text, $urlRegex)) {
-        $url = $m.Value.TrimEnd('.', ',', ';', ')')
-        $hostName = $url
-        if ($hostName -match '://') { $hostName = ($hostName -split '://', 2)[1] }
-        if ($hostName -match '/') { $hostName = ($hostName -split '/', 2)[0] }
-        $hostOk = $false
-        foreach ($wl in $urlWhitelist) {
-            if ($hostName -eq $wl -or $hostName.EndsWith(".$wl") -or $hostName.EndsWith($wl)) {
-                $hostOk = $true
-                break
-            }
-        }
-        if (-not $hostOk) {
+        $url = $m.Value.TrimEnd('.', ',', ';', ')', '。', '，', '）')
+        if (-not (Test-AllowedUrl -RawUrl $url -Whitelist $urlWhitelist)) {
             Write-Output "POLICY: ${rel}: 内容命中非白名单域名: $url"
             $violations++
             break
