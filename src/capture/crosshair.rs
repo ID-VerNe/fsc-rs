@@ -247,7 +247,7 @@ fn paint_crosshair(st: &CrosshairState) {
         let lx = st.cursor.x - st.desktop.left;
         let ly = st.cursor.y - st.desktop.top;
         let pen_w = if st.thin { 1 } else { 2 };
-        let pen = CreatePen(PS_SOLID as i32, pen_w, LINE_COLOR);
+        let pen = CreatePen(PS_SOLID, pen_w, LINE_COLOR);
         if !pen.is_null() {
             let old_pen = SelectObject(hdc, pen as _);
             MoveToEx(hdc, 0, ly, ptr::null_mut());

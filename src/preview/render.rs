@@ -841,7 +841,7 @@ pub(super) unsafe fn make_dib(mem_dc: HDC, w: i32, h: i32) -> (HBITMAP, *mut u8)
     let Some((hbmp, bits)) = crate::win32_gdi::create_top_down_dib(w, h, 32) else {
         return (std::ptr::null_mut(), std::ptr::null_mut());
     };
-    SelectObject(mem_dc, hbmp as *mut std::ffi::c_void);
+    SelectObject(mem_dc, hbmp);
     (hbmp, bits)
 }
 

@@ -1287,7 +1287,12 @@ fn composite_region_over_base(
         let dst_row = &mut comp[dst_off..dst_off + row_bytes];
         dst_row.copy_from_slice(&base[src_off..src_off + row_bytes]);
         let src_row = &canvas.data[src_off..src_off + row_bytes];
-        for (dst, src_px) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
+        for (dst, src_px) in dst_row
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(src_row.as_chunks::<4>().0.iter())
+        {
             let sa = src_px[3] as f32 / 255.0;
             if sa >= 0.999 {
                 dst.copy_from_slice(src_px);
@@ -1421,7 +1426,12 @@ mod local_composite_tests {
 
     fn full_composite_reference(canvas: &Canvas, base: &[u8]) -> Vec<u8> {
         let mut comp = base.to_vec();
-        for (dst, src_px) in comp.chunks_exact_mut(4).zip(canvas.data.chunks_exact(4)) {
+        for (dst, src_px) in comp
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(canvas.data.as_chunks::<4>().0.iter())
+        {
             let sa = src_px[3] as f32 / 255.0;
             if sa >= 0.999 {
                 dst.copy_from_slice(src_px);
