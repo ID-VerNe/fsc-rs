@@ -971,22 +971,33 @@ impl Page {
                 } else {
                     font_px * 1.2
                 };
-                let lines: Vec<&str> = edit.draft.split('\n').collect();
-                let line_idx = lines.len().saturating_sub(1);
-                let last_line = lines.last().copied().unwrap_or("");
-                let last_w = ui.fonts_mut(|f| {
+                let (line_idx, before_cursor, full_line) = edit.caret_line_context();
+                let before_w = ui.fonts_mut(|f| {
                     f.layout_no_wrap(
-                        last_line.to_owned(),
+                        before_cursor.to_owned(),
                         egui::FontId::proportional(font_px),
                         Color32::WHITE,
                     )
                     .size()
                     .x
                 });
+                let full_w = if before_cursor.len() == full_line.len() {
+                    before_w
+                } else {
+                    ui.fonts_mut(|f| {
+                        f.layout_no_wrap(
+                            full_line.to_owned(),
+                            egui::FontId::proportional(font_px),
+                            Color32::WHITE,
+                        )
+                        .size()
+                        .x
+                    })
+                };
                 let caret_x = match obj.text.align {
-                    model::Align::Left => sr.min.x + pad + last_w,
-                    model::Align::Center => sr.center().x + last_w * 0.5,
-                    model::Align::Right => sr.max.x - pad,
+                    model::Align::Left => sr.min.x + pad + before_w,
+                    model::Align::Center => sr.center().x - full_w * 0.5 + before_w,
+                    model::Align::Right => sr.max.x - pad - full_w + before_w,
                 }
                 .clamp(sr.min.x + 2.0, (sr.max.x - 2.0).max(sr.min.x + 2.0));
                 let caret_y = sr.min.y + pad + (line_idx as f32) * line_h;

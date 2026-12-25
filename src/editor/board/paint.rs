@@ -47,13 +47,50 @@ pub(super) fn rects_intersect(a: Rect, b: Rect) -> bool {
     !(a.max.x < b.min.x || a.min.x > b.max.x || a.max.y < b.min.y || a.min.y > b.max.y)
 }
 
+/// Lock a box drag endpoint to a 1:1 square anchored at `from`, preserving
+/// negative drag directions.
+fn constrain_square(from: Pos2, to: Pos2) -> Pos2 {
+    let dx = to.x - from.x;
+    let dy = to.y - from.y;
+    let side = dx.abs().max(dy.abs());
+    let sx = if dx < 0.0 { -1.0 } else { 1.0 };
+    let sy = if dy < 0.0 { -1.0 } else { 1.0 };
+    Pos2::new(from.x + sx * side, from.y + sy * side)
+}
+
+/// Snap a line drag endpoint to the nearest 45-degree angle while preserving
+/// the drag length. Zero-length drags return `from` without producing `NaN`.
+fn snap_line_45(from: Pos2, to: Pos2) -> Pos2 {
+    let dx = to.x - from.x;
+    let dy = to.y - from.y;
+    let len = dx.hypot(dy);
+    if len <= f32::EPSILON {
+        return from;
+    }
+    let octant = (dy.atan2(dx) / std::f32::consts::FRAC_PI_4)
+        .round()
+        .rem_euclid(8.0) as u8;
+    let d = std::f32::consts::FRAC_1_SQRT_2;
+    let (ux, uy) = match octant {
+        0 => (1.0, 0.0),
+        1 => (d, d),
+        2 => (0.0, 1.0),
+        3 => (-d, d),
+        4 => (-1.0, 0.0),
+        5 => (-d, -d),
+        6 => (0.0, -1.0),
+        _ => (d, -d),
+    };
+    Pos2::new(from.x + ux * len, from.y + uy * len)
+}
+
 /// Shape the object takes while it is being dragged out.
 ///
 /// Switches on the *kind* the tool creates, not on the tool id: several
 /// tool ids share a kind (Rectangle1/Rectangle2, Ellipse1/Ellipse2,
 /// Line/LLine/PLine), and switching on the tool made the second variant of
 /// each pair fall through to the point-list branch.
-pub(super) fn apply_create(o: &mut DrawObject, from: Pos2, to: Pos2, tool: Tool) {
+pub(super) fn apply_create(o: &mut DrawObject, from: Pos2, to: Pos2, tool: Tool, constrain: bool) {
     match o.kind {
         Kind::Rect
         | Kind::Ellipse
@@ -64,6 +101,11 @@ pub(super) fn apply_create(o: &mut DrawObject, from: Pos2, to: Pos2, tool: Tool)
         | Kind::Highlighter
         | Kind::Bracket
         | Kind::Magnifier => {
+            let to = if constrain && matches!(o.kind, Kind::Rect | Kind::Ellipse) {
+                constrain_square(from, to)
+            } else {
+                to
+            };
             o.geom = Geom::Box {
                 l: from.x.min(to.x),
                 t: from.y.min(to.y),
@@ -91,6 +133,11 @@ pub(super) fn apply_create(o: &mut DrawObject, from: Pos2, to: Pos2, tool: Tool)
             };
         }
         Kind::Line | Kind::Arrow | Kind::LineMarker => {
+            let to = if constrain {
+                snap_line_45(from, to)
+            } else {
+                to
+            };
             o.geom = Geom::Points {
                 pts: vec![from, to],
                 closed: false,

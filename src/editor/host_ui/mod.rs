@@ -763,8 +763,9 @@ impl Page {
                         let filtered: String = s.chars().filter(|&c| !c.is_control()).collect();
                         if !filtered.is_empty() {
                             if let Some(edit) = self.board.text_edit.as_mut() {
-                                edit.draft.push_str(&filtered);
-                                typed = true;
+                                if edit.insert_str(&filtered) {
+                                    typed = true;
+                                }
                             }
                         }
                     }
@@ -772,8 +773,9 @@ impl Page {
                         let normalized = s.replace("\r\n", "\n").replace('\r', "\n");
                         if !normalized.is_empty() {
                             if let Some(edit) = self.board.text_edit.as_mut() {
-                                edit.draft.push_str(&normalized);
-                                typed = true;
+                                if edit.insert_str(&normalized) {
+                                    typed = true;
+                                }
                             }
                         }
                     }
@@ -787,8 +789,36 @@ impl Page {
                         match key {
                             egui::Key::Backspace => {
                                 if let Some(edit) = self.board.text_edit.as_mut() {
-                                    edit.draft.pop();
-                                    typed = true;
+                                    if edit.backspace() {
+                                        typed = true;
+                                    }
+                                }
+                            }
+                            egui::Key::Delete => {
+                                if let Some(edit) = self.board.text_edit.as_mut() {
+                                    if edit.delete_forward() {
+                                        typed = true;
+                                    }
+                                }
+                            }
+                            egui::Key::ArrowLeft => {
+                                if let Some(edit) = self.board.text_edit.as_mut() {
+                                    edit.move_left();
+                                }
+                            }
+                            egui::Key::ArrowRight => {
+                                if let Some(edit) = self.board.text_edit.as_mut() {
+                                    edit.move_right();
+                                }
+                            }
+                            egui::Key::Home => {
+                                if let Some(edit) = self.board.text_edit.as_mut() {
+                                    edit.move_home();
+                                }
+                            }
+                            egui::Key::End => {
+                                if let Some(edit) = self.board.text_edit.as_mut() {
+                                    edit.move_end();
                                 }
                             }
                             egui::Key::Enter => {
@@ -796,7 +826,7 @@ impl Page {
                                     self.board.commit_text_edit();
                                     typed = true;
                                 } else if let Some(edit) = self.board.text_edit.as_mut() {
-                                    edit.draft.push('\n');
+                                    edit.insert_char('\n');
                                     typed = true;
                                 }
                             }
@@ -1290,7 +1320,10 @@ impl Page {
                 .or_else(|| c_resp.interact_pointer_pos())
             {
                 let local = (p - canvas_rect.min).to_pos2();
-                if self.board.on_pointer_drag(local) {
+                if self
+                    .board
+                    .on_pointer_drag_with_modifiers(local, shift || ctrl)
+                {
                     self.mark_annot_dirty();
                 }
             }
