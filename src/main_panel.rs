@@ -347,18 +347,28 @@ fn panel_focus_rect(item: PanelFocusItem, m: &PanelMetrics) -> RECT {
                 bottom: m.toolbar_top + m.btn,
             }
         }
-        PanelFocusItem::Minimize => RECT {
-            left: m.panel_w - 44,
-            top: 2,
-            right: m.panel_w - 22,
-            bottom: m.header_h - 2,
-        },
-        PanelFocusItem::Close => RECT {
-            left: m.panel_w - 22,
-            top: 2,
-            right: m.panel_w - 1,
-            bottom: m.header_h - 2,
-        },
+        PanelFocusItem::Minimize => {
+            let r = minimize_button_rect(m);
+            let inset_x = scale_i32(1, m.dpi).max(1);
+            let inset_y = scale_i32(2, m.dpi).max(1);
+            RECT {
+                left: r.left + inset_x,
+                top: r.top + inset_y,
+                right: r.right - inset_x,
+                bottom: r.bottom - inset_y,
+            }
+        }
+        PanelFocusItem::Close => {
+            let r = close_button_rect(m);
+            let inset_x = scale_i32(1, m.dpi).max(1);
+            let inset_y = scale_i32(2, m.dpi).max(1);
+            RECT {
+                left: r.left + inset_x,
+                top: r.top + inset_y,
+                right: r.right - inset_x,
+                bottom: r.bottom - inset_y,
+            }
+        }
     }
 }
 
@@ -1400,18 +1410,58 @@ unsafe fn line(hdc: *mut core::ffi::c_void, x0: i32, y0: i32, x1: i32, y1: i32) 
     LineTo(hdc, x1, y1);
 }
 
-/// Vector approximations of the DFM `ImageList1` glyphs, drawn at 16×16.
-/// This keeps the panel crisp at 100/125/150 % without shipping a bitmap
-/// that would have to be resampled.
+/// Map a coordinate `v` on the 16-unit icon reference grid to `[0, size]`,
+/// rounding half away from zero. At `size == 16` (96 DPI Small tier) this is
+/// the identity map so baseline icons stay pixel-identical.
+const fn icon_coord(v: i32, size: i32) -> i32 {
+    let s = if size < 1 { 1 } else { size };
+    if s == 16 {
+        return v;
+    }
+    let num = v as i64 * s as i64;
+    let scaled = if num >= 0 {
+        ((num + 8) / 16) as i32
+    } else {
+        ((num - 8) / 16) as i32
+    };
+    if scaled < 0 {
+        0
+    } else if scaled > s {
+        s
+    } else {
+        scaled
+    }
+}
+
+/// Scale the 1-px reference stroke thickness for Main Panel icons to `dpi`,
+/// clamping to at least 1 physical pixel.
+const fn icon_stroke_width(dpi: u32) -> i32 {
+    let w = scale_i32(1, dpi);
+    if w < 1 {
+        1
+    } else {
+        w
+    }
+}
+
+/// Vector approximations of the DFM `ImageList1` glyphs, defined on a 16×16
+/// reference grid and scaled proportionally to `m.icon` physical pixels with
+/// DPI-scaled stroke thickness from `m.dpi`.
 unsafe fn icon(
     hdc: *mut core::ffi::c_void,
     cmd: i32,
     x: i32,
     y: i32,
+    m: &PanelMetrics,
     ink: u32,
     pal: &PanelPalette,
 ) {
-    let pen = CreatePen(PS_SOLID, 1, ink);
+    let size = m.icon;
+    let stroke = icon_stroke_width(m.dpi);
+    let px = |v: i32| x + icon_coord(v, size);
+    let py = |v: i32| y + icon_coord(v, size);
+
+    let pen = CreatePen(PS_SOLID, stroke, ink);
     let old = SelectObject(hdc, pen as *mut _);
     let hollow = windows_sys::Win32::Graphics::Gdi::GetStockObject(
         windows_sys::Win32::Graphics::Gdi::NULL_BRUSH,
@@ -1422,121 +1472,122 @@ unsafe fn icon(
         CMD_OPEN_FILE => {
             // Folder with a rising arrow.
             let mut p = [
-                POINT { x: x + 1, y: y + 5 },
-                POINT { x: x + 6, y: y + 5 },
-                POINT { x: x + 7, y: y + 3 },
+                POINT { x: px(1), y: py(5) },
+                POINT { x: px(6), y: py(5) },
+                POINT { x: px(7), y: py(3) },
                 POINT {
-                    x: x + 14,
-                    y: y + 3,
+                    x: px(14),
+                    y: py(3),
                 },
                 POINT {
-                    x: x + 14,
-                    y: y + 13,
+                    x: px(14),
+                    y: py(13),
                 },
                 POINT {
-                    x: x + 1,
-                    y: y + 13,
+                    x: px(1),
+                    y: py(13),
                 },
             ];
             Polygon(hdc, p.as_mut_ptr(), p.len() as i32);
-            line(hdc, x + 8, y + 12, x + 8, y + 6);
-            line(hdc, x + 8, y + 6, x + 5, y + 9);
-            line(hdc, x + 8, y + 6, x + 11, y + 9);
+            line(hdc, px(8), py(12), px(8), py(6));
+            line(hdc, px(8), py(6), px(5), py(9));
+            line(hdc, px(8), py(6), px(11), py(9));
         }
         CMD_ACTIVE_WINDOW | CMD_WINDOW_OBJECT => {
-            windows_sys::Win32::Graphics::Gdi::Rectangle(hdc, x + 1, y + 3, x + 14, y + 13);
-            line(hdc, x + 1, y + 6, x + 14, y + 6);
+            windows_sys::Win32::Graphics::Gdi::Rectangle(hdc, px(1), py(3), px(14), py(13));
+            line(hdc, px(1), py(6), px(14), py(6));
             if cmd == CMD_ACTIVE_WINDOW {
                 let blue = CreateSolidBrush(rgb(0, 80, 200));
                 let b = SelectObject(hdc, blue as *mut _);
-                windows_sys::Win32::Graphics::Gdi::Rectangle(hdc, x + 2, y + 4, x + 13, y + 6);
+                windows_sys::Win32::Graphics::Gdi::Rectangle(hdc, px(2), py(4), px(13), py(6));
                 SelectObject(hdc, b);
                 DeleteObject(blue as *mut _);
             } else {
-                line(hdc, x + 2, y + 8, x + 5, y + 8);
-                line(hdc, x + 2, y + 10, x + 5, y + 10);
+                line(hdc, px(2), py(8), px(5), py(8));
+                line(hdc, px(2), py(10), px(5), py(10));
             }
         }
         CMD_RECTANGLE => {
+            // Win32 GDI cosmetic PS_DOT pens only draw dotted at width 1.
             let dot = CreatePen(PS_DOT, 1, ink);
             let oldp = SelectObject(hdc, dot as *mut _);
-            windows_sys::Win32::Graphics::Gdi::Rectangle(hdc, x + 1, y + 4, x + 14, y + 12);
+            windows_sys::Win32::Graphics::Gdi::Rectangle(hdc, px(1), py(4), px(14), py(12));
             SelectObject(hdc, oldp);
             DeleteObject(dot as *mut _);
         }
         CMD_FREEHAND => {
             let mut p = [
                 POINT {
-                    x: x + 1,
-                    y: y + 11,
+                    x: px(1),
+                    y: py(11),
                 },
-                POINT { x: x + 4, y: y + 6 },
-                POINT { x: x + 7, y: y + 9 },
+                POINT { x: px(4), y: py(6) },
+                POINT { x: px(7), y: py(9) },
                 POINT {
-                    x: x + 11,
-                    y: y + 3,
-                },
-                POINT {
-                    x: x + 14,
-                    y: y + 7,
+                    x: px(11),
+                    y: py(3),
                 },
                 POINT {
-                    x: x + 12,
-                    y: y + 12,
+                    x: px(14),
+                    y: py(7),
                 },
                 POINT {
-                    x: x + 7,
-                    y: y + 14,
+                    x: px(12),
+                    y: py(12),
                 },
                 POINT {
-                    x: x + 3,
-                    y: y + 12,
+                    x: px(7),
+                    y: py(14),
                 },
                 POINT {
-                    x: x + 1,
-                    y: y + 11,
+                    x: px(3),
+                    y: py(12),
+                },
+                POINT {
+                    x: px(1),
+                    y: py(11),
                 },
             ];
             windows_sys::Win32::Graphics::Gdi::Polyline(hdc, p.as_mut_ptr(), p.len() as i32);
         }
         CMD_FULL_SCREEN => {
-            windows_sys::Win32::Graphics::Gdi::Rectangle(hdc, x + 1, y + 3, x + 14, y + 13);
-            line(hdc, x + 4, y + 6, x + 7, y + 6);
-            line(hdc, x + 4, y + 6, x + 4, y + 9);
-            line(hdc, x + 11, y + 10, x + 8, y + 10);
-            line(hdc, x + 11, y + 10, x + 11, y + 7);
+            windows_sys::Win32::Graphics::Gdi::Rectangle(hdc, px(1), py(3), px(14), py(13));
+            line(hdc, px(4), py(6), px(7), py(6));
+            line(hdc, px(4), py(6), px(4), py(9));
+            line(hdc, px(11), py(10), px(8), py(10));
+            line(hdc, px(11), py(10), px(11), py(7));
         }
         CMD_SCROLLING => {
-            windows_sys::Win32::Graphics::Gdi::Rectangle(hdc, x + 2, y + 1, x + 13, y + 14);
+            windows_sys::Win32::Graphics::Gdi::Rectangle(hdc, px(2), py(1), px(13), py(14));
             for i in 0..3 {
-                line(hdc, x + 4, y + 4 + i * 2, x + 11, y + 4 + i * 2);
+                line(hdc, px(4), py(4 + i * 2), px(11), py(4 + i * 2));
             }
-            line(hdc, x + 7, y + 10, x + 7, y + 12);
-            line(hdc, x + 7, y + 12, x + 5, y + 10);
-            line(hdc, x + 7, y + 12, x + 9, y + 10);
+            line(hdc, px(7), py(10), px(7), py(12));
+            line(hdc, px(7), py(12), px(5), py(10));
+            line(hdc, px(7), py(12), px(9), py(10));
         }
         CMD_FIXED_REGION => {
-            windows_sys::Win32::Graphics::Gdi::Rectangle(hdc, x + 2, y + 3, x + 13, y + 13);
-            line(hdc, x + 4, y + 5, x + 7, y + 5);
-            line(hdc, x + 4, y + 5, x + 4, y + 8);
-            line(hdc, x + 11, y + 11, x + 8, y + 11);
-            line(hdc, x + 11, y + 11, x + 11, y + 8);
+            windows_sys::Win32::Graphics::Gdi::Rectangle(hdc, px(2), py(3), px(13), py(13));
+            line(hdc, px(4), py(5), px(7), py(5));
+            line(hdc, px(4), py(5), px(4), py(8));
+            line(hdc, px(11), py(11), px(8), py(11));
+            line(hdc, px(11), py(11), px(11), py(8));
         }
         CMD_MAGNIFIER => {
-            GdiEllipse(hdc, x + 2, y + 2, x + 11, y + 11);
-            line(hdc, x + 10, y + 10, x + 14, y + 14);
+            GdiEllipse(hdc, px(2), py(2), px(11), py(11));
+            line(hdc, px(10), py(10), px(14), py(14));
         }
         CMD_PICKER => {
-            line(hdc, x + 3, y + 13, x + 11, y + 5);
-            line(hdc, x + 6, y + 8, x + 10, y + 12);
-            line(hdc, x + 11, y + 5, x + 13, y + 3);
-            line(hdc, x + 12, y + 2, x + 14, y + 4);
+            line(hdc, px(3), py(13), px(11), py(5));
+            line(hdc, px(6), py(8), px(10), py(12));
+            line(hdc, px(11), py(5), px(13), py(3));
+            line(hdc, px(12), py(2), px(14), py(4));
         }
         CMD_OUTPUT => {
-            GdiEllipse(hdc, x + 1, y + 2, x + 14, y + 13);
+            GdiEllipse(hdc, px(1), py(2), px(14), py(13));
             let w = CreateSolidBrush(pal.btn_bg);
             let b = SelectObject(hdc, w as *mut _);
-            GdiEllipse(hdc, x + 5, y + 7, x + 10, y + 11);
+            GdiEllipse(hdc, px(5), py(7), px(10), py(11));
             SelectObject(hdc, b);
             DeleteObject(w as *mut _);
             let dots = if is_high_contrast() {
@@ -1557,7 +1608,7 @@ unsafe fn icon(
             for (dx, dy, c) in dots {
                 let br = CreateSolidBrush(c);
                 let b = SelectObject(hdc, br as *mut _);
-                GdiEllipse(hdc, x + dx - 1, y + dy - 1, x + dx + 1, y + dy + 1);
+                GdiEllipse(hdc, px(dx - 1), py(dy - 1), px(dx + 1), py(dy + 1));
                 SelectObject(hdc, b);
                 DeleteObject(br as *mut _);
             }
@@ -1566,13 +1617,13 @@ unsafe fn icon(
             for i in 0..3 {
                 let br = CreateSolidBrush(ink);
                 let b = SelectObject(hdc, br as *mut _);
-                GdiEllipse(hdc, x + 3 + i * 4, y + 7, x + 5 + i * 4, y + 9);
+                GdiEllipse(hdc, px(3 + i * 4), py(7), px(5 + i * 4), py(9));
                 SelectObject(hdc, b);
                 DeleteObject(br as *mut _);
             }
         }
         _ => {
-            windows_sys::Win32::Graphics::Gdi::Rectangle(hdc, x + 3, y + 3, x + 13, y + 13);
+            windows_sys::Win32::Graphics::Gdi::Rectangle(hdc, px(3), py(3), px(13), py(13));
         }
     }
 
@@ -1722,6 +1773,7 @@ fn paint(hwnd: HWND, m: &PanelMetrics) {
                 cmd,
                 r.left + (m.btn - m.icon) / 2,
                 r.top + (m.btn - m.icon) / 2,
+                m,
                 color,
                 &pal,
             );
@@ -2962,6 +3014,75 @@ mod tests {
             assert!(n.rect_client.right > n.rect_client.left);
             assert!(n.rect_client.bottom > n.rect_client.top);
             assert!(node_id_to_command(cid).is_some());
+        }
+    }
+
+    #[test]
+    fn panel_focus_rect_title_buttons_stay_within_button_bounds_across_dpi_and_tiers() {
+        for dpi in [96, 120, 144, 192] {
+            for tier in IconSize::ALL {
+                let m = panel_metrics_for_dpi(tier, dpi);
+                let min_btn = minimize_button_rect(&m);
+                let close_btn = close_button_rect(&m);
+                let min_focus = panel_focus_rect(PanelFocusItem::Minimize, &m);
+                let close_focus = panel_focus_rect(PanelFocusItem::Close, &m);
+
+                assert!(
+                    min_focus.left >= min_btn.left
+                        && min_focus.top >= min_btn.top
+                        && min_focus.right <= min_btn.right
+                        && min_focus.bottom <= min_btn.bottom
+                        && min_focus.right > min_focus.left
+                        && min_focus.bottom > min_focus.top,
+                    "minimize focus rect out of bounds at {dpi} DPI / {tier:?}"
+                );
+                assert!(
+                    close_focus.left >= close_btn.left
+                        && close_focus.top >= close_btn.top
+                        && close_focus.right <= close_btn.right
+                        && close_focus.bottom <= close_btn.bottom
+                        && close_focus.right > close_focus.left
+                        && close_focus.bottom > close_focus.top,
+                    "close focus rect out of bounds at {dpi} DPI / {tier:?}"
+                );
+                assert!(
+                    min_focus.right <= close_focus.left,
+                    "minimize and close focus rects overlap at {dpi} DPI / {tier:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn icon_coord_scales_proportionally_without_clipping_across_dpi_and_tiers() {
+        // 96-DPI Small tier (size == 16) is exact identity for every grid point.
+        for v in 0..=16 {
+            assert_eq!(icon_coord(v, 16), v);
+        }
+        assert_eq!(icon_stroke_width(96), 1);
+
+        for dpi in [96, 120, 144, 192] {
+            let stroke = icon_stroke_width(dpi);
+            assert!(stroke >= 1, "stroke must be >= 1 at {dpi} DPI");
+            for tier in IconSize::ALL {
+                let m = panel_metrics_for_dpi(tier, dpi);
+                assert_eq!(icon_coord(0, m.icon), 0);
+                assert_eq!(icon_coord(16, m.icon), m.icon);
+                let mut prev = 0;
+                for v in 0..=16 {
+                    let mapped = icon_coord(v, m.icon);
+                    assert!(
+                        (0..=m.icon).contains(&mapped),
+                        "mapped coord {mapped} outside 0..={} at {dpi} DPI / {tier:?}",
+                        m.icon
+                    );
+                    assert!(
+                        mapped >= prev,
+                        "icon_coord must be monotonic at {dpi} DPI / {tier:?}"
+                    );
+                    prev = mapped;
+                }
+            }
         }
     }
 }
