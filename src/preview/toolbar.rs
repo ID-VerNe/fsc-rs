@@ -101,6 +101,7 @@ pub(super) struct ToolRect {
 /// `client_w - 2` is dropped together with every later button in that row
 /// (truncation; no third row). The other row is laid out independently, so a
 /// short first row cannot hide a still-fitting second row.
+#[cfg(test)]
 pub(super) fn toolbar_layout(
     tier: IconSize,
     client_w: i32,
@@ -289,18 +290,19 @@ pub(super) fn active_tier() -> IconSize {
 }
 
 /// Pure tooltip layout builder for Preview: visible toolbar buttons from
-/// [`toolbar_layout`], each visible tab close `X`, and the `+` new-tab button.
-/// Truncated toolbar buttons and overflowing tabs are omitted so hidden
-/// controls never expose phantom tips.
+/// [`toolbar_layout_for_dpi`], each visible tab close `X`, and the `+` new-tab
+/// button from [`tab_strip_layout`]. Truncated toolbar buttons and overflowing
+/// tabs are omitted so hidden controls never expose phantom tips.
 pub(super) fn preview_tooltip_specs(
     tier: IconSize,
     client_w: i32,
     tab_count: usize,
+    dpi: u32,
 ) -> Vec<(u32, RECT, &'static str)> {
     let slots = Preview::toolbar_buttons();
     let tip_keys = Preview::toolbar_tooltip_keys();
     let mut out = Vec::new();
-    for r in toolbar_layout(tier, client_w, &slots) {
+    for r in toolbar_layout_for_dpi(tier, client_w, &slots, dpi) {
         out.push((
             r.idx as u32,
             RECT {
@@ -313,39 +315,13 @@ pub(super) fn preview_tooltip_specs(
         ));
     }
 
-    let tab_top = TOOLBAR_H;
-    let mut left = 6;
-    for i in 0..tab_count {
-        let w = 128;
-        if left + w > client_w - 30 {
-            break;
-        }
-        out.push((
-            100 + i as u32,
-            RECT {
-                left: left + w - 18,
-                top: tab_top + 2,
-                right: left + w,
-                bottom: tab_top + TAB_H - 1,
-            },
-            "prev.tab_close_tip",
-        ));
-        left += w + 2;
+    let tab_layout = tab_strip_layout(tab_count, client_w, dpi);
+    for slot in &tab_layout.tabs {
+        out.push((100 + slot.idx as u32, slot.close_rect, "prev.tab_close_tip"));
     }
 
-    let plus_left = left.max(6);
-    let plus_right = plus_left + 22;
-    if plus_right <= client_w {
-        out.push((
-            200,
-            RECT {
-                left: plus_left,
-                top: tab_top + 2,
-                right: plus_right,
-                bottom: tab_top + TAB_H - 1,
-            },
-            "prev.tab_new_tip",
-        ));
+    if tab_layout.plus_rect.right <= client_w {
+        out.push((200, tab_layout.plus_rect, "prev.tab_new_tip"));
     }
     out
 }

@@ -406,46 +406,27 @@ pub(super) fn default_preview_focus() -> ZoneFocus<PreviewZone, 3> {
 }
 
 /// Compute the visual tab-strip focus targets and their client-area rects.
-/// Matches the exact layout used by `paint_chrome` and `tab_click`.
-pub(super) fn tab_focus_items(tab_count: usize, client_w: i32) -> Vec<(TabFocusItem, RECT)> {
-    let tab_top = TOOLBAR_H;
-    let mut out = Vec::with_capacity(tab_count * 2 + 1);
-    let mut left = 6;
-    for i in 0..tab_count {
-        let w = 128;
-        if left + w > client_w - 30 {
-            break;
-        }
+/// Matches the exact DPI-scaled layout used by `paint_chrome` and `tab_click`.
+pub(super) fn tab_focus_items(
+    tab_count: usize,
+    client_w: i32,
+    dpi: u32,
+) -> Vec<(TabFocusItem, RECT)> {
+    let layout = tab_strip_layout(tab_count, client_w, dpi);
+    let mut out = Vec::with_capacity(layout.tabs.len() * 2 + 1);
+    for slot in &layout.tabs {
         out.push((
-            TabFocusItem::Tab(i),
+            TabFocusItem::Tab(slot.idx),
             RECT {
-                left,
-                top: tab_top + 2,
-                right: left + w - 18,
-                bottom: tab_top + TAB_H - 1,
+                left: slot.rect.left,
+                top: slot.rect.top,
+                right: slot.close_rect.left,
+                bottom: slot.rect.bottom,
             },
         ));
-        out.push((
-            TabFocusItem::CloseTab(i),
-            RECT {
-                left: left + w - 18,
-                top: tab_top + 2,
-                right: left + w,
-                bottom: tab_top + TAB_H - 1,
-            },
-        ));
-        left += w + 2;
+        out.push((TabFocusItem::CloseTab(slot.idx), slot.close_rect));
     }
-    let plus_left = left.max(6);
-    out.push((
-        TabFocusItem::NewTab,
-        RECT {
-            left: plus_left,
-            top: tab_top + 2,
-            right: plus_left + 22,
-            bottom: tab_top + TAB_H - 1,
-        },
-    ));
+    out.push((TabFocusItem::NewTab, layout.plus_rect));
     out
 }
 
@@ -523,8 +504,8 @@ pub struct Preview {
     opened_at: Option<std::time::Instant>,
     /// Native Win32 tooltip host for toolbar buttons, tab close boxes, and `+`.
     tooltip: crate::win32_tooltip::TooltipHost,
-    /// Last `(tier, lang, client_w, tab_count)` synced into `tooltip`.
-    tooltip_state: Option<(IconSize, crate::i18n::Lang, i32, usize)>,
+    /// Last `(tier, lang, client_w, tab_count, dpi)` synced into `tooltip`.
+    tooltip_state: Option<(IconSize, crate::i18n::Lang, i32, usize, u32)>,
     /// Transient status message displayed in the bottom status bar and
     /// announced to assistive technologies on copy success.
     status_message: Option<String>,
@@ -747,13 +728,14 @@ impl Preview {
         };
         let tier = active_tier();
         let lang = crate::i18n::current();
-        let specs = preview_tooltip_specs(tier, client_w, self.tabs.len());
+        let dpi = self.dpi();
+        let specs = preview_tooltip_specs(tier, client_w, self.tabs.len(), dpi);
         let entries: Vec<(u32, RECT, &str)> = specs
             .into_iter()
             .map(|(id, rect, key)| (id, rect, crate::i18n::tr(lang, key)))
             .collect();
         self.tooltip.sync(&entries);
-        self.tooltip_state = Some((tier, lang, client_w, self.tabs.len()));
+        self.tooltip_state = Some((tier, lang, client_w, self.tabs.len(), dpi));
     }
 
     pub(super) fn sync_tooltips_if_needed(&mut self) {
@@ -772,6 +754,7 @@ impl Preview {
             crate::i18n::current(),
             client_w,
             self.tabs.len(),
+            self.dpi(),
         );
         if self.tooltip_state != Some(state) {
             self.sync_tooltips();
@@ -905,7 +888,7 @@ impl Preview {
         let cw = self.client_width();
         let tb_count =
             toolbar_layout_for_dpi(active_tier(), cw, &Self::toolbar_buttons(), self.dpi()).len();
-        let tab_count = tab_focus_items(self.tabs.len(), cw).len();
+        let tab_count = tab_focus_items(self.tabs.len(), cw, self.dpi()).len();
         [tb_count, tab_count, 1]
     }
 
@@ -960,14 +943,14 @@ impl Preview {
                 false
             }
             PreviewZone::Tabs => {
-                let items = tab_focus_items(self.tabs.len(), cw);
+                let items = tab_focus_items(self.tabs.len(), cw, self.dpi());
                 let idx = self.focus.index_for(PreviewZone::Tabs);
                 if let Some(&(item, _)) = items.get(idx) {
                     match item {
                         TabFocusItem::Tab(i) => self.switch_tab(i),
                         TabFocusItem::CloseTab(i) => {
                             self.close_tab(i);
-                            let new_len = tab_focus_items(self.tabs.len(), cw).len();
+                            let new_len = tab_focus_items(self.tabs.len(), cw, self.dpi()).len();
                             if let Some(list) = self.focus.list_mut(PreviewZone::Tabs) {
                                 list.clamp(new_len);
                             }
@@ -1857,7 +1840,10 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
-            let _ = with_live_dispatch(|p| p.invalidate());
+            let _ = with_live_dispatch(|p| {
+                p.sync_tooltips();
+                p.invalidate();
+            });
             0
         }
         WM_MOUSEMOVE => {

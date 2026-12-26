@@ -860,7 +860,7 @@ fn save_all_to_base_writes_every_tab_to_disk() {
 
 #[test]
 fn tab_focus_items_include_each_tab_close_button_and_plus_in_visual_order() {
-    let items = tab_focus_items(2, 600);
+    let items = tab_focus_items(2, 600, crate::dpi::BASE_DPI);
     let kinds: Vec<_> = items.iter().map(|(k, _)| *k).collect();
     assert_eq!(
         kinds,
@@ -1065,7 +1065,7 @@ fn preview_tooltip_specs_match_toolbar_layout_and_handle_narrow_truncation() {
     for tier in IconSize::ALL {
         let client_w = 1000;
         let tabs = 3;
-        let specs = preview_tooltip_specs(tier, client_w, tabs);
+        let specs = preview_tooltip_specs(tier, client_w, tabs, crate::dpi::BASE_DPI);
         let laid = toolbar_layout(tier, client_w, &slots);
         // 16 toolbar buttons + 3 tab close X + 1 plus button.
         assert_eq!(specs.len(), laid.len() + tabs + 1);
@@ -1098,11 +1098,11 @@ fn preview_tooltip_specs_match_toolbar_layout_and_handle_narrow_truncation() {
 
     // Narrow window: truncated toolbar buttons and overflowing tabs are omitted.
     let narrow_w = 180;
-    let narrow_specs = preview_tooltip_specs(IconSize::Small, narrow_w, 5);
+    let narrow_specs = preview_tooltip_specs(IconSize::Small, narrow_w, 5, crate::dpi::BASE_DPI);
     let narrow_laid = toolbar_layout(IconSize::Small, narrow_w, &slots);
     assert!(narrow_laid.len() < slots.len());
-    // With 180 px width, 1 tab (6 + 128 = 134 <= 150) fits, second (136 + 128 > 150) does not,
-    // and plus button (136..158 <= 180) fits.
+    // With 180 px width, 1 tab (6 + 136 = 142 <= 148) fits, second does not,
+    // and plus button (144..168 <= 180) fits.
     assert_eq!(narrow_specs.len(), narrow_laid.len() + 1 + 1);
     for (_, rc, _) in &narrow_specs {
         assert!(rc.right <= narrow_w);
@@ -1662,4 +1662,114 @@ fn hit_test_handle_exposes_24px_logical_boxes_and_resolves_small_overlap() {
         hit_test_handle_in_rect(57, 50, l, t, r, b, 96),
         Some(SelHandle::N)
     );
+}
+
+#[test]
+fn preview_tooltip_specs_and_tab_focus_items_match_dpi_layouts_including_narrow_windows() {
+    let slots = Preview::toolbar_buttons();
+    for dpi in [96, 120, 144, 192] {
+        // Wide window: all toolbar buttons, visible tabs, and plus button match exactly.
+        let wide_w = crate::dpi::scale_i32(1200, dpi);
+        let tabs = 3;
+        for tier in IconSize::ALL {
+            let specs = preview_tooltip_specs(tier, wide_w, tabs, dpi);
+            let laid = toolbar_layout_for_dpi(tier, wide_w, &slots, dpi);
+            let tab_layout = tab_strip_layout(tabs, wide_w, dpi);
+            let plus_visible = usize::from(tab_layout.plus_rect.right <= wide_w);
+            assert_eq!(
+                specs.len(),
+                laid.len() + tab_layout.tabs.len() + plus_visible,
+                "tooltip count mismatch at {dpi} DPI / {tier:?}"
+            );
+
+            for (spec, btn) in specs.iter().zip(laid.iter()) {
+                assert_eq!(spec.0, btn.idx as u32);
+                assert_eq!(spec.1.left, btn.left);
+                assert_eq!(spec.1.top, btn.top);
+                assert_eq!(spec.1.right, btn.left + btn.w);
+                assert_eq!(spec.1.bottom, btn.top + btn.h);
+            }
+            for (spec, slot) in specs[laid.len()..laid.len() + tab_layout.tabs.len()]
+                .iter()
+                .zip(tab_layout.tabs.iter())
+            {
+                assert_eq!(spec.0, 100 + slot.idx as u32);
+                assert_eq!(spec.1.left, slot.close_rect.left);
+                assert_eq!(spec.1.top, slot.close_rect.top);
+                assert_eq!(spec.1.right, slot.close_rect.right);
+                assert_eq!(spec.1.bottom, slot.close_rect.bottom);
+            }
+            if plus_visible == 1 {
+                let plus_spec = specs.last().expect("plus tooltip");
+                assert_eq!(plus_spec.0, 200);
+                assert_eq!(plus_spec.1.left, tab_layout.plus_rect.left);
+                assert_eq!(plus_spec.1.top, tab_layout.plus_rect.top);
+                assert_eq!(plus_spec.1.right, tab_layout.plus_rect.right);
+                assert_eq!(plus_spec.1.bottom, tab_layout.plus_rect.bottom);
+            }
+        }
+
+        // Tab focus items match tab_strip_layout at every DPI, with tab body flush to close_rect.
+        let focus_items = tab_focus_items(tabs, wide_w, dpi);
+        let tab_layout = tab_strip_layout(tabs, wide_w, dpi);
+        assert_eq!(focus_items.len(), tab_layout.tabs.len() * 2 + 1);
+        for (i, slot) in tab_layout.tabs.iter().enumerate() {
+            let (body_kind, body_rc) = focus_items[i * 2];
+            let (close_kind, close_rc) = focus_items[i * 2 + 1];
+            assert_eq!(body_kind, TabFocusItem::Tab(slot.idx));
+            assert_eq!(body_rc.left, slot.rect.left);
+            assert_eq!(body_rc.top, slot.rect.top);
+            assert_eq!(body_rc.right, slot.close_rect.left);
+            assert_eq!(body_rc.bottom, slot.rect.bottom);
+
+            assert_eq!(close_kind, TabFocusItem::CloseTab(slot.idx));
+            assert_eq!(close_rc.left, slot.close_rect.left);
+            assert_eq!(close_rc.top, slot.close_rect.top);
+            assert_eq!(close_rc.right, slot.close_rect.right);
+            assert_eq!(close_rc.bottom, slot.close_rect.bottom);
+        }
+        let (plus_kind, plus_rc) = *focus_items.last().expect("new tab focus item");
+        assert_eq!(plus_kind, TabFocusItem::NewTab);
+        assert_eq!(plus_rc.left, tab_layout.plus_rect.left);
+        assert_eq!(plus_rc.top, tab_layout.plus_rect.top);
+        assert_eq!(plus_rc.right, tab_layout.plus_rect.right);
+        assert_eq!(plus_rc.bottom, tab_layout.plus_rect.bottom);
+
+        // Narrow window truncation: both tooltips and tab focus items match truncated layouts.
+        let narrow_w = crate::dpi::scale_i32(180, dpi);
+        let narrow_specs = preview_tooltip_specs(IconSize::Small, narrow_w, 5, dpi);
+        let narrow_laid = toolbar_layout_for_dpi(IconSize::Small, narrow_w, &slots, dpi);
+        let narrow_tabs = tab_strip_layout(5, narrow_w, dpi);
+        let narrow_plus = usize::from(narrow_tabs.plus_rect.right <= narrow_w);
+        assert!(narrow_laid.len() < slots.len());
+        assert!(narrow_tabs.tabs.len() < 5);
+        assert_eq!(
+            narrow_specs.len(),
+            narrow_laid.len() + narrow_tabs.tabs.len() + narrow_plus
+        );
+        for (_, rc, _) in &narrow_specs {
+            assert!(rc.right <= narrow_w);
+        }
+
+        let narrow_focus = tab_focus_items(5, narrow_w, dpi);
+        assert_eq!(narrow_focus.len(), narrow_tabs.tabs.len() * 2 + 1);
+    }
+}
+
+#[test]
+fn canvas_focus_rect_stays_strictly_between_dpi_chrome_bands() {
+    for dpi in [96, 120, 144, 192] {
+        let client_w = crate::dpi::scale_i32(800, dpi);
+        let client_h = crate::dpi::scale_i32(600, dpi);
+        let rc = render::canvas_focus_rect(client_w, client_h, dpi);
+        let toolbar_h = crate::dpi::scale_i32(TOOLBAR_H, dpi);
+        let tab_h = crate::dpi::scale_i32(TAB_H, dpi);
+        let status_h = crate::dpi::scale_i32(STATUS_H, dpi);
+
+        assert_eq!(rc.left, 1);
+        assert_eq!(rc.top, toolbar_h + tab_h + 1);
+        assert_eq!(rc.right, client_w - 1);
+        assert_eq!(rc.bottom, client_h - status_h - 1);
+        assert!(rc.right > rc.left && rc.bottom > rc.top);
+    }
 }
