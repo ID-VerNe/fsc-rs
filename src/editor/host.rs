@@ -12,8 +12,9 @@
 //!
 //! Measured on this machine (`examples/spike_eframe.rs`): creating an eframe
 //! window costs **205–260 ms** to its first `ui` call; re-showing an
-//! already-created one costs **22–29 ms**. So the page is spawned at process
-//! start, before any capture, and `D` pays the second number.
+//! already-created one costs **22–29 ms**. So the page is spawned once at
+//! process start, stays idle until woken on demand via `request_repaint`, and
+//! `D` pays only the re-show cost.
 //!
 //! **In-place contract** (spec 04 §6.4). The original hands the page the
 //! *live* image object and expects it to mutate that; there is no
@@ -676,7 +677,7 @@ impl Page {
     fn request_save(&mut self) {
         let env = std::env::var_os("FSC_RS_OUT").and_then(|s| s.into_string().ok());
         // The env override bypasses the dialog; without it the native
-        // save-as dialog picks the destination (parity with `preview.rs`).
+        // save-as dialog picks the destination (parity with `src/preview/`).
         let pick = if env_override(env.as_deref()).is_some() {
             None
         } else {

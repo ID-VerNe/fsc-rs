@@ -1619,7 +1619,7 @@ pub(super) fn decide_repaint_schedule(
     }
 }
 
-/// Localised context-menu label for entries not yet in `src/i18n.rs`.
+/// Localised context-menu label for entries not yet in `src/i18n/`.
 fn ctx_label(en: &'static str, zh: &'static str) -> &'static str {
     if crate::i18n::current() == crate::i18n::Lang::ZhCn {
         zh
