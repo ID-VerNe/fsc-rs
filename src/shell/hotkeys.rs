@@ -307,7 +307,41 @@ pub(super) fn build_conflict_report(failed: &[Slot]) -> String {
     out
 }
 
+/// Live OS `RegisterHotKey` status for one of the 15 hotkey slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HotkeyRegStatus {
+    #[default]
+    Unassigned,
+    Registered,
+    Failed(u32),
+}
+
 pub(super) static HOTKEY_SLOTS: Mutex<Vec<Slot>> = Mutex::new(Vec::new());
+
+/// Pure projection from registered/attempted `Slot` entries into a 15-slot
+/// status array (index `0..15` corresponds to slot `1..=15`).
+pub(super) fn slot_statuses_from_slots(slots: &[Slot]) -> [HotkeyRegStatus; 15] {
+    let mut statuses = [HotkeyRegStatus::Unassigned; 15];
+    for s in slots {
+        if (1..=15).contains(&s.id) {
+            let idx = (s.id - 1) as usize;
+            statuses[idx] = if s.registered {
+                HotkeyRegStatus::Registered
+            } else {
+                HotkeyRegStatus::Failed(s.last_error)
+            };
+        }
+    }
+    statuses
+}
+
+/// Read-only snapshot of live OS hotkey registration status for all 15 slots.
+pub(crate) fn hotkey_status_snapshot() -> [HotkeyRegStatus; 15] {
+    match HOTKEY_SLOTS.lock() {
+        Ok(guard) => slot_statuses_from_slots(&guard),
+        Err(_) => [HotkeyRegStatus::Unassigned; 15],
+    }
+}
 
 pub(super) fn register_hotkey_slots(hwnd: HWND, settings: &ProgramSettings) -> Vec<Slot> {
     let mut slots = decode_slots(settings);
@@ -330,9 +364,9 @@ pub(super) fn register_hotkey_slots(hwnd: HWND, settings: &ProgramSettings) -> V
     slots
 }
 
-pub(super) fn reload_hotkeys(hwnd: HWND, settings: &ProgramSettings) {
+pub(super) fn reload_hotkeys(hwnd: HWND, settings: &ProgramSettings) -> Vec<Slot> {
     if hwnd.is_null() {
-        return;
+        return Vec::new();
     }
     if let Ok(prev) = HOTKEY_SLOTS.lock() {
         for s in prev.iter() {
@@ -351,4 +385,5 @@ pub(super) fn reload_hotkeys(hwnd: HWND, settings: &ProgramSettings) {
     if let Ok(mut guard) = HOTKEY_SLOTS.lock() {
         *guard = slots;
     }
+    failed
 }

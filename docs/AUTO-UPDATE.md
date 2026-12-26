@@ -13,7 +13,7 @@
 触发：`push` 到 `master` 或手动 `workflow_dispatch`。步骤：
 
 1. 计算唯一的 `v<UTC+8 时间戳>`（若 tag 已存在则逐秒递增），并生成 PE 四段版本号。
-2. `cargo fmt --check`、`cargo clippy --all-targets --locked`、`cargo test --all-targets --locked`。
+2. `cargo fmt --all -- --check`、`cargo clippy --all-targets --locked`、`cargo test --all-targets --locked`。
 3. 以 `FSC_RS_RELEASE_VERSION` 构建 `target\release\fsc-rs.exe`，运行 `scripts/check-release-subsystem.ps1` 校验 GUI 子系统。
 4. 用 Inno Setup 编译 `installer/fsc-rs.iss` → `dist/fsc-rs-<ver>-setup.exe`，并打包 `dist/fsc-rs-<ver>-portable-x64.zip`。
 5. `scripts/generate_update_manifest.py` 读取仓库 secret `UPDATE_SIGNING_KEY`（Ed25519 PKCS#8 PEM）生成：

@@ -653,6 +653,10 @@ pub const EN: &[(&str, &str)] = &[
     ("settings.dest.printer", "To Printer"),
     ("settings.dest.pin", "Pin to Screen"),
     (
+        "settings.err.duplicate_hotkey",
+        "Duplicate hotkey detected. Each assigned action must use a unique shortcut.",
+    ),
+    (
         "settings.err.empty_template",
         "Filename template cannot be empty.",
     ),
@@ -680,6 +684,8 @@ pub const EN: &[(&str, &str)] = &[
     ("settings.hotkeys.list_label", "Hotkey actions:"),
     ("settings.hotkeys.modifiers_group", "Modifiers"),
     ("settings.hotkeys.none", "(None)"),
+    ("settings.hotkeys.status_failed", "[Failed]"),
+    ("settings.hotkeys.status_registered", "[Registered]"),
     ("settings.icon.large", "Large (24px)"),
     ("settings.icon.medium", "Medium (20px)"),
     ("settings.icon.small", "Small (16px)"),

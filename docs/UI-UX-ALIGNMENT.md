@@ -22,7 +22,7 @@
 2. **选项按工具/对象分页**：`current_page()` 先看单选对象（spec 06 §1.5），否则看当前工具（§1.4）。矩形/椭圆按填充态切 `Rectangle`/`Filled Rectangle`、`Oval`/`Filled Oval`，文本按矩形/椭圆框切页。
 3. **工具全部可用**：`Tool::Bracket`、`Magnifier`、`LMarker`、`Marker` 的 `implemented()` 为 true；Bracket 画八种臂布局，Magnifier 按 2–4x 采样镜头，Marker 画半透明块（Rect/Round/Oval + Border/Indent/Pixel），LMarker 画 1–60 px 半透明线（Flat/Round）。不再有占位按钮。
 4. **快捷键**：工具快捷键改为左手单手可达的字母区/数字区键位（V Select、C 选择画布、T/W/Ctrl+W 文本框、S 序号、A/Ctrl+A 线、X/2 线/箭头、R/Ctrl+R 矩形、Q/Ctrl+Q 椭圆、D/Ctrl+D 多边形、G/Ctrl+G 荧光笔、F/B/E/3/Z 其余工具），tooltip 由 `SHORTCUT_BINDINGS` 同表派生；撤销/重做 `Ctrl+Z`/`Ctrl+Shift+Z`；`Ctrl+S` 与 Enter 同义：应用并关闭回到 preview，另存为文件走「另存为…」按钮。
-5. **打开即适应窗口**：打开 Draw 页时整张图缩到画布内完整可见并居中（小图保持 1:1 不放大），Fit 状态随窗口尺寸 / 裁剪 / 扩边持续生效；手动缩放走标准档位（`+`/`-` 及左栏放大/缩小按钮）、`1` 回到 100 %、`0` 回到适应；`Ctrl+滚轮`以指针为锚点连续缩放，`Space`+左键或中键拖动平移；右列「缩放」实时显示百分比（Fit 时标注「适应」）。
+5. **打开即适应窗口**：打开 Draw 页时整张图缩到画布内完整可见并居中（小图保持 1:1 不放大），Fit 状态随窗口尺寸 / 裁剪 / 扩边持续生效；手动缩放走标准档位（`Ctrl++`/`Ctrl+-` 及左栏放大/缩小按钮）、`Ctrl+1` 回到 100 %、`Ctrl+0` 回到适应；`Ctrl+滚轮`以指针为锚点连续缩放，`Space`+左键或中键拖动平移；右列「缩放」实时显示百分比（Fit 时标注「适应」）。
 6. **画布底色**：`EditorBackgroundColor` 按 COLORREF `0x00BBGGRR` 解出，`EditorChessBoard` 打开时画 8 px 棋盘格；未设置时用 spec 04 §5.2 的 `C8C8C8`。
 7. **状态与提示**：页签标题、页内提示（Select 页的说明文字）、右列对象/选区计数、缩放读数都在固定位置，不随窗口高度漂移。
 8. **高 DPI**：所有尺寸用 egui point，1.25/1.5 缩放下按 `pixels_per_point` 统一换算；截屏与命中测试均以客户区 point 为准。
@@ -37,7 +37,7 @@
 
 | 表面 | DFM / SPEC | 当前实现 |
 | --- | --- | --- |
-| 预览外壳 | `TIMGFRAME` 994×450，`MainDock` 三条 dock、`StatusBar`、`MPanel` | `preview.rs` 顶部 98 px 两行动作带（File / Edit / Selection）+ 多标签条 + 20 px 状态条；图像区按剩余高度 Fit/居中 |
+| 预览外壳 | `TIMGFRAME` 994×450，`MainDock` 三条 dock、`StatusBar`、`MPanel` | `src/preview/` 顶部 98 px 两行动作带（File / Edit / Selection）+ 多标签条 + 20 px 状态条；图像区按剩余高度 Fit/居中 |
 | 预览动作 | Open/Save/Print/Draw/Zoom/Fit/Close + Crop/Copy/Cut/Paste/Delete | 16 个按钮：Save/Print/Draw/Copy/Cut/Paste/Close/Crop/Del/Sel/All/−/+/Fit/1:1/Width；复制/剪切写 CF_DIB，粘贴读 CF_DIB 并新建标签；裁剪/删除作用于选区；Print 走系统 PNG 打印动词 |
 | 标签 | `PageControl1` + Close/Close-other/Close-all + Ctrl+Tab | `Preview.tabs` 多个 `Tab{name,image}`；点标签切换、X 关闭、`+` 打开文件；右键 New/Next/Previous/Close/Close-other/Close-all |
 | 选区 | Pan/rect/oval/freehand/freehand2/rounded、8 handles | `SelMode` 六态 + `SelBox`；拖拽画选区，矩形/椭圆/圆角/折线轮廓，8 个 6×6 手柄；`Sel` 与右键都能切模式 |
@@ -65,7 +65,7 @@
 - `More` 打开 23 项 `TBXToolbar2` 顶层命令菜单（Open/Active/Window/Rect/Free/Full/Scroll/Fixed/Auto/Record/Focus/Magnify/Picker/Cross/Ruler/Repeat/Scan/PDF/Join/Delay/Output/Setup/Exit），所以命令一个不少，主条也不必挤成 5 行。
 - 按钮通过 `WM_USER_FSC_PANEL` 回到 shell 的 `dispatch_mode`，与热键走同一路径；捕获期间面板隐藏，预览关闭后恢复。
 - `Open` 走 `GetOpenFileNameW` + `RgbaImage::load_image`（PNG/JPEG/GIF/BMP/TIFF，与对话框过滤器一致），打开的文件进同一个预览窗口。
-- 托盘右键菜单按 `TMainPanel.TrayMenu` 重建：Minimize、7 个捕获命令、Output（12 个 Destination）、Options（Delay 0–9 / Include Mouse Pointer 等）、Open File、屏幕工具、PDF/Join、Settings、三种面板位置和 Exit；无后端的项仍显示但灰显。
+- 托盘右键菜单按 `TMainPanel.TrayMenu` 重建（实现位于 `src/shell/menu.rs`）：Minimize、捕获命令、Output（已实现的 Destination）、Options（Delay 0–9 / Include Mouse Pointer 等）、Open File、屏幕工具、Settings、面板位置、自动更新和 Exit；未实现的占位项现已从托盘、Output 与 More 菜单中隐藏（不再灰显占位）。
 - `Active` 走 `GetForegroundWindow` + `run_window_headless`，不弹出窗口选择层；所有入口最终都进同一个预览窗口。
 
 ![main-panel](img/main-panel.png)
