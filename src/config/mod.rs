@@ -1,3 +1,9 @@
+//! Configuration persistence (`fsc.db` Delphi `TPF0` codec, typed
+//! [`ProgramSettings`], local app state) and cross-platform atomic file
+//! replacement ([`atomic_write_with`] / [`atomic_write_bytes`], backed by
+//! `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH` on
+//! Windows).
+
 pub mod settings;
 pub mod state;
 pub mod tpf0;

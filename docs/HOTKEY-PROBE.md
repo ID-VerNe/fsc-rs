@@ -68,7 +68,7 @@ cargo build --release
 
 1. 打开可滚动目标（记事本 / 浏览器长页）。
 2. `Ctrl+Alt+Shift+A` 出滚动层后点击目标，等待自动下滚拼接。
-   - 观察点：是否产出拼接 PNG（`[capture] accepted WxH` / 保存调试 PNG）；拼接是否完整、有无漏段。
+   - 观察点：是否产出拼接 PNG（`[capture] accepted WxH`；如需自动保存调试 PNG，需显式开启 `FSC_RS_DEBUG_DUMP=1`，默认关闭）；拼接是否完整、有无漏段。
 3. 失败时收集：stderr（`capture cancelled` 或失败原因通道文本）、目标窗口类名 / 尺寸、截图、拼接 PNG（如有）。
 
 ### 不在本探针范围

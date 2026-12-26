@@ -22,23 +22,27 @@
 | `Home` / `End` | 滚动到左上 / 右下角 |
 | `滚轮` | 纵向滚动视图；`Shift+滚轮`（或横向触摸板）横向滚动 |
 | `Space` + 左键拖动 / 鼠标中键拖动 | 平移视图（光标变手型），不触发绘制 / 选择 |
-| `0` | 适应窗口（Fit）：整图完整可见、居中，不放大超过 100 % |
-| `1` | 视图回到 100 %（实际大小），保持视口中心不变 |
-| `+` / `=` | 放大一档（标准档位，保持视口中心不变） |
-| `-` | 缩小一档（标准档位，保持视口中心不变） |
+| `Ctrl+0` | 适应窗口（Fit）：整图完整可见、居中，不放大超过 100 % |
+| `Ctrl+1` | 视图回到 100 %（实际大小），保持视口中心不变 |
+| `Ctrl++` / `Ctrl+=` | 放大一档（标准档位，保持视口中心不变） |
+| `Ctrl+-` | 缩小一档（标准档位，保持视口中心不变） |
 | `Ctrl+滚轮` / 触控板捏合 | 连续放大 / 缩小，以鼠标指针下的图像点为锚点 |
 
 左栏缩放按钮：放大 `[+]`、缩小 `[-]`、实际大小 `[1]`、适应窗口 `[0]`；右列「缩放」实时显示当前百分比，Fit 状态显示为 `xx%（适应）`。
 
-## 确认 / 取消 / 删除 / 撤销
+## 确认 / 取消 / 删除 / 剪贴板 / 撤销
 
 | 绑定 | 行为（非文本编辑态） | 文本编辑态 |
 | --- | --- | --- |
-| `Enter` | 确认（accepted）：应用并关闭，回到 preview | 提交草稿 |
-| `Escape` | 取消（cancel）；先关闭在途选择 / 拖拽 | 取消草稿 |
-| `Delete` / `Backspace` | 删除当前选中对象 | 退格删字 |
+| `Enter` | 确认（accepted）：应用并关闭，回到 preview | 插入换行（`\n`） |
+| `Ctrl+Enter` | — | 提交草稿 |
+| `Escape` | 取消（cancel）；先依次关闭弹层 / 在途选择 / 拖拽 | 取消草稿 |
+| `Delete` / `Backspace` | 删除当前选中对象 | 删除光标前/后字符（支持 `←`/`→`/`Home`/`End` 移动 UTF-8 光标） |
 | `Ctrl+Z` | 撤销一步 | — |
 | `Ctrl+Shift+Z` | 重做一步 | — |
+| `Ctrl+C` | 复制选中对象 / 画布选区 / 整张画布到剪贴板 | — |
+| `Ctrl+X` | 剪切选中对象 / 画布选区 | — |
+| `Ctrl+V` | 粘贴已复制对象或剪贴板位图 | — |
 | `Ctrl+S` | 确认（accepted）：与 `Enter` 同义，应用并关闭回到 preview；不弹另存为对话框 | 不触发 |
 
 写文件不走快捷键：用右列「另存为…」按钮（仍会弹系统保存对话框）。
@@ -68,7 +72,7 @@
 | `3` | 括号（Bracket） | — |
 | `Z` | 放大镜（Magnifier） | — |
 
-**冲突规则**：同一 `(键, Ctrl)` 组合只能绑定一个工具，重复组合由单测 `shortcut_combinations_are_unique` 守卫；`Tool::ALL` 每个成员（含 Select 单独校验）必须在表中可达，由单测 `every_tool_is_reachable_from_a_shortcut` 守卫；键位必须落在左手可达的字母/数字区且不与页面级编辑键（`Ctrl+Z/X/C/V/S`、`0` 适应、`1` 实际大小）冲突，由单测 `tool_shortcuts_fit_one_left_hand_on_letters_and_digits` 守卫；tooltip 的 `[键]` 后缀由 `shortcut_label()` 从同一张 `SHORTCUT_BINDINGS` 派生，不再手写第二份。焦点在页内输入框（如颜色 Hex）时快捷键让位给输入，不抢字。这批键位是 egui 内部按键映射，不注册 Win32 全局热键。
+**冲突规则**：同一 `(键, Ctrl)` 组合只能绑定一个工具，重复组合由单测 `shortcut_combinations_are_unique` 守卫；`Tool::ALL` 每个成员（含 Select 单独校验）必须在表中可达，由单测 `every_tool_is_reachable_from_a_shortcut` 守卫；键位必须落在左手可达的字母/数字区且不与页面级编辑键（`Ctrl+Z/X/C/V/S`、`Ctrl+0` 适应、`Ctrl+1` 实际大小、`Ctrl++`/`Ctrl+-` 缩放）冲突，由单测 `tool_shortcuts_fit_one_left_hand_on_letters_and_digits` 与 `zoom_shortcuts_require_ctrl_modifier` 守卫；tooltip 的 `[键]` 后缀由 `shortcut_label()` 从同一张 `SHORTCUT_BINDINGS` 派生，不再手写第二份。焦点在页内输入框（如颜色 Hex、数值输入框或已聚焦控件）时快捷键让位给输入，不抢字。这批键位是 egui 内部按键映射，不注册 Win32 全局热键。（预览窗口的单键快捷键另受设置的 `SingleKeyShortcutMode` 控制，可在预览窗「查看」菜单或设置对话框的「常规」页切换。）
 
 ## 登记说明
 
