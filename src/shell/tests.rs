@@ -3,9 +3,10 @@ use super::dispatch::{
     resolve_explorer_path_from, windows_directory_with,
 };
 use super::hotkeys::{
-    mode_for_slot, mode_label, vk_label, MODE_ACTIVE_WINDOW, MODE_CROSSHAIR, MODE_FIXED_REGION,
-    MODE_FOCUS, MODE_FREEHAND, MODE_FULL_SCREEN, MODE_MAGNIFIER, MODE_PASTE_CLIPBOARD, MODE_PICKER,
-    MODE_REPEAT, MODE_RULER, MODE_SETTINGS,
+    mode_for_slot, mode_label, reload_hotkeys, slot_statuses_from_slots, vk_label,
+    MODE_ACTIVE_WINDOW, MODE_CROSSHAIR, MODE_FIXED_REGION, MODE_FOCUS, MODE_FREEHAND,
+    MODE_FULL_SCREEN, MODE_MAGNIFIER, MODE_PASTE_CLIPBOARD, MODE_PICKER, MODE_REPEAT, MODE_RULER,
+    MODE_SETTINGS,
 };
 use super::menu::{delay_menu_index, delay_secs_from_menu_index, CaptureDest};
 use super::output::{
@@ -1104,4 +1105,34 @@ fn spawn_background_save_writes_valid_png_atomically_off_thread() {
     let bytes = std::fs::read(&path).expect("read background-saved png");
     assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn slot_statuses_from_slots_maps_registered_failed_and_unassigned() {
+    let empty = slot_statuses_from_slots(&[]);
+    assert_eq!(empty, [HotkeyRegStatus::Unassigned; 15]);
+
+    let slots = vec![
+        slot(1, 1, 0x41, MODE_ACTIVE_WINDOW, true, 0),
+        slot(3, 2, 0x42, MODE_RECTANGLE, false, 1409),
+        slot(15, 4, 0x43, MODE_FOCUS, false, 0),
+        // Out-of-range IDs must be ignored without panicking.
+        slot(0, 1, 0x44, 0, true, 0),
+        slot(16, 1, 0x45, 0, false, 5),
+    ];
+    let statuses = slot_statuses_from_slots(&slots);
+    assert_eq!(statuses[0], HotkeyRegStatus::Registered);
+    assert_eq!(statuses[1], HotkeyRegStatus::Unassigned);
+    assert_eq!(statuses[2], HotkeyRegStatus::Failed(1409));
+    assert_eq!(statuses[14], HotkeyRegStatus::Failed(0));
+    for status in &statuses[3..14] {
+        assert_eq!(*status, HotkeyRegStatus::Unassigned);
+    }
+}
+
+#[test]
+fn reload_hotkeys_with_null_hwnd_returns_empty_without_panicking() {
+    let settings = ProgramSettings::default();
+    let failed = reload_hotkeys(std::ptr::null_mut(), &settings);
+    assert!(failed.is_empty());
 }

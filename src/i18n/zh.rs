@@ -635,6 +635,10 @@ pub const ZH: &[(&str, &str)] = &[
     ("settings.dest.editor", "发送到编辑器"),
     ("settings.dest.file", "保存到文件（另存为）"),
     ("settings.dest.printer", "发送到打印机"),
+    (
+        "settings.err.duplicate_hotkey",
+        "检测到重复的热键。每个已分配的操作必须使用唯一的快捷键。",
+    ),
     ("settings.err.empty_template", "文件名模板不能为空。"),
     (
         "settings.err.invalid_delay",
@@ -660,6 +664,8 @@ pub const ZH: &[(&str, &str)] = &[
     ("settings.hotkeys.list_label", "快捷键操作："),
     ("settings.hotkeys.modifiers_group", "修饰键"),
     ("settings.hotkeys.none", "（无）"),
+    ("settings.hotkeys.status_failed", "[注册失败]"),
+    ("settings.hotkeys.status_registered", "[已注册]"),
     ("settings.icon.large", "大（24px）"),
     ("settings.icon.medium", "中（20px）"),
     ("settings.icon.small", "小（16px）"),

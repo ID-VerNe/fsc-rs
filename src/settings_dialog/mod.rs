@@ -40,6 +40,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::ProgramSettings;
+use crate::shell::HotkeyRegStatus;
 
 mod controls;
 mod model;
@@ -76,6 +77,7 @@ struct DialogRuntime {
     error_label: HWND,
     bg_brush: HBRUSH,
     state: SettingsDialogState,
+    hotkey_statuses: [HotkeyRegStatus; 15],
     active_tab: usize,
     tab_pages: [Vec<HWND>; 4],
     capture: CaptureControls,
@@ -108,6 +110,8 @@ enum DeferredAction {
         hotkeys: [(u8, u8); 15],
     },
     ApplyHotkeySlotEdit {
+        tab_ctrl: HWND,
+        error_label: HWND,
         controls: HotkeyControls,
         clear: bool,
     },
@@ -118,6 +122,7 @@ enum DeferredAction {
         capture: CaptureControls,
         output: OutputControls,
         general: GeneralControls,
+        hotkeys: HotkeyControls,
     },
     DpiChanged {
         hwnd: HWND,
@@ -154,6 +159,39 @@ fn with_dlg_dispatch<R>(f: impl FnOnce(&mut DialogRuntime) -> R) -> Option<R> {
     res
 }
 
+fn clear_error_label(error_label: HWND) {
+    if !error_label.is_null() {
+        let empty = crate::i18n::wide_nul("");
+        unsafe {
+            SetWindowTextW(error_label, empty.as_ptr());
+        }
+    }
+}
+
+fn show_validation_error(
+    err: ValidationError,
+    tab_ctrl: HWND,
+    error_label: HWND,
+    focus_hwnd: HWND,
+) {
+    let target_tab = err.tab_index();
+    if let Some(ops) = with_dlg(|d| collect_tab_show_ops(d, target_tab)) {
+        apply_show_ops(&ops);
+    }
+    unsafe {
+        if !tab_ctrl.is_null() {
+            SendMessageW(tab_ctrl, TCM_SETCURSEL, target_tab, 0);
+        }
+        if !error_label.is_null() {
+            let msg = crate::i18n::wide_nul(crate::i18n::t(err.message_key()));
+            SetWindowTextW(error_label, msg.as_ptr());
+        }
+        if !focus_hwnd.is_null() {
+            SetFocus(focus_hwnd);
+        }
+    }
+}
+
 fn drain_deferred_actions() {
     loop {
         let batch: Vec<DeferredAction> = PENDING_ACTIONS.with(|q| {
@@ -173,17 +211,52 @@ fn drain_deferred_actions() {
                 DeferredAction::SyncHotkeyEditor { controls, hotkeys } => {
                     sync_hotkey_editor_controls(controls, &hotkeys);
                 }
-                DeferredAction::ApplyHotkeySlotEdit { controls, clear } => {
+                DeferredAction::ApplyHotkeySlotEdit {
+                    tab_ctrl,
+                    error_label,
+                    controls,
+                    clear,
+                } => {
                     if let Some((idx, new_val)) = read_hotkey_slot_edit(controls, clear) {
-                        let updated = with_dlg(|d| {
-                            d.state.hotkeys[idx] = new_val;
-                            d.state.hotkeys
-                        });
-                        if let Some(hotkeys) = updated {
-                            if clear {
-                                sync_hotkey_editor_controls(controls, &hotkeys);
+                        let outcome = with_dlg(|d| {
+                            let mut candidate = d.state.hotkeys;
+                            candidate[idx] = new_val;
+                            if !clear
+                                && new_val.1 != 0
+                                && matches!(
+                                    find_duplicate_hotkey(&candidate),
+                                    Some((a, b)) if a == idx || b == idx
+                                )
+                            {
+                                return Err(ValidationError::DuplicateHotkey);
                             }
-                            update_hotkey_listbox_row(controls, idx, hotkeys[idx]);
+                            if d.state.hotkeys[idx] != new_val {
+                                d.state.hotkeys[idx] = new_val;
+                                d.hotkey_statuses[idx] = HotkeyRegStatus::Unassigned;
+                            }
+                            let still_has_duplicate =
+                                find_duplicate_hotkey(&d.state.hotkeys).is_some();
+                            Ok((d.state.hotkeys, d.hotkey_statuses[idx], still_has_duplicate))
+                        });
+                        match outcome {
+                            Some(Ok((hotkeys, status, still_has_duplicate))) => {
+                                if !still_has_duplicate {
+                                    clear_error_label(error_label);
+                                }
+                                if clear {
+                                    sync_hotkey_editor_controls(controls, &hotkeys);
+                                }
+                                update_hotkey_listbox_row(controls, idx, hotkeys[idx], status);
+                            }
+                            Some(Err(err)) => {
+                                show_validation_error(
+                                    err,
+                                    tab_ctrl,
+                                    error_label,
+                                    controls.lb_hotkeys,
+                                );
+                            }
+                            None => {}
                         }
                     }
                 }
@@ -194,48 +267,42 @@ fn drain_deferred_actions() {
                     capture,
                     output,
                     general,
-                } => match read_controls_snapshot(capture, output, general) {
-                    Ok(snap) => {
-                        if !error_label.is_null() {
-                            let empty = crate::i18n::wide_nul("");
-                            unsafe {
-                                SetWindowTextW(error_label, empty.as_ptr());
+                    hotkeys,
+                } => {
+                    let validation =
+                        read_controls_snapshot(capture, output, general).and_then(|snap| {
+                            let dup =
+                                with_dlg(|d| find_duplicate_hotkey(&d.state.hotkeys)).flatten();
+                            if dup.is_some() {
+                                Err(ValidationError::DuplicateHotkey)
+                            } else {
+                                Ok(snap)
                             }
-                        }
-                        let _ = with_dlg(|d| {
-                            apply_controls_snapshot(&mut d.state, snap);
-                            d.accepted = true;
-                            d.done = true;
                         });
-                        if !hwnd.is_null() {
-                            unsafe {
-                                PostMessageW(hwnd, WM_NULL, 0, 0);
+                    match validation {
+                        Ok(snap) => {
+                            clear_error_label(error_label);
+                            let _ = with_dlg(|d| {
+                                apply_controls_snapshot(&mut d.state, snap);
+                                d.accepted = true;
+                                d.done = true;
+                            });
+                            if !hwnd.is_null() {
+                                unsafe {
+                                    PostMessageW(hwnd, WM_NULL, 0, 0);
+                                }
                             }
                         }
-                    }
-                    Err(err) => {
-                        let target_tab = err.tab_index();
-                        if let Some(ops) = with_dlg(|d| collect_tab_show_ops(d, target_tab)) {
-                            apply_show_ops(&ops);
-                        }
-                        unsafe {
-                            if !tab_ctrl.is_null() {
-                                SendMessageW(tab_ctrl, TCM_SETCURSEL, target_tab, 0);
-                            }
-                            if !error_label.is_null() {
-                                let msg = crate::i18n::wide_nul(crate::i18n::t(err.message_key()));
-                                SetWindowTextW(error_label, msg.as_ptr());
-                            }
+                        Err(err) => {
                             let focus_hwnd = match err {
                                 ValidationError::InvalidDelay => capture.edit_delay,
                                 ValidationError::EmptyFilenameTemplate => output.edit_template,
+                                ValidationError::DuplicateHotkey => hotkeys.lb_hotkeys,
                             };
-                            if !focus_hwnd.is_null() {
-                                SetFocus(focus_hwnd);
-                            }
+                            show_validation_error(err, tab_ctrl, error_label, focus_hwnd);
                         }
                     }
-                },
+                }
                 DeferredAction::DpiChanged {
                     hwnd,
                     new_dpi,
@@ -363,7 +430,7 @@ impl Drop for DialogSessionGuard {
 
 /// Open the modal Settings dialog. Returns `true` if the user clicked OK
 /// (mutating `settings`), or `false` on Cancel / close.
-pub fn show(settings: &mut ProgramSettings) -> bool {
+pub fn show(settings: &mut ProgramSettings, hotkey_statuses: &[HotkeyRegStatus; 15]) -> bool {
     let icc = INITCOMMONCONTROLSEX {
         dwSize: mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
         dwICC: ICC_TAB_CLASSES,
@@ -437,7 +504,8 @@ pub fn show(settings: &mut ProgramSettings) -> bool {
         let (capture, tab0) = build_capture_tab(hwnd, &mut layouts, font, dpi, &init);
         let (output, tab1) = build_output_tab(hwnd, &mut layouts, font, dpi, &init);
         let (general, tab2) = build_general_tab(hwnd, &mut layouts, font, dpi, &init);
-        let (hotkeys, tab3) = build_hotkeys_tab(hwnd, &mut layouts, font, dpi, &init);
+        let (hotkeys, tab3) =
+            build_hotkeys_tab(hwnd, &mut layouts, font, dpi, &init, hotkey_statuses);
         let error_label = build_error_label(hwnd, &mut layouts, font, dpi);
         build_action_buttons(hwnd, &mut layouts, font, dpi);
         (
@@ -460,6 +528,7 @@ pub fn show(settings: &mut ProgramSettings) -> bool {
         error_label,
         bg_brush,
         state: init,
+        hotkey_statuses: *hotkey_statuses,
         active_tab: 0,
         tab_pages,
         capture,
@@ -597,6 +666,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 ID_HK_APPLY => {
                     with_dlg_dispatch(|d| {
                         defer_action(DeferredAction::ApplyHotkeySlotEdit {
+                            tab_ctrl: d.tab_ctrl,
+                            error_label: d.error_label,
                             controls: d.hotkeys,
                             clear: false,
                         });
@@ -605,6 +676,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 ID_HK_CLEAR => {
                     with_dlg_dispatch(|d| {
                         defer_action(DeferredAction::ApplyHotkeySlotEdit {
+                            tab_ctrl: d.tab_ctrl,
+                            error_label: d.error_label,
                             controls: d.hotkeys,
                             clear: true,
                         });
@@ -619,6 +692,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                             capture: d.capture,
                             output: d.output,
                             general: d.general,
+                            hotkeys: d.hotkeys,
                         });
                     });
                 }
