@@ -5,7 +5,9 @@
 //!   S1 HOVER     full-screen XOR-yellow crosshair follows the cursor
 //!   S2 DRAG      rubber band from anchor to cursor
 //!   S3 CLICKWAIT click-click: first corner set, waiting for second
+//!   S4 ADJUST    post-drag 8-handle resize & move before accepting
 //! Keyboard: Esc cancel, Enter/Space accept (or set first corner),
+//! Ctrl+C copy directly to clipboard, Ctrl+S save directly to PNG,
 //! arrows move the physical cursor, Tab swaps corners, F1 toggles tips.
 //!
 //! Deliberate deviations from the original build (see spec 01 §11):

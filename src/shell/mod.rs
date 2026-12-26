@@ -169,7 +169,7 @@ pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(),
     // leave every startup loop waiting the full 15 s deadline.
     eprintln!("{}", readiness_marker(slots.len()));
     for s in &slots {
-        // Internal trace stays English by design (see i18n.rs module docs).
+        // Internal trace stays English by design (see `src/i18n/mod.rs` module docs).
         let mode = crate::i18n::tr(crate::i18n::Lang::EnUs, mode_key(s.mode));
         if s.registered {
             eprintln!(

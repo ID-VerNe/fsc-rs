@@ -5,8 +5,9 @@
 //!   clipboard, preview in editor, minimize at startup, start to tray.
 //! - Output options: destination (`Editor`, `Clipboard`, `File`, `Auto Save`,
 //!   `Printer`, `Draw`), auto-save directory, filename template, output format.
-//! - General UI options: language (`System`, `English`, `中文`) and icon size
-//!   tier (`Small`, `Medium`, `Large`, `XL`).
+//! - General UI options: language (`System`, `English`, `中文`), icon size
+//!   tier (`Small`, `Medium`, `Large`, `XL`), and preview single-key shortcut
+//!   mode (`SingleKeyShortcutMode`).
 //! - Hotkeys: all 15 hotkey slots (Alt/Ctrl/Shift/Win modifiers + virtual key).
 //!
 //! Entry point: `pub fn show(settings: &mut ProgramSettings) -> bool`.
