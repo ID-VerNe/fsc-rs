@@ -1,4 +1,5 @@
 use crate::config::{IconSize, ProgramSettings, SingleKeyShortcutMode};
+use crate::shell::HotkeyRegStatus;
 
 /// Allowed delay range before capture (seconds), matching `shell` countdown and tray menus.
 pub const DELAY_MIN: i8 = 0;
@@ -71,14 +72,16 @@ pub const HOTKEY_SLOT_KEYS: [&str; 15] = [
 pub enum ValidationError {
     InvalidDelay,
     EmptyFilenameTemplate,
+    DuplicateHotkey,
 }
 
 impl ValidationError {
-    /// Tab index containing the invalid control (`0 = Capture`, `1 = Output`).
+    /// Tab index containing the invalid control (`0 = Capture`, `1 = Output`, `3 = Hotkeys`).
     pub const fn tab_index(self) -> usize {
         match self {
             Self::InvalidDelay => 0,
             Self::EmptyFilenameTemplate => 1,
+            Self::DuplicateHotkey => 3,
         }
     }
 
@@ -87,8 +90,27 @@ impl ValidationError {
         match self {
             Self::InvalidDelay => "settings.err.invalid_delay",
             Self::EmptyFilenameTemplate => "settings.err.empty_template",
+            Self::DuplicateHotkey => "settings.err.duplicate_hotkey",
         }
     }
+}
+
+/// Find the first pair of distinct slots `(first_idx, second_idx)` (0-based)
+/// sharing the same assigned `(ctrl_mask, vk)` hotkey.
+///
+/// Unassigned slots (`vk == 0`, including `(0, 0)`) are ignored.
+pub fn find_duplicate_hotkey(hotkeys: &[(u8, u8); 15]) -> Option<(usize, usize)> {
+    for i in 0..hotkeys.len() {
+        if hotkeys[i].1 == 0 {
+            continue;
+        }
+        for j in (i + 1)..hotkeys.len() {
+            if hotkeys[j] == hotkeys[i] {
+                return Some((i, j));
+            }
+        }
+    }
+    None
 }
 
 /// Pure validation helper for the Settings Dialog text inputs.
@@ -358,6 +380,43 @@ pub fn format_hotkey_localized(ctrl_mask: u8, vk: u8) -> String {
         return crate::i18n::t("settings.hotkeys.none").to_string();
     }
     format_hotkey(ctrl_mask, vk)
+}
+
+/// Format a Hotkeys listbox row including its live OS registration status suffix.
+pub fn format_hotkey_listbox_row(idx: usize, slot: (u8, u8), status: HotkeyRegStatus) -> String {
+    let base = format!(
+        "{}  ->  {}",
+        crate::i18n::t(HOTKEY_SLOT_NAMES[idx]),
+        format_hotkey_localized(slot.0, slot.1)
+    );
+    if slot.1 == 0 {
+        return base;
+    }
+    match status {
+        HotkeyRegStatus::Unassigned => base,
+        HotkeyRegStatus::Registered => {
+            format!(
+                "{}  {}",
+                base,
+                crate::i18n::t("settings.hotkeys.status_registered")
+            )
+        }
+        HotkeyRegStatus::Failed(0) => {
+            format!(
+                "{}  {}",
+                base,
+                crate::i18n::t("settings.hotkeys.status_failed")
+            )
+        }
+        HotkeyRegStatus::Failed(code) => {
+            format!(
+                "{}  {} ({})",
+                base,
+                crate::i18n::t("settings.hotkeys.status_failed"),
+                code
+            )
+        }
+    }
 }
 
 fn read_hotkey_slot(s: &ProgramSettings, slot: usize) -> (u8, u8) {

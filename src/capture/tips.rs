@@ -21,9 +21,9 @@ use std::ops::Range;
 
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateSolidBrush, DeleteObject, ExtTextOutW, FillRect, GetDeviceCaps, GetMonitorInfoA,
-    MonitorFromPoint, SelectObject, SetBkMode, SetTextColor, StretchBlt, ETO_CLIPPED, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, SRCCOPY,
+    CreateSolidBrush, DeleteObject, ExtTextOutW, FillRect, FrameRect, GetDeviceCaps,
+    GetMonitorInfoA, MonitorFromPoint, SelectObject, SetBkMode, SetTextColor, StretchBlt,
+    ETO_CLIPPED, MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY,
 };
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
@@ -522,18 +522,81 @@ unsafe fn draw_panel(ov: &mut Overlay, p: TipsPanel, dirty: &mut Rect) {
     FillRect(dc, &rc, strip);
     DeleteObject(strip as _);
 
-    // 4. Readout bar $C8C8C8, navy bold. Spec 01 §6.4: this unit never
-    //    assigns it any text, so it stays blank — the loupe and the size
-    //    label are the live feedback.
-    let bar = CreateSolidBrush(0xC8C8C8u32);
-    let rc = RECT {
-        left: p.left + m + scale(2, dpi),
-        top: strip_top + m,
-        right: p.left + m + scale(2, dpi) + rw - 1,
-        bottom: strip_top + m + rh - 1,
+    // 4. Readout bar $C8C8C8, navy bold: live desktop (X, Y) coordinates
+    //    and pixel color swatch + HEX/RGB sampled from the clean master DIB.
+    let bar_left = p.left + m + scale(2, dpi);
+    let bar_top = strip_top + m;
+    let bar_rc = RECT {
+        left: bar_left,
+        top: bar_top,
+        right: bar_left + rw - 1,
+        bottom: bar_top + rh - 1,
     };
-    FillRect(dc, &rc, bar);
+    let bar = CreateSolidBrush(0xC8C8C8u32);
+    FillRect(dc, &bar_rc, bar);
     DeleteObject(bar as _);
+
+    if cx >= 0 && cy >= 0 {
+        let rgb = sample_master_rgb(
+            ov.master_slice(),
+            ov.master_stride,
+            ov.desktop.width,
+            ov.desktop.height,
+            cx,
+            cy,
+        );
+        let screen_x = ov.desktop.left.saturating_add(cx);
+        let screen_y = ov.desktop.top.saturating_add(cy);
+        let pad_x = scale(4, dpi).max(2);
+        let text_x = if let Some((r, g, b)) = rgb {
+            let swatch_sz = scale(12, dpi).min((rh - scale(4, dpi)).max(4)).max(4);
+            let sw_left = bar_left + pad_x;
+            let sw_top = bar_top + ((rh - 1 - swatch_sz) / 2).max(1);
+            let sw_rc = RECT {
+                left: sw_left,
+                top: sw_top,
+                right: sw_left + swatch_sz,
+                bottom: sw_top + swatch_sz,
+            };
+            let swatch_color = ((b as u32) << 16) | ((g as u32) << 8) | (r as u32);
+            let sw_brush = CreateSolidBrush(swatch_color);
+            if !sw_brush.is_null() {
+                FillRect(dc, &sw_rc, sw_brush);
+                DeleteObject(sw_brush as _);
+            }
+            let border_brush = CreateSolidBrush(0x00000000u32);
+            if !border_brush.is_null() {
+                FrameRect(dc, &sw_rc, border_brush);
+                DeleteObject(border_brush as _);
+            }
+            sw_rc.right + pad_x
+        } else {
+            bar_left + pad_x
+        };
+
+        let avail_w = (bar_rc.right - pad_x - text_x).max(0);
+        let readout_font = if !ov.readout_font.is_null() {
+            ov.readout_font
+        } else {
+            ov.hint_font
+        };
+        let old_readout_font = SelectObject(dc, readout_font);
+        let old_readout_text = SetTextColor(dc, 0x00800000u32); // navy (BGR)
+        let old_readout_bk = SetBkMode(dc, 1 /* TRANSPARENT */);
+
+        let mut readout = format_readout_text(screen_x, screen_y, rgb, true);
+        let mut readout_sz = crate::win32_gdi::measure_text_w(dc, &readout);
+        if rgb.is_some() && readout_sz.cx > avail_w {
+            readout = format_readout_text(screen_x, screen_y, rgb, false);
+            readout_sz = crate::win32_gdi::measure_text_w(dc, &readout);
+        }
+        let text_y = bar_top + ((rh - 1 - readout_sz.cy) / 2).max(0);
+        crate::win32_gdi::text_out_w(dc, text_x, text_y, &readout);
+
+        SetBkMode(dc, old_readout_bk);
+        SetTextColor(dc, old_readout_text);
+        SelectObject(dc, old_readout_font);
+    }
 
     // 5. Six white hint lines, word-wrapped, in the remaining strip area.
     let text_top = strip_top + m + rh + scale(4, dpi);
@@ -568,6 +631,52 @@ unsafe fn draw_panel(ov: &mut Overlay, p: TipsPanel, dirty: &mut Rect) {
         r: p.left + pw - 1,
         b: p.top + ph - 1,
     });
+}
+
+/// Sample `(r, g, b)` at client coordinate `(x, y)` from a 24-bit top-down
+/// BGR DIB slice with row stride `stride` and dimensions `width` x `height`.
+pub fn sample_master_rgb(
+    master: &[u8],
+    stride: usize,
+    width: i32,
+    height: i32,
+    x: i32,
+    y: i32,
+) -> Option<(u8, u8, u8)> {
+    if width <= 0 || height <= 0 || x < 0 || y < 0 || x >= width || y >= height {
+        return None;
+    }
+    let col = (x as usize).checked_mul(3)?;
+    let col_end = col.checked_add(3)?;
+    if col_end > stride {
+        return None;
+    }
+    let idx = (y as usize).checked_mul(stride)?.checked_add(col)?;
+    let b = *master.get(idx)?;
+    let g = *master.get(idx + 1)?;
+    let r = *master.get(idx + 2)?;
+    Some((r, g, b))
+}
+
+/// Format live desktop cursor coordinates and optional pixel color for the
+/// loupe readout bar. Drops the `R,G,B` suffix when `include_rgb` is `false`.
+pub fn format_readout_text(
+    screen_x: i32,
+    screen_y: i32,
+    rgb: Option<(u8, u8, u8)>,
+    include_rgb: bool,
+) -> String {
+    match rgb {
+        Some((r, g, b)) => {
+            let hex = crate::capture::color_picker::format_hex(r, g, b);
+            if include_rgb {
+                format!("{screen_x},{screen_y} {hex} {r},{g},{b}")
+            } else {
+                format!("{screen_x},{screen_y} {hex}")
+            }
+        }
+        None => format!("{screen_x},{screen_y}"),
+    }
 }
 
 /// Loupe source size: rounded up to a multiple of 10 above 96 dpi
@@ -862,5 +971,61 @@ mod tests {
         assert_eq!(layout.top, small_mon.top);
         assert!(layout.left + layout.width <= small_mon.right);
         assert!(layout.top + layout.height <= small_mon.bottom);
+    }
+
+    #[test]
+    fn sample_master_rgb_reads_bgr_with_stride_padding_and_bounds_checks() {
+        // 3x2 24-bit DIB: row bytes = 9, 4-byte aligned stride = 12 (3 pad bytes).
+        let stride = 12;
+        let mut buf = vec![0xAAu8; stride * 2];
+        // Row 0, x=0: BGR = (0x33, 0x22, 0x11) -> RGB = (0x11, 0x22, 0x33)
+        buf[0..3].copy_from_slice(&[0x33, 0x22, 0x11]);
+        // Row 0, x=2: BGR = (0xFF, 0x80, 0x00) -> RGB = (0x00, 0x80, 0xFF)
+        buf[6..9].copy_from_slice(&[0xFF, 0x80, 0x00]);
+        // Row 1, x=1 (offset = 12 + 3 = 15): BGR = (0x10, 0x20, 0x30) -> RGB = (0x30, 0x20, 0x10)
+        buf[15..18].copy_from_slice(&[0x10, 0x20, 0x30]);
+
+        assert_eq!(
+            sample_master_rgb(&buf, stride, 3, 2, 0, 0),
+            Some((0x11, 0x22, 0x33))
+        );
+        assert_eq!(
+            sample_master_rgb(&buf, stride, 3, 2, 2, 0),
+            Some((0x00, 0x80, 0xFF))
+        );
+        assert_eq!(
+            sample_master_rgb(&buf, stride, 3, 2, 1, 1),
+            Some((0x30, 0x20, 0x10))
+        );
+
+        // Out-of-bounds and negative coordinates.
+        assert_eq!(sample_master_rgb(&buf, stride, 3, 2, -1, 0), None);
+        assert_eq!(sample_master_rgb(&buf, stride, 3, 2, 0, -1), None);
+        assert_eq!(sample_master_rgb(&buf, stride, 3, 2, -1, -1), None);
+        assert_eq!(sample_master_rgb(&buf, stride, 3, 2, 3, 0), None);
+        assert_eq!(sample_master_rgb(&buf, stride, 3, 2, 0, 2), None);
+        assert_eq!(sample_master_rgb(&buf, stride, 0, 2, 0, 0), None);
+        assert_eq!(sample_master_rgb(&buf, stride, 3, 0, 0, 0), None);
+        // Truncated buffer or insufficient stride.
+        assert_eq!(sample_master_rgb(&buf[..10], stride, 3, 2, 0, 1), None);
+        assert_eq!(sample_master_rgb(&buf, 2, 3, 2, 0, 0), None);
+    }
+
+    #[test]
+    fn format_readout_text_handles_positive_negative_and_none_rgb() {
+        assert_eq!(
+            format_readout_text(640, 480, Some((255, 136, 0)), true),
+            "640,480 #FF8800 255,136,0"
+        );
+        assert_eq!(
+            format_readout_text(-1920, -1080, Some((0x0A, 0xBC, 0xDE)), true),
+            "-1920,-1080 #0ABCDE 10,188,222"
+        );
+        assert_eq!(
+            format_readout_text(-1920, -1080, Some((0x0A, 0xBC, 0xDE)), false),
+            "-1920,-1080 #0ABCDE"
+        );
+        assert_eq!(format_readout_text(120, 340, None, true), "120,340");
+        assert_eq!(format_readout_text(-50, 75, None, false), "-50,75");
     }
 }

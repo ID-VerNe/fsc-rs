@@ -165,6 +165,9 @@ pwsh -File scripts/test-parity.ps1 -CiRunId 48818530907
 
 # 只比对计数，不比对用例名集合
 pwsh -File scripts/test-parity.ps1 -CountOnly
+
+# CI 门禁模式（.github/workflows/ci.yml）：比对当前产物清单与最近一次 master 绿 run 的 test-case-list，只允许新增、不允许静默减少
+pwsh -File scripts/test-parity.ps1 -CurrentListPath test-case-list.txt -BaseListPath base-list/test-case-list.txt -AllowAdditions
 ```
 
 退出码：`0` = 一致（PASS）；`1` = 不一致（FAIL，附差异名单）；`2` = 环境 / 工具错误（cargo 或 gh 不可用、无可用 run）。

@@ -17,6 +17,7 @@ pub mod settings_dialog;
 mod shell;
 pub mod theme;
 mod ui_focus;
+mod updater;
 mod win32_gdi;
 mod win32_tooltip;
 mod winvis;
@@ -87,12 +88,33 @@ fn install_panic_hook() {
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    // Release builds use the Windows GUI subsystem, so CLI flags have no
+    // console of their own. Attach to the parent console (when launched from
+    // one) before emitting any text so `fsc-rs.exe --version` and
+    // `--check-update` print visibly in PowerShell / cmd.
+    if args
+        .iter()
+        .any(|a| a == "--version" || a == "--check-update")
+    {
+        unsafe {
+            windows_sys::Win32::System::Console::AttachConsole(
+                windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS,
+            );
+        }
+    }
     // Must precede every window/DC creation: see src/dpi.rs.
     install_panic_hook();
     let (awareness, dpi) = dpi::declare_per_monitor_v2();
     eprintln!("[dpi] awareness={awareness} dpi={dpi}");
 
-    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--version") {
+        println!("fsc-rs {}", updater::current_version());
+        return;
+    }
+    if args.iter().any(|a| a == "--check-update") {
+        std::process::exit(updater::run_cli_check());
+    }
     let verify = args.iter().any(|a| a == "--verify");
 
     let explicit_db = args
