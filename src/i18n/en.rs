@@ -679,11 +679,12 @@ pub const EN: &[(&str, &str)] = &[
     ("settings.hk.slot.8", "8. Screen Color Picker"),
     ("settings.hk.slot.9", "9. Screen Ruler"),
     ("settings.hotkeys.clear", "Clear"),
-    ("settings.hotkeys.conflict_badge", "[Conflict]"),
     ("settings.hotkeys.key_label", "Key:"),
     ("settings.hotkeys.list_label", "Hotkey actions:"),
     ("settings.hotkeys.modifiers_group", "Modifiers"),
     ("settings.hotkeys.none", "(None)"),
+    ("settings.hotkeys.status_failed", "[Failed]"),
+    ("settings.hotkeys.status_registered", "[Registered]"),
     (
         "settings.hotkeys.warn_conflict",
         "Show warning on startup if a hotkey conflicts",
@@ -720,4 +721,25 @@ pub const EN: &[(&str, &str)] = &[
     ("a11y.window_hover", "{name}, {w} x {h} px"),
     ("a11y.unnamed_window", "Window"),
     ("a11y.color_status", "Color {name}"),
+    // --- Auto-updater ---
+    ("tray.check_update", "Check for Updates..."),
+    ("tray.install_update", "Install Update v{version}"),
+    ("update.caption", "FSC-rs Update"),
+    ("update.checking", "Checking for updates, please wait..."),
+    ("update.up_to_date", "FSC-rs {version} is up to date."),
+    (
+        "update.available_no_installer",
+        "A new version v{version} is available.\nDownload it from: {url}",
+    ),
+    (
+        "update.ready_confirm",
+        "FSC-rs v{version} has been downloaded and verified.\nInstall it now? The app will restart automatically.",
+    ),
+    ("update.balloon_title", "FSC-rs update ready"),
+    (
+        "update.balloon_body",
+        "Version v{version} is ready. Right-click the tray icon and choose Install Update to finish.",
+    ),
+    ("update.failed_manual", "Update check failed:\n{error}"),
+    ("update.install_failed", "Failed to launch the installer:\n{error}"),
 ];

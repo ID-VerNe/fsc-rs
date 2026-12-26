@@ -1,4 +1,5 @@
 use crate::config::{IconSize, ProgramSettings, SingleKeyShortcutMode};
+use crate::shell::HotkeyRegStatus;
 
 /// Allowed delay range before capture (seconds), matching `shell` countdown and tray menus.
 pub const DELAY_MIN: i8 = 0;
@@ -108,21 +109,29 @@ impl ValidationError {
 /// Validate that no two assigned hotkey slots share the same `(ctrl_mask, vk)` combination.
 /// Unassigned slots (`vk == 0`) are ignored.
 pub fn validate_hotkeys(hotkeys: &[(u8, u8); 15]) -> Result<(), ValidationError> {
+    if let Some((i, _)) = find_duplicate_hotkey(hotkeys) {
+        let (ctrl_mask, vk) = hotkeys[i];
+        return Err(ValidationError::DuplicateHotkey { ctrl_mask, vk });
+    }
+    Ok(())
+}
+
+/// Find the first pair of distinct slots `(first_idx, second_idx)` (0-based)
+/// sharing the same assigned `(ctrl_mask, vk)` hotkey.
+///
+/// Unassigned slots (`vk == 0`, including `(0, 0)`) are ignored.
+pub fn find_duplicate_hotkey(hotkeys: &[(u8, u8); 15]) -> Option<(usize, usize)> {
     for i in 0..hotkeys.len() {
-        let (ctrl, vk) = hotkeys[i];
-        if vk == 0 {
+        if hotkeys[i].1 == 0 {
             continue;
         }
-        for &(other_ctrl, other_vk) in &hotkeys[i + 1..] {
-            if other_vk == vk && other_ctrl == ctrl {
-                return Err(ValidationError::DuplicateHotkey {
-                    ctrl_mask: ctrl,
-                    vk,
-                });
+        for j in (i + 1)..hotkeys.len() {
+            if hotkeys[j] == hotkeys[i] {
+                return Some((i, j));
             }
         }
     }
-    Ok(())
+    None
 }
 
 /// Pure validation helper for the Settings Dialog text inputs.
@@ -398,17 +407,40 @@ pub fn format_hotkey_localized(ctrl_mask: u8, vk: u8) -> String {
     format_hotkey(ctrl_mask, vk)
 }
 
-/// Format a hotkey listbox row with an optional localized conflict marker.
-pub fn format_hotkey_row(slot_idx: usize, ctrl_mask: u8, vk: u8, conflicted: bool) -> String {
-    let name = crate::i18n::t(HOTKEY_SLOT_NAMES[slot_idx]);
-    let combo = format_hotkey_localized(ctrl_mask, vk);
-    if conflicted && vk != 0 {
-        format!(
-            "{name}  ->  {combo}  {}",
-            crate::i18n::t("settings.hotkeys.conflict_badge")
-        )
-    } else {
-        format!("{name}  ->  {combo}")
+/// Format a Hotkeys listbox row including its live OS registration status suffix.
+pub fn format_hotkey_listbox_row(idx: usize, slot: (u8, u8), status: HotkeyRegStatus) -> String {
+    let base = format!(
+        "{}  ->  {}",
+        crate::i18n::t(HOTKEY_SLOT_NAMES[idx]),
+        format_hotkey_localized(slot.0, slot.1)
+    );
+    if slot.1 == 0 {
+        return base;
+    }
+    match status {
+        HotkeyRegStatus::Unassigned => base,
+        HotkeyRegStatus::Registered => {
+            format!(
+                "{}  {}",
+                base,
+                crate::i18n::t("settings.hotkeys.status_registered")
+            )
+        }
+        HotkeyRegStatus::Failed(0) => {
+            format!(
+                "{}  {}",
+                base,
+                crate::i18n::t("settings.hotkeys.status_failed")
+            )
+        }
+        HotkeyRegStatus::Failed(code) => {
+            format!(
+                "{}  {} ({})",
+                base,
+                crate::i18n::t("settings.hotkeys.status_failed"),
+                code
+            )
+        }
     }
 }
 
