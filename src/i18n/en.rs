@@ -68,6 +68,7 @@ pub const EN: &[(&str, &str)] = &[
     ("tray.dest.9", "To Excel"),
     ("tray.dest.10", "To PowerPoint"),
     ("tray.dest.11", "To Web (FTP)"),
+    ("tray.dest.pin", "Pin to Screen"),
     ("tray.delay.0", "No Delay"),
     ("tray.delay.1", "—"),
     ("tray.delay.2", "1 second"),
@@ -96,6 +97,7 @@ pub const EN: &[(&str, &str)] = &[
     ("tb.fit", "Fit"),
     ("tb.actual", "1:1"),
     ("tb.width", "Width"),
+    ("tb.pin", "Pin"),
     ("tb.save_tip", "Save As (Ctrl+S)"),
     ("tb.print_tip", "Print (Ctrl+P)"),
     ("tb.draw_tip", "Draw Annotations (D)"),
@@ -112,6 +114,7 @@ pub const EN: &[(&str, &str)] = &[
     ("tb.fit_tip", "Fit to Window (F)"),
     ("tb.actual_tip", "Actual Size 100% (A)"),
     ("tb.width_tip", "Fit to Width (W)"),
+    ("tb.pin_tip", "Pin to Screen"),
     // --- Preview context menu ---
     ("menu.open", "Open..."),
     ("menu.save_as", "Save As..."),
@@ -121,6 +124,7 @@ pub const EN: &[(&str, &str)] = &[
     ("menu.copy_and_close", "Copy and Close\tCtrl+Shift+C"),
     ("menu.delete", "Delete"),
     ("menu.draw_text", "Draw Text, Line ..."),
+    ("menu.pin_to_screen", "Pin to Screen"),
     ("menu.actual_size", "Actual Size"),
     ("menu.fit_window", "Fit to Window"),
     ("menu.fit_width", "Fit Width"),
@@ -657,9 +661,10 @@ pub const EN: &[(&str, &str)] = &[
     ("settings.dest.editor", "To Editor"),
     ("settings.dest.file", "To File (Save As)"),
     ("settings.dest.printer", "To Printer"),
+    ("settings.dest.pin", "Pin to Screen"),
     (
         "settings.err.duplicate_hotkey",
-        "Duplicate hotkey detected. Each assigned action must use a unique shortcut.",
+        "Duplicate hotkey: {combo}. Each shortcut must be unique.",
     ),
     (
         "settings.err.empty_template",
@@ -668,6 +673,10 @@ pub const EN: &[(&str, &str)] = &[
     (
         "settings.err.invalid_delay",
         "Delay must be a whole number between 0 and 9 seconds.",
+    ),
+    (
+        "settings.general.single_key_shortcuts",
+        "Single-key shortcuts:",
     ),
     ("settings.hk.slot.1", "1. Active Window"),
     ("settings.hk.slot.10", "10. Fixed-Size Region"),
@@ -691,6 +700,10 @@ pub const EN: &[(&str, &str)] = &[
     ("settings.hotkeys.none", "(None)"),
     ("settings.hotkeys.status_failed", "[Failed]"),
     ("settings.hotkeys.status_registered", "[Registered]"),
+    (
+        "settings.hotkeys.warn_conflict",
+        "Show warning on startup if a hotkey conflicts",
+    ),
     ("settings.icon.large", "Large (24px)"),
     ("settings.icon.medium", "Medium (20px)"),
     ("settings.icon.small", "Small (16px)"),
@@ -698,10 +711,15 @@ pub const EN: &[(&str, &str)] = &[
     ("settings.lang.en", "English"),
     ("settings.lang.system", "System Default"),
     ("settings.lang.zh", "中文 (Simplified)"),
+    ("settings.output.browse", "Browse..."),
+    ("settings.output.browse_title", "Select auto-save folder"),
     (
         "settings.output.template_hint",
         "Tokens: $Y/$y (year), $M (month), $D (day), $H (hour), $N (min), $S (sec), # (seq)",
     ),
+    ("settings.shortcuts.disabled", "Disabled"),
+    ("settings.shortcuts.enabled", "Enabled (Canvas Focus)"),
+    ("settings.shortcuts.require_alt", "Require Alt Modifier"),
     // --- Accessibility (UI Automation names & live announcements) ---
     ("a11y.more_menu", "More"),
     ("a11y.zoom_in", "Zoom In"),
@@ -739,4 +757,13 @@ pub const EN: &[(&str, &str)] = &[
     ),
     ("update.failed_manual", "Update check failed:\n{error}"),
     ("update.install_failed", "Failed to launch the installer:\n{error}"),
+    // --- Pinned screenshot windows ---
+    ("pin.title", "Pinned Screenshot"),
+    ("pin.copy", "Copy\tCtrl+C"),
+    ("pin.save_png", "Save PNG...\tCtrl+S"),
+    ("pin.reset_size", "Reset Size (100%)"),
+    ("pin.opacity", "Opacity"),
+    ("pin.open_preview", "Open in Preview"),
+    ("pin.close", "Close\tEsc"),
+    ("pin.close_all", "Close All Pinned"),
 ];

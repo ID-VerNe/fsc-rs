@@ -108,11 +108,11 @@ fn toolbar_exposes_image_edit_actions_and_tabs_are_separate() {
     let labels: Vec<_> = Preview::toolbar_buttons().iter().map(|b| b.0).collect();
     for needed in [
         "tb.save", "tb.print", "tb.draw", "tb.copy", "tb.cut", "tb.paste", "tb.crop", "tb.del",
-        "tb.sel",
+        "tb.sel", "tb.pin",
     ] {
         assert!(labels.contains(&needed), "missing {needed}");
     }
-    assert_eq!(Preview::toolbar_buttons().len(), 16);
+    assert_eq!(Preview::toolbar_buttons().len(), 17);
 }
 
 #[test]
@@ -1195,8 +1195,8 @@ fn a11y_snapshot_exposes_toolbar_tabs_and_live_status_bar() {
     p.active_tab = 1;
 
     let snap = p.build_a11y_snapshot(900, 600);
-    // All 16 toolbar buttons fit at 900 px width.
-    for idx in 0..16 {
+    // All 17 toolbar buttons fit at 900 px width.
+    for idx in 0..Preview::toolbar_buttons().len() as i32 {
         let btn = snap
             .node(crate::a11y::NodeId(A11Y_TOOLBAR_BASE + idx))
             .expect("toolbar button node");
