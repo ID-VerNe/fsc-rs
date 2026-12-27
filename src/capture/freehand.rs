@@ -668,7 +668,7 @@ fn paint_overlay(st: &FreehandState) {
         // the last placed vertex to the current cursor.
         if st.builder.click_mode {
             if let Some(&(lx, ly)) = pts.last() {
-                let pen = CreatePen(PS_SOLID as i32, 1, pal.dual_stroke_accent.to_colorref());
+                let pen = CreatePen(PS_SOLID, 1, pal.dual_stroke_accent.to_colorref());
                 if !pen.is_null() {
                     let old_pen = SelectObject(st.work.dc(), pen as _);
                     let seg = [

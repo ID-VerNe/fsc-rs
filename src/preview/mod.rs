@@ -18,10 +18,12 @@ use std::sync::Arc;
 use crate::config::{IconSize, ProgramSettings, SingleKeyShortcutMode};
 use crate::image::RgbaImage;
 use crate::ui_focus::{draw_focus_ring, ZoneFocus};
+#[cfg(test)]
+use windows_sys::Win32::Foundation::COLORREF;
 use windows_sys::Win32::Foundation::HINSTANCE;
 use windows_sys::Win32::Foundation::{
-    GetLastError, COLORREF, ERROR_CLASS_ALREADY_EXISTS, FALSE, HWND, LPARAM, LRESULT, POINT, RECT,
-    TRUE, WPARAM,
+    GetLastError, ERROR_CLASS_ALREADY_EXISTS, FALSE, HWND, LPARAM, LRESULT, POINT, RECT, TRUE,
+    WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     ClientToScreen, CreateCompatibleDC, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject,
@@ -65,6 +67,7 @@ const STATUS_CLEAR_TIMER: usize = 2;
 
 /// Mat colour behind the image (`EditorBackgroundColor`, `0xC8C8C8` in
 /// `fsc.db`; spec 04 §5.2).
+#[cfg(test)]
 const MAT_COLOR: COLORREF = crate::theme::ThemePalette::LIGHT_DEFAULT
     .mat_bg
     .to_colorref();
@@ -1876,11 +1879,9 @@ impl Preview {
                     self.close_tab(idx);
                 }
             }
-            A11Y_ACTION_SELECT => {
-                if (A11Y_TAB_ITEM_BASE..A11Y_TAB_CLOSE_BASE).contains(&id) {
-                    let idx = (id - A11Y_TAB_ITEM_BASE) as usize;
-                    self.switch_tab(idx);
-                }
+            A11Y_ACTION_SELECT if (A11Y_TAB_ITEM_BASE..A11Y_TAB_CLOSE_BASE).contains(&id) => {
+                let idx = (id - A11Y_TAB_ITEM_BASE) as usize;
+                self.switch_tab(idx);
             }
             _ => {}
         }

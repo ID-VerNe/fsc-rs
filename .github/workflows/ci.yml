@@ -38,14 +38,10 @@ jobs:
       - name: cache rust build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      # lint：恢复默认 deny 级门禁（rustc / clippy::correctness 命中将直接失败 CI），
-      # 暂不加 `-- -D warnings`，避免历史 warn 级告警阻断构建。
-      # #38 已清零 `#[cfg(test)]` 测试代码里 13 条 correctness 组（deny-by-default）
-      # erasing_op 命中（src/editor/board.rs 测试模块）；当前残留 warn 级历史告警
-      # 全部归 follow-up issue #75 分批清理，待 #75 清零后再在后续 PR 中启用 `-- -D warnings`。
+      # lint：严格门禁（rustc / clippy 任意告警均阻断 CI）。
       - name: clippy
         shell: pwsh
-        run: cargo clippy --all-targets
+        run: cargo clippy --all-targets -- -D warnings
 
       # 测试：硬门禁（PIPE-PR-006 / PIPE-CI-001）。
       - name: test

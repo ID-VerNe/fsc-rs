@@ -465,6 +465,7 @@ impl Board {
     }
 
     /// Mouse-move. Returns true when something changed.
+    #[cfg(test)]
     pub fn on_pointer_drag(&mut self, p: Pos2) -> bool {
         self.on_pointer_drag_with_modifiers(p, false)
     }

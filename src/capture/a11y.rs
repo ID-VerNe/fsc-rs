@@ -330,11 +330,6 @@ impl StatusAnnouncer {
         }
     }
 
-    /// Announce a status message with deduplication and debounce.
-    pub fn announce(&mut self, text: &str) {
-        self.announce_with_mode(text, false);
-    }
-
     /// Announce a discrete state/mode transition immediately (deduplicated,
     /// bypassing the rapid-scroll debounce window).
     pub fn announce_immediate(&mut self, text: &str) {

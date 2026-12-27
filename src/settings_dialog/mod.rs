@@ -63,7 +63,6 @@ use tabs::{
     HotkeyControls, OutputControls,
 };
 
-const DIALOG_BG_COLOR: u32 = 0x00F0_F0F0;
 /// High-contrast dark red (#B00020 in BGR COLORREF) for inline validation errors.
 const ERROR_TEXT_COLOR: u32 = 0x0020_00B0;
 

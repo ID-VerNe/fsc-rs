@@ -383,6 +383,7 @@ fn move_cursor_clamped(dx: i32, dy: i32) {
 /// - Arrows pan the cursor (1 px / Shift 10 px / Ctrl 50 px, or `pixel_move` default)
 /// - PageUp/PageDown jump 500 px in Y, Home/End jump to desktop edges
 /// - Esc closes
+///
 /// Returns true when the key was consumed so navigation/zoom keys never trigger
 /// the close-on-other-key path.
 fn handle_key(vk: i32) -> bool {

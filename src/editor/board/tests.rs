@@ -3398,7 +3398,12 @@ fn text_edit_cursor_supports_utf8_navigation_mid_string_edits_and_clamping() {
 
 fn reference_composite_over_base(canvas: &Canvas, base: &[u8]) -> Vec<u8> {
     let mut comp = base.to_vec();
-    for (dst, src_px) in comp.chunks_exact_mut(4).zip(canvas.data.chunks_exact(4)) {
+    for (dst, src_px) in comp
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(canvas.data.as_chunks::<4>().0.iter())
+    {
         let sa = src_px[3] as f32 / 255.0;
         if sa >= 0.999 {
             dst.copy_from_slice(src_px);
@@ -3770,7 +3775,7 @@ fn roi_sampling_objects_4k_performance() {
     };
     let (w, h) = (3840usize, 2160usize);
     let mut base = vec![128u8; w * h * 4];
-    for px in base.chunks_exact_mut(4) {
+    for px in base.as_chunks_mut::<4>().0 {
         px[3] = 255;
     }
     let mut board = Board::new();
