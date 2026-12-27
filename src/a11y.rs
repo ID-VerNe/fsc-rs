@@ -404,6 +404,7 @@ impl ThrottledAnnouncer {
 // --- Window Host Registry --------------------------------------------------
 
 struct CachedProviders {
+    disconnected: bool,
     root: *mut RootProvider,
     children: HashMap<NodeId, *mut FragmentProvider>,
 }
@@ -411,6 +412,71 @@ struct CachedProviders {
 // Safety: RootProvider and FragmentProvider are heap-allocated COM objects with
 // atomic reference counting and thread-safe RwLock state.
 unsafe impl Send for CachedProviders {}
+
+/// RAII guard holding one COM reference (`AddRef`) to a cached [`RootProvider`].
+/// Releases the reference automatically on drop unless transferred via
+/// [`Self::into_root_vtbl_ptr`].
+struct OwnedRootPtr(*mut RootProvider);
+
+impl OwnedRootPtr {
+    fn as_simple_ptr(&self) -> *mut c_void {
+        self.0 as *mut c_void
+    }
+
+    fn into_root_vtbl_ptr(self) -> *mut c_void {
+        let ptr = unsafe { ptr::addr_of!((*self.0).root_vtbl) as *mut c_void };
+        mem::forget(self);
+        ptr
+    }
+}
+
+impl Drop for OwnedRootPtr {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                RootProvider::release_raw(self.0);
+            }
+        }
+    }
+}
+
+/// RAII guard holding one COM reference (`AddRef`) to a cached
+/// `IRawElementProviderSimple` (`RootProvider` or `FragmentProvider`).
+enum OwnedSimplePtr {
+    Root(*mut RootProvider),
+    Fragment(*mut FragmentProvider),
+}
+
+impl OwnedSimplePtr {
+    fn as_raw(&self) -> *mut c_void {
+        match *self {
+            Self::Root(p) => p as *mut c_void,
+            Self::Fragment(p) => p as *mut c_void,
+        }
+    }
+
+    fn into_raw(self) -> *mut c_void {
+        let ptr = self.as_raw();
+        mem::forget(self);
+        ptr
+    }
+}
+
+impl Drop for OwnedSimplePtr {
+    fn drop(&mut self) {
+        unsafe {
+            match *self {
+                Self::Root(p) if !p.is_null() => {
+                    RootProvider::release_raw(p);
+                }
+                Self::Fragment(p) if !p.is_null() => {
+                    FragmentProvider::release_raw(p);
+                }
+                _ => {}
+            }
+        }
+    }
+}
 
 struct WindowUiaHost {
     hwnd: usize,
@@ -429,72 +495,101 @@ impl WindowUiaHost {
         self.disconnected.load(Ordering::Acquire)
     }
 
-    fn get_or_create_root(self: &Arc<Self>) -> *mut RootProvider {
+    /// Look up (or lazily create) the cached root provider and increment its
+    /// COM reference count while still holding `self.providers`. Returns `None`
+    /// once [`Self::disconnect`] has run so callers never observe a freed or
+    /// post-teardown provider.
+    fn get_or_create_root_addref(self: &Arc<Self>) -> Option<OwnedRootPtr> {
         let mut guard = self.providers.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.disconnected {
+            return None;
+        }
         if guard.root.is_null() {
             guard.root = RootProvider::new(Arc::clone(self));
         }
-        guard.root
+        let root = guard.root;
+        unsafe {
+            RootProvider::add_ref_raw(root);
+        }
+        Some(OwnedRootPtr(root))
     }
 
-    fn get_or_create_child(self: &Arc<Self>, id: NodeId) -> *mut FragmentProvider {
+    /// Look up (or lazily create) the cached `IRawElementProviderSimple` for
+    /// `id` and hold a balanced RAII COM reference acquired under
+    /// `self.providers`.
+    fn simple_ptr_owned(self: &Arc<Self>, id: NodeId) -> Option<OwnedSimplePtr> {
         let mut guard = self.providers.lock().unwrap_or_else(|e| e.into_inner());
-        *guard
-            .children
-            .entry(id)
-            .or_insert_with(|| FragmentProvider::new(Arc::clone(self), id))
-    }
-
-    fn simple_ptr_for(self: &Arc<Self>, id: NodeId) -> *mut c_void {
-        if id == NodeId::ROOT {
-            self.get_or_create_root() as *mut c_void
-        } else {
-            self.get_or_create_child(id) as *mut c_void
+        if guard.disconnected {
+            return None;
         }
-    }
-
-    fn fragment_ptr_addref(self: &Arc<Self>, id: NodeId) -> *mut c_void {
         if id == NodeId::ROOT {
-            let root = self.get_or_create_root();
+            if guard.root.is_null() {
+                guard.root = RootProvider::new(Arc::clone(self));
+            }
+            let root = guard.root;
             unsafe {
                 RootProvider::add_ref_raw(root);
-                ptr::addr_of!((*root).fragment_vtbl) as *mut c_void
             }
+            Some(OwnedSimplePtr::Root(root))
         } else {
-            let child = self.get_or_create_child(id);
+            let child = *guard
+                .children
+                .entry(id)
+                .or_insert_with(|| FragmentProvider::new(Arc::clone(self), id));
             unsafe {
                 FragmentProvider::add_ref_raw(child);
-                ptr::addr_of!((*child).fragment_vtbl) as *mut c_void
+            }
+            Some(OwnedSimplePtr::Fragment(child))
+        }
+    }
+
+    /// Look up (or lazily create) `id` and return an `AddRef`'d
+    /// `IRawElementProviderFragment` out-parameter pointer for COM callers.
+    fn fragment_ptr_addref(self: &Arc<Self>, id: NodeId) -> Option<*mut c_void> {
+        let mut guard = self.providers.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.disconnected {
+            return None;
+        }
+        if id == NodeId::ROOT {
+            if guard.root.is_null() {
+                guard.root = RootProvider::new(Arc::clone(self));
+            }
+            let root = guard.root;
+            unsafe {
+                RootProvider::add_ref_raw(root);
+                Some(ptr::addr_of!((*root).fragment_vtbl) as *mut c_void)
+            }
+        } else {
+            let child = *guard
+                .children
+                .entry(id)
+                .or_insert_with(|| FragmentProvider::new(Arc::clone(self), id));
+            unsafe {
+                FragmentProvider::add_ref_raw(child);
+                Some(ptr::addr_of!((*child).fragment_vtbl) as *mut c_void)
             }
         }
     }
 
-    fn simple_ptr_addref(self: &Arc<Self>, id: NodeId) -> *mut c_void {
-        if id == NodeId::ROOT {
-            let root = self.get_or_create_root();
-            unsafe {
-                RootProvider::add_ref_raw(root);
-                root as *mut c_void
-            }
-        } else {
-            let child = self.get_or_create_child(id);
-            unsafe {
-                FragmentProvider::add_ref_raw(child);
-                child as *mut c_void
-            }
-        }
+    /// Look up (or lazily create) `id` and return an `AddRef`'d
+    /// `IRawElementProviderSimple` out-parameter pointer for COM callers.
+    fn simple_ptr_addref(self: &Arc<Self>, id: NodeId) -> Option<*mut c_void> {
+        self.simple_ptr_owned(id).map(OwnedSimplePtr::into_raw)
     }
 
     fn disconnect(&self) {
         self.disconnected.store(true, Ordering::Release);
         let (root, children) = {
             let mut guard = self.providers.lock().unwrap_or_else(|e| e.into_inner());
+            guard.disconnected = true;
             let root = guard.root;
             guard.root = ptr::null_mut();
             let children: Vec<*mut FragmentProvider> =
                 guard.children.drain().map(|(_, p)| p).collect();
             (root, children)
         };
+        // Release `self.providers` before disconnecting/releasing COM objects so
+        // any re-entrant UIA callback during teardown cannot deadlock on the mutex.
         unsafe {
             for child in children {
                 if !child.is_null() {
@@ -539,6 +634,7 @@ pub fn register_window(hwnd: HWND, snapshot: TreeSnapshot, on_action: Option<Act
         snapshot: RwLock::new(snapshot),
         on_action: on_action.unwrap_or_else(noop_action),
         providers: Mutex::new(CachedProviders {
+            disconnected: false,
             root: ptr::null_mut(),
             children: HashMap::new(),
         }),
@@ -600,15 +696,12 @@ pub unsafe fn handle_wm_getobject(hwnd: HWND, wp: WPARAM, lp: LPARAM) -> Option<
         let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
         reg.get(&(hwnd as usize)).cloned()
     }?;
-    if host.is_disconnected() {
-        return None;
-    }
-    let root = host.get_or_create_root();
+    let root = host.get_or_create_root_addref()?;
     Some(UiaReturnRawElementProvider(
         hwnd,
         wp,
         lp,
-        root as *mut c_void,
+        root.as_simple_ptr(),
     ))
 }
 
@@ -672,10 +765,10 @@ pub fn announce_on_window(
     let Some(host) = host else {
         return;
     };
-    if host.is_disconnected() {
+    let Some(provider_guard) = host.get_or_create_root_addref() else {
         return;
-    }
-    let provider = host.get_or_create_root() as *mut c_void;
+    };
+    let provider = provider_guard.as_simple_ptr();
     unsafe {
         if let Some(raise_notif) = load_raise_notification_event() {
             let bstr_text = alloc_bstr(text);
@@ -710,10 +803,10 @@ pub fn raise_structure_changed(hwnd: HWND, parent_id: NodeId, change_type: Struc
     let Some(host) = host else {
         return;
     };
-    if host.is_disconnected() {
+    let Some(provider_guard) = host.simple_ptr_owned(parent_id) else {
         return;
-    }
-    let provider = host.simple_ptr_for(parent_id);
+    };
+    let provider = provider_guard.as_raw();
     let mut rid = [
         UiaAppendRuntimeId as i32,
         (hwnd as usize & 0x7FFF_FFFF) as i32,
@@ -753,10 +846,10 @@ pub fn raise_selection_event(hwnd: HWND, item_id: NodeId) {
     let Some(host) = host else {
         return;
     };
-    if host.is_disconnected() {
+    let Some(provider_guard) = host.simple_ptr_owned(item_id) else {
         return;
-    }
-    let provider = host.simple_ptr_for(item_id);
+    };
+    let provider = provider_guard.as_raw();
     unsafe {
         let _ = UiaRaiseAutomationEvent(provider, UIA_SelectionItem_ElementSelectedEventId);
         let old_v = variant_bool(false);
@@ -782,10 +875,10 @@ pub fn raise_name_changed(hwnd: HWND, node_id: NodeId, old_name: &str, new_name:
     let Some(host) = host else {
         return;
     };
-    if host.is_disconnected() {
+    let Some(provider_guard) = host.simple_ptr_owned(node_id) else {
         return;
-    }
-    let provider = host.simple_ptr_for(node_id);
+    };
+    let provider = provider_guard.as_raw();
     unsafe {
         let old_bstr = alloc_bstr(old_name);
         let new_bstr = alloc_bstr(new_name);
@@ -1232,7 +1325,10 @@ unsafe extern "system" fn root_navigate(
         snap.navigate(NodeId::ROOT, dir)
     };
     if let Some(target_id) = target {
-        *p_ret = base.host.fragment_ptr_addref(target_id);
+        let Some(ptr) = base.host.fragment_ptr_addref(target_id) else {
+            return UIA_E_ELEMENTNOTAVAILABLE;
+        };
+        *p_ret = ptr;
     }
     S_OK
 }
@@ -1335,7 +1431,10 @@ unsafe extern "system" fn root_element_provider_from_point(
         snap.hit_test_client(cx, cy)
     };
     let target_id = hit.unwrap_or(NodeId::ROOT);
-    *p_ret = base.host.fragment_ptr_addref(target_id);
+    let Some(ptr) = base.host.fragment_ptr_addref(target_id) else {
+        return UIA_E_ELEMENTNOTAVAILABLE;
+    };
+    *p_ret = ptr;
     S_OK
 }
 
@@ -1355,7 +1454,10 @@ unsafe extern "system" fn root_get_focus(this: *mut c_void, p_ret: *mut *mut c_v
         snap.focused
     };
     if let Some(id) = focused {
-        *p_ret = base.host.fragment_ptr_addref(id);
+        let Some(ptr) = base.host.fragment_ptr_addref(id) else {
+            return UIA_E_ELEMENTNOTAVAILABLE;
+        };
+        *p_ret = ptr;
     }
     S_OK
 }
@@ -1615,7 +1717,10 @@ unsafe extern "system" fn frag_navigate(
         snap.navigate(base.node_id, dir)
     };
     if let Some(target_id) = target {
-        *p_ret = base.host.fragment_ptr_addref(target_id);
+        let Some(ptr) = base.host.fragment_ptr_addref(target_id) else {
+            return UIA_E_ELEMENTNOTAVAILABLE;
+        };
+        *p_ret = ptr;
     }
     S_OK
 }
@@ -1703,14 +1808,12 @@ unsafe extern "system" fn frag_get_fragment_root(
     if p_ret.is_null() {
         return E_POINTER;
     }
+    *p_ret = ptr::null_mut();
     let base = &*FragmentProvider::from_fragment(this);
-    if base.host.is_disconnected() {
-        *p_ret = ptr::null_mut();
+    let Some(root) = base.host.get_or_create_root_addref() else {
         return UIA_E_ELEMENTNOTAVAILABLE;
-    }
-    let root = base.host.get_or_create_root();
-    RootProvider::add_ref_raw(root);
-    *p_ret = ptr::addr_of!((*root).root_vtbl) as *mut c_void;
+    };
+    *p_ret = root.into_root_vtbl_ptr();
     S_OK
 }
 
@@ -1787,10 +1890,14 @@ unsafe extern "system" fn frag_sel_get_selection(
     }
     for (idx, item_id) in selected.into_iter().enumerate() {
         let i = idx as i32;
-        // SafeArrayPutElement calls IUnknown::AddRef on VT_UNKNOWN elements,
-        // so pass the cached pointer directly without an extra AddRef.
-        let elem = base.host.simple_ptr_for(item_id);
-        let hr = SafeArrayPutElement(sa, &i, elem);
+        // Acquire a temporary RAII reference under `self.providers` so teardown
+        // cannot free `elem` before `SafeArrayPutElement` adds its own VT_UNKNOWN ref.
+        let Some(elem) = base.host.simple_ptr_owned(item_id) else {
+            let _ = SafeArrayDestroy(sa);
+            return UIA_E_ELEMENTNOTAVAILABLE;
+        };
+        let hr = SafeArrayPutElement(sa, &i, elem.as_raw());
+        drop(elem);
         if hr < 0 {
             let _ = SafeArrayDestroy(sa);
             return hr;
@@ -1891,7 +1998,10 @@ unsafe extern "system" fn frag_selitem_get_selection_container(
         .and_then(|s| s.node(base.node_id).and_then(|n| n.selection_item))
         .map(|s| s.container);
     if let Some(cid) = container {
-        *p_ret = base.host.simple_ptr_addref(cid);
+        let Some(ptr) = base.host.simple_ptr_addref(cid) else {
+            return UIA_E_ELEMENTNOTAVAILABLE;
+        };
+        *p_ret = ptr;
     }
     S_OK
 }
@@ -2126,53 +2236,61 @@ mod tests {
                 log_cb.lock().unwrap().push(act);
             }),
             providers: Mutex::new(CachedProviders {
+                disconnected: false,
                 root: ptr::null_mut(),
                 children: HashMap::new(),
             }),
         });
 
         unsafe {
-            let root = host.get_or_create_root();
+            let root = host
+                .get_or_create_root_addref()
+                .expect("root provider available before disconnect");
             let mut frag_ptr: *mut c_void = ptr::null_mut();
             let hr = root_simple_qi(
-                root as *mut c_void,
+                root.as_simple_ptr(),
                 &IID_IRAW_ELEMENT_PROVIDER_FRAGMENT,
                 &mut frag_ptr,
             );
             assert_eq!(hr, S_OK);
             assert!(!frag_ptr.is_null());
+            drop(root);
             assert_eq!(root_frag_release(frag_ptr), 1);
 
             // Invoke enabled button (NodeId(1)) and verify disabled button (NodeId(2)) rejects invoke.
-            let btn = host.get_or_create_child(NodeId(1));
+            let btn = host
+                .simple_ptr_owned(NodeId(1))
+                .expect("button provider available");
             let mut inv_ptr: *mut c_void = ptr::null_mut();
             assert_eq!(
-                frag_get_pattern_provider(btn as *mut c_void, UIA_InvokePatternId, &mut inv_ptr),
+                frag_get_pattern_provider(btn.as_raw(), UIA_InvokePatternId, &mut inv_ptr),
                 S_OK
             );
             assert!(!inv_ptr.is_null());
             assert_eq!(frag_invoke(inv_ptr), S_OK);
+            drop(btn);
             assert_eq!(frag_invoke_release(inv_ptr), 1);
 
-            let disabled_btn = host.get_or_create_child(NodeId(2));
+            let disabled_btn = host
+                .simple_ptr_owned(NodeId(2))
+                .expect("disabled button provider available");
             let mut dis_inv: *mut c_void = ptr::null_mut();
             assert_eq!(
-                frag_get_pattern_provider(
-                    disabled_btn as *mut c_void,
-                    UIA_InvokePatternId,
-                    &mut dis_inv
-                ),
+                frag_get_pattern_provider(disabled_btn.as_raw(), UIA_InvokePatternId, &mut dis_inv),
                 S_OK
             );
             assert_eq!(frag_invoke(dis_inv), UIA_E_ELEMENTNOTAVAILABLE);
+            drop(disabled_btn);
             assert_eq!(frag_invoke_release(dis_inv), 1);
 
             // Select second tab item (NodeId(12)).
-            let tab2 = host.get_or_create_child(NodeId(12));
+            let tab2 = host
+                .simple_ptr_owned(NodeId(12))
+                .expect("tab provider available");
             let mut sel_item_ptr: *mut c_void = ptr::null_mut();
             assert_eq!(
                 frag_get_pattern_provider(
-                    tab2 as *mut c_void,
+                    tab2.as_raw(),
                     UIA_SelectionItemPatternId,
                     &mut sel_item_ptr
                 ),
@@ -2186,6 +2304,7 @@ mod tests {
             );
             assert_eq!(is_sel, FALSE);
             assert_eq!(frag_selitem_select(sel_item_ptr), S_OK);
+            drop(tab2);
             assert_eq!(frag_selitem_release(sel_item_ptr), 1);
         }
 
@@ -2199,5 +2318,87 @@ mod tests {
         );
         host.disconnect();
         assert!(host.is_disconnected());
+        assert!(host.get_or_create_root_addref().is_none());
+        assert!(host.simple_ptr_owned(NodeId(1)).is_none());
+        assert!(host.fragment_ptr_addref(NodeId(1)).is_none());
+        assert!(host.simple_ptr_addref(NodeId(1)).is_none());
+    }
+
+    #[test]
+    fn concurrent_provider_lookups_race_safely_with_disconnect() {
+        use std::sync::Barrier;
+
+        for round in 0..32 {
+            let host = Arc::new(WindowUiaHost {
+                hwnd: 0,
+                disconnected: AtomicBool::new(false),
+                snapshot: RwLock::new(sample_tree()),
+                on_action: noop_action(),
+                providers: Mutex::new(CachedProviders {
+                    disconnected: false,
+                    root: ptr::null_mut(),
+                    children: HashMap::new(),
+                }),
+            });
+
+            let worker_count = 4;
+            let barrier = Arc::new(Barrier::new(worker_count + 1));
+            let mut handles = Vec::with_capacity(worker_count);
+
+            for tid in 0..worker_count {
+                let host_c = Arc::clone(&host);
+                let barrier_c = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    barrier_c.wait();
+                    let ids = [NodeId::ROOT, NodeId(1), NodeId(2), NodeId(10), NodeId(11)];
+                    for iter in 0..64 {
+                        let id = ids[(iter + tid + round) % ids.len()];
+                        if let Some(root) = host_c.get_or_create_root_addref() {
+                            let _ = root.as_simple_ptr();
+                            drop(root);
+                        }
+                        if let Some(simple) = host_c.simple_ptr_owned(id) {
+                            let _ = simple.as_raw();
+                            drop(simple);
+                        }
+                        if let Some(frag_ptr) = host_c.fragment_ptr_addref(id) {
+                            unsafe {
+                                let vtbl =
+                                    *(frag_ptr as *const *const IRawElementProviderFragmentVtbl);
+                                ((*vtbl).release)(frag_ptr);
+                            }
+                        }
+                        if let Some(simple_ptr) = host_c.simple_ptr_addref(id) {
+                            unsafe {
+                                let vtbl =
+                                    *(simple_ptr as *const *const IRawElementProviderSimpleVtbl);
+                                ((*vtbl).release)(simple_ptr);
+                            }
+                        }
+                    }
+                }));
+            }
+
+            barrier.wait();
+            if round % 2 == 0 {
+                std::thread::yield_now();
+            }
+            host.disconnect();
+
+            for h in handles {
+                h.join().expect("worker thread must not panic");
+            }
+
+            assert!(host.is_disconnected());
+            assert!(host.get_or_create_root_addref().is_none());
+            assert!(host.simple_ptr_owned(NodeId(1)).is_none());
+            assert!(host.fragment_ptr_addref(NodeId::ROOT).is_none());
+            assert!(host.fragment_ptr_addref(NodeId(1)).is_none());
+            assert!(host.simple_ptr_addref(NodeId(10)).is_none());
+            let guard = host.providers.lock().unwrap();
+            assert!(guard.disconnected);
+            assert!(guard.root.is_null());
+            assert!(guard.children.is_empty());
+        }
     }
 }

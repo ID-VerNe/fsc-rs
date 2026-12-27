@@ -311,11 +311,10 @@ fn create_and_run() -> bool {
         }
 
         ShowWindow(hwnd, SW_SHOW);
-        // Force foreground by polling WindowFromPoint at the overlay corner,
-        // attaching to the foreground thread's input queue (mirrors the
-        // window/object overlay). A single SetForegroundWindow from a thread
-        // that did not receive the last input event is a no-op.
-        force_foreground(hwnd, d, false, || with(|o| o.done).unwrap_or(false));
+        // Event-driven foreground activation with short-lived AttachThreadInput
+        // and bounded wait (a bare SetForegroundWindow from a thread that did
+        // not receive the last input event is a no-op).
+        force_foreground(hwnd, false, || with(|o| o.done).unwrap_or(false));
 
         with(|o| o.activated = true).expect("overlay missing");
 

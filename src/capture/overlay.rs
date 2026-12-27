@@ -480,9 +480,8 @@ fn create_and_run_overlay(t_start: std::time::Instant) -> bool {
 
         ShowWindow(hwnd, SW_SHOW);
 
-        // Force-foreground loop (spec 01 §2.1: poll WindowFromPoint at the
-        // window's bottom-right corner, <=1000 ms, pumping messages).
-        force_foreground(hwnd, d, true, || {
+        // Event-driven foreground activation with bounded wait and message pump.
+        force_foreground(hwnd, true, || {
             with_overlay(|o| o.state == State::Done).unwrap_or(false)
         });
         eprintln!(

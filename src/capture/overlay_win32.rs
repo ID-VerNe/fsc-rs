@@ -6,14 +6,15 @@
 //! across all capture modes.
 
 use std::mem;
+use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, WAIT_OBJECT_0};
 use windows_sys::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, OffsetRgn, HRGN, RGN_COPY};
-use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageA, GetForegroundWindow, GetWindowThreadProcessId, PeekMessageA,
-    SetForegroundWindow, TranslateMessage, WindowFromPoint,
+    BringWindowToTop, DispatchMessageW, GetForegroundWindow, GetWindowThreadProcessId,
+    MsgWaitForMultipleObjects, PeekMessageW, SetForegroundWindow, TranslateMessage,
+    WindowFromPoint, PM_REMOVE, QS_ALLINPUT,
 };
 
 use crate::capture::freeze::DesktopRect;
@@ -24,53 +25,131 @@ use crate::capture::hit::{self, WindowItem};
 /// enough to build fast).
 const GRID_TILE: i32 = 32;
 
-/// Poll `WindowFromPoint` at the overlay's top-left corner (`d.left + 5, d.top + 5`)
-/// until it returns `hwnd`, 1000 ms elapses, or `is_done()` becomes `true`,
-/// pumping messages while attached to the foreground thread's input queue so
-/// `SetForegroundWindow` succeeds.
+/// Short bounded deadline for waiting on foreground activation after issuing
+/// `SetForegroundWindow` + `BringWindowToTop`.
+const FOREGROUND_WAIT_DEADLINE: Duration = Duration::from_millis(120);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ForegroundWaitOutcome {
+    Done,
+    Foreground,
+    TimedOut,
+}
+
+/// Event-driven bounded wait for foreground activation.
 ///
-/// When `skip_foreground_if_done` is `true`, `SetForegroundWindow(hwnd)` is
-/// skipped if `is_done()` is `true` (e.g. Esc/`WM_CLOSE` arrived while pumping).
+/// Exits immediately when `is_done()` or `is_foreground()` becomes `true`, and
+/// otherwise blocks via `wait_for_input(timeout_ms)` (backed by
+/// `MsgWaitForMultipleObjects`) and drains queued messages until `deadline`
+/// elapses.
+fn wait_for_foreground_bounded(
+    deadline: Duration,
+    mut is_done: impl FnMut() -> bool,
+    mut is_foreground: impl FnMut() -> bool,
+    mut wait_for_input: impl FnMut(u32) -> bool,
+    mut drain_messages: impl FnMut(),
+) -> ForegroundWaitOutcome {
+    let start = Instant::now();
+    loop {
+        if is_done() {
+            return ForegroundWaitOutcome::Done;
+        }
+        if is_foreground() {
+            return ForegroundWaitOutcome::Foreground;
+        }
+        let remaining = match deadline.checked_sub(start.elapsed()) {
+            Some(rem) if !rem.is_zero() => rem,
+            _ => return ForegroundWaitOutcome::TimedOut,
+        };
+        let timeout_ms = remaining.as_millis().clamp(1, u32::MAX as u128) as u32;
+        if !wait_for_input(timeout_ms) {
+            if is_done() {
+                return ForegroundWaitOutcome::Done;
+            }
+            if is_foreground() {
+                return ForegroundWaitOutcome::Foreground;
+            }
+            return ForegroundWaitOutcome::TimedOut;
+        }
+        drain_messages();
+    }
+}
+
+/// Attach to the current foreground thread's input queue only for the duration
+/// of `SetForegroundWindow` + `BringWindowToTop`, detaching immediately so a
+/// hung foreground application cannot deadlock our UI thread during any wait
+/// or message dispatch.
+unsafe fn activate_foreground_once(hwnd: HWND) {
+    let fg = GetForegroundWindow();
+    if fg.is_null() || fg == hwnd {
+        SetForegroundWindow(hwnd);
+        BringWindowToTop(hwnd);
+        return;
+    }
+    let fg_tid = GetWindowThreadProcessId(fg, std::ptr::null_mut());
+    let my_tid = GetCurrentThreadId();
+    let attached = fg_tid != 0 && fg_tid != my_tid && AttachThreadInput(my_tid, fg_tid, 1) != 0;
+    SetForegroundWindow(hwnd);
+    BringWindowToTop(hwnd);
+    if attached {
+        AttachThreadInput(my_tid, fg_tid, 0);
+    }
+}
+
+/// Activate `hwnd` as the foreground window and wait up to
+/// [`FOREGROUND_WAIT_DEADLINE`] for `GetForegroundWindow() == hwnd` or
+/// `is_done()` to become `true`, pumping Unicode messages via
+/// `MsgWaitForMultipleObjects` (`QS_ALLINPUT`) without busy-waiting.
+///
+/// When `skip_foreground_if_done` is `true`, foreground activation is skipped
+/// if `is_done()` is `true` (e.g. Esc/`WM_CLOSE` arrived before or during the
+/// message pump).
 pub(crate) unsafe fn force_foreground(
     hwnd: HWND,
-    d: DesktopRect,
     skip_foreground_if_done: bool,
     is_done: impl Fn() -> bool,
 ) {
-    let fg = GetForegroundWindow();
-    let fg_tid = GetWindowThreadProcessId(fg, std::ptr::null_mut());
-    let my_tid = GetCurrentThreadId();
-    if fg_tid != 0 && fg_tid != my_tid {
-        AttachThreadInput(my_tid, fg_tid, 1);
+    if is_done() {
+        if !skip_foreground_if_done {
+            activate_foreground_once(hwnd);
+        }
+        return;
     }
 
-    let start = GetTickCount();
-    let mut msg = mem::zeroed();
-    loop {
-        if is_done() {
-            break;
-        }
-        let pt = POINT {
-            x: d.left + 5,
-            y: d.top + 5,
-        };
-        if WindowFromPoint(pt) == hwnd {
-            break;
-        }
-        if GetTickCount().wrapping_sub(start) > 1000 {
-            break;
-        }
-        if PeekMessageA(&mut msg, std::ptr::null_mut(), 0, 0, 1 /* PM_REMOVE */) != 0 {
-            TranslateMessage(&msg);
-            DispatchMessageA(&msg);
-        }
-    }
-    if !skip_foreground_if_done || !is_done() {
-        SetForegroundWindow(hwnd);
-    }
+    activate_foreground_once(hwnd);
 
-    if fg_tid != 0 && fg_tid != my_tid {
-        AttachThreadInput(my_tid, fg_tid, 0);
+    let outcome = wait_for_foreground_bounded(
+        FOREGROUND_WAIT_DEADLINE,
+        &is_done,
+        || GetForegroundWindow() == hwnd,
+        |timeout_ms| {
+            MsgWaitForMultipleObjects(0, std::ptr::null(), 0, timeout_ms, QS_ALLINPUT)
+                == WAIT_OBJECT_0
+        },
+        || {
+            let mut msg = mem::zeroed();
+            while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+                if is_done() {
+                    break;
+                }
+            }
+        },
+    );
+
+    match outcome {
+        ForegroundWaitOutcome::Foreground => {}
+        ForegroundWaitOutcome::Done => {
+            if !skip_foreground_if_done {
+                activate_foreground_once(hwnd);
+            }
+        }
+        ForegroundWaitOutcome::TimedOut => {
+            if !skip_foreground_if_done || !is_done() {
+                activate_foreground_once(hwnd);
+            }
+        }
     }
 }
 
@@ -261,5 +340,112 @@ mod tests {
         assert_eq!(grid.hwnd_at(desktop, -1920, -1081), None);
         assert_eq!(grid.hwnd_at(desktop, -1856, -1080), None);
         assert_eq!(grid.hwnd_at(desktop, -1920, -1016), None);
+    }
+
+    #[test]
+    fn bounded_wait_exits_immediately_when_already_done() {
+        let mut waited = false;
+        let mut drained = false;
+        let outcome = wait_for_foreground_bounded(
+            FOREGROUND_WAIT_DEADLINE,
+            || true,
+            || false,
+            |_| {
+                waited = true;
+                false
+            },
+            || drained = true,
+        );
+        assert_eq!(outcome, ForegroundWaitOutcome::Done);
+        assert!(!waited);
+        assert!(!drained);
+    }
+
+    #[test]
+    fn bounded_wait_exits_immediately_when_already_foreground() {
+        let mut waited = false;
+        let mut drained = false;
+        let outcome = wait_for_foreground_bounded(
+            FOREGROUND_WAIT_DEADLINE,
+            || false,
+            || true,
+            |_| {
+                waited = true;
+                false
+            },
+            || drained = true,
+        );
+        assert_eq!(outcome, ForegroundWaitOutcome::Foreground);
+        assert!(!waited);
+        assert!(!drained);
+    }
+
+    #[test]
+    fn bounded_wait_exits_after_pumped_message_activates_or_cancels() {
+        use std::cell::Cell;
+
+        let fg_ready = Cell::new(false);
+        let mut drains = 0usize;
+        let outcome = wait_for_foreground_bounded(
+            FOREGROUND_WAIT_DEADLINE,
+            || false,
+            || fg_ready.get(),
+            |timeout_ms| {
+                assert!(timeout_ms > 0 && timeout_ms <= 120);
+                true
+            },
+            || {
+                drains += 1;
+                if drains == 2 {
+                    fg_ready.set(true);
+                }
+            },
+        );
+        assert_eq!(outcome, ForegroundWaitOutcome::Foreground);
+        assert_eq!(drains, 2);
+
+        let done = Cell::new(false);
+        let outcome_done = wait_for_foreground_bounded(
+            FOREGROUND_WAIT_DEADLINE,
+            || done.get(),
+            || false,
+            |_| true,
+            || done.set(true),
+        );
+        assert_eq!(outcome_done, ForegroundWaitOutcome::Done);
+    }
+
+    #[test]
+    fn bounded_wait_times_out_within_short_deadline() {
+        let deadline = Duration::from_millis(30);
+        let t0 = Instant::now();
+        let outcome = wait_for_foreground_bounded(
+            deadline,
+            || false,
+            || false,
+            |timeout_ms| {
+                std::thread::sleep(Duration::from_millis(u64::from(timeout_ms.min(5))));
+                true
+            },
+            || {},
+        );
+        let elapsed = t0.elapsed();
+        assert_eq!(outcome, ForegroundWaitOutcome::TimedOut);
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "bounded wait exceeded 150 ms: {elapsed:?}"
+        );
+
+        // Also verify immediate exit when wait_for_input reports WAIT_TIMEOUT (false).
+        let mut drained = false;
+        let outcome_wait_timeout = wait_for_foreground_bounded(
+            FOREGROUND_WAIT_DEADLINE,
+            || false,
+            || false,
+            |_| false,
+            || drained = true,
+        );
+        assert_eq!(outcome_wait_timeout, ForegroundWaitOutcome::TimedOut);
+        assert!(!drained);
     }
 }
