@@ -24,6 +24,7 @@ pub(crate) enum CaptureDest {
     AutoSave = 3,
     Printer = 4,
     Draw = 9,
+    PinToScreen = 10,
 }
 
 impl CaptureDest {
@@ -35,6 +36,7 @@ impl CaptureDest {
             Some(3) => Self::AutoSave,
             Some(4) => Self::Printer,
             Some(9) => Self::Draw,
+            Some(10) => Self::PinToScreen,
             _ => Self::Editor,
         }
     }
@@ -43,7 +45,7 @@ impl CaptureDest {
         self as i8
     }
 
-    /// Map the Output submenu index (0..=5) to the persisted `CaptureDestination` enum.
+    /// Map the Output submenu index (0..=6) to the persisted `CaptureDestination` enum.
     pub(crate) fn from_menu_index(idx: usize) -> Option<Self> {
         Some(match idx {
             0 => Self::Editor,
@@ -52,6 +54,7 @@ impl CaptureDest {
             3 => Self::File,
             4 => Self::AutoSave,
             5 => Self::Printer,
+            6 => Self::PinToScreen,
             _ => return None,
         })
     }
@@ -65,6 +68,7 @@ impl CaptureDest {
             Self::File => 3,
             Self::AutoSave => 4,
             Self::Printer => 5,
+            Self::PinToScreen => 6,
         }
     }
 }
@@ -577,19 +581,14 @@ pub(super) const TRAY_CHECK_UPDATE: usize = 1660;
 pub(super) const TRAY_INSTALL_UPDATE: usize = 1661;
 
 /// Resource keys for the Output destination submenu.
-const DESTINATIONS: [&str; 12] = [
+pub(super) const DESTINATIONS: [&str; 7] = [
     "tray.dest.0",
     "tray.dest.1",
     "tray.dest.2",
     "tray.dest.3",
     "tray.dest.4",
     "tray.dest.5",
-    "tray.dest.6",
-    "tray.dest.7",
-    "tray.dest.8",
-    "tray.dest.9",
-    "tray.dest.10",
-    "tray.dest.11",
+    "tray.dest.pin",
 ];
 const DELAY_LABELS: [&str; 11] = [
     "tray.delay.0",
