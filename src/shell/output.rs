@@ -98,7 +98,7 @@ pub(super) fn route_capture_output(
         }
         crate::capture::overlay::CaptureOutputOverride::SavePng => {
             let initial_dir = auto_save_dir(settings);
-            let serial = (settings.auto_serial.unwrap_or(0).max(0) as u32) + 1;
+            let serial = settings.auto_serial.unwrap_or(0) + 1;
             let tpl = settings
                 .filename_template_w
                 .as_deref()

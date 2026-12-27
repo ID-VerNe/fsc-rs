@@ -66,6 +66,7 @@ pub struct PanelMetrics {
 /// Derive every panel dimension from the icon tier at 96 DPI (100% scale).
 /// Enforces WCAG 2.2 SC 2.5.8 minimum 24×24 logical px pointer targets for
 /// all toolbar buttons and titlebar controls.
+#[cfg(test)]
 pub const fn panel_metrics(icon: IconSize) -> PanelMetrics {
     panel_metrics_for_dpi(icon, BASE_DPI)
 }

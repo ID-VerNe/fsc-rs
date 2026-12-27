@@ -42,5 +42,5 @@
 提交 PR 前建议在本地运行与 CI 一致的最小门禁：
 
 - 格式检查：`cargo fmt --all -- --check`
-- Lint 检查：`cargo clippy --all-targets`（deny 级 `rustc` / `clippy::correctness` 告警会直接失败；历史 warn 级告警在 #75 清零后将升级为 `-- -D warnings`）
+- Lint 检查：`cargo clippy --all-targets -- -D warnings`（任意 `rustc` / `clippy` 告警都会直接失败，与 CI / Release 门禁一致）
 - 全目标测试：`cargo test --all-targets`

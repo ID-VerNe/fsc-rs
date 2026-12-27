@@ -433,6 +433,7 @@ fn depth_delta_for_key(vk: u16) -> Option<i32> {
 }
 
 /// Deduplicate non-empty window handles in grid scan order for Tab cycling.
+#[cfg(test)]
 fn unique_grid_targets<T: Copy + PartialEq>(grid: &[Option<T>]) -> Vec<T> {
     let mut out = Vec::new();
     for item in grid.iter().flatten() {

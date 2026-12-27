@@ -245,8 +245,8 @@ pub struct SettingsDialogState {
 impl SettingsDialogState {
     pub fn from_settings(s: &ProgramSettings) -> Self {
         let mut hotkeys = [(0u8, 0u8); 15];
-        for i in 0..15 {
-            hotkeys[i] = read_hotkey_slot(s, i + 1);
+        for (i, slot) in hotkeys.iter_mut().enumerate() {
+            *slot = read_hotkey_slot(s, i + 1);
         }
         let lang = match s.language_no {
             Some(1) => 1,

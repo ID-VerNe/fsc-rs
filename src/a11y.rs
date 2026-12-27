@@ -648,7 +648,7 @@ fn load_raise_notification_event() -> Option<UiaRaiseNotificationEventFn> {
         if hmod.is_null() {
             return None;
         }
-        let proc = GetProcAddress(hmod, b"UiaRaiseNotificationEvent\0".as_ptr());
+        let proc = GetProcAddress(hmod, c"UiaRaiseNotificationEvent".as_ptr().cast());
         proc.map(|f| mem::transmute::<_, UiaRaiseNotificationEventFn>(f))
     })
 }

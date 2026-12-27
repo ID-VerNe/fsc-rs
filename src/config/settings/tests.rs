@@ -36,14 +36,18 @@ fn single_key_shortcut_mode_round_trips_and_omits_when_absent() {
     );
 
     for mode in SingleKeyShortcutMode::ALL {
-        let mut s = ProgramSettings::default();
-        s.single_key_shortcut_mode = Some(mode.as_i8());
+        let s = ProgramSettings {
+            single_key_shortcut_mode: Some(mode.as_i8()),
+            ..Default::default()
+        };
         let back = ProgramSettings::from_props(s.to_props());
         assert_eq!(back.single_key_shortcut_mode(), mode);
     }
 
-    let mut invalid = ProgramSettings::default();
-    invalid.single_key_shortcut_mode = Some(42);
+    let invalid = ProgramSettings {
+        single_key_shortcut_mode: Some(42),
+        ..Default::default()
+    };
     assert_eq!(
         invalid.single_key_shortcut_mode(),
         SingleKeyShortcutMode::Enabled
@@ -65,8 +69,10 @@ fn auto_serial_round_trips_narrowest_tpf0_tags_and_reads_legacy_int8() {
         (32_768, Value::Int32(32_768)),
     ];
     for (serial, expected_val) in cases {
-        let mut s = ProgramSettings::default();
-        s.auto_serial = Some(serial);
+        let s = ProgramSettings {
+            auto_serial: Some(serial),
+            ..Default::default()
+        };
         let props = s.to_props();
         let encoded_val = props
             .iter()

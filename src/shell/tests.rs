@@ -663,11 +663,13 @@ fn auto_save_image_increments_serial_past_127_with_single_probe() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temp dir");
 
-    let mut settings = ProgramSettings::default();
-    settings.last_save_as_path_w = Some(dir.to_string_lossy().into_owned());
-    settings.filename_template_w = Some("shot_#####".into());
-    settings.auto_output_format = Some(4); // png
-    settings.auto_serial = Some(126);
+    let mut settings = ProgramSettings {
+        last_save_as_path_w: Some(dir.to_string_lossy().into_owned()),
+        filename_template_w: Some("shot_#####".into()),
+        auto_output_format: Some(4), // png
+        auto_serial: Some(126),
+        ..Default::default()
+    };
 
     let img = crate::image::RgbaImage::from_raw(2, 2, [10, 20, 30, 255].repeat(4))
         .expect("valid 2x2 image");
