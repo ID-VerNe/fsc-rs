@@ -467,12 +467,12 @@ fn every_tool_is_reachable_from_a_shortcut() {
             "{tool:?} has no shortcut binding"
         );
         assert!(
-            shortcut_label(tool).is_some(),
+            shortcut_label(tool, SingleKeyShortcutMode::Enabled).is_some(),
             "{tool:?} has no shortcut label for its tooltip"
         );
     }
     assert_eq!(
-        shortcut_tool(egui::Key::V, false),
+        shortcut_tool(egui::Key::V, false, false, SingleKeyShortcutMode::Enabled),
         Some(Tool::Select),
         "Select (id 0) must stay on plain V"
     );
@@ -539,17 +539,30 @@ fn tool_shortcuts_fit_one_left_hand_on_letters_and_digits() {
         egui::Key::F11,
         egui::Key::F12,
     ] {
-        assert_eq!(shortcut_tool(key, false), None, "{key:?} must be unbound");
         assert_eq!(
-            shortcut_tool(key, true),
+            shortcut_tool(key, false, false, SingleKeyShortcutMode::Enabled),
+            None,
+            "{key:?} must be unbound"
+        );
+        assert_eq!(
+            shortcut_tool(key, true, false, SingleKeyShortcutMode::Enabled),
             None,
             "Ctrl+{key:?} must be unbound"
         );
     }
     // Tooltip labels come from the same table: plain key / Ctrl+key.
-    assert_eq!(shortcut_label(Tool::Select).as_deref(), Some("V"));
-    assert_eq!(shortcut_label(Tool::Rectangle2).as_deref(), Some("Ctrl+R"));
-    assert_eq!(shortcut_label(Tool::PLine).as_deref(), Some("2"));
+    assert_eq!(
+        shortcut_label(Tool::Select, SingleKeyShortcutMode::Enabled).as_deref(),
+        Some("V")
+    );
+    assert_eq!(
+        shortcut_label(Tool::Rectangle2, SingleKeyShortcutMode::Enabled).as_deref(),
+        Some("Ctrl+R")
+    );
+    assert_eq!(
+        shortcut_label(Tool::PLine, SingleKeyShortcutMode::Enabled).as_deref(),
+        Some("2")
+    );
 }
 
 /// Minimal visible Draw page for headless key-event tests (no window opened).
@@ -591,6 +604,8 @@ fn headless_page() -> Page {
         status: String::new(),
         theme: Theme::default(),
         icon_size: IconSize::Small,
+        single_key_shortcut_mode: SingleKeyShortcutMode::Enabled,
+        open_canvas_context_menu: false,
         themed: true,
         ui_palette: crate::theme::ThemePalette::light_default(),
         last_theme_gen: 0,
@@ -1046,6 +1061,8 @@ fn sync_base_dimensions_tracks_crop_and_undo_redo() {
         status: String::new(),
         theme: Theme::default(),
         icon_size: IconSize::Small,
+        single_key_shortcut_mode: SingleKeyShortcutMode::Enabled,
+        open_canvas_context_menu: false,
         themed: true,
         ui_palette: crate::theme::ThemePalette::light_default(),
         last_theme_gen: 0,
@@ -1146,6 +1163,8 @@ fn test_page(visible: bool) -> Page {
         status: String::new(),
         theme: Theme::default(),
         icon_size: IconSize::Small,
+        single_key_shortcut_mode: SingleKeyShortcutMode::Enabled,
+        open_canvas_context_menu: false,
         themed: true,
         canvas_size: Vec2::new(200.0, 200.0),
         emoji_picker: false,
@@ -1508,6 +1527,8 @@ fn draw_controls_and_hover_cursor_enforce_24px_minimum_targets() {
         status: String::new(),
         theme: Theme::default(),
         icon_size: IconSize::Small,
+        single_key_shortcut_mode: SingleKeyShortcutMode::Enabled,
+        open_canvas_context_menu: false,
         themed: false,
         canvas_size: Vec2::new(200.0, 200.0),
         emoji_picker: false,
@@ -1631,6 +1652,8 @@ fn make_test_page() -> Page {
         status: String::new(),
         theme: Theme::default(),
         icon_size: IconSize::Small,
+        single_key_shortcut_mode: SingleKeyShortcutMode::Enabled,
+        open_canvas_context_menu: false,
         themed: true,
         canvas_size: Vec2::new(916.0, 479.0),
         emoji_picker: false,
@@ -2088,6 +2111,8 @@ fn make_a11y_test_page() -> Page {
         status: String::new(),
         theme: Theme::default(),
         icon_size: IconSize::Small,
+        single_key_shortcut_mode: SingleKeyShortcutMode::Enabled,
+        open_canvas_context_menu: false,
         themed: true,
         canvas_size: Vec2::new(600.0, 400.0),
         emoji_picker: false,
@@ -2387,4 +2412,140 @@ fn color_swatch_and_palette_support_accesskit_and_invoke() {
         Color32::BLUE,
         "palette swatch must activate via AccessKit / UIA Invoke"
     );
+}
+
+#[test]
+fn shortcut_tool_and_label_honor_all_three_single_key_modes() {
+    // Enabled: unmodified single keys and Ctrl+ keys both active.
+    assert_eq!(
+        shortcut_tool(egui::Key::V, false, false, SingleKeyShortcutMode::Enabled),
+        Some(Tool::Select)
+    );
+    assert_eq!(
+        shortcut_tool(egui::Key::V, false, true, SingleKeyShortcutMode::Enabled),
+        None
+    );
+    assert_eq!(
+        shortcut_tool(egui::Key::R, true, false, SingleKeyShortcutMode::Enabled),
+        Some(Tool::Rectangle2)
+    );
+    assert_eq!(
+        shortcut_label(Tool::Select, SingleKeyShortcutMode::Enabled).as_deref(),
+        Some("V")
+    );
+    assert_eq!(
+        shortcut_label(Tool::Rectangle2, SingleKeyShortcutMode::Enabled).as_deref(),
+        Some("Ctrl+R")
+    );
+
+    // RequireAlt: unmodified single keys blocked, Alt+<key> fires, Ctrl+ stays active.
+    assert_eq!(
+        shortcut_tool(
+            egui::Key::V,
+            false,
+            false,
+            SingleKeyShortcutMode::RequireAlt
+        ),
+        None
+    );
+    assert_eq!(
+        shortcut_tool(egui::Key::V, false, true, SingleKeyShortcutMode::RequireAlt),
+        Some(Tool::Select)
+    );
+    assert_eq!(
+        shortcut_tool(egui::Key::R, true, false, SingleKeyShortcutMode::RequireAlt),
+        Some(Tool::Rectangle2)
+    );
+    assert_eq!(
+        shortcut_label(Tool::Select, SingleKeyShortcutMode::RequireAlt).as_deref(),
+        Some("Alt+V")
+    );
+    assert_eq!(
+        shortcut_label(Tool::Rectangle2, SingleKeyShortcutMode::RequireAlt).as_deref(),
+        Some("Ctrl+R")
+    );
+
+    // Disabled: single keys never fire and omit label; Ctrl+ stays active.
+    assert_eq!(
+        shortcut_tool(egui::Key::V, false, false, SingleKeyShortcutMode::Disabled),
+        None
+    );
+    assert_eq!(
+        shortcut_tool(egui::Key::V, false, true, SingleKeyShortcutMode::Disabled),
+        None
+    );
+    assert_eq!(
+        shortcut_tool(egui::Key::R, true, false, SingleKeyShortcutMode::Disabled),
+        Some(Tool::Rectangle2)
+    );
+    assert_eq!(
+        shortcut_label(Tool::Select, SingleKeyShortcutMode::Disabled),
+        None
+    );
+    assert_eq!(
+        shortcut_label(Tool::Rectangle2, SingleKeyShortcutMode::Disabled).as_deref(),
+        Some("Ctrl+R")
+    );
+}
+
+#[test]
+fn cmd_set_single_key_shortcut_mode_updates_page_live() {
+    let ctx = egui::Context::default();
+    let mut page = headless_page();
+    assert_eq!(
+        page.single_key_shortcut_mode,
+        SingleKeyShortcutMode::Enabled
+    );
+
+    page.handle
+        .set_single_key_shortcut_mode(SingleKeyShortcutMode::RequireAlt);
+    page.drain(&ctx);
+    assert_eq!(
+        page.single_key_shortcut_mode,
+        SingleKeyShortcutMode::RequireAlt
+    );
+
+    page.handle
+        .set_single_key_shortcut_mode(SingleKeyShortcutMode::Disabled);
+    page.drain(&ctx);
+    assert_eq!(
+        page.single_key_shortcut_mode,
+        SingleKeyShortcutMode::Disabled
+    );
+}
+
+#[test]
+fn board_select_next_and_prev_object_cycles_and_wraps() {
+    let mut board = Board::new();
+    assert_eq!(board.select_next_object(), None);
+    assert_eq!(board.select_prev_object(), None);
+
+    for i in 0..3 {
+        board.add_object(model::DrawObject::new(
+            i,
+            model::Kind::Rect,
+            Geom::Box {
+                l: i as f32 * 10.0,
+                t: 0.0,
+                r: i as f32 * 10.0 + 8.0,
+                b: 8.0,
+                round: 0.0,
+                oval: false,
+            },
+        ));
+    }
+    board.selected.clear();
+
+    assert_eq!(board.select_next_object(), Some(0));
+    assert_eq!(board.selected, vec![0]);
+    assert_eq!(board.select_next_object(), Some(1));
+    assert_eq!(board.select_next_object(), Some(2));
+    assert_eq!(board.select_next_object(), Some(0));
+
+    assert_eq!(board.select_prev_object(), Some(2));
+    assert_eq!(board.select_prev_object(), Some(1));
+    assert_eq!(board.select_prev_object(), Some(0));
+
+    board.selected.clear();
+    assert_eq!(board.select_prev_object(), Some(2));
 }

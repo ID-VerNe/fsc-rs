@@ -554,6 +554,9 @@ fn run_settings_dialog(
         crate::i18n::set_current(settings.language());
         let sink = WinTraySink { hwnd: shell_hwnd };
         apply_icon_size_change(panel, editor, &sink, settings.icon_size());
+        if let Some(ed) = editor {
+            ed.set_single_key_shortcut_mode(settings.single_key_shortcut_mode());
+        }
         let failed = reload_hotkeys(shell_hwnd, settings);
         if !failed.is_empty() {
             show_messagebox(&build_conflict_report(&failed), MB_ICONWARNING);

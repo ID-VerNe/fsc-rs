@@ -1985,3 +1985,64 @@ fn canvas_focus_rect_stays_strictly_between_dpi_chrome_bands() {
         assert!(rc.right > rc.left && rc.bottom > rc.top);
     }
 }
+
+#[test]
+fn a11y_snapshot_tracks_preview_focus_zones_and_set_focus_action() {
+    let mut p = preview_for_test(Some(RgbaImage::new(640, 480)));
+    p.tabs = vec![
+        Tab::new("Capture 1".into(), RgbaImage::new(640, 480)),
+        Tab::new("Capture 2".into(), RgbaImage::new(320, 240)),
+    ];
+    p.active_tab = 0;
+
+    // Unfocused window reports focused == None.
+    p.focus.has_focus = false;
+    assert_eq!(p.build_a11y_snapshot(900, 600).focused, None);
+
+    // Focusing canvas maps to A11Y_CANVAS_ID (Pane).
+    p.focus.has_focus = true;
+    p.focus.set_zone(PreviewZone::Canvas);
+    let snap = p.build_a11y_snapshot(900, 600);
+    assert_eq!(snap.focused, Some(A11Y_CANVAS_ID));
+    assert_eq!(
+        snap.node(A11Y_CANVAS_ID).expect("canvas node").role,
+        crate::a11y::ControlRole::Pane
+    );
+
+    // Programmatic SetFocus on an enabled toolbar button updates focus zone and snapshot.
+    assert!(p.apply_a11y_set_focus(crate::a11y::NodeId(A11Y_TOOLBAR_BASE + 5)));
+    assert_eq!(p.focus.zone(), PreviewZone::Toolbar);
+    assert_eq!(
+        p.build_a11y_snapshot(900, 600).focused,
+        Some(crate::a11y::NodeId(A11Y_TOOLBAR_BASE + 5))
+    );
+
+    // Disabled toolbar button (Cut requires selection) is rejected without stealing focus.
+    assert!(!p.apply_a11y_set_focus(crate::a11y::NodeId(A11Y_TOOLBAR_BASE + 4)));
+    assert_eq!(
+        p.build_a11y_snapshot(900, 600).focused,
+        Some(crate::a11y::NodeId(A11Y_TOOLBAR_BASE + 5))
+    );
+
+    // Programmatic SetFocus on a tab item and close button updates Tabs zone.
+    assert!(p.apply_a11y_set_focus(crate::a11y::NodeId(A11Y_TAB_ITEM_BASE + 1)));
+    assert_eq!(p.focus.zone(), PreviewZone::Tabs);
+    assert_eq!(
+        p.build_a11y_snapshot(900, 600).focused,
+        Some(crate::a11y::NodeId(A11Y_TAB_ITEM_BASE + 1))
+    );
+
+    assert!(p.apply_a11y_set_focus(crate::a11y::NodeId(A11Y_TAB_CLOSE_BASE + 1)));
+    assert_eq!(
+        p.build_a11y_snapshot(900, 600).focused,
+        Some(crate::a11y::NodeId(A11Y_TAB_CLOSE_BASE + 1))
+    );
+
+    // Programmatic SetFocus on root focuses Canvas.
+    assert!(p.apply_a11y_set_focus(crate::a11y::NodeId::ROOT));
+    assert_eq!(p.focus.zone(), PreviewZone::Canvas);
+    assert_eq!(
+        p.build_a11y_snapshot(900, 600).focused,
+        Some(A11Y_CANVAS_ID)
+    );
+}

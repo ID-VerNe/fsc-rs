@@ -85,7 +85,7 @@ impl Page {
         // gesture description. Accessible name stays concise and localized.
         let (a11y_label, tip) = match item {
             Tool(t) => {
-                let sc = shortcut_label(t).unwrap_or_default();
+                let sc = shortcut_label(t, self.single_key_shortcut_mode).unwrap_or_default();
                 let sc_tip = if sc.is_empty() {
                     String::new()
                 } else {
@@ -554,26 +554,48 @@ pub(super) const SHORTCUT_BINDINGS: [(egui::Key, bool, Tool); 23] = [
     (egui::Key::Z, false, Tool::Magnifier), // Z = zoom / magnifier
 ];
 
-/// Map a key + Ctrl to a tool (left-hand letter/number shortcuts).
-pub(super) fn shortcut_tool(key: egui::Key, ctrl: bool) -> Option<Tool> {
+/// Map a key + modifiers to a tool under `mode` (WCAG 2.2 SC 2.1.4).
+/// `Ctrl+` bindings stay active in all modes (without Alt); unmodified
+/// single-character bindings follow `mode.matches_single_key(ctrl, alt)`.
+pub(super) fn shortcut_tool(
+    key: egui::Key,
+    ctrl: bool,
+    alt: bool,
+    mode: crate::config::SingleKeyShortcutMode,
+) -> Option<Tool> {
     SHORTCUT_BINDINGS
         .iter()
-        .find(|(k, c, _)| *k == key && *c == ctrl)
+        .find(|(k, needs_ctrl, _)| {
+            *k == key
+                && if *needs_ctrl {
+                    ctrl && !alt
+                } else {
+                    mode.matches_single_key(ctrl, alt)
+                }
+        })
         .map(|(_, _, t)| *t)
 }
 
-/// Tooltip label for a tool's shortcut ("A", "Ctrl+R", "2", …), derived from
-/// `SHORTCUT_BINDINGS` so the rail hint and the key handler cannot drift.
-pub(super) fn shortcut_label(tool: Tool) -> Option<String> {
+/// Tooltip label for a tool's shortcut ("A", "Alt+A", "Ctrl+R", "2", …),
+/// derived from `SHORTCUT_BINDINGS` and `mode` so the rail hint and key
+/// handler cannot drift.
+pub(super) fn shortcut_label(
+    tool: Tool,
+    mode: crate::config::SingleKeyShortcutMode,
+) -> Option<String> {
     SHORTCUT_BINDINGS
         .iter()
         .find(|(_, _, t)| *t == tool)
-        .map(|(key, ctrl, _)| {
+        .and_then(|(key, ctrl, _)| {
             let name = key.name();
             if *ctrl {
-                format!("Ctrl+{name}")
+                Some(format!("Ctrl+{name}"))
             } else {
-                name.to_string()
+                match mode {
+                    crate::config::SingleKeyShortcutMode::Enabled => Some(name.to_string()),
+                    crate::config::SingleKeyShortcutMode::RequireAlt => Some(format!("Alt+{name}")),
+                    crate::config::SingleKeyShortcutMode::Disabled => None,
+                }
             }
         })
 }

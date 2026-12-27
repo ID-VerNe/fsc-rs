@@ -1051,7 +1051,31 @@ impl Page {
             {
                 let ctrl = modifiers.command || modifiers.ctrl;
                 let shift = modifiers.shift;
+                let alt = modifiers.alt;
                 match key {
+                    egui::Key::Tab if ctrl && shift && !alt => {
+                        if self.board.select_prev_object().is_some() {
+                            self.mark_annot_dirty();
+                        }
+                    }
+                    egui::Key::Tab if ctrl && !alt => {
+                        if self.board.select_next_object().is_some() {
+                            self.mark_annot_dirty();
+                        }
+                    }
+                    egui::Key::D if ctrl && shift && !alt => {
+                        self.duplicate_selected_objects();
+                    }
+                    egui::Key::PageUp if ctrl && !alt => {
+                        self.bring_selected_to_front();
+                    }
+                    egui::Key::PageDown if ctrl && !alt => {
+                        self.send_selected_to_back();
+                    }
+                    egui::Key::F10 if shift && !ctrl && !alt => {
+                        self.open_canvas_context_menu = true;
+                        ctx.request_repaint();
+                    }
                     egui::Key::Z if ctrl && shift => {
                         self.board.redo_step();
                         self.sync_base_dimensions();
@@ -1164,7 +1188,8 @@ impl Page {
                         self.board.on_nav_key(*k, shift, ctrl, canvas_view);
                     }
                     k => {
-                        if let Some(t) = shortcut_tool(*k, ctrl) {
+                        if let Some(t) = shortcut_tool(*k, ctrl, alt, self.single_key_shortcut_mode)
+                        {
                             if t.implemented() {
                                 if self.trace_io {
                                     eprintln!("[draw] tool -> {}", t.label());
@@ -1386,73 +1411,79 @@ impl Page {
             }
         }
 
-        // Right-click object context menu (Bring to Front / Send to Back /
-        // Duplicate / Copy / Cut / Paste / Delete).
-        c_resp.context_menu(|ui| {
-            let has_sel = !self.board.selected.is_empty();
-            let has_clip = !self.object_clipboard.is_empty();
-            if ui
-                .add_enabled(
-                    has_sel,
-                    egui::Button::new(ctx_label("Bring to Front", "置于顶层")),
-                )
-                .clicked()
-            {
-                self.bring_selected_to_front();
-                ui.close();
-            }
-            if ui
-                .add_enabled(
-                    has_sel,
-                    egui::Button::new(ctx_label("Send to Back", "置于底层")),
-                )
-                .clicked()
-            {
-                self.send_selected_to_back();
-                ui.close();
-            }
-            ui.separator();
-            if ui
-                .add_enabled(
-                    has_sel,
-                    egui::Button::new(ctx_label("Duplicate", "复制对象")),
-                )
-                .clicked()
-            {
-                self.duplicate_selected_objects();
-                ui.close();
-            }
-            if ui
-                .add_enabled(has_sel, egui::Button::new(crate::i18n::t("tb.copy")))
-                .clicked()
-            {
-                self.copy_selected_objects();
-                ui.close();
-            }
-            if ui
-                .add_enabled(has_sel, egui::Button::new(crate::i18n::t("tb.cut")))
-                .clicked()
-            {
-                self.cut_selected_objects();
-                ui.close();
-            }
-            if ui
-                .add_enabled(has_clip, egui::Button::new(crate::i18n::t("tb.paste")))
-                .clicked()
-            {
-                self.paste_objects();
-                ui.close();
-            }
-            ui.separator();
-            if ui
-                .add_enabled(has_sel, egui::Button::new(crate::i18n::t("menu.delete")))
-                .clicked()
-            {
-                self.board.delete_selected();
-                self.mark_annot_dirty();
-                ui.close();
-            }
-        });
+        // Right-click or Shift+F10 object context menu (Bring to Front /
+        // Send to Back / Duplicate / Copy / Cut / Paste / Delete).
+        let canvas_menu_id = c_resp.id.with("canvas_context_menu");
+        if std::mem::take(&mut self.open_canvas_context_menu) {
+            egui::Popup::open_id(ctx, canvas_menu_id);
+        }
+        egui::Popup::context_menu(&c_resp)
+            .id(canvas_menu_id)
+            .show(|ui| {
+                let has_sel = !self.board.selected.is_empty();
+                let has_clip = !self.object_clipboard.is_empty();
+                if ui
+                    .add_enabled(
+                        has_sel,
+                        egui::Button::new(ctx_label("Bring to Front", "置于顶层")),
+                    )
+                    .clicked()
+                {
+                    self.bring_selected_to_front();
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(
+                        has_sel,
+                        egui::Button::new(ctx_label("Send to Back", "置于底层")),
+                    )
+                    .clicked()
+                {
+                    self.send_selected_to_back();
+                    ui.close();
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(
+                        has_sel,
+                        egui::Button::new(ctx_label("Duplicate", "复制对象")),
+                    )
+                    .clicked()
+                {
+                    self.duplicate_selected_objects();
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(has_sel, egui::Button::new(crate::i18n::t("tb.copy")))
+                    .clicked()
+                {
+                    self.copy_selected_objects();
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(has_sel, egui::Button::new(crate::i18n::t("tb.cut")))
+                    .clicked()
+                {
+                    self.cut_selected_objects();
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(has_clip, egui::Button::new(crate::i18n::t("tb.paste")))
+                    .clicked()
+                {
+                    self.paste_objects();
+                    ui.close();
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(has_sel, egui::Button::new(crate::i18n::t("menu.delete")))
+                    .clicked()
+                {
+                    self.board.delete_selected();
+                    self.mark_annot_dirty();
+                    ui.close();
+                }
+            });
 
         let mut cropped_by_dblclick = false;
         if self.board.tool == Tool::SelectImage

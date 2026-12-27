@@ -94,7 +94,11 @@ pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(),
     // by 2.5x. Starting it first is the entire reason the architecture is
     // shaped this way.
     let theme = crate::editor::host::Theme::from_settings(&settings);
-    let editor = crate::editor::host::spawn_once(theme, settings.icon_size());
+    let editor = crate::editor::host::spawn_once(
+        theme,
+        settings.icon_size(),
+        settings.single_key_shortcut_mode(),
+    );
     match &editor {
         Some(_) => println!("[draw] page spawned, window built hidden"),
         None => eprintln!("[draw] page thread failed to start; D will not work"),
@@ -433,6 +437,9 @@ pub(crate) fn persist_single_key_shortcut_mode(mode: SingleKeyShortcutMode) {
             if let Some(st) = slot.as_mut() {
                 st.settings.single_key_shortcut_mode = Some(mode.as_i8());
                 persist_settings(Some(&st.db_path), &st.settings, "single-key shortcuts");
+                if let Some(ed) = &st.editor {
+                    ed.set_single_key_shortcut_mode(mode);
+                }
             }
         }
     });

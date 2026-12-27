@@ -46,11 +46,12 @@ use windows_sys::Win32::UI::Accessibility::{
     NotificationProcessing_MostRecent, ProviderOptions, ProviderOptions_ServerSideProvider,
     StructureChangeType, StructureChangeType_ChildrenBulkAdded,
     StructureChangeType_ChildrenBulkRemoved, StructureChangeType_ChildrenInvalidated,
-    UIA_AutomationIdPropertyId, UIA_ButtonControlTypeId, UIA_ControlTypePropertyId,
-    UIA_InvokePatternId, UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId,
-    UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId, UIA_IsOffscreenPropertyId,
-    UIA_LiveRegionChangedEventId, UIA_LiveSettingPropertyId, UIA_NamePropertyId,
-    UIA_PaneControlTypeId, UIA_ProviderDescriptionPropertyId, UIA_SelectionItemPatternId,
+    UIA_AutomationFocusChangedEventId, UIA_AutomationIdPropertyId, UIA_ButtonControlTypeId,
+    UIA_ControlTypePropertyId, UIA_HasKeyboardFocusPropertyId, UIA_InvokePatternId,
+    UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId, UIA_IsEnabledPropertyId,
+    UIA_IsKeyboardFocusablePropertyId, UIA_IsOffscreenPropertyId, UIA_LiveRegionChangedEventId,
+    UIA_LiveSettingPropertyId, UIA_NamePropertyId, UIA_PaneControlTypeId,
+    UIA_ProviderDescriptionPropertyId, UIA_SelectionItemPatternId,
     UIA_SelectionItem_ElementSelectedEventId, UIA_SelectionPatternId, UIA_StatusBarControlTypeId,
     UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
     UIA_ToolBarControlTypeId, UIA_WindowControlTypeId, UiaAppendRuntimeId, UiaDisconnectProvider,
@@ -305,6 +306,7 @@ impl TreeSnapshot {
 pub enum A11yAction {
     Invoke(NodeId),
     Select(NodeId),
+    SetFocus(NodeId),
 }
 
 pub type ActionCallback = Arc<dyn Fn(A11yAction) + Send + Sync>;
@@ -668,7 +670,63 @@ pub fn register_live_window(
     register_window(hwnd, TreeSnapshot::new(root), None);
 }
 
-/// Update the snapshot for an already-registered window.
+/// Pure focus-transition diff: returns `Some((old, new))` only when focus
+/// actually changed, suppressing redundant UIA events during `WM_GETOBJECT`
+/// or `WM_SIZE` refreshes.
+pub const fn focus_transition(
+    old: Option<NodeId>,
+    new: Option<NodeId>,
+) -> Option<(Option<NodeId>, Option<NodeId>)> {
+    match (old, new) {
+        (Some(a), Some(b)) if a.0 == b.0 => None,
+        (None, None) => None,
+        _ => Some((old, new)),
+    }
+}
+
+/// Emit `UIA_HasKeyboardFocusPropertyId` property-changed events and
+/// `UIA_AutomationFocusChangedEventId` for a focus transition.
+///
+/// Caller MUST release `host.snapshot` locks before calling this function so
+/// synchronous re-entrant UIA callbacks cannot deadlock on the `RwLock`.
+fn emit_focus_transition(
+    host: &Arc<WindowUiaHost>,
+    old_focused: Option<NodeId>,
+    new_focused: Option<NodeId>,
+) {
+    if host.is_disconnected() {
+        return;
+    }
+    if let Some(prev) = old_focused {
+        if let Some(provider_guard) = host.simple_ptr_owned(prev) {
+            unsafe {
+                let _ = UiaRaiseAutomationPropertyChangedEvent(
+                    provider_guard.as_raw(),
+                    UIA_HasKeyboardFocusPropertyId,
+                    variant_bool(true),
+                    variant_bool(false),
+                );
+            }
+        }
+    }
+    if let Some(next) = new_focused {
+        if let Some(provider_guard) = host.simple_ptr_owned(next) {
+            let raw = provider_guard.as_raw();
+            unsafe {
+                let _ = UiaRaiseAutomationPropertyChangedEvent(
+                    raw,
+                    UIA_HasKeyboardFocusPropertyId,
+                    variant_bool(false),
+                    variant_bool(true),
+                );
+                let _ = UiaRaiseAutomationEvent(raw, UIA_AutomationFocusChangedEventId);
+            }
+        }
+    }
+}
+
+/// Update the snapshot for an already-registered window and emit UIA focus
+/// events if `snapshot.focused` changed.
 pub fn update_snapshot(hwnd: HWND, snapshot: TreeSnapshot) {
     if hwnd.is_null() {
         return;
@@ -678,11 +736,46 @@ pub fn update_snapshot(hwnd: HWND, snapshot: TreeSnapshot) {
         reg.get(&(hwnd as usize)).cloned()
     };
     if let Some(host) = host {
-        if let Ok(mut snap) = host.snapshot.write() {
+        let transition = {
+            let Ok(mut snap) = host.snapshot.write() else {
+                return;
+            };
+            let old_focused = snap.focused;
+            let new_focused = snapshot.focused;
             *snap = snapshot;
+            focus_transition(old_focused, new_focused)
+        };
+        if let Some((old_focused, new_focused)) = transition {
+            emit_focus_transition(&host, old_focused, new_focused);
         }
     } else {
         register_window(hwnd, snapshot, None);
+    }
+}
+
+/// Lightweight focus-only update for an already-registered window. Updates
+/// `TreeSnapshot.focused` and emits UIA focus events only when focus changes.
+pub fn set_focused_node(hwnd: HWND, focused: Option<NodeId>) {
+    if hwnd.is_null() {
+        return;
+    }
+    let host = {
+        let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+        reg.get(&(hwnd as usize)).cloned()
+    };
+    let Some(host) = host else {
+        return;
+    };
+    let transition = {
+        let Ok(mut snap) = host.snapshot.write() else {
+            return;
+        };
+        let old_focused = snap.focused;
+        snap.focused = focused;
+        focus_transition(old_focused, focused)
+    };
+    if let Some((old_focused, new_focused)) = transition {
+        emit_focus_transition(&host, old_focused, new_focused);
     }
 }
 
@@ -1015,7 +1108,12 @@ fn screen_to_client_point(hwnd: HWND, x: f64, y: f64) -> (i32, i32) {
     (pt.x, pt.y)
 }
 
-unsafe fn fill_node_property(node: &NodeInfo, property_id: i32, p_ret: *mut VARIANT) -> HRESULT {
+unsafe fn fill_node_property(
+    node: &NodeInfo,
+    is_focused: bool,
+    property_id: i32,
+    p_ret: *mut VARIANT,
+) -> HRESULT {
     if p_ret.is_null() {
         return E_POINTER;
     }
@@ -1048,9 +1146,15 @@ unsafe fn fill_node_property(node: &NodeInfo, property_id: i32, p_ret: *mut VARI
             *p_ret = variant_bool(is_content);
         }
         id if id == UIA_IsKeyboardFocusablePropertyId => {
-            let focusable =
-                node.enabled && matches!(node.role, ControlRole::Button | ControlRole::TabItem);
+            let focusable = node.enabled
+                && (matches!(
+                    node.role,
+                    ControlRole::Button | ControlRole::TabItem | ControlRole::Pane
+                ) || (node.id == NodeId::ROOT && is_focused));
             *p_ret = variant_bool(focusable);
+        }
+        id if id == UIA_HasKeyboardFocusPropertyId => {
+            *p_ret = variant_bool(is_focused);
         }
         id if id == UIA_LiveSettingPropertyId => {
             if let Some(ls) = node.live_setting {
@@ -1272,7 +1376,8 @@ unsafe extern "system" fn root_get_property_value(
     let Some(node) = snap.node(NodeId::ROOT) else {
         return UIA_E_ELEMENTNOTAVAILABLE;
     };
-    fill_node_property(node, property_id, p_ret)
+    let is_focused = snap.focused == Some(NodeId::ROOT);
+    fill_node_property(node, is_focused, property_id, p_ret)
 }
 
 unsafe extern "system" fn root_get_host_raw_element_provider(
@@ -1378,8 +1483,25 @@ unsafe extern "system" fn root_get_embedded_fragment_roots(
     S_OK
 }
 
-unsafe extern "system" fn root_set_focus(_this: *mut c_void) -> HRESULT {
-    S_OK
+unsafe extern "system" fn root_set_focus(this: *mut c_void) -> HRESULT {
+    let base = &*RootProvider::from_fragment(this);
+    if base.host.is_disconnected() {
+        return UIA_E_ELEMENTNOTAVAILABLE;
+    }
+    let enabled = {
+        let Ok(snap) = base.host.snapshot.read() else {
+            return UIA_E_ELEMENTNOTAVAILABLE;
+        };
+        snap.node(NodeId::ROOT).map(|n| n.enabled)
+    };
+    match enabled {
+        None => UIA_E_ELEMENTNOTAVAILABLE,
+        Some(false) => S_OK,
+        Some(true) => {
+            (base.host.on_action)(A11yAction::SetFocus(NodeId::ROOT));
+            S_OK
+        }
+    }
 }
 
 unsafe extern "system" fn root_get_fragment_root(
@@ -1669,7 +1791,8 @@ unsafe extern "system" fn frag_get_property_value(
     let Some(node) = snap.node(base.node_id) else {
         return UIA_E_ELEMENTNOTAVAILABLE;
     };
-    fill_node_property(node, property_id, p_ret)
+    let is_focused = snap.focused == Some(base.node_id);
+    fill_node_property(node, is_focused, property_id, p_ret)
 }
 
 unsafe extern "system" fn frag_get_host_raw_element_provider(
@@ -1795,10 +1918,20 @@ unsafe extern "system" fn frag_set_focus(this: *mut c_void) -> HRESULT {
     if base.host.is_disconnected() {
         return UIA_E_ELEMENTNOTAVAILABLE;
     }
-    if let Ok(mut snap) = base.host.snapshot.write() {
-        snap.focused = Some(base.node_id);
+    let enabled = {
+        let Ok(snap) = base.host.snapshot.read() else {
+            return UIA_E_ELEMENTNOTAVAILABLE;
+        };
+        snap.node(base.node_id).map(|n| n.enabled)
+    };
+    match enabled {
+        None => UIA_E_ELEMENTNOTAVAILABLE,
+        Some(false) => S_OK,
+        Some(true) => {
+            (base.host.on_action)(A11yAction::SetFocus(base.node_id));
+            S_OK
+        }
     }
-    S_OK
 }
 
 unsafe extern "system" fn frag_get_fragment_root(
@@ -2400,5 +2533,120 @@ mod tests {
             assert!(guard.root.is_null());
             assert!(guard.children.is_empty());
         }
+    }
+
+    #[test]
+    fn focus_transition_suppresses_redundant_events_and_detects_changes() {
+        assert_eq!(focus_transition(None, None), None);
+        assert_eq!(focus_transition(Some(NodeId(1)), Some(NodeId(1))), None);
+        assert_eq!(
+            focus_transition(None, Some(NodeId(1))),
+            Some((None, Some(NodeId(1))))
+        );
+        assert_eq!(
+            focus_transition(Some(NodeId(1)), Some(NodeId(2))),
+            Some((Some(NodeId(1)), Some(NodeId(2))))
+        );
+        assert_eq!(
+            focus_transition(Some(NodeId(2)), None),
+            Some((Some(NodeId(2)), None))
+        );
+    }
+
+    #[test]
+    fn has_keyboard_focus_property_root_get_focus_and_set_focus_dispatch() {
+        let log: Arc<Mutex<Vec<A11yAction>>> = Arc::new(Mutex::new(Vec::new()));
+        let log_cb = Arc::clone(&log);
+        let mut tree = sample_tree();
+        tree.focused = Some(NodeId(1));
+
+        let host = Arc::new(WindowUiaHost {
+            hwnd: 0,
+            disconnected: AtomicBool::new(false),
+            snapshot: RwLock::new(tree),
+            on_action: Arc::new(move |act| {
+                log_cb.lock().unwrap().push(act);
+            }),
+            providers: Mutex::new(CachedProviders {
+                disconnected: false,
+                root: ptr::null_mut(),
+                children: HashMap::new(),
+            }),
+        });
+
+        unsafe {
+            // Focused button (NodeId(1)) reports HasKeyboardFocus = true; unfocused (NodeId(2)) = false.
+            let btn1 = host.simple_ptr_owned(NodeId(1)).expect("btn1");
+            let mut v1 = variant_empty();
+            assert_eq!(
+                frag_get_property_value(btn1.as_raw(), UIA_HasKeyboardFocusPropertyId, &mut v1),
+                S_OK
+            );
+            assert_eq!(v1.Anonymous.Anonymous.vt, VT_BOOL);
+            assert_eq!(v1.Anonymous.Anonymous.Anonymous.boolVal, VARIANT_TRUE);
+
+            let btn2 = host.simple_ptr_owned(NodeId(2)).expect("btn2");
+            let mut v2 = variant_empty();
+            assert_eq!(
+                frag_get_property_value(btn2.as_raw(), UIA_HasKeyboardFocusPropertyId, &mut v2),
+                S_OK
+            );
+            assert_eq!(v2.Anonymous.Anonymous.vt, VT_BOOL);
+            assert_eq!(v2.Anonymous.Anonymous.Anonymous.boolVal, VARIANT_FALSE);
+
+            drop(btn1);
+            drop(btn2);
+
+            // Root reports HasKeyboardFocus = false while child is focused.
+            let root = host.get_or_create_root_addref().expect("root");
+            let mut vr = variant_empty();
+            assert_eq!(
+                root_get_property_value(
+                    root.as_simple_ptr(),
+                    UIA_HasKeyboardFocusPropertyId,
+                    &mut vr
+                ),
+                S_OK
+            );
+            assert_eq!(vr.Anonymous.Anonymous.vt, VT_BOOL);
+            assert_eq!(vr.Anonymous.Anonymous.Anonymous.boolVal, VARIANT_FALSE);
+
+            // root_get_focus returns FragmentProvider when focused, and null when None.
+            let mut focused_ptr: *mut c_void = ptr::null_mut();
+            let root_froot = ptr::addr_of!((*root.0).root_vtbl) as *mut c_void;
+            assert_eq!(root_get_focus(root_froot, &mut focused_ptr), S_OK);
+            assert!(!focused_ptr.is_null());
+            assert_eq!(frag_frag_release(focused_ptr), 1);
+
+            host.snapshot.write().unwrap().focused = None;
+            let mut empty_focus: *mut c_void = ptr::null_mut();
+            assert_eq!(root_get_focus(root_froot, &mut empty_focus), S_OK);
+            assert!(empty_focus.is_null());
+
+            // frag_set_focus dispatches SetFocus for enabled node, ignores disabled node.
+            let f1 = host.fragment_ptr_addref(NodeId(1)).expect("frag1");
+            assert_eq!(frag_set_focus(f1), S_OK);
+            assert_eq!(frag_frag_release(f1), 1);
+
+            let f2 = host.fragment_ptr_addref(NodeId(2)).expect("frag2");
+            assert_eq!(frag_set_focus(f2), S_OK);
+            assert_eq!(frag_frag_release(f2), 1);
+
+            // root_set_focus dispatches SetFocus(NodeId::ROOT).
+            let root_frag = ptr::addr_of!((*root.0).fragment_vtbl) as *mut c_void;
+            assert_eq!(root_set_focus(root_frag), S_OK);
+
+            drop(root);
+        }
+
+        let actions = log.lock().unwrap().clone();
+        assert_eq!(
+            actions,
+            vec![
+                A11yAction::SetFocus(NodeId(1)),
+                A11yAction::SetFocus(NodeId::ROOT),
+            ]
+        );
+        host.disconnect();
     }
 }

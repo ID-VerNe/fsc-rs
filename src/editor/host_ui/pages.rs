@@ -77,8 +77,69 @@ impl Page {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(4.0 * s, 3.0 * s);
                     self.page_body(ui, page, canvas_size);
+                    self.canvas_object_controls(ui);
                 });
             });
+    }
+
+    /// Keyboard- and voice-accessible object cycling and layer/duplicate
+    /// controls inside `option_panel` (WCAG 2.2 SC 2.1.1).
+    fn canvas_object_controls(&mut self, ui: &mut Ui) {
+        let has_objs = !self.board.objects.is_empty();
+        let has_sel = !self.board.selected.is_empty();
+        ui.separator();
+        if ui
+            .add_enabled(
+                has_objs,
+                egui::Button::new(ctx_label("Previous Object", "上一个对象")),
+            )
+            .on_hover_text("Ctrl+Shift+Tab")
+            .clicked()
+            && self.board.select_prev_object().is_some()
+        {
+            self.mark_annot_dirty();
+        }
+        if ui
+            .add_enabled(
+                has_objs,
+                egui::Button::new(ctx_label("Next Object", "下一个对象")),
+            )
+            .on_hover_text("Ctrl+Tab")
+            .clicked()
+            && self.board.select_next_object().is_some()
+        {
+            self.mark_annot_dirty();
+        }
+        if ui
+            .add_enabled(
+                has_sel,
+                egui::Button::new(ctx_label("Bring to Front", "置于顶层")),
+            )
+            .on_hover_text("Ctrl+PageUp")
+            .clicked()
+        {
+            self.bring_selected_to_front();
+        }
+        if ui
+            .add_enabled(
+                has_sel,
+                egui::Button::new(ctx_label("Send to Back", "置于底层")),
+            )
+            .on_hover_text("Ctrl+PageDown")
+            .clicked()
+        {
+            self.send_selected_to_back();
+        }
+        if ui
+            .add_enabled(
+                has_sel,
+                egui::Button::new(ctx_label("Duplicate", "复制对象")),
+            )
+            .on_hover_text("Ctrl+Shift+D")
+            .clicked()
+        {
+            self.duplicate_selected_objects();
+        }
     }
 
     fn page_body(&mut self, ui: &mut Ui, page: PageId, canvas_size: Vec2) {

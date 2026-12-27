@@ -882,6 +882,40 @@ impl Board {
 
     // --- keyboard ---------------------------------------------------------
 
+    /// Select the next object on the board (wrapping around). When nothing is
+    /// selected, selects object `0`. Returns the newly selected index or `None`
+    /// if the board has no objects.
+    pub fn select_next_object(&mut self) -> Option<usize> {
+        let len = self.objects.len();
+        if len == 0 {
+            self.selected.clear();
+            return None;
+        }
+        let next = match self.selected.last().copied() {
+            Some(cur) if cur < len => (cur + 1) % len,
+            _ => 0,
+        };
+        self.selected = vec![next];
+        Some(next)
+    }
+
+    /// Select the previous object on the board (wrapping around). When nothing
+    /// is selected, selects the last object (`len - 1`). Returns the newly
+    /// selected index or `None` if the board has no objects.
+    pub fn select_prev_object(&mut self) -> Option<usize> {
+        let len = self.objects.len();
+        if len == 0 {
+            self.selected.clear();
+            return None;
+        }
+        let prev = match self.selected.last().copied() {
+            Some(cur) if cur < len => (cur + len - 1) % len,
+            _ => len - 1,
+        };
+        self.selected = vec![prev];
+        Some(prev)
+    }
+
     /// Arrows, PageUp/PageDown, Home/End (spec 05 §3.2).
     ///
     /// With no selection these scroll: one step for arrows, a page for

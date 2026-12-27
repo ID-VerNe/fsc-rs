@@ -752,6 +752,9 @@ impl Preview {
                 };
                 self.settings.single_key_shortcut_mode = Some(mode.as_i8());
                 crate::shell::persist_single_key_shortcut_mode(mode);
+                if let Some(ed) = &self.editor {
+                    ed.set_single_key_shortcut_mode(mode);
+                }
                 self.sync_menu_checks();
             }
             _ => {}

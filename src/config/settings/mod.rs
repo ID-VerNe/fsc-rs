@@ -94,6 +94,16 @@ impl SingleKeyShortcutMode {
     pub const fn as_i8(self) -> i8 {
         self as i8
     }
+
+    /// Evaluate whether a single-character shortcut (WCAG 2.2 SC 2.1.4) should
+    /// fire given the current `ctrl` and `alt` modifier state.
+    pub const fn matches_single_key(self, ctrl: bool, alt: bool) -> bool {
+        match self {
+            Self::Enabled => !ctrl && !alt,
+            Self::RequireAlt => alt && !ctrl,
+            Self::Disabled => false,
+        }
+    }
 }
 
 macro_rules! define_settings {

@@ -55,6 +55,24 @@ fn single_key_shortcut_mode_round_trips_and_omits_when_absent() {
 }
 
 #[test]
+fn single_key_shortcut_mode_matches_modifiers() {
+    assert!(SingleKeyShortcutMode::Enabled.matches_single_key(false, false));
+    assert!(!SingleKeyShortcutMode::Enabled.matches_single_key(true, false));
+    assert!(!SingleKeyShortcutMode::Enabled.matches_single_key(false, true));
+    assert!(!SingleKeyShortcutMode::Enabled.matches_single_key(true, true));
+
+    assert!(!SingleKeyShortcutMode::RequireAlt.matches_single_key(false, false));
+    assert!(!SingleKeyShortcutMode::RequireAlt.matches_single_key(true, false));
+    assert!(SingleKeyShortcutMode::RequireAlt.matches_single_key(false, true));
+    assert!(!SingleKeyShortcutMode::RequireAlt.matches_single_key(true, true));
+
+    assert!(!SingleKeyShortcutMode::Disabled.matches_single_key(false, false));
+    assert!(!SingleKeyShortcutMode::Disabled.matches_single_key(true, false));
+    assert!(!SingleKeyShortcutMode::Disabled.matches_single_key(false, true));
+    assert!(!SingleKeyShortcutMode::Disabled.matches_single_key(true, true));
+}
+
+#[test]
 fn auto_serial_round_trips_narrowest_tpf0_tags_and_reads_legacy_int8() {
     use crate::config::tpf0::{self, Root, Value};
 

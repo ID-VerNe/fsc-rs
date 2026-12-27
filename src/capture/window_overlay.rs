@@ -35,7 +35,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetDesktopWindow, GetMessageW, GetWindowTextW, KillTimer, LoadCursorA, RegisterClassExW,
     SetCursor, SetCursorPos, SetTimer, TranslateMessage, WindowFromPoint, GA_PARENT, GA_ROOT,
     WM_CLOSE, WM_DESTROY, WM_GETOBJECT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSEXW, WS_EX_TOPMOST, WS_POPUP,
+    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER, WM_USER, WNDCLASSEXW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::capture::a11y;
@@ -136,6 +137,8 @@ struct Overlay {
     announcer: crate::a11y::ThrottledAnnouncer,
     /// Per-session cache of DWM/Win32 window bounds and process-ID queries.
     query_cache: hit::WindowQueryCache,
+    /// Single-character shortcut policy (WCAG 2.2 SC 2.1.4).
+    shortcut_mode: crate::config::SingleKeyShortcutMode,
 }
 
 thread_local! {
@@ -207,6 +210,7 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
             backdrop: backdrop_color(settings),
             announcer: crate::a11y::ThrottledAnnouncer::default_overlay(),
             query_cache: hit::WindowQueryCache::new(),
+            shortcut_mode: settings.single_key_shortcut_mode(),
         });
 
         // Tips master switch: TipsOnWindows (fsc.db default true). F1
@@ -420,10 +424,31 @@ fn clamp_depth_step(current: usize, max_depth: usize, delta: i32) -> usize {
 
 /// Map parent-escalation keys (`PageUp`/`[` -> +1, `PageDown`/`]` -> -1) to the
 /// same signed delta used by `WM_MOUSEWHEEL`.
+#[cfg(test)]
 fn depth_delta_for_key(vk: u16) -> Option<i32> {
-    if vk == VK_PRIOR || vk == VK_OEM_4 {
+    depth_delta_for_key_with_mode(
+        vk,
+        false,
+        false,
+        crate::config::SingleKeyShortcutMode::Enabled,
+    )
+}
+
+/// Map parent-escalation keys (`PageUp`/`PageDown` always without Alt;
+/// `[` and `]` gated by `SingleKeyShortcutMode`).
+fn depth_delta_for_key_with_mode(
+    vk: u16,
+    ctrl: bool,
+    alt: bool,
+    mode: crate::config::SingleKeyShortcutMode,
+) -> Option<i32> {
+    if vk == VK_PRIOR && !alt {
         Some(1)
-    } else if vk == VK_NEXT || vk == VK_OEM_6 {
+    } else if vk == VK_NEXT && !alt {
+        Some(-1)
+    } else if vk == VK_OEM_4 && a11y::single_key_shortcut_allowed(mode, ctrl, alt) {
+        Some(1)
+    } else if vk == VK_OEM_6 && a11y::single_key_shortcut_allowed(mode, ctrl, alt) {
         Some(-1)
     } else {
         None
@@ -1206,6 +1231,7 @@ pub fn capture_at(pt: POINT, hwnd: HWND, settings: &ProgramSettings) -> Option<C
                 grid: WindowGrid::new(),
                 marked: Vec::new(),
                 multi: false,
+                shortcut_mode: settings.single_key_shortcut_mode(),
                 shift_preview: false,
                 panel_before_shift: Panel::None,
                 panel: Panel::None,
@@ -1416,13 +1442,20 @@ unsafe extern "system" fn wnd_proc(
             DestroyWindow(hwnd);
             0
         }
-        WM_KEYDOWN => {
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = wp as u16;
-            let destroy = with(|ov| handle_key_down(ov, vk)).unwrap_or(false);
+            let is_sys = msg == WM_SYSKEYDOWN;
+            let alt = is_sys || a11y::alt_is_down();
+            let (destroy, consumed) =
+                with(|ov| handle_key_down(ov, vk, alt, is_sys)).unwrap_or((false, false));
             if destroy {
                 DestroyWindow(hwnd);
             }
-            0
+            if is_sys && !consumed {
+                DefWindowProcW(hwnd, msg, wp, lp)
+            } else {
+                0
+            }
         }
         WM_KEYUP => {
             let vk = wp as u16;
@@ -1511,16 +1544,29 @@ unsafe fn handle_left_up(ov: &mut Overlay, sx: i32, sy: i32) -> bool {
     true
 }
 
-unsafe fn handle_key_down(ov: &mut Overlay, vk: u16) -> bool {
+unsafe fn handle_key_down(ov: &mut Overlay, vk: u16, alt: bool, is_sys: bool) -> (bool, bool) {
     if ov.done {
-        return false;
+        return (false, false);
     }
     let (shift, ctrl) = a11y::current_modifiers();
 
-    // Parent window escalation via PageUp/PageDown or '['/']'.
-    if let Some(delta) = depth_delta_for_key(vk) {
+    // Parent window escalation via PageUp/PageDown or '['/']' (gated by shortcut mode).
+    if let Some(delta) = depth_delta_for_key_with_mode(vk, ctrl, alt, ov.shortcut_mode) {
         step_hover_depth(ov, delta, true);
-        return false;
+        return (false, true);
+    }
+
+    if vk == 0x4D {
+        // 'M': mark hovered target for multi-select when allowed by SingleKeyShortcutMode.
+        if a11y::single_key_shortcut_allowed(ov.shortcut_mode, ctrl, alt) {
+            mark_hovered_target(ov);
+            return (false, true);
+        }
+        return (false, false);
+    }
+
+    if is_sys {
+        return (false, false);
     }
 
     // Cancel Shift-hold preview if Shift is being used as a modifier for
@@ -1543,17 +1589,13 @@ unsafe fn handle_key_down(ov: &mut Overlay, vk: u16) -> bool {
         VK_TAB => {
             cycle_hover_target(ov, shift);
         }
-        0x4D => {
-            // 'M': mark hovered target for multi-select.
-            mark_hovered_target(ov);
-        }
         VK_SPACE if ctrl => {
             // Ctrl+Space: mark hovered target for multi-select.
             mark_hovered_target(ov);
         }
         VK_RETURN | VK_SPACE => {
             if ov.shift_preview {
-                return false;
+                return (false, true);
             }
             if !ov.multi {
                 let backdrop = ov.backdrop;
@@ -1562,12 +1604,12 @@ unsafe fn handle_key_down(ov: &mut Overlay, vk: u16) -> bool {
                 accept_multi(ov);
             }
             ov.done = true;
-            return true;
+            return (true, true);
         }
         VK_ESCAPE => {
             ov.result = None;
             ov.done = true;
-            return true;
+            return (true, true);
         }
         VK_F1 => {
             // Toggle the tips panel (spec 03 §6). The original mutates
@@ -1591,7 +1633,7 @@ unsafe fn handle_key_down(ov: &mut Overlay, vk: u16) -> bool {
             }
         _ => {}
     }
-    false
+    (false, true)
 }
 
 unsafe fn handle_key_up(ov: &mut Overlay, vk: u16) {
@@ -1627,6 +1669,48 @@ mod tests {
         assert_eq!(depth_delta_for_key(VK_NEXT), Some(-1));
         assert_eq!(depth_delta_for_key(VK_OEM_6), Some(-1));
         assert_eq!(depth_delta_for_key(VK_RETURN), None);
+    }
+
+    #[test]
+    fn depth_delta_for_key_with_mode_gates_brackets_by_shortcut_mode() {
+        use crate::config::SingleKeyShortcutMode;
+        // PageUp / PageDown stay active in all modes (without Alt).
+        for mode in SingleKeyShortcutMode::ALL {
+            assert_eq!(
+                depth_delta_for_key_with_mode(VK_PRIOR, false, false, mode),
+                Some(1)
+            );
+            assert_eq!(
+                depth_delta_for_key_with_mode(VK_NEXT, false, false, mode),
+                Some(-1)
+            );
+        }
+        // '[' and ']' follow SingleKeyShortcutMode.
+        assert_eq!(
+            depth_delta_for_key_with_mode(
+                VK_OEM_4,
+                false,
+                false,
+                SingleKeyShortcutMode::RequireAlt
+            ),
+            None
+        );
+        assert_eq!(
+            depth_delta_for_key_with_mode(VK_OEM_4, false, true, SingleKeyShortcutMode::RequireAlt),
+            Some(1)
+        );
+        assert_eq!(
+            depth_delta_for_key_with_mode(VK_OEM_6, false, true, SingleKeyShortcutMode::RequireAlt),
+            Some(-1)
+        );
+        assert_eq!(
+            depth_delta_for_key_with_mode(VK_OEM_4, false, false, SingleKeyShortcutMode::Disabled),
+            None
+        );
+        assert_eq!(
+            depth_delta_for_key_with_mode(VK_OEM_6, false, true, SingleKeyShortcutMode::Disabled),
+            None
+        );
     }
 
     #[test]

@@ -38,7 +38,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowTextW, LoadCursorA, PeekMessageW, RegisterClassExW, SetCursor, SetCursorPos,
     ShowWindow, TranslateMessage, HTTRANSPARENT, SW_HIDE, SW_SHOW, WM_CLOSE, WM_DESTROY,
     WM_GETOBJECT, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_NCHITTEST, WM_PAINT, WNDCLASSEXW, WS_EX_TOPMOST, WS_POPUP,
+    WM_NCHITTEST, WM_PAINT, WM_SYSKEYDOWN, WNDCLASSEXW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::capture::a11y;
@@ -128,6 +128,8 @@ struct Overlay {
     announcer: crate::a11y::ThrottledAnnouncer,
     /// Per-session cache of DWM/Win32 window bounds and process-ID queries.
     query_cache: hit::WindowQueryCache,
+    /// Single-character shortcut policy (WCAG 2.2 SC 2.1.4).
+    shortcut_mode: crate::config::SingleKeyShortcutMode,
 }
 
 thread_local! {
@@ -198,6 +200,7 @@ pub fn run(settings: &ProgramSettings) -> Option<CaptureResult> {
             custom_toggled: false,
             announcer: crate::a11y::ThrottledAnnouncer::default_overlay(),
             query_cache: hit::WindowQueryCache::new(),
+            shortcut_mode: settings.single_key_shortcut_mode(),
         });
 
         SOV.with(|cell| {
@@ -884,40 +887,48 @@ unsafe fn confirm_region_target(ov: &Overlay, sx: i32, sy: i32) -> StartLoopRequ
     }
 }
 
-unsafe fn handle_key_down(ov: &mut Overlay, vk: u16) -> KeyAction {
+unsafe fn handle_key_down(ov: &mut Overlay, vk: u16, alt: bool, is_sys: bool) -> (KeyAction, bool) {
     if ov.done {
-        return KeyAction::None;
+        return (KeyAction::None, false);
     }
     let (shift, ctrl) = a11y::current_modifiers();
+    if vk == 0x43 {
+        // 'C': toggle Custom scroll mode when allowed by SingleKeyShortcutMode.
+        if !a11y::single_key_shortcut_allowed(ov.shortcut_mode, ctrl, alt) {
+            return (KeyAction::None, false);
+        }
+        match ov.mode {
+            Mode::Auto => {
+                ov.mode = Mode::Custom;
+                ov.custom_toggled = true;
+                ov.anchor = (-1, -1);
+                ov.corner = (-1, -1);
+                ov.announcer
+                    .announce_immediate(&a11y::format_scroll_mode_status(
+                        "Custom",
+                        Some("Press Enter or Space to set start corner"),
+                    ));
+                repaint(ov);
+            }
+            Mode::Custom | Mode::Region => {
+                ov.mode = Mode::Auto;
+                ov.custom_toggled = false;
+                ov.anchor = (-1, -1);
+                ov.corner = (-1, -1);
+                ov.announcer
+                    .announce_immediate(&a11y::format_scroll_mode_status("Auto", None));
+                repaint(ov);
+            }
+        }
+        return (KeyAction::None, true);
+    }
+    if is_sys {
+        return (KeyAction::None, false);
+    }
     match vk {
         VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END => {
             if let Some((nx, ny)) = a11y::move_cursor_by_key(vk, shift, ctrl, ov.desktop) {
                 update_hover(ov, nx, ny);
-            }
-        }
-        0x43 => {
-            // 'C': toggle Custom scroll mode without holding Ctrl.
-            match ov.mode {
-                Mode::Auto => {
-                    ov.mode = Mode::Custom;
-                    ov.custom_toggled = true;
-                    ov.anchor = (-1, -1);
-                    ov.corner = (-1, -1);
-                    ov.announcer.announce_immediate(&a11y::format_scroll_mode_status(
-                        "Custom",
-                        Some("Press Enter or Space to set start corner"),
-                    ));
-                    repaint(ov);
-                }
-                Mode::Custom | Mode::Region => {
-                    ov.mode = Mode::Auto;
-                    ov.custom_toggled = false;
-                    ov.anchor = (-1, -1);
-                    ov.corner = (-1, -1);
-                    ov.announcer
-                        .announce_immediate(&a11y::format_scroll_mode_status("Auto", None));
-                    repaint(ov);
-                }
             }
         }
         VK_CONTROL => {
@@ -933,7 +944,7 @@ unsafe fn handle_key_down(ov: &mut Overlay, vk: u16) -> KeyAction {
         }
         VK_RETURN | VK_SPACE => {
             if !ov.activated {
-                return KeyAction::None;
+                return (KeyAction::None, true);
             }
             let mut sp = POINT { x: 0, y: 0 };
             GetCursorPos(&mut sp);
@@ -944,7 +955,7 @@ unsafe fn handle_key_down(ov: &mut Overlay, vk: u16) -> KeyAction {
                             "Starting auto scroll",
                             None,
                         ));
-                        return KeyAction::StartLoop(req);
+                        return (KeyAction::StartLoop(req), true);
                     }
                 }
                 Mode::Custom => {
@@ -978,7 +989,7 @@ unsafe fn handle_key_down(ov: &mut Overlay, vk: u16) -> KeyAction {
                         "Starting custom scroll",
                         None,
                     ));
-                    return KeyAction::StartLoop(req);
+                    return (KeyAction::StartLoop(req), true);
                 }
             }
         }
@@ -988,11 +999,11 @@ unsafe fn handle_key_down(ov: &mut Overlay, vk: u16) -> KeyAction {
             if !ov.stop_requested => {
                 ov.cancelled = true;
                 ov.done = true;
-                return KeyAction::Destroy;
+                return (KeyAction::Destroy, true);
             }
         _ => {}
     }
-    KeyAction::None
+    (KeyAction::None, true)
 }
 
 unsafe fn handle_key_up(ov: &mut Overlay, vk: u16) {
@@ -1551,9 +1562,12 @@ unsafe extern "system" fn wnd_proc(
             }
             0
         }
-        WM_KEYDOWN => {
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = wp as u16;
-            let action = with(|ov| handle_key_down(ov, vk)).unwrap_or(KeyAction::None);
+            let is_sys = msg == WM_SYSKEYDOWN;
+            let alt = is_sys || a11y::alt_is_down();
+            let (action, consumed) =
+                with(|ov| handle_key_down(ov, vk, alt, is_sys)).unwrap_or((KeyAction::None, false));
             match action {
                 KeyAction::Destroy => {
                     DestroyWindow(hwnd);
@@ -1563,7 +1577,11 @@ unsafe extern "system" fn wnd_proc(
                 }
                 KeyAction::None => {}
             }
-            0
+            if is_sys && !consumed {
+                DefWindowProcW(hwnd, msg, wp, lp)
+            } else {
+                0
+            }
         }
         WM_KEYUP => {
             let vk = wp as u16;

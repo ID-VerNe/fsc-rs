@@ -53,6 +53,20 @@ pub fn current_modifiers() -> (bool, bool) {
     }
 }
 
+/// Read the live Alt (`VK_MENU`) modifier state from Win32.
+pub fn alt_is_down() -> bool {
+    unsafe { GetAsyncKeyState(VK_MENU as i32) < 0 }
+}
+
+/// Evaluate whether a single-character overlay shortcut should fire under `mode`.
+pub const fn single_key_shortcut_allowed(
+    mode: crate::config::SingleKeyShortcutMode,
+    ctrl: bool,
+    alt: bool,
+) -> bool {
+    mode.matches_single_key(ctrl, alt)
+}
+
 /// Returns true when a screen-reader or OS modifier key (Alt, Win, Insert)
 /// is held so low-level keyboard hooks (`WH_KEYBOARD_LL`) pass those chords
 /// through `CallNextHookEx` untouched.
