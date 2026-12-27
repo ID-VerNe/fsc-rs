@@ -332,10 +332,8 @@ fn create_and_run() -> bool {
             hwnd,
             windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOW,
         );
-        windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
-        // Force foreground by polling (spec 03 §2.2 FormActivate: verify
-        // WindowFromPoint(Left+5, Top+5) is us).
-        force_foreground(hwnd, d, false, || with(|o| o.done).unwrap_or(false));
+        // Event-driven foreground activation with bounded wait and message pump.
+        force_foreground(hwnd, false, || with(|o| o.done).unwrap_or(false));
 
         with(|o| o.activated = true).expect("overlay missing");
 

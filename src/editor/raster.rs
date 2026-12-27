@@ -918,42 +918,15 @@ impl Canvas {
         }
 
         // Smooth box blur: two-pass separable sliding-window O(W * H).
-        // Pass 1 (horizontal): read directly from self.data (no full RGBA copy)
-        // into an intermediate RGB buffer `horiz` of size w * h * 3.
+        // Pass 1 (horizontal) runs on demand into planar R/G/B ring buffers of
+        // `(k + 1).min(h)` rows as Pass 2 (vertical) advances `cur_ey`, avoiding
+        // a full `w * h * 3` allocation and replacing per-pixel runtime divisions
+        // with exact fixed-point reciprocal multiplies for `cnt <= 255`.
         let half = k / 2;
-        let mut horiz = vec![0u8; w * h * 3];
-        for y in 0..h {
-            let src_row = ((tu + y) * stride + lu) * 4;
-            let dst_row = y * w * 3;
-            let mut sr = 0u32;
-            let mut sg = 0u32;
-            let mut sb = 0u32;
-            let mut cur_bx = 0usize;
-            let mut cur_ex = 0usize;
-            for x in 0..w {
-                let target_bx = x.saturating_sub(half);
-                let target_ex = (target_bx + k).min(w);
-                while cur_ex < target_ex {
-                    let si = src_row + cur_ex * 4;
-                    sr += self.data[si] as u32;
-                    sg += self.data[si + 1] as u32;
-                    sb += self.data[si + 2] as u32;
-                    cur_ex += 1;
-                }
-                while cur_bx < target_bx {
-                    let si = src_row + cur_bx * 4;
-                    sr -= self.data[si] as u32;
-                    sg -= self.data[si + 1] as u32;
-                    sb -= self.data[si + 2] as u32;
-                    cur_bx += 1;
-                }
-                let cnt = (cur_ex - cur_bx) as u32;
-                let di = dst_row + x * 3;
-                horiz[di] = (sr / cnt) as u8;
-                horiz[di + 1] = (sg / cnt) as u8;
-                horiz[di + 2] = (sb / cnt) as u8;
-            }
-        }
+        let ring_rows = (k + 1).min(h);
+        let mut ring_r = vec![0u8; ring_rows * w];
+        let mut ring_g = vec![0u8; ring_rows * w];
+        let mut ring_b = vec![0u8; ring_rows * w];
 
         // Pass 2 (vertical): row-by-row sliding window using column accumulators
         // for sequential cache-friendly memory access.
@@ -966,29 +939,67 @@ impl Canvas {
             let target_by = y.saturating_sub(half);
             let target_ey = (target_by + k).min(h);
             while cur_ey < target_ey {
-                let h_row = cur_ey * w * 3;
+                let src_off = ((tu + cur_ey) * stride + lu) * 4;
+                let slot = (cur_ey % ring_rows) * w;
+                blur_horiz_row(
+                    &self.data[src_off..src_off + w * 4],
+                    w,
+                    k,
+                    half,
+                    &mut ring_r[slot..slot + w],
+                    &mut ring_g[slot..slot + w],
+                    &mut ring_b[slot..slot + w],
+                );
+                let rr = &ring_r[slot..slot + w];
+                let rg = &ring_g[slot..slot + w];
+                let rb = &ring_b[slot..slot + w];
                 for x in 0..w {
-                    let hi = h_row + x * 3;
-                    col_r[x] += horiz[hi] as u32;
-                    col_g[x] += horiz[hi + 1] as u32;
-                    col_b[x] += horiz[hi + 2] as u32;
+                    col_r[x] += rr[x] as u32;
+                    col_g[x] += rg[x] as u32;
+                    col_b[x] += rb[x] as u32;
                 }
                 cur_ey += 1;
             }
             while cur_by < target_by {
-                let h_row = cur_by * w * 3;
+                let slot = (cur_by % ring_rows) * w;
+                let rr = &ring_r[slot..slot + w];
+                let rg = &ring_g[slot..slot + w];
+                let rb = &ring_b[slot..slot + w];
                 for x in 0..w {
-                    let hi = h_row + x * 3;
-                    col_r[x] -= horiz[hi] as u32;
-                    col_g[x] -= horiz[hi + 1] as u32;
-                    col_b[x] -= horiz[hi + 2] as u32;
+                    col_r[x] -= rr[x] as u32;
+                    col_g[x] -= rg[x] as u32;
+                    col_b[x] -= rb[x] as u32;
                 }
                 cur_by += 1;
             }
             let cnt = (cur_ey - cur_by) as u32;
             let dst_row = ((tu + y) * stride + lu) * 4;
             let mask_row = y * w;
-            if shape == 0 && mask.is_none() {
+            if let Some(rcp) = blur_rcp_opt(cnt) {
+                if shape == 0 && mask.is_none() {
+                    for x in 0..w {
+                        let di = dst_row + x * 4;
+                        self.data[di] = blur_div_rcp(col_r[x], rcp);
+                        self.data[di + 1] = blur_div_rcp(col_g[x], rcp);
+                        self.data[di + 2] = blur_div_rcp(col_b[x], rcp);
+                    }
+                } else {
+                    for x in 0..w {
+                        if shape != 0 && !shape_inside(shape, x as f32, y as f32, w, h) {
+                            continue;
+                        }
+                        if let Some(m) = mask {
+                            if !m[mask_row + x] {
+                                continue;
+                            }
+                        }
+                        let di = dst_row + x * 4;
+                        self.data[di] = blur_div_rcp(col_r[x], rcp);
+                        self.data[di + 1] = blur_div_rcp(col_g[x], rcp);
+                        self.data[di + 2] = blur_div_rcp(col_b[x], rcp);
+                    }
+                }
+            } else if shape == 0 && mask.is_none() {
                 for x in 0..w {
                     let di = dst_row + x * 4;
                     self.data[di] = (col_r[x] / cnt) as u8;
@@ -1144,6 +1155,163 @@ impl Canvas {
                 }
                 self.blend(min_x + gx + sx, min_y + gy, c, a * (cov as f32 / 255.0));
             }
+        }
+    }
+}
+
+/// Fixed-point reciprocal `ceil(2^24 / cnt)` for exact `u8` box-blur division
+/// when `cnt` is in `1..=255` (`sum <= 255 * cnt`, so `sum * rcp` never
+/// overflows `u32` and `(sum * rcp) >> 24 == sum / cnt` for every input).
+#[inline(always)]
+fn blur_rcp(cnt: u32) -> u32 {
+    (1u32 << 24).div_ceil(cnt)
+}
+
+#[inline(always)]
+fn blur_rcp_opt(cnt: u32) -> Option<u32> {
+    if (1..=255).contains(&cnt) {
+        Some(blur_rcp(cnt))
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+fn blur_div_rcp(sum: u32, rcp: u32) -> u8 {
+    ((sum * rcp) >> 24) as u8
+}
+
+/// Horizontal box-blur pass for a single RGBA row slice (`src_row.len() == w * 4`)
+/// writing planar R/G/B outputs into `dst_r`, `dst_g`, `dst_b` (each of length `w`).
+#[inline]
+fn blur_horiz_row(
+    src_row: &[u8],
+    w: usize,
+    k: usize,
+    half: usize,
+    dst_r: &mut [u8],
+    dst_g: &mut [u8],
+    dst_b: &mut [u8],
+) {
+    if w > k {
+        let mut sr = 0u32;
+        let mut sg = 0u32;
+        let mut sb = 0u32;
+        for i in 0..k {
+            let si = i * 4;
+            sr += src_row[si] as u32;
+            sg += src_row[si + 1] as u32;
+            sb += src_row[si + 2] as u32;
+        }
+        let interior_end = w - k + half + 1;
+        let k_u32 = k as u32;
+        if let Some(rcp_k) = blur_rcp_opt(k_u32) {
+            // Left border: x in 0..=half all share window [0, k).
+            let r0 = blur_div_rcp(sr, rcp_k);
+            let g0 = blur_div_rcp(sg, rcp_k);
+            let b0 = blur_div_rcp(sb, rcp_k);
+            dst_r[..=half].fill(r0);
+            dst_g[..=half].fill(g0);
+            dst_b[..=half].fill(b0);
+
+            // Interior: fixed width k, sliding 1 pixel right per step.
+            for x in (half + 1)..interior_end {
+                let sub_idx = x - half - 1;
+                let ai = (sub_idx + k) * 4;
+                let si = sub_idx * 4;
+                sr = sr + src_row[ai] as u32 - src_row[si] as u32;
+                sg = sg + src_row[ai + 1] as u32 - src_row[si + 1] as u32;
+                sb = sb + src_row[ai + 2] as u32 - src_row[si + 2] as u32;
+                dst_r[x] = blur_div_rcp(sr, rcp_k);
+                dst_g[x] = blur_div_rcp(sg, rcp_k);
+                dst_b[x] = blur_div_rcp(sb, rcp_k);
+            }
+
+            // Right border: window [x - half, w) shrinks by 1 pixel per step.
+            for x in interior_end..w {
+                let si = (x - half - 1) * 4;
+                sr -= src_row[si] as u32;
+                sg -= src_row[si + 1] as u32;
+                sb -= src_row[si + 2] as u32;
+                let cnt = (w - (x - half)) as u32;
+                let rcp = blur_rcp(cnt);
+                dst_r[x] = blur_div_rcp(sr, rcp);
+                dst_g[x] = blur_div_rcp(sg, rcp);
+                dst_b[x] = blur_div_rcp(sb, rcp);
+            }
+        } else {
+            // Exact u32 division fallback when k > 255.
+            let r0 = (sr / k_u32) as u8;
+            let g0 = (sg / k_u32) as u8;
+            let b0 = (sb / k_u32) as u8;
+            dst_r[..=half].fill(r0);
+            dst_g[..=half].fill(g0);
+            dst_b[..=half].fill(b0);
+
+            for x in (half + 1)..interior_end {
+                let sub_idx = x - half - 1;
+                let ai = (sub_idx + k) * 4;
+                let si = sub_idx * 4;
+                sr = sr + src_row[ai] as u32 - src_row[si] as u32;
+                sg = sg + src_row[ai + 1] as u32 - src_row[si + 1] as u32;
+                sb = sb + src_row[ai + 2] as u32 - src_row[si + 2] as u32;
+                dst_r[x] = (sr / k_u32) as u8;
+                dst_g[x] = (sg / k_u32) as u8;
+                dst_b[x] = (sb / k_u32) as u8;
+            }
+
+            for x in interior_end..w {
+                let si = (x - half - 1) * 4;
+                sr -= src_row[si] as u32;
+                sg -= src_row[si + 1] as u32;
+                sb -= src_row[si + 2] as u32;
+                let cnt = (w - (x - half)) as u32;
+                if let Some(rcp) = blur_rcp_opt(cnt) {
+                    dst_r[x] = blur_div_rcp(sr, rcp);
+                    dst_g[x] = blur_div_rcp(sg, rcp);
+                    dst_b[x] = blur_div_rcp(sb, rcp);
+                } else {
+                    dst_r[x] = (sr / cnt) as u8;
+                    dst_g[x] = (sg / cnt) as u8;
+                    dst_b[x] = (sb / cnt) as u8;
+                }
+            }
+        }
+        return;
+    }
+
+    // Narrow region (w <= k): general sliding-window loop.
+    let mut sr = 0u32;
+    let mut sg = 0u32;
+    let mut sb = 0u32;
+    let mut cur_bx = 0usize;
+    let mut cur_ex = 0usize;
+    for x in 0..w {
+        let target_bx = x.saturating_sub(half);
+        let target_ex = (target_bx + k).min(w);
+        while cur_ex < target_ex {
+            let si = cur_ex * 4;
+            sr += src_row[si] as u32;
+            sg += src_row[si + 1] as u32;
+            sb += src_row[si + 2] as u32;
+            cur_ex += 1;
+        }
+        while cur_bx < target_bx {
+            let si = cur_bx * 4;
+            sr -= src_row[si] as u32;
+            sg -= src_row[si + 1] as u32;
+            sb -= src_row[si + 2] as u32;
+            cur_bx += 1;
+        }
+        let cnt = (cur_ex - cur_bx) as u32;
+        if let Some(rcp) = blur_rcp_opt(cnt) {
+            dst_r[x] = blur_div_rcp(sr, rcp);
+            dst_g[x] = blur_div_rcp(sg, rcp);
+            dst_b[x] = blur_div_rcp(sb, rcp);
+        } else {
+            dst_r[x] = (sr / cnt) as u8;
+            dst_g[x] = (sg / cnt) as u8;
+            dst_b[x] = (sb / cnt) as u8;
         }
     }
 }
@@ -1703,5 +1871,173 @@ mod tests {
         let dt_mosaic = t1.elapsed();
 
         println!("4K (3840x2160) k=12: separable blur={dt_blur:?}, block mosaic={dt_mosaic:?}");
+    }
+
+    #[test]
+    fn blur_reciprocal_is_exact_for_all_counts_up_to_255() {
+        for cnt in 1u32..=255 {
+            let rcp = blur_rcp(cnt);
+            for sum in 0u32..=(255 * cnt) {
+                assert_eq!(
+                    blur_div_rcp(sum, rcp),
+                    (sum / cnt) as u8,
+                    "mismatch for sum={sum}, cnt={cnt}, rcp={rcp}"
+                );
+            }
+        }
+        assert!(blur_rcp_opt(0).is_none());
+        assert!(blur_rcp_opt(256).is_none());
+    }
+
+    /// Reference baseline two-pass smooth box blur using exact `u32` division
+    /// and a full `w * h * 3` intermediate buffer for bit-for-bit parity checks.
+    fn baseline_smooth_blur_region(
+        canvas: &mut Canvas,
+        (l, t, r, b): (i64, i64, i64, i64),
+        k: i64,
+        shape: u8,
+        mask: Option<&[bool]>,
+    ) {
+        if k <= 0 || r < l || b < t || canvas.width == 0 || canvas.height == 0 {
+            return;
+        }
+        let l = l.max(0);
+        let t = t.max(0);
+        let r = r.min(canvas.width as i64 - 1);
+        let b = b.min(canvas.height as i64 - 1);
+        if r < l || b < t {
+            return;
+        }
+        let lu = l as usize;
+        let tu = t as usize;
+        let w = (r - l + 1) as usize;
+        let h = (b - t + 1) as usize;
+        let k = k as usize;
+        let stride = canvas.width;
+        let half = k / 2;
+        let mut horiz = vec![0u8; w * h * 3];
+        for y in 0..h {
+            let src_row = ((tu + y) * stride + lu) * 4;
+            let dst_row = y * w * 3;
+            let mut sr = 0u32;
+            let mut sg = 0u32;
+            let mut sb = 0u32;
+            let mut cur_bx = 0usize;
+            let mut cur_ex = 0usize;
+            for x in 0..w {
+                let target_bx = x.saturating_sub(half);
+                let target_ex = (target_bx + k).min(w);
+                while cur_ex < target_ex {
+                    let si = src_row + cur_ex * 4;
+                    sr += canvas.data[si] as u32;
+                    sg += canvas.data[si + 1] as u32;
+                    sb += canvas.data[si + 2] as u32;
+                    cur_ex += 1;
+                }
+                while cur_bx < target_bx {
+                    let si = src_row + cur_bx * 4;
+                    sr -= canvas.data[si] as u32;
+                    sg -= canvas.data[si + 1] as u32;
+                    sb -= canvas.data[si + 2] as u32;
+                    cur_bx += 1;
+                }
+                let cnt = (cur_ex - cur_bx) as u32;
+                let di = dst_row + x * 3;
+                horiz[di] = (sr / cnt) as u8;
+                horiz[di + 1] = (sg / cnt) as u8;
+                horiz[di + 2] = (sb / cnt) as u8;
+            }
+        }
+        let mut col_r = vec![0u32; w];
+        let mut col_g = vec![0u32; w];
+        let mut col_b = vec![0u32; w];
+        let mut cur_by = 0usize;
+        let mut cur_ey = 0usize;
+        for y in 0..h {
+            let target_by = y.saturating_sub(half);
+            let target_ey = (target_by + k).min(h);
+            while cur_ey < target_ey {
+                let h_row = cur_ey * w * 3;
+                for x in 0..w {
+                    let hi = h_row + x * 3;
+                    col_r[x] += horiz[hi] as u32;
+                    col_g[x] += horiz[hi + 1] as u32;
+                    col_b[x] += horiz[hi + 2] as u32;
+                }
+                cur_ey += 1;
+            }
+            while cur_by < target_by {
+                let h_row = cur_by * w * 3;
+                for x in 0..w {
+                    let hi = h_row + x * 3;
+                    col_r[x] -= horiz[hi] as u32;
+                    col_g[x] -= horiz[hi + 1] as u32;
+                    col_b[x] -= horiz[hi + 2] as u32;
+                }
+                cur_by += 1;
+            }
+            let cnt = (cur_ey - cur_by) as u32;
+            let dst_row = ((tu + y) * stride + lu) * 4;
+            let mask_row = y * w;
+            for x in 0..w {
+                if shape != 0 && !shape_inside(shape, x as f32, y as f32, w, h) {
+                    continue;
+                }
+                if let Some(m) = mask {
+                    if !m[mask_row + x] {
+                        continue;
+                    }
+                }
+                let di = dst_row + x * 4;
+                canvas.data[di] = (col_r[x] / cnt) as u8;
+                canvas.data[di + 1] = (col_g[x] / cnt) as u8;
+                canvas.data[di + 2] = (col_b[x] / cnt) as u8;
+            }
+        }
+    }
+
+    #[test]
+    fn smooth_blur_matches_baseline_bit_for_bit() {
+        let base = patterned_canvas(64, 48);
+        // Odd and even k, k=1, k=2, k=12, narrow w <= k, sub-regions, shapes, masks.
+        let cases = [
+            ((0, 0, 63, 47), 1, 0, false),
+            ((0, 0, 63, 47), 2, 0, false),
+            ((0, 0, 63, 47), 3, 0, false),
+            ((0, 0, 63, 47), 7, 0, false),
+            ((0, 0, 63, 47), 12, 0, false),
+            ((5, 3, 50, 40), 11, 0, false),
+            ((10, 10, 14, 14), 12, 0, false), // w <= k and h <= k
+            ((10, 10, 14, 40), 5, 0, false),  // w == k
+            ((4, 6, 55, 42), 9, 1, false),    // ellipse shape
+            ((4, 6, 55, 42), 8, 2, false),    // rounded rect shape
+            ((3, 5, 50, 38), 6, 0, true),     // custom mask
+            ((3, 5, 50, 38), 13, 1, true),    // shape + mask
+        ];
+        for (rect, k, shape, use_mask) in cases {
+            let mut opt = Canvas::from_rgba(64, 48, base.data.clone());
+            let mut ref_c = Canvas::from_rgba(64, 48, base.data.clone());
+            let w = (rect.2 - rect.0 + 1) as usize;
+            let h = (rect.3 - rect.1 + 1) as usize;
+            let mask_vec: Option<Vec<bool>> = if use_mask {
+                Some((0..w * h).map(|i| (i * 7 + 3) % 5 < 3).collect())
+            } else {
+                None
+            };
+            opt.blur_region(rect, k, true, shape, mask_vec.as_deref());
+            baseline_smooth_blur_region(&mut ref_c, rect, k, shape, mask_vec.as_deref());
+            assert_eq!(
+                opt.data, ref_c.data,
+                "parity mismatch for rect={rect:?}, k={k}, shape={shape}, use_mask={use_mask}"
+            );
+        }
+
+        // Large kernel k > 255 exercises exact u32 division fallback.
+        let wide = patterned_canvas(300, 16);
+        let mut opt_wide = Canvas::from_rgba(300, 16, wide.data.clone());
+        let mut ref_wide = Canvas::from_rgba(300, 16, wide.data);
+        opt_wide.blur_region((0, 0, 299, 15), 260, true, 0, None);
+        baseline_smooth_blur_region(&mut ref_wide, (0, 0, 299, 15), 260, 0, None);
+        assert_eq!(opt_wide.data, ref_wide.data, "parity mismatch for k=260");
     }
 }
