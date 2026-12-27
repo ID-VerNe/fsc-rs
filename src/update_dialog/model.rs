@@ -120,7 +120,7 @@ pub fn normalize_release_notes(raw: &str) -> String {
     normalized.replace('\n', "\r\n")
 }
 
-/// Validates that `raw` is a well-formed `https://` URL with a non-empty host
+/// Validates that `raw` is a well-formed HTTPS URL with a non-empty host
 /// and no whitespace or ASCII control characters before passing to `ShellExecuteW`.
 pub fn validate_https_url(raw: &str) -> Option<&str> {
     if raw.bytes().any(|b| b < 0x20 || b == 0x7F) {
@@ -141,7 +141,7 @@ pub fn validate_https_url(raw: &str) -> Option<&str> {
     Some(trimmed)
 }
 
-/// Picks `candidate` if it is a valid `https://` URL, otherwise falls back to
+/// Picks `candidate` if it is a valid HTTPS URL, otherwise falls back to
 /// `fallback` if valid.
 pub fn resolve_release_url(candidate: &str, fallback: &str) -> Option<String> {
     validate_https_url(candidate)
