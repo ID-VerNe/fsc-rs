@@ -720,6 +720,12 @@ pub const ZH: &[(&str, &str)] = &[
     ("a11y.color_status", "颜色 {name}"),
     // --- Auto-updater ---
     ("tray.check_update", "检查更新..."),
+    ("tray.checking_update", "正在检查更新..."),
+    ("tray.downloading_update_pct", "正在下载更新 ({pct}%)..."),
+    (
+        "tray.downloading_update_bytes",
+        "正在下载更新 ({downloaded})...",
+    ),
     ("tray.install_update", "安装更新 v{version}"),
     ("update.caption", "FSC-rs 更新"),
     ("update.checking", "正在检查更新，请稍候..."),
@@ -735,10 +741,75 @@ pub const ZH: &[(&str, &str)] = &[
     ("update.balloon_title", "FSC-rs 更新已就绪"),
     (
         "update.balloon_body",
-        "版本 v{version} 已就绪。右键托盘图标并选择“安装更新”即可完成。",
+        "版本 v{version} 已就绪。点击此处查看更新说明并安装。",
     ),
     ("update.failed_manual", "检查更新失败：\n{error}"),
     ("update.install_failed", "启动安装程序失败：\n{error}"),
+    ("update.dialog.checking_title", "正在检查更新..."),
+    (
+        "update.dialog.checking_desc",
+        "正在连接发布服务器以检查新版本。",
+    ),
+    (
+        "update.dialog.downloading_title",
+        "正在下载更新 v{version}...",
+    ),
+    (
+        "update.dialog.downloading_desc",
+        "后台下载期间可继续正常使用 FSC-rs。",
+    ),
+    ("update.dialog.ready_title", "更新 v{version} 已准备就绪"),
+    (
+        "update.dialog.ready_desc",
+        "安装程序已下载并完成签名校验，重启后即可完成安装。",
+    ),
+    ("update.dialog.available_title", "发现新版本 v{version}"),
+    (
+        "update.dialog.available_desc",
+        "此版本未包含自动安装程序，请打开发布页手动下载。",
+    ),
+    ("update.dialog.up_to_date_title", "已是最新版本"),
+    ("update.dialog.failed_title", "更新失败"),
+    ("update.dialog.release_notes", "更新说明："),
+    ("update.dialog.no_release_notes", "此版本未提供更新说明。"),
+    ("update.dialog.btn_install", "安装并重启"),
+    ("update.dialog.btn_later", "稍后"),
+    ("update.dialog.btn_retry", "重试"),
+    ("update.dialog.btn_open_releases", "打开发布页"),
+    ("update.dialog.btn_details", "详细信息 ▸"),
+    ("update.dialog.btn_hide_details", "隐藏详情 ▾"),
+    ("update.dialog.btn_copy_details", "复制详情"),
+    ("update.dialog.btn_copied", "已复制"),
+    ("update.dialog.btn_close", "关闭"),
+    (
+        "update.dialog.progress_known",
+        "{downloaded} / {total} ({pct}%)",
+    ),
+    (
+        "update.dialog.progress_known_speed",
+        "{downloaded} / {total} ({pct}%) — {speed}/s",
+    ),
+    ("update.dialog.progress_unknown", "已下载 {downloaded}"),
+    (
+        "update.dialog.progress_unknown_speed",
+        "已下载 {downloaded} — {speed}/s",
+    ),
+    (
+        "update.err.network",
+        "无法连接更新服务器。请检查网络或代理设置后重试。",
+    ),
+    (
+        "update.err.verification",
+        "更新包未通过签名或完整性校验，出于安全考虑已拒绝安装。",
+    ),
+    (
+        "update.err.installer_launch",
+        "无法启动安装程序。请重试，或前往发布页手动下载最新版本。",
+    ),
+    (
+        "update.err.service_unavailable",
+        "更新服务当前不可用。请重启应用或前往发布页手动下载。",
+    ),
     // --- Pinned screenshot windows ---
     ("pin.title", "贴图"),
     ("pin.copy", "复制\tCtrl+C"),

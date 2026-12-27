@@ -738,6 +738,12 @@ pub const EN: &[(&str, &str)] = &[
     ("a11y.color_status", "Color {name}"),
     // --- Auto-updater ---
     ("tray.check_update", "Check for Updates..."),
+    ("tray.checking_update", "Checking for Updates..."),
+    ("tray.downloading_update_pct", "Downloading Update ({pct}%)..."),
+    (
+        "tray.downloading_update_bytes",
+        "Downloading Update ({downloaded})...",
+    ),
     ("tray.install_update", "Install Update v{version}"),
     ("update.caption", "FSC-rs Update"),
     ("update.checking", "Checking for updates, please wait..."),
@@ -753,10 +759,81 @@ pub const EN: &[(&str, &str)] = &[
     ("update.balloon_title", "FSC-rs update ready"),
     (
         "update.balloon_body",
-        "Version v{version} is ready. Right-click the tray icon and choose Install Update to finish.",
+        "Version v{version} is ready. Click here to review release notes and install.",
     ),
     ("update.failed_manual", "Update check failed:\n{error}"),
     ("update.install_failed", "Failed to launch the installer:\n{error}"),
+    ("update.dialog.checking_title", "Checking for updates..."),
+    (
+        "update.dialog.checking_desc",
+        "Contacting the release server to check for newer versions.",
+    ),
+    (
+        "update.dialog.downloading_title",
+        "Downloading update v{version}...",
+    ),
+    (
+        "update.dialog.downloading_desc",
+        "You can keep using FSC-rs while the update downloads in the background.",
+    ),
+    ("update.dialog.ready_title", "Update v{version} is ready"),
+    (
+        "update.dialog.ready_desc",
+        "The installer has been downloaded and verified. Restart to finish installing.",
+    ),
+    (
+        "update.dialog.available_title",
+        "Update v{version} is available",
+    ),
+    (
+        "update.dialog.available_desc",
+        "This release does not include an automatic installer. Open the releases page to download it.",
+    ),
+    ("update.dialog.up_to_date_title", "You're up to date"),
+    ("update.dialog.failed_title", "Update failed"),
+    ("update.dialog.release_notes", "Release notes:"),
+    (
+        "update.dialog.no_release_notes",
+        "No release notes provided for this version.",
+    ),
+    ("update.dialog.btn_install", "Install and Restart"),
+    ("update.dialog.btn_later", "Later"),
+    ("update.dialog.btn_retry", "Retry"),
+    ("update.dialog.btn_open_releases", "Open Releases Page"),
+    ("update.dialog.btn_details", "Details ▸"),
+    ("update.dialog.btn_hide_details", "Hide Details ▾"),
+    ("update.dialog.btn_copy_details", "Copy Details"),
+    ("update.dialog.btn_copied", "Copied"),
+    ("update.dialog.btn_close", "Close"),
+    (
+        "update.dialog.progress_known",
+        "{downloaded} / {total} ({pct}%)",
+    ),
+    (
+        "update.dialog.progress_known_speed",
+        "{downloaded} / {total} ({pct}%) — {speed}/s",
+    ),
+    ("update.dialog.progress_unknown", "{downloaded} downloaded"),
+    (
+        "update.dialog.progress_unknown_speed",
+        "{downloaded} downloaded — {speed}/s",
+    ),
+    (
+        "update.err.network",
+        "Could not reach the update server. Check your network or proxy settings and try again.",
+    ),
+    (
+        "update.err.verification",
+        "The update package failed signature or integrity verification and was rejected for safety.",
+    ),
+    (
+        "update.err.installer_launch",
+        "Could not start the installer. You can retry or download the latest release manually.",
+    ),
+    (
+        "update.err.service_unavailable",
+        "The update service is currently unavailable. Please restart the app or download manually.",
+    ),
     // --- Pinned screenshot windows ---
     ("pin.title", "Pinned Screenshot"),
     ("pin.copy", "Copy\tCtrl+C"),

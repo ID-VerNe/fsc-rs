@@ -79,6 +79,75 @@ pub struct UpdateInfo {
     pub notes: String,
 }
 
+/// Typed category for an update failure so the UI can show plain-language
+/// localized messages while keeping raw diagnostics for logs and Details.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateErrorKind {
+    Network,
+    Verification,
+    InstallerLaunch,
+    ServiceUnavailable,
+}
+
+/// Structured update error separating the user-facing category from raw
+/// technical diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateError {
+    pub kind: UpdateErrorKind,
+    pub details: String,
+}
+
+impl UpdateError {
+    pub fn new(kind: UpdateErrorKind, details: impl Into<String>) -> Self {
+        Self {
+            kind,
+            details: details.into(),
+        }
+    }
+
+    pub fn from_details(details: impl Into<String>) -> Self {
+        let details = details.into();
+        let kind = classify_error_details(&details);
+        Self { kind, details }
+    }
+
+    pub fn installer_launch(details: impl Into<String>) -> Self {
+        Self::new(UpdateErrorKind::InstallerLaunch, details)
+    }
+
+    pub fn service_unavailable(details: impl Into<String>) -> Self {
+        Self::new(UpdateErrorKind::ServiceUnavailable, details)
+    }
+}
+
+/// Classifies raw updater error diagnostics into a user-facing category.
+pub fn classify_error_details(details: &str) -> UpdateErrorKind {
+    let lower = details.to_ascii_lowercase();
+    if lower.contains("service unavailable")
+        || lower.contains("lock poisoned")
+        || lower.contains("failed to initialize update service")
+        || lower.contains("failed to start manual check thread")
+    {
+        return UpdateErrorKind::ServiceUnavailable;
+    }
+    if lower.contains("launch installer") || lower.contains("installer not found") {
+        return UpdateErrorKind::InstallerLaunch;
+    }
+    if lower.contains("signature")
+        || lower.contains("ed25519")
+        || lower.contains("sha-256")
+        || lower.contains("sha256")
+        || lower.contains("checksum")
+        || lower.contains("signed")
+        || lower.contains("size mismatch")
+        || lower.contains("public key")
+        || lower.contains("installer entry is incomplete")
+    {
+        return UpdateErrorKind::Verification;
+    }
+    UpdateErrorKind::Network
+}
+
 /// Runtime update lifecycle shared between the shell and the worker thread.
 #[derive(Debug, Clone, Default)]
 pub enum UpdateState {
@@ -97,7 +166,7 @@ pub enum UpdateState {
         info: UpdateInfo,
         installer: PathBuf,
     },
-    Failed(String),
+    Failed(UpdateError),
 }
 
 impl UpdateState {
@@ -155,6 +224,50 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// Default minimum interval between progress UI notifications.
+pub const PROGRESS_THROTTLE_MS: u64 = 100;
+
+/// Time-based progress notification throttle that always emits on the first
+/// sample and on completion (`downloaded >= total`).
+#[derive(Debug, Clone)]
+pub struct ProgressThrottle {
+    min_interval_ms: u64,
+    last_emit_ms: Option<u64>,
+}
+
+impl ProgressThrottle {
+    pub fn new(min_interval_ms: u64) -> Self {
+        Self {
+            min_interval_ms,
+            last_emit_ms: None,
+        }
+    }
+
+    /// Returns `true` when a progress sample at `elapsed_ms` should be emitted.
+    pub fn should_emit(&mut self, elapsed_ms: u64, downloaded: u64, total: Option<u64>) -> bool {
+        let is_complete = total.is_some_and(|t| t > 0 && downloaded >= t);
+        let due = match self.last_emit_ms {
+            None => true,
+            Some(prev) => elapsed_ms.saturating_sub(prev) >= self.min_interval_ms,
+        };
+        if due || is_complete {
+            self.last_emit_ms = Some(elapsed_ms);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Computes integer percentage `0..=100` when `total` is known and positive.
+pub fn download_percentage(downloaded: u64, total: Option<u64>) -> Option<u8> {
+    let total = total.filter(|t| *t > 0)?;
+    let pct = ((downloaded as f64 / total as f64) * 100.0)
+        .round()
+        .clamp(0.0, 100.0) as u8;
+    Some(pct)
+}
+
 /// One-line status summary for logs and CLI output.
 pub fn describe_state(state: &UpdateState) -> String {
     match state {
@@ -190,7 +303,7 @@ pub fn describe_state(state: &UpdateState) -> String {
         UpdateState::Ready { info, installer } => {
             format!("update v{} ready at {}", info.version, installer.display())
         }
-        UpdateState::Failed(err) => format!("failed: {err}"),
+        UpdateState::Failed(err) => format!("failed: {}", err.details),
     }
 }
 
@@ -278,7 +391,10 @@ mod tests {
         assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MB");
         assert!(describe_state(&UpdateState::Idle).contains("idle"));
         assert!(describe_state(&UpdateState::UpToDate).starts_with("up to date"));
-        assert!(describe_state(&UpdateState::Failed("boom".into())).contains("boom"));
+        assert!(
+            describe_state(&UpdateState::Failed(UpdateError::from_details("boom")))
+                .contains("boom")
+        );
         let info = UpdateInfo {
             version: "2026.1225.190000".into(),
             html_url: String::new(),
@@ -297,5 +413,74 @@ mod tests {
         let text = describe_state(&downloading);
         assert!(text.contains("50%"));
         assert!(text.contains("KB/s"));
+    }
+
+    #[test]
+    fn classifies_updater_error_categories() {
+        assert_eq!(
+            classify_error_details("WinHttpSendRequest failed: timed out"),
+            UpdateErrorKind::Network
+        );
+        assert_eq!(
+            classify_error_details("GitHub release API returned HTTP 503"),
+            UpdateErrorKind::Network
+        );
+        assert_eq!(
+            classify_error_details("update signature verification failed"),
+            UpdateErrorKind::Verification
+        );
+        assert_eq!(
+            classify_error_details("downloaded installer checksum mismatch: expected a, got b"),
+            UpdateErrorKind::Verification
+        );
+        assert_eq!(
+            classify_error_details("downloaded installer size mismatch: expected 10, got 5"),
+            UpdateErrorKind::Verification
+        );
+        assert_eq!(
+            classify_error_details("invalid Ed25519 signature length"),
+            UpdateErrorKind::Verification
+        );
+        assert_eq!(
+            classify_error_details("update manifest is missing signed checksums"),
+            UpdateErrorKind::Verification
+        );
+        assert_eq!(
+            classify_error_details("failed to launch installer setup.exe: access denied"),
+            UpdateErrorKind::InstallerLaunch
+        );
+        assert_eq!(
+            classify_error_details("installer not found: C:\\tmp\\setup.exe"),
+            UpdateErrorKind::InstallerLaunch
+        );
+        assert_eq!(
+            classify_error_details("update service unavailable"),
+            UpdateErrorKind::ServiceUnavailable
+        );
+        assert_eq!(
+            classify_error_details("update state lock poisoned"),
+            UpdateErrorKind::ServiceUnavailable
+        );
+    }
+
+    #[test]
+    fn progress_throttle_emits_first_interval_and_completion() {
+        let mut throttle = ProgressThrottle::new(100);
+        assert!(throttle.should_emit(0, 0, Some(1000)));
+        assert!(!throttle.should_emit(50, 200, Some(1000)));
+        assert!(!throttle.should_emit(99, 400, Some(1000)));
+        assert!(throttle.should_emit(100, 500, Some(1000)));
+        assert!(!throttle.should_emit(140, 800, Some(1000)));
+        // Completion always emits even inside the throttle window.
+        assert!(throttle.should_emit(150, 1000, Some(1000)));
+    }
+
+    #[test]
+    fn download_percentage_handles_known_and_unknown_totals() {
+        assert_eq!(download_percentage(500, None), None);
+        assert_eq!(download_percentage(500, Some(0)), None);
+        assert_eq!(download_percentage(0, Some(1000)), Some(0));
+        assert_eq!(download_percentage(500, Some(1000)), Some(50));
+        assert_eq!(download_percentage(1200, Some(1000)), Some(100));
     }
 }
