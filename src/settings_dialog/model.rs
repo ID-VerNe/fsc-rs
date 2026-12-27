@@ -72,7 +72,7 @@ pub const HOTKEY_SLOT_KEYS: [&str; 15] = [
 pub enum ValidationError {
     InvalidDelay,
     EmptyFilenameTemplate,
-    DuplicateHotkey,
+    DuplicateHotkey { ctrl_mask: u8, vk: u8 },
 }
 
 impl ValidationError {
@@ -81,7 +81,7 @@ impl ValidationError {
         match self {
             Self::InvalidDelay => 0,
             Self::EmptyFilenameTemplate => 1,
-            Self::DuplicateHotkey => 3,
+            Self::DuplicateHotkey { .. } => 3,
         }
     }
 
@@ -90,9 +90,30 @@ impl ValidationError {
         match self {
             Self::InvalidDelay => "settings.err.invalid_delay",
             Self::EmptyFilenameTemplate => "settings.err.empty_template",
-            Self::DuplicateHotkey => "settings.err.duplicate_hotkey",
+            Self::DuplicateHotkey { .. } => "settings.err.duplicate_hotkey",
         }
     }
+
+    /// Render the localized inline error message for this validation error.
+    pub fn format_message(self) -> String {
+        match self {
+            Self::InvalidDelay | Self::EmptyFilenameTemplate => {
+                crate::i18n::t(self.message_key()).to_string()
+            }
+            Self::DuplicateHotkey { ctrl_mask, vk } => crate::i18n::t(self.message_key())
+                .replace("{combo}", &format_hotkey_localized(ctrl_mask, vk)),
+        }
+    }
+}
+
+/// Validate that no two assigned hotkey slots share the same `(ctrl_mask, vk)` combination.
+/// Unassigned slots (`vk == 0`) are ignored.
+pub fn validate_hotkeys(hotkeys: &[(u8, u8); 15]) -> Result<(), ValidationError> {
+    if let Some((i, _)) = find_duplicate_hotkey(hotkeys) {
+        let (ctrl_mask, vk) = hotkeys[i];
+        return Err(ValidationError::DuplicateHotkey { ctrl_mask, vk });
+    }
+    Ok(())
 }
 
 /// Find the first pair of distinct slots `(first_idx, second_idx)` (0-based)
@@ -213,6 +234,8 @@ pub struct SettingsDialogState {
     pub language_no: i8,
     pub icon_size: IconSize,
     pub single_key_shortcuts: SingleKeyShortcutMode,
+    /// Suppress startup hotkey conflict warning dialogs (`NotShowHotkeyConflict` in `fsc.db`).
+    pub not_show_hotkey_conflict: bool,
     /// `(ctrl_mask, vk_code)` for hotkey slots 1..=15.
     /// `ctrl_mask` bits: 1=Alt, 2=Ctrl, 4=Shift, 8=Win.
     pub hotkeys: [(u8, u8); 15],
@@ -271,6 +294,7 @@ impl SettingsDialogState {
             language_no: lang,
             icon_size: s.icon_size(),
             single_key_shortcuts: s.single_key_shortcut_mode(),
+            not_show_hotkey_conflict: s.not_show_hotkey_conflict.unwrap_or(false),
             hotkeys,
         }
     }
@@ -295,6 +319,7 @@ impl SettingsDialogState {
         s.language_no = Some(self.language_no);
         s.icon_size = Some(self.icon_size.as_i8());
         s.single_key_shortcut_mode = Some(self.single_key_shortcuts.as_i8());
+        s.not_show_hotkey_conflict = Some(self.not_show_hotkey_conflict);
         for (i, &(mods, vk)) in self.hotkeys.iter().enumerate() {
             write_hotkey_slot(s, i + 1, mods, vk);
         }

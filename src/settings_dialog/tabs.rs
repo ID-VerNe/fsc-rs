@@ -2,9 +2,16 @@ use std::ptr;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::HFONT;
+use windows_sys::Win32::System::Com::{
+    CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
 use windows_sys::Win32::UI::Controls::{
     TCIF_TEXT, TCITEMW, TCM_INSERTITEMW, TCM_SETCURSEL, WC_TABCONTROLW,
+};
+use windows_sys::Win32::UI::Shell::{
+    SHBrowseForFolderW, SHGetPathFromIDListW, BFFM_INITIALIZED, BFFM_SETSELECTIONW,
+    BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, SendMessageW, ShowWindow, SW_HIDE, SW_SHOW, WM_SETFONT, WS_BORDER, WS_CHILD,
@@ -18,14 +25,15 @@ use crate::shell::HotkeyRegStatus;
 use super::controls::{
     add_combo_items, create_ctrl_tracked, get_window_string, is_checked, set_checked,
     ControlLayout, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_GROUPBOX, BS_PUSHBUTTON, CBS_DROPDOWNLIST,
-    CB_GETCURSEL, CB_SETCURSEL, ES_AUTOHSCROLL, ES_NUMBER, ID_CANCEL, ID_ERROR_LABEL, ID_HK_APPLY,
-    ID_HK_CLEAR, ID_HK_LIST, ID_OK, ID_TAB_CTRL, LBS_NOTIFY, LB_ADDSTRING, LB_DELETESTRING,
+    CB_GETCURSEL, CB_SETCURSEL, ES_AUTOHSCROLL, ES_NUMBER, ID_CANCEL, ID_ERROR_LABEL, ID_HK_ALT,
+    ID_HK_APPLY, ID_HK_CLEAR, ID_HK_CTRL, ID_HK_KEY, ID_HK_LIST, ID_HK_SHIFT, ID_HK_WARN_CONFLICT,
+    ID_HK_WIN, ID_OK, ID_OUT_BROWSE, ID_TAB_CTRL, LBS_NOTIFY, LB_ADDSTRING, LB_DELETESTRING,
     LB_GETCURSEL, LB_INSERTSTRING, LB_SETCURSEL,
 };
 use super::model::{
     destination_from_index, destination_index, format_from_index, format_hotkey_listbox_row,
-    format_index, language_from_index, language_index, validate_inputs, SettingsDialogState,
-    ValidationError, DESTINATIONS, FORMATS, LANGUAGES, VK_CHOICES,
+    format_index, language_from_index, language_index, validate_hotkeys, validate_inputs,
+    SettingsDialogState, ValidationError, DESTINATIONS, FORMATS, LANGUAGES, VK_CHOICES,
 };
 use super::DialogRuntime;
 
@@ -42,7 +50,7 @@ pub(super) struct CaptureControls {
 #[derive(Clone, Copy)]
 pub(super) struct OutputControls {
     cmb_dest: HWND,
-    edit_dir: HWND,
+    pub(super) edit_dir: HWND,
     pub(super) edit_template: HWND,
     cmb_format: HWND,
 }
@@ -62,6 +70,7 @@ pub(super) struct HotkeyControls {
     chk_hk_shift: HWND,
     chk_hk_win: HWND,
     cmb_hk_key: HWND,
+    chk_warn_conflict: HWND,
 }
 
 pub(super) unsafe fn build_tab_bar(
@@ -318,10 +327,24 @@ pub(super) unsafe fn build_output_tab(
         WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
         170,
         100,
-        330,
+        244,
         24,
         dpi,
         0,
+        font,
+    );
+    let btn_browse = create_ctrl_tracked(
+        hwnd,
+        layouts,
+        "BUTTON",
+        t("settings.output.browse"),
+        WS_TABSTOP | BS_PUSHBUTTON,
+        420,
+        100,
+        80,
+        24,
+        dpi,
+        ID_OUT_BROWSE,
         font,
     );
 
@@ -404,6 +427,7 @@ pub(super) unsafe fn build_output_tab(
         cmb_dest,
         lbl_dir,
         edit_dir,
+        btn_browse,
         lbl_tpl,
         edit_template,
         lbl_tpl_hint,
@@ -501,7 +525,7 @@ pub(super) unsafe fn build_general_tab(
         hwnd,
         layouts,
         "STATIC",
-        "Single-key shortcuts:",
+        t("settings.general.single_key_shortcuts"),
         0,
         20,
         146,
@@ -527,7 +551,11 @@ pub(super) unsafe fn build_general_tab(
     );
     add_combo_items(
         cmb_shortcuts,
-        &["Enabled (Canvas Focus)", "Require Alt Modifier", "Disabled"],
+        &[
+            t("settings.shortcuts.enabled"),
+            t("settings.shortcuts.require_alt"),
+            t("settings.shortcuts.disabled"),
+        ],
         init.single_key_shortcuts.as_i8() as usize,
     );
     let page = vec![
@@ -578,7 +606,7 @@ pub(super) unsafe fn build_hotkeys_tab(
         20,
         72,
         480,
-        166,
+        150,
         dpi,
         ID_HK_LIST,
         font,
@@ -597,7 +625,7 @@ pub(super) unsafe fn build_hotkeys_tab(
         t("settings.hotkeys.modifiers_group"),
         BS_GROUPBOX,
         20,
-        246,
+        230,
         250,
         56,
         dpi,
@@ -611,11 +639,11 @@ pub(super) unsafe fn build_hotkeys_tab(
         "Ctrl",
         WS_TABSTOP | BS_AUTOCHECKBOX,
         30,
-        268,
+        252,
         54,
         24,
         dpi,
-        0,
+        ID_HK_CTRL,
         font,
     );
     let chk_hk_alt = create_ctrl_tracked(
@@ -625,11 +653,11 @@ pub(super) unsafe fn build_hotkeys_tab(
         "Alt",
         WS_TABSTOP | BS_AUTOCHECKBOX,
         88,
-        268,
+        252,
         50,
         24,
         dpi,
-        0,
+        ID_HK_ALT,
         font,
     );
     let chk_hk_shift = create_ctrl_tracked(
@@ -639,11 +667,11 @@ pub(super) unsafe fn build_hotkeys_tab(
         "Shift",
         WS_TABSTOP | BS_AUTOCHECKBOX,
         142,
-        268,
+        252,
         62,
         24,
         dpi,
-        0,
+        ID_HK_SHIFT,
         font,
     );
     let chk_hk_win = create_ctrl_tracked(
@@ -653,11 +681,11 @@ pub(super) unsafe fn build_hotkeys_tab(
         "Win",
         WS_TABSTOP | BS_AUTOCHECKBOX,
         208,
-        268,
+        252,
         54,
         24,
         dpi,
-        0,
+        ID_HK_WIN,
         font,
     );
     let lbl_hk_key = create_ctrl_tracked(
@@ -667,7 +695,7 @@ pub(super) unsafe fn build_hotkeys_tab(
         t("settings.hotkeys.key_label"),
         0,
         280,
-        248,
+        232,
         115,
         18,
         dpi,
@@ -681,11 +709,11 @@ pub(super) unsafe fn build_hotkeys_tab(
         "",
         WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
         280,
-        268,
+        252,
         115,
         220,
         dpi,
-        0,
+        ID_HK_KEY,
         font,
     );
     let vk_labels: Vec<&str> = VK_CHOICES
@@ -706,7 +734,7 @@ pub(super) unsafe fn build_hotkeys_tab(
         t("settings.hotkeys.set"),
         WS_TABSTOP | BS_PUSHBUTTON,
         402,
-        268,
+        252,
         46,
         24,
         dpi,
@@ -720,13 +748,28 @@ pub(super) unsafe fn build_hotkeys_tab(
         t("settings.hotkeys.clear"),
         WS_TABSTOP | BS_PUSHBUTTON,
         452,
-        268,
+        252,
         48,
         24,
         dpi,
         ID_HK_CLEAR,
         font,
     );
+    let chk_warn_conflict = create_ctrl_tracked(
+        hwnd,
+        layouts,
+        "BUTTON",
+        t("settings.hotkeys.warn_conflict"),
+        WS_TABSTOP | BS_AUTOCHECKBOX,
+        20,
+        294,
+        480,
+        24,
+        dpi,
+        ID_HK_WARN_CONFLICT,
+        font,
+    );
+    set_checked(chk_warn_conflict, !init.not_show_hotkey_conflict);
     let page = vec![
         lbl_hotkeys,
         lb_hotkeys,
@@ -739,6 +782,7 @@ pub(super) unsafe fn build_hotkeys_tab(
         cmb_hk_key,
         btn_hk_apply,
         btn_hk_clear,
+        chk_warn_conflict,
     ];
     let controls = HotkeyControls {
         lb_hotkeys,
@@ -747,6 +791,7 @@ pub(super) unsafe fn build_hotkeys_tab(
         chk_hk_shift,
         chk_hk_win,
         cmb_hk_key,
+        chk_warn_conflict,
     };
     (controls, page)
 }
@@ -909,6 +954,87 @@ pub(super) fn update_hotkey_listbox_row(
     }
 }
 
+unsafe extern "system" fn browse_folder_callback(
+    hwnd: HWND,
+    msg: u32,
+    _lparam: LPARAM,
+    lp_data: LPARAM,
+) -> i32 {
+    if msg == BFFM_INITIALIZED && lp_data != 0 {
+        SendMessageW(hwnd, BFFM_SETSELECTIONW, 1, lp_data);
+    }
+    0
+}
+
+struct ComGuard(bool);
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+/// Open the native Windows folder picker dialog (`SHBrowseForFolderW`) seeded
+/// with `initial_dir` when non-empty. Returns the selected filesystem path.
+pub(super) fn browse_for_folder(owner: HWND, initial_dir: &str) -> Option<String> {
+    let hr = unsafe { CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+    let _com = ComGuard(hr >= 0);
+
+    let title = crate::i18n::wide_nul(t("settings.output.browse_title"));
+    let initial_wide = if initial_dir.is_empty() {
+        None
+    } else {
+        Some(crate::i18n::wide_nul(initial_dir))
+    };
+    let mut display_name = [0u16; 260];
+    let flags = if hr >= 0 {
+        BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE
+    } else {
+        BIF_RETURNONLYFSDIRS
+    };
+    let bi = BROWSEINFOW {
+        hwndOwner: owner,
+        pidlRoot: ptr::null_mut(),
+        pszDisplayName: display_name.as_mut_ptr(),
+        lpszTitle: title.as_ptr(),
+        ulFlags: flags,
+        lpfn: initial_wide.as_ref().map(|_| browse_folder_callback as _),
+        lParam: initial_wide
+            .as_ref()
+            .map(|w| w.as_ptr() as LPARAM)
+            .unwrap_or(0),
+        iImage: 0,
+    };
+
+    let pidl = unsafe { SHBrowseForFolderW(&bi) };
+    if pidl.is_null() {
+        return None;
+    }
+
+    let mut path_buf = [0u16; 1024];
+    let ok = unsafe { SHGetPathFromIDListW(pidl, path_buf.as_mut_ptr()) };
+    unsafe {
+        CoTaskMemFree(pidl as *const _);
+    }
+    if ok == 0 {
+        return None;
+    }
+    let len = path_buf
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(path_buf.len());
+    let chosen = String::from_utf16_lossy(&path_buf[..len]);
+    if chosen.is_empty() {
+        None
+    } else {
+        Some(chosen)
+    }
+}
+
 pub(super) struct ControlsSnapshot {
     delay_seconds: i8,
     include_cursor: bool,
@@ -923,17 +1049,21 @@ pub(super) struct ControlsSnapshot {
     language_no: i8,
     icon_size: IconSize,
     single_key_shortcuts: SingleKeyShortcutMode,
+    not_show_hotkey_conflict: bool,
 }
 
 pub(super) fn read_controls_snapshot(
     capture: CaptureControls,
     output: OutputControls,
     general: GeneralControls,
+    hotkeys: HotkeyControls,
+    hotkey_values: &[(u8, u8); 15],
 ) -> Result<ControlsSnapshot, ValidationError> {
     unsafe {
         let delay_str = get_window_string(capture.edit_delay);
         let template_str = get_window_string(output.edit_template);
         let (delay_seconds, filename_template) = validate_inputs(&delay_str, &template_str)?;
+        validate_hotkeys(hotkey_values)?;
 
         let include_cursor = is_checked(capture.chk_cursor);
         let auto_copy_to_clipboard = is_checked(capture.chk_autocopy);
@@ -955,6 +1085,7 @@ pub(super) fn read_controls_snapshot(
             SendMessageW(general.cmb_shortcuts, CB_GETCURSEL, 0, 0).clamp(0, 2) as i8;
         let single_key_shortcuts =
             SingleKeyShortcutMode::from_i8(shortcuts_idx).unwrap_or_default();
+        let not_show_hotkey_conflict = !is_checked(hotkeys.chk_warn_conflict);
 
         Ok(ControlsSnapshot {
             delay_seconds,
@@ -970,6 +1101,7 @@ pub(super) fn read_controls_snapshot(
             language_no,
             icon_size,
             single_key_shortcuts,
+            not_show_hotkey_conflict,
         })
     }
 }
@@ -988,4 +1120,5 @@ pub(super) fn apply_controls_snapshot(state: &mut SettingsDialogState, snap: Con
     state.language_no = snap.language_no;
     state.icon_size = snap.icon_size;
     state.single_key_shortcuts = snap.single_key_shortcuts;
+    state.not_show_hotkey_conflict = snap.not_show_hotkey_conflict;
 }

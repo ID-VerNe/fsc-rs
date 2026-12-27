@@ -637,13 +637,14 @@ pub const ZH: &[(&str, &str)] = &[
     ("settings.dest.printer", "发送到打印机"),
     (
         "settings.err.duplicate_hotkey",
-        "检测到重复的热键。每个已分配的操作必须使用唯一的快捷键。",
+        "快捷键重复：{combo}。每个快捷键必须唯一。",
     ),
     ("settings.err.empty_template", "文件名模板不能为空。"),
     (
         "settings.err.invalid_delay",
         "延迟必须为 0 到 9 之间的整数（秒）。",
     ),
+    ("settings.general.single_key_shortcuts", "单键快捷键："),
     ("settings.hk.slot.1", "1. 活动窗口"),
     ("settings.hk.slot.10", "10. 固定大小区域"),
     ("settings.hk.slot.11", "11. 重复上次捕获"),
@@ -666,6 +667,10 @@ pub const ZH: &[(&str, &str)] = &[
     ("settings.hotkeys.none", "（无）"),
     ("settings.hotkeys.status_failed", "[注册失败]"),
     ("settings.hotkeys.status_registered", "[已注册]"),
+    (
+        "settings.hotkeys.warn_conflict",
+        "启动时若快捷键冲突则显示警告",
+    ),
     ("settings.icon.large", "大（24px）"),
     ("settings.icon.medium", "中（20px）"),
     ("settings.icon.small", "小（16px）"),
@@ -673,10 +678,15 @@ pub const ZH: &[(&str, &str)] = &[
     ("settings.lang.en", "English"),
     ("settings.lang.system", "跟随系统"),
     ("settings.lang.zh", "简体中文"),
+    ("settings.output.browse", "浏览..."),
+    ("settings.output.browse_title", "选择自动保存文件夹"),
     (
         "settings.output.template_hint",
         "占位符：$Y/$y(年) $M(月) $D(日) $H(时) $N(分) $S(秒) #(序号)",
     ),
+    ("settings.shortcuts.disabled", "禁用"),
+    ("settings.shortcuts.enabled", "启用（画布聚焦时）"),
+    ("settings.shortcuts.require_alt", "需要按住 Alt 键"),
     // --- Accessibility (UI Automation names & live announcements) ---
     ("a11y.more_menu", "更多"),
     ("a11y.zoom_in", "放大"),

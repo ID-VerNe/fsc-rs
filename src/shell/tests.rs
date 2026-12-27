@@ -1108,6 +1108,13 @@ fn spawn_background_save_writes_valid_png_atomically_off_thread() {
 }
 
 #[test]
+fn startup_conflict_warning_shows_by_default_unless_suppressed() {
+    assert!(should_show_startup_conflict_warning(None));
+    assert!(should_show_startup_conflict_warning(Some(false)));
+    assert!(!should_show_startup_conflict_warning(Some(true)));
+}
+
+#[test]
 fn slot_statuses_from_slots_maps_registered_failed_and_unassigned() {
     let empty = slot_statuses_from_slots(&[]);
     assert_eq!(empty, [HotkeyRegStatus::Unassigned; 15]);

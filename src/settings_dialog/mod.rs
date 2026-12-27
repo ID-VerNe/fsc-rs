@@ -10,7 +10,7 @@
 //!   mode (`SingleKeyShortcutMode`).
 //! - Hotkeys: all 15 hotkey slots (Alt/Ctrl/Shift/Win modifiers + virtual key).
 //!
-//! Entry point: `pub fn show(settings: &mut ProgramSettings) -> bool`.
+//! Entry point: `pub fn show(settings: &mut ProgramSettings, hotkey_statuses: &[HotkeyRegStatus; 15]) -> bool`.
 //! Returns `true` if the user clicked OK (having mutated `settings`), or
 //! `false` on Cancel / close.
 
@@ -51,13 +51,14 @@ mod tests;
 pub use model::*;
 
 use controls::{
-    scaled_control_rect, ControlLayout, ID_CANCEL, ID_HK_APPLY, ID_HK_CLEAR, ID_HK_LIST, ID_OK,
-    ID_TAB_CTRL, LBN_SELCHANGE,
+    get_window_string, scaled_control_rect, ControlLayout, BN_CLICKED, CBN_SELCHANGE, ID_CANCEL,
+    ID_HK_ALT, ID_HK_APPLY, ID_HK_CLEAR, ID_HK_CTRL, ID_HK_KEY, ID_HK_LIST, ID_HK_SHIFT, ID_HK_WIN,
+    ID_OK, ID_OUT_BROWSE, ID_TAB_CTRL, LBN_SELCHANGE,
 };
 use tabs::{
-    apply_controls_snapshot, apply_show_ops, build_action_buttons, build_capture_tab,
-    build_error_label, build_general_tab, build_hotkeys_tab, build_output_tab, build_tab_bar,
-    collect_tab_show_ops, read_controls_snapshot, read_hotkey_slot_edit,
+    apply_controls_snapshot, apply_show_ops, browse_for_folder, build_action_buttons,
+    build_capture_tab, build_error_label, build_general_tab, build_hotkeys_tab, build_output_tab,
+    build_tab_bar, collect_tab_show_ops, read_controls_snapshot, read_hotkey_slot_edit,
     sync_hotkey_editor_controls, update_hotkey_listbox_row, CaptureControls, GeneralControls,
     HotkeyControls, OutputControls,
 };
@@ -78,6 +79,7 @@ struct DialogRuntime {
     bg_brush: HBRUSH,
     state: SettingsDialogState,
     hotkey_statuses: [HotkeyRegStatus; 15],
+    hotkey_editor_dirty: bool,
     active_tab: usize,
     tab_pages: [Vec<HWND>; 4],
     capture: CaptureControls,
@@ -114,6 +116,11 @@ enum DeferredAction {
         error_label: HWND,
         controls: HotkeyControls,
         clear: bool,
+        reject_duplicate: bool,
+    },
+    BrowseAutoSaveDir {
+        owner: HWND,
+        edit_dir: HWND,
     },
     AcceptAndClose {
         hwnd: HWND,
@@ -183,7 +190,7 @@ fn show_validation_error(
             SendMessageW(tab_ctrl, TCM_SETCURSEL, target_tab, 0);
         }
         if !error_label.is_null() {
-            let msg = crate::i18n::wide_nul(crate::i18n::t(err.message_key()));
+            let msg = crate::i18n::wide_nul(&err.format_message());
             SetWindowTextW(error_label, msg.as_ptr());
         }
         if !focus_hwnd.is_null() {
@@ -216,32 +223,48 @@ fn drain_deferred_actions() {
                     error_label,
                     controls,
                     clear,
+                    reject_duplicate,
                 } => {
                     if let Some((idx, new_val)) = read_hotkey_slot_edit(controls, clear) {
                         let outcome = with_dlg(|d| {
                             let mut candidate = d.state.hotkeys;
                             candidate[idx] = new_val;
-                            if !clear
+                            if reject_duplicate
+                                && !clear
                                 && new_val.1 != 0
                                 && matches!(
                                     find_duplicate_hotkey(&candidate),
                                     Some((a, b)) if a == idx || b == idx
                                 )
                             {
-                                return Err(ValidationError::DuplicateHotkey);
+                                return Err(ValidationError::DuplicateHotkey {
+                                    ctrl_mask: new_val.0,
+                                    vk: new_val.1,
+                                });
                             }
                             if d.state.hotkeys[idx] != new_val {
                                 d.state.hotkeys[idx] = new_val;
                                 d.hotkey_statuses[idx] = HotkeyRegStatus::Unassigned;
                             }
-                            let still_has_duplicate =
-                                find_duplicate_hotkey(&d.state.hotkeys).is_some();
-                            Ok((d.state.hotkeys, d.hotkey_statuses[idx], still_has_duplicate))
+                            d.hotkey_editor_dirty = false;
+                            let dup_err = find_duplicate_hotkey(&d.state.hotkeys).map(|(a, _)| {
+                                let (ctrl_mask, vk) = d.state.hotkeys[a];
+                                ValidationError::DuplicateHotkey { ctrl_mask, vk }
+                            });
+                            Ok((d.state.hotkeys, d.hotkey_statuses[idx], dup_err))
                         });
                         match outcome {
-                            Some(Ok((hotkeys, status, still_has_duplicate))) => {
-                                if !still_has_duplicate {
-                                    clear_error_label(error_label);
+                            Some(Ok((hotkeys, status, dup_err))) => {
+                                match dup_err {
+                                    Some(err) => {
+                                        if !error_label.is_null() {
+                                            let msg = crate::i18n::wide_nul(&err.format_message());
+                                            unsafe {
+                                                SetWindowTextW(error_label, msg.as_ptr());
+                                            }
+                                        }
+                                    }
+                                    None => clear_error_label(error_label),
                                 }
                                 if clear {
                                     sync_hotkey_editor_controls(controls, &hotkeys);
@@ -260,6 +283,21 @@ fn drain_deferred_actions() {
                         }
                     }
                 }
+                DeferredAction::BrowseAutoSaveDir { owner, edit_dir } => {
+                    let initial = if edit_dir.is_null() {
+                        String::new()
+                    } else {
+                        unsafe { get_window_string(edit_dir) }
+                    };
+                    if let Some(chosen) = browse_for_folder(owner, initial.trim()) {
+                        if !edit_dir.is_null() {
+                            let wide = crate::i18n::wide_nul(&chosen);
+                            unsafe {
+                                SetWindowTextW(edit_dir, wide.as_ptr());
+                            }
+                        }
+                    }
+                }
                 DeferredAction::AcceptAndClose {
                     hwnd,
                     tab_ctrl,
@@ -269,17 +307,29 @@ fn drain_deferred_actions() {
                     general,
                     hotkeys,
                 } => {
-                    let validation =
-                        read_controls_snapshot(capture, output, general).and_then(|snap| {
-                            let dup =
-                                with_dlg(|d| find_duplicate_hotkey(&d.state.hotkeys)).flatten();
-                            if dup.is_some() {
-                                Err(ValidationError::DuplicateHotkey)
-                            } else {
-                                Ok(snap)
+                    if let Some((idx, pending_val)) = read_hotkey_slot_edit(hotkeys, false) {
+                        let _ = with_dlg(|d| {
+                            if d.hotkey_editor_dirty
+                                || VK_CHOICES
+                                    .iter()
+                                    .any(|&(code, _)| code == d.state.hotkeys[idx].1)
+                            {
+                                if d.state.hotkeys[idx] != pending_val {
+                                    d.state.hotkeys[idx] = pending_val;
+                                    d.hotkey_statuses[idx] = HotkeyRegStatus::Unassigned;
+                                }
+                                d.hotkey_editor_dirty = false;
                             }
                         });
-                    match validation {
+                    }
+                    let current_hotkeys = with_dlg(|d| d.state.hotkeys).unwrap_or([(0u8, 0u8); 15]);
+                    match read_controls_snapshot(
+                        capture,
+                        output,
+                        general,
+                        hotkeys,
+                        &current_hotkeys,
+                    ) {
                         Ok(snap) => {
                             clear_error_label(error_label);
                             let _ = with_dlg(|d| {
@@ -297,7 +347,7 @@ fn drain_deferred_actions() {
                             let focus_hwnd = match err {
                                 ValidationError::InvalidDelay => capture.edit_delay,
                                 ValidationError::EmptyFilenameTemplate => output.edit_template,
-                                ValidationError::DuplicateHotkey => hotkeys.lb_hotkeys,
+                                ValidationError::DuplicateHotkey { .. } => hotkeys.lb_hotkeys,
                             };
                             show_validation_error(err, tab_ctrl, error_label, focus_hwnd);
                         }
@@ -529,6 +579,7 @@ pub fn show(settings: &mut ProgramSettings, hotkey_statuses: &[HotkeyRegStatus; 
         bg_brush,
         state: init,
         hotkey_statuses: *hotkey_statuses,
+        hotkey_editor_dirty: false,
         active_tab: 0,
         tab_pages,
         capture,
@@ -657,29 +708,66 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             match id {
                 ID_HK_LIST if notify == LBN_SELCHANGE => {
                     with_dlg_dispatch(|d| {
+                        d.hotkey_editor_dirty = false;
                         defer_action(DeferredAction::SyncHotkeyEditor {
                             controls: d.hotkeys,
                             hotkeys: d.state.hotkeys,
                         });
                     });
                 }
-                ID_HK_APPLY => {
+                ID_HK_CTRL | ID_HK_ALT | ID_HK_SHIFT | ID_HK_WIN if notify == BN_CLICKED => {
                     with_dlg_dispatch(|d| {
+                        d.hotkey_editor_dirty = true;
                         defer_action(DeferredAction::ApplyHotkeySlotEdit {
                             tab_ctrl: d.tab_ctrl,
                             error_label: d.error_label,
                             controls: d.hotkeys,
                             clear: false,
+                            reject_duplicate: false,
+                        });
+                    });
+                }
+                ID_HK_KEY if notify == CBN_SELCHANGE => {
+                    with_dlg_dispatch(|d| {
+                        d.hotkey_editor_dirty = true;
+                        defer_action(DeferredAction::ApplyHotkeySlotEdit {
+                            tab_ctrl: d.tab_ctrl,
+                            error_label: d.error_label,
+                            controls: d.hotkeys,
+                            clear: false,
+                            reject_duplicate: false,
+                        });
+                    });
+                }
+                ID_HK_APPLY => {
+                    with_dlg_dispatch(|d| {
+                        d.hotkey_editor_dirty = true;
+                        defer_action(DeferredAction::ApplyHotkeySlotEdit {
+                            tab_ctrl: d.tab_ctrl,
+                            error_label: d.error_label,
+                            controls: d.hotkeys,
+                            clear: false,
+                            reject_duplicate: true,
                         });
                     });
                 }
                 ID_HK_CLEAR => {
                     with_dlg_dispatch(|d| {
+                        d.hotkey_editor_dirty = false;
                         defer_action(DeferredAction::ApplyHotkeySlotEdit {
                             tab_ctrl: d.tab_ctrl,
                             error_label: d.error_label,
                             controls: d.hotkeys,
                             clear: true,
+                            reject_duplicate: false,
+                        });
+                    });
+                }
+                ID_OUT_BROWSE if notify == BN_CLICKED => {
+                    with_dlg_dispatch(|d| {
+                        defer_action(DeferredAction::BrowseAutoSaveDir {
+                            owner: d.hwnd,
+                            edit_dir: d.output.edit_dir,
                         });
                     });
                 }
