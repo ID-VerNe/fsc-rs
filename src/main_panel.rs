@@ -911,6 +911,7 @@ const CMD_MINIMIZE: i32 = CMD_MORE + 1;
 /// Panel-local message posted by the UI Automation `Invoke` handler so
 /// commands execute on the panel's UI thread through the same path as clicks.
 const WM_APP_PANEL_A11Y_INVOKE: u32 = 0x8000 + 0x61;
+const WM_APP_PANEL_A11Y_SET_FOCUS: u32 = 0x8000 + 0x62;
 
 const NODE_BTN_MINIMIZE: NodeId = NodeId(1);
 const NODE_BTN_CLOSE: NodeId = NodeId(2);
@@ -1331,6 +1332,69 @@ fn node_id_to_command(id: NodeId) -> Option<i32> {
     }
 }
 
+fn panel_focus_item_to_node_id(item: PanelFocusItem) -> NodeId {
+    match item {
+        PanelFocusItem::Toolbar(i) => NodeId(NODE_TOOLBAR_BASE + i as i32),
+        PanelFocusItem::Minimize => NODE_BTN_MINIMIZE,
+        PanelFocusItem::Close => NODE_BTN_CLOSE,
+    }
+}
+
+fn node_id_to_panel_focus_index(id: NodeId) -> Option<usize> {
+    let items = panel_focus_items();
+    if id == NODE_BTN_MINIMIZE {
+        items.iter().position(|&it| it == PanelFocusItem::Minimize)
+    } else if id == NODE_BTN_CLOSE {
+        items.iter().position(|&it| it == PanelFocusItem::Close)
+    } else if id.0 >= NODE_TOOLBAR_BASE {
+        let idx = (id.0 - NODE_TOOLBAR_BASE) as usize;
+        if idx < TOOLBAR.len() {
+            items
+                .iter()
+                .position(|&it| it == PanelFocusItem::Toolbar(idx))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+fn focused_panel_node_id() -> Option<NodeId> {
+    let (has_focus, item) = focused_panel_item()?;
+    if has_focus {
+        Some(panel_focus_item_to_node_id(item))
+    } else {
+        None
+    }
+}
+
+fn apply_panel_a11y_set_focus(node_id: NodeId) -> bool {
+    let items = panel_focus_items();
+    let idx = if node_id == NodeId::ROOT {
+        items.iter().position(|&it| panel_focus_item_enabled(it))
+    } else {
+        node_id_to_panel_focus_index(node_id)
+    };
+    let Some(idx) = idx else {
+        return false;
+    };
+    if !panel_focus_item_enabled(items[idx]) {
+        return false;
+    }
+    if let Ok(mut st) = PANEL_FOCUS.lock() {
+        st.has_focus = true;
+        st.list.set(idx, items.len());
+        true
+    } else {
+        false
+    }
+}
+
+fn sync_panel_a11y_focus(hwnd: HWND) {
+    a11y::set_focused_node(hwnd, focused_panel_node_id());
+}
+
 fn build_a11y_snapshot(m: &PanelMetrics) -> TreeSnapshot {
     let min_rc = minimize_button_rect(m);
     let close_rc = close_button_rect(m);
@@ -1390,6 +1454,7 @@ fn build_a11y_snapshot(m: &PanelMetrics) -> TreeSnapshot {
             enabled(cmd),
         ));
     }
+    snap.focused = focused_panel_node_id();
     snap
 }
 
@@ -2045,6 +2110,21 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             execute_panel_command(hwnd, wp as i32);
             0
         }
+        m if m == WM_APP_PANEL_A11Y_SET_FOCUS => {
+            if apply_panel_a11y_set_focus(NodeId(wp as i32)) {
+                let action = DOCK_STATE
+                    .lock()
+                    .ok()
+                    .and_then(|mut st| st.on_focus_gained());
+                if let Some((edge, hidden)) = action {
+                    apply_dock_transition(hwnd, edge, hidden);
+                }
+                SetFocus(hwnd);
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                sync_panel_a11y_focus(hwnd);
+            }
+            0
+        }
         m if m == WM_USER_FSC_PANEL => {
             // Forward panel commands posted directly to the panel HWND (e.g.
             // by automation/E2E harnesses) to the shell message window so they
@@ -2079,6 +2159,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     if let Ok(mut st) = PANEL_FOCUS.lock() {
                         st.list.set(idx, TOOLBAR.len() + 2);
                     }
+                    sync_panel_a11y_focus(hwnd);
                 }
                 execute_panel_command(hwnd, cmd);
             }
@@ -2102,6 +2183,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             } else {
                 InvalidateRect(hwnd, std::ptr::null(), 0);
             }
+            sync_panel_a11y_focus(hwnd);
             0
         }
         WM_KILLFOCUS => {
@@ -2112,6 +2194,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 st.on_focus_lost();
             }
             InvalidateRect(hwnd, std::ptr::null(), 0);
+            sync_panel_a11y_focus(hwnd);
             0
         }
         WM_KEYDOWN => {
@@ -2202,6 +2285,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             };
             if moved {
                 InvalidateRect(hwnd, std::ptr::null(), 0);
+                sync_panel_a11y_focus(hwnd);
                 return 0;
             }
             DefWindowProcA(hwnd, msg, wp, lp)
@@ -2361,12 +2445,21 @@ pub fn create(parent: HWND, icon: IconSize) -> HWND {
         a11y::register_window(
             hwnd,
             build_a11y_snapshot(&a11y_m),
-            Some(std::sync::Arc::new(move |act| {
-                if let A11yAction::Invoke(node_id) = act {
+            Some(std::sync::Arc::new(move |act| match act {
+                A11yAction::Invoke(node_id) => {
                     if let Some(cmd) = node_id_to_command(node_id) {
                         PostMessageA(hwnd_raw as HWND, WM_APP_PANEL_A11Y_INVOKE, cmd as usize, 0);
                     }
                 }
+                A11yAction::SetFocus(node_id) => {
+                    PostMessageA(
+                        hwnd_raw as HWND,
+                        WM_APP_PANEL_A11Y_SET_FOCUS,
+                        node_id.0 as usize,
+                        0,
+                    );
+                }
+                A11yAction::Select(_) => {}
             })),
         );
         SetTimer(hwnd, TIMER_EDGE_HIDE, EDGE_POLL_MS, None);
@@ -3084,6 +3177,44 @@ mod tests {
                     prev = mapped;
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a11y_snapshot_tracks_panel_focus_and_set_focus_action() {
+        let m = panel_metrics(IconSize::Small);
+        // Save and restore PANEL_FOCUS so test ordering stays isolated.
+        let prev = {
+            let st = PANEL_FOCUS.lock().unwrap();
+            (st.has_focus, st.list.index())
+        };
+
+        {
+            let mut st = PANEL_FOCUS.lock().unwrap();
+            st.has_focus = false;
+        }
+        assert_eq!(build_a11y_snapshot(&m).focused, None);
+
+        assert!(apply_panel_a11y_set_focus(NODE_BTN_CLOSE));
+        assert_eq!(build_a11y_snapshot(&m).focused, Some(NODE_BTN_CLOSE));
+
+        assert!(apply_panel_a11y_set_focus(NodeId(NODE_TOOLBAR_BASE)));
+        assert_eq!(
+            build_a11y_snapshot(&m).focused,
+            Some(NodeId(NODE_TOOLBAR_BASE))
+        );
+
+        // Unknown node id is rejected without changing focus.
+        assert!(!apply_panel_a11y_set_focus(NodeId(9999)));
+        assert_eq!(
+            build_a11y_snapshot(&m).focused,
+            Some(NodeId(NODE_TOOLBAR_BASE))
+        );
+
+        {
+            let mut st = PANEL_FOCUS.lock().unwrap();
+            st.has_focus = prev.0;
+            st.list.set(prev.1, panel_focus_items().len());
         }
     }
 }

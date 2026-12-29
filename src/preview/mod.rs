@@ -213,6 +213,7 @@ fn take_save_completed_payload(lp: LPARAM) -> Option<SaveCompletedPayload> {
 
 const A11Y_ACTION_INVOKE: usize = 1;
 const A11Y_ACTION_SELECT: usize = 2;
+const A11Y_ACTION_SET_FOCUS: usize = 3;
 
 const A11Y_TOOLBAR_BASE: i32 = 100;
 const A11Y_TAB_STRIP_ID: crate::a11y::NodeId = crate::a11y::NodeId(200);
@@ -220,6 +221,7 @@ const A11Y_NEW_TAB_ID: crate::a11y::NodeId = crate::a11y::NodeId(201);
 const A11Y_TAB_ITEM_BASE: i32 = 300;
 const A11Y_TAB_CLOSE_BASE: i32 = 400;
 const A11Y_STATUS_BAR_ID: crate::a11y::NodeId = crate::a11y::NodeId(500);
+const A11Y_CANVAS_ID: crate::a11y::NodeId = crate::a11y::NodeId(501);
 
 /// Result of evaluating a Preview window-close request (`Esc`, `WM_CLOSE`,
 /// menu/toolbar `Close`).
@@ -594,14 +596,7 @@ pub(super) fn should_fire_single_char_shortcut(
     ctrl: bool,
     alt: bool,
 ) -> bool {
-    if zone != PreviewZone::Canvas {
-        return false;
-    }
-    match mode {
-        SingleKeyShortcutMode::Disabled => false,
-        SingleKeyShortcutMode::Enabled => !ctrl && !alt,
-        SingleKeyShortcutMode::RequireAlt => alt && !ctrl,
-    }
+    zone == PreviewZone::Canvas && mode.matches_single_key(ctrl, alt)
 }
 
 pub(super) fn is_zoom_in_vk(vk: u32) -> bool {
@@ -818,6 +813,7 @@ impl Preview {
                     let (kind, node_id) = match req {
                         crate::a11y::A11yAction::Invoke(id) => (A11Y_ACTION_INVOKE, id),
                         crate::a11y::A11yAction::Select(id) => (A11Y_ACTION_SELECT, id),
+                        crate::a11y::A11yAction::SetFocus(id) => (A11Y_ACTION_SET_FOCUS, id),
                     };
                     PostMessageW(
                         target_raw as HWND,
@@ -1143,6 +1139,7 @@ impl Preview {
             self.focus.has_focus = true;
             self.focus.cycle_zone(!shift, &counts);
             self.invalidate();
+            self.sync_a11y_focus();
             return true;
         }
 
@@ -1156,6 +1153,7 @@ impl Preview {
             self.focus.has_focus = true;
             self.focus.tab_step(!shift, &counts);
             self.invalidate();
+            self.sync_a11y_focus();
             return true;
         }
 
@@ -1171,18 +1169,21 @@ impl Preview {
                     self.focus.has_focus = true;
                     self.focus.active_list_mut().prev(zone_len);
                     self.invalidate();
+                    self.sync_a11y_focus();
                     return true;
                 }
                 VK_RIGHT_U32 | VK_DOWN_U32 => {
                     self.focus.has_focus = true;
                     self.focus.active_list_mut().next(zone_len);
                     self.invalidate();
+                    self.sync_a11y_focus();
                     return true;
                 }
                 VK_HOME_U32 => {
                     self.focus.has_focus = true;
                     self.focus.active_list_mut().set(0, zone_len);
                     self.invalidate();
+                    self.sync_a11y_focus();
                     return true;
                 }
                 VK_END_U32 => {
@@ -1191,6 +1192,7 @@ impl Preview {
                         self.focus.active_list_mut().set(zone_len - 1, zone_len);
                     }
                     self.invalidate();
+                    self.sync_a11y_focus();
                     return true;
                 }
                 VK_RETURN_U32 | VK_SPACE_U32 => {
@@ -1720,6 +1722,7 @@ impl Preview {
         );
 
         root_children.push(A11Y_TAB_STRIP_ID);
+        root_children.push(A11Y_CANVAS_ID);
         root_children.push(A11Y_STATUS_BAR_ID);
 
         let root = crate::a11y::NodeInfo {
@@ -1766,6 +1769,21 @@ impl Preview {
         }
         snap.insert(new_tab_node);
         snap.insert(crate::a11y::NodeInfo {
+            id: A11Y_CANVAS_ID,
+            parent: Some(crate::a11y::NodeId::ROOT),
+            children: Vec::new(),
+            role: crate::a11y::ControlRole::Pane,
+            name: crate::i18n::t("draw.canvas").to_string(),
+            automation_id: "preview.canvas".to_string(),
+            rect_client: render::canvas_focus_rect(client_w.max(1), client_h.max(1), dpi),
+            enabled: true,
+            offscreen: false,
+            live_setting: None,
+            can_invoke: false,
+            selection_container: false,
+            selection_item: None,
+        });
+        snap.insert(crate::a11y::NodeInfo {
             id: A11Y_STATUS_BAR_ID,
             parent: Some(crate::a11y::NodeId::ROOT),
             children: Vec::new(),
@@ -1785,7 +1803,46 @@ impl Preview {
             selection_container: false,
             selection_item: None,
         });
+        snap.focused = self.focused_a11y_node_id(client_w);
         snap
+    }
+
+    /// Map the active `Preview::focus` (`ZoneFocus`) state to the corresponding
+    /// UIA `NodeId` for `TreeSnapshot.focused`.
+    pub(super) fn focused_a11y_node_id(&self, client_w: i32) -> Option<crate::a11y::NodeId> {
+        if !self.focus.has_focus {
+            return None;
+        }
+        let cw = client_w.max(1);
+        match self.focus.zone() {
+            PreviewZone::Toolbar => {
+                let layout =
+                    toolbar_layout_for_dpi(active_tier(), cw, &Self::toolbar_buttons(), self.dpi());
+                let idx = self.focus.index_for(PreviewZone::Toolbar);
+                layout
+                    .get(idx)
+                    .map(|r| crate::a11y::NodeId(A11Y_TOOLBAR_BASE + r.idx as i32))
+            }
+            PreviewZone::Tabs => {
+                let items = tab_focus_items(self.tabs.len(), cw, self.dpi());
+                let idx = self.focus.index_for(PreviewZone::Tabs);
+                items.get(idx).map(|(item, _)| match *item {
+                    TabFocusItem::Tab(i) => crate::a11y::NodeId(A11Y_TAB_ITEM_BASE + i as i32),
+                    TabFocusItem::CloseTab(i) => {
+                        crate::a11y::NodeId(A11Y_TAB_CLOSE_BASE + i as i32)
+                    }
+                    TabFocusItem::NewTab => A11Y_NEW_TAB_ID,
+                })
+            }
+            PreviewZone::Canvas => Some(A11Y_CANVAS_ID),
+        }
+    }
+
+    pub(super) fn sync_a11y_focus(&self) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        crate::a11y::set_focused_node(self.hwnd, self.focused_a11y_node_id(self.client_width()));
     }
 
     pub(super) fn sync_a11y(&self) {
@@ -1835,6 +1892,10 @@ impl Preview {
     }
 
     pub(super) fn notify_tabs_removed(&mut self) {
+        let new_len = tab_focus_items(self.tabs.len(), self.client_width(), self.dpi()).len();
+        if let Some(list) = self.focus.list_mut(PreviewZone::Tabs) {
+            list.clamp(new_len);
+        }
         self.sync_a11y();
         if !self.hwnd.is_null() {
             crate::a11y::notify_children_removed(self.hwnd, A11Y_TAB_STRIP_ID);
@@ -1865,6 +1926,63 @@ impl Preview {
         }
     }
 
+    pub(super) fn apply_a11y_set_focus(&mut self, node_id: crate::a11y::NodeId) -> bool {
+        let id = node_id.0;
+        let cw = self.client_width();
+        if node_id == crate::a11y::NodeId::ROOT || node_id == A11Y_CANVAS_ID {
+            self.focus.has_focus = true;
+            self.focus.set_zone(PreviewZone::Canvas);
+            return true;
+        }
+        let slots = Self::toolbar_buttons();
+        let toolbar_count = slots.len() as i32;
+        if (A11Y_TOOLBAR_BASE..A11Y_TOOLBAR_BASE + toolbar_count).contains(&id) {
+            let btn_idx = (id - A11Y_TOOLBAR_BASE) as usize;
+            let has_image = self.image.is_some();
+            let has_sel = self.sel.filter(|s| !s.is_empty()).is_some();
+            let enabled = match btn_idx {
+                5 | 6 => true,
+                4 | 7 | 8 => has_sel,
+                _ => has_image,
+            };
+            if !enabled {
+                return false;
+            }
+            let layout = toolbar_layout_for_dpi(active_tier(), cw, &slots, self.dpi());
+            let Some(pos) = layout.iter().position(|r| r.idx == btn_idx) else {
+                return false;
+            };
+            self.focus.has_focus = true;
+            self.focus.set_zone(PreviewZone::Toolbar);
+            if let Some(list) = self.focus.list_mut(PreviewZone::Toolbar) {
+                list.set(pos, layout.len());
+            }
+            return true;
+        }
+        let target_tab_item = if node_id == A11Y_NEW_TAB_ID {
+            Some(TabFocusItem::NewTab)
+        } else if (A11Y_TAB_ITEM_BASE..A11Y_TAB_CLOSE_BASE).contains(&id) {
+            Some(TabFocusItem::Tab((id - A11Y_TAB_ITEM_BASE) as usize))
+        } else if (A11Y_TAB_CLOSE_BASE..A11Y_STATUS_BAR_ID.0).contains(&id) {
+            Some(TabFocusItem::CloseTab((id - A11Y_TAB_CLOSE_BASE) as usize))
+        } else {
+            None
+        };
+        if let Some(target) = target_tab_item {
+            let items = tab_focus_items(self.tabs.len(), cw, self.dpi());
+            let Some(pos) = items.iter().position(|(item, _)| *item == target) else {
+                return false;
+            };
+            self.focus.has_focus = true;
+            self.focus.set_zone(PreviewZone::Tabs);
+            if let Some(list) = self.focus.list_mut(PreviewZone::Tabs) {
+                list.set(pos, items.len());
+            }
+            return true;
+        }
+        false
+    }
+
     fn handle_a11y_action(&mut self, kind: usize, node_id: crate::a11y::NodeId) {
         let id = node_id.0;
         match kind {
@@ -1882,6 +2000,15 @@ impl Preview {
             A11Y_ACTION_SELECT if (A11Y_TAB_ITEM_BASE..A11Y_TAB_CLOSE_BASE).contains(&id) => {
                 let idx = (id - A11Y_TAB_ITEM_BASE) as usize;
                 self.switch_tab(idx);
+            }
+            A11Y_ACTION_SET_FOCUS if self.apply_a11y_set_focus(node_id) => {
+                if !self.hwnd.is_null() {
+                    unsafe {
+                        windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(self.hwnd);
+                    }
+                }
+                self.invalidate();
+                self.sync_a11y_focus();
             }
             _ => {}
         }
@@ -2034,12 +2161,15 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                         }
                     }
                     p.toolbar_click(x, y);
+                    p.sync_a11y_focus();
                 } else if y < tb_h + tab_h {
                     p.focus.set_zone(PreviewZone::Tabs);
                     p.tab_click(x, y);
+                    p.sync_a11y_focus();
                 } else {
                     p.focus.set_zone(PreviewZone::Canvas);
                     p.invalidate();
+                    p.sync_a11y_focus();
                     p.start_selection(x, y);
                 }
             });
@@ -2087,6 +2217,7 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             let _ = with_live(|p| {
                 p.focus.has_focus = true;
                 p.invalidate();
+                p.sync_a11y_focus();
             });
             0
         }
@@ -2094,6 +2225,7 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             let _ = with_live(|p| {
                 p.focus.has_focus = false;
                 p.invalidate();
+                p.sync_a11y_focus();
             });
             0
         }

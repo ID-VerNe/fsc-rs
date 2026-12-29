@@ -28,7 +28,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetLayeredWindowAttributes, ShowWindow, TranslateMessage, CS_DBLCLKS, IDC_SIZEALL, IDC_SIZENS,
     IDC_SIZEWE, LWA_ALPHA, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NULL, WM_PAINT, WM_RBUTTONUP,
-    WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_SETCURSOR, WM_SYSKEYDOWN, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
 use crate::capture::overlay_win32::{hiword_i16, loword_i16};
@@ -118,6 +119,7 @@ struct RulerState {
     drag_zone: Option<RulerHitZone>,
     drag_start_screen: POINT,
     drag_orig_rect: (i32, i32, i32, i32),
+    shortcut_mode: crate::config::SingleKeyShortcutMode,
     done: bool,
 }
 
@@ -232,6 +234,7 @@ pub fn run(settings: &ProgramSettings) {
         drag_zone: None,
         drag_start_screen: POINT { x: 0, y: 0 },
         drag_orig_rect: (x, y, w, h),
+        shortcut_mode: settings.single_key_shortcut_mode(),
         done: false,
     });
     RULER.with(|cell| unsafe { *cell.get() = Some(state) });
@@ -527,19 +530,39 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             with_state(close_ruler);
             0
         }
-        WM_KEYDOWN => {
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = wp as u16;
             let shift = GetAsyncKeyState(VK_SHIFT as i32) < 0;
             let ctrl = GetAsyncKeyState(VK_CONTROL as i32) < 0;
+            let alt = msg == WM_SYSKEYDOWN || crate::capture::a11y::alt_is_down();
             let step = if shift { 10 } else { 1 };
             let resize_step = if shift { 50 } else { 10 };
+            if vk == 0x52 {
+                // 'R' toggles horizontal/vertical when allowed by SingleKeyShortcutMode.
+                let consumed = with_state(|st| {
+                    if crate::capture::a11y::single_key_shortcut_allowed(
+                        st.shortcut_mode,
+                        ctrl,
+                        alt,
+                    ) {
+                        flip_ruler(st);
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+                if consumed || msg == WM_KEYDOWN {
+                    return 0;
+                }
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
+            if msg == WM_SYSKEYDOWN {
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
             match vk {
                 VK_ESCAPE => {
                     with_state(close_ruler);
-                }
-                0x52 => {
-                    // 'R' toggles horizontal/vertical
-                    with_state(flip_ruler);
                 }
                 VK_OEM_PLUS | VK_ADD => {
                     with_state(|st| {

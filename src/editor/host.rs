@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
 
-use crate::config::IconSize;
+use crate::config::{IconSize, SingleKeyShortcutMode};
 use crate::editor::board::{self, Board, State};
 use crate::editor::model::{self, Dash, Geom, SelShape};
 use crate::editor::raster;
@@ -65,6 +65,8 @@ pub enum Cmd {
     /// Refresh the toolbar/rail icon tier on the already-spawned page
     /// (issue #22): tier changes apply at runtime, no restart required.
     SetIconSize { tier: IconSize },
+    /// Update single-character shortcut policy live without restarting the Draw page.
+    SetSingleKeyShortcutMode { mode: SingleKeyShortcutMode },
     /// Internal completion notification posted by a background save worker
     /// thread back onto the page's command channel.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -127,6 +129,10 @@ impl EditorHandle {
     pub fn set_icon_size(&self, tier: IconSize) {
         self.send(Cmd::SetIconSize { tier });
     }
+    /// Push a new single-character shortcut mode to the page; it takes effect on the next frame.
+    pub fn set_single_key_shortcut_mode(&self, mode: SingleKeyShortcutMode) {
+        self.send(Cmd::SetSingleKeyShortcutMode { mode });
+    }
     /// Notify the Draw thread that Windows theme/High Contrast settings changed.
     pub fn refresh_theme(&self) {
         let _ = self.tx.send(Cmd::RefreshTheme);
@@ -149,7 +155,11 @@ impl EditorHandle {
 /// egui/winit needs a thread running its own message loop. On Windows that
 /// thread need not be the process main thread, so the page can live beside
 /// the Win32 preview instead of replacing it.
-pub fn spawn(theme: Theme, icon: IconSize) -> Option<EditorHandle> {
+pub fn spawn(
+    theme: Theme,
+    icon: IconSize,
+    shortcut_mode: SingleKeyShortcutMode,
+) -> Option<EditorHandle> {
     let (tx, rx) = mpsc::channel();
     let (out_tx, out_rx) = mpsc::channel();
     let handle = EditorHandle {
@@ -163,7 +173,7 @@ pub fn spawn(theme: Theme, icon: IconSize) -> Option<EditorHandle> {
     std::thread::Builder::new()
         .name("draw-page".into())
         .stack_size(8 * 1024 * 1024)
-        .spawn(move || run(rx, out_tx, page_handle, theme, icon))
+        .spawn(move || run(rx, out_tx, page_handle, theme, icon, shortcut_mode))
         .ok()?;
     Some(handle)
 }
@@ -177,8 +187,13 @@ pub fn spawn(theme: Theme, icon: IconSize) -> Option<EditorHandle> {
 /// paid on the first call and never again.
 static PAGE: std::sync::OnceLock<Option<EditorHandle>> = std::sync::OnceLock::new();
 
-pub fn spawn_once(theme: Theme, icon: IconSize) -> Option<EditorHandle> {
-    PAGE.get_or_init(|| spawn(theme, icon)).clone()
+pub fn spawn_once(
+    theme: Theme,
+    icon: IconSize,
+    shortcut_mode: SingleKeyShortcutMode,
+) -> Option<EditorHandle> {
+    PAGE.get_or_init(|| spawn(theme, icon, shortcut_mode))
+        .clone()
 }
 
 /// Where a Draw-page save writes, decided without touching a dialog or the
@@ -303,6 +318,12 @@ struct Page {
     theme: Theme,
     /// Toolbar/rail icon tier (issue #14), captured when the page is spawned.
     icon_size: IconSize,
+    /// Single-character shortcut policy (WCAG 2.2 SC 2.1.4), updated live via
+    /// `Cmd::SetSingleKeyShortcutMode`.
+    single_key_shortcut_mode: SingleKeyShortcutMode,
+    /// Request to open the canvas object context menu on the next canvas pass
+    /// (triggered by keyboard `Shift+F10`).
+    open_canvas_context_menu: bool,
     /// Set once the light Windows visuals + Tahoma font have been installed.
     themed: bool,
     /// Shared accessible palette (default WCAG AA light or live Windows High Contrast).
@@ -392,7 +413,14 @@ impl Default for ExpandState {
     }
 }
 
-fn run(rx: Receiver<Cmd>, tx: Sender<Result>, handle: EditorHandle, theme: Theme, icon: IconSize) {
+fn run(
+    rx: Receiver<Cmd>,
+    tx: Sender<Result>,
+    handle: EditorHandle,
+    theme: Theme,
+    icon: IconSize,
+    shortcut_mode: SingleKeyShortcutMode,
+) {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             // TTextBoard.Caption (dfm/TTEXTBOARD.json): "Draw".
@@ -457,6 +485,8 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Result>, handle: EditorHandle, theme: Theme
                 status: String::new(),
                 theme,
                 icon_size: icon,
+                single_key_shortcut_mode: shortcut_mode,
+                open_canvas_context_menu: false,
                 themed: false,
                 ui_palette: crate::theme::current(),
                 last_theme_gen: 0,
@@ -539,6 +569,9 @@ impl Page {
                 }
                 Cmd::SetIconSize { tier } => {
                     self.icon_size = tier;
+                }
+                Cmd::SetSingleKeyShortcutMode { mode } => {
+                    self.single_key_shortcut_mode = mode;
                 }
                 Cmd::SaveFinished { path, ok } => {
                     self.complete_save(path, ok);
@@ -1942,6 +1975,8 @@ mod tests {
             status: String::new(),
             theme: Theme::default(),
             icon_size: IconSize::Medium,
+            single_key_shortcut_mode: crate::config::SingleKeyShortcutMode::Enabled,
+            open_canvas_context_menu: false,
             themed: false,
             ui_palette: crate::theme::ThemePalette::light_default(),
             last_theme_gen: 0,
