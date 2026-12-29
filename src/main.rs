@@ -18,6 +18,7 @@ pub mod settings_dialog;
 mod shell;
 pub mod theme;
 mod ui_focus;
+mod update_dialog;
 mod updater;
 mod win32_gdi;
 mod win32_tooltip;

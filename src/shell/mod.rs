@@ -21,10 +21,9 @@ use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExA, DefWindowProcA, DestroyWindow, DispatchMessageA, GetMessageA, MessageBoxW,
-    PostMessageW, RegisterClassExA, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, IDYES,
-    MB_DEFBUTTON1, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, SW_HIDE,
-    SW_SHOW, WM_DESTROY, WM_HOTKEY, WM_SYSCOLORCHANGE, WM_TIMER, WNDCLASSEXA, WS_EX_NOACTIVATE,
-    WS_POPUP,
+    PostMessageW, RegisterClassExA, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
+    MB_ICONERROR, MB_ICONWARNING, MB_OK, SW_HIDE, SW_SHOW, WM_DESTROY, WM_HOTKEY,
+    WM_SYSCOLORCHANGE, WM_TIMER, WNDCLASSEXA, WS_EX_NOACTIVATE, WS_POPUP,
 };
 
 use crate::config::{IconSize, ProgramSettings, SingleKeyShortcutMode};
@@ -248,14 +247,17 @@ pub fn run(settings: ProgramSettings, db_path: std::path::PathBuf) -> Result<(),
         if r <= 0 {
             break; // WM_QUIT (0) or error (-1)
         }
-        unsafe {
-            TranslateMessage(&msg);
-            DispatchMessageA(&msg);
+        if !crate::update_dialog::is_dialog_message(&msg) {
+            unsafe {
+                TranslateMessage(&msg);
+                DispatchMessageA(&msg);
+            }
         }
         if shell_exit_requested() {
             break;
         }
     }
+    crate::update_dialog::close();
     crate::pin::close_all();
     crate::save_worker::drain_and_shutdown();
     drain_shell_save_events();
@@ -279,6 +281,9 @@ pub(super) const WM_APP_UPDATE_DONE: u32 = 0x8004;
 /// Custom window message posted by a pinned window when the user selects
 /// "Open in Preview".
 const WM_APP_OPEN_IN_PREVIEW: u32 = 0x8005;
+/// Custom window message posted when an update check or download emits live
+/// progress (throttled in `UpdateService::check_at_with_progress`).
+pub(super) const WM_APP_UPDATE_PROGRESS: u32 = 0x8006;
 
 static PENDING_PREVIEW_IMAGES: Mutex<std::collections::VecDeque<crate::image::RgbaImage>> =
     Mutex::new(std::collections::VecDeque::new());
@@ -523,6 +528,7 @@ fn request_shell_exit() {
             st.exit_requested = true;
         }
     });
+    crate::update_dialog::close();
     crate::pin::close_all();
     if let Some(prev_hwnd) = crate::preview::hwnd() {
         unsafe {
@@ -610,7 +616,12 @@ fn spawn_update_scheduler(hwnd_raw: usize, service: Arc<UpdateService>) {
                         continue;
                     }
                 };
-                if service.check(trigger, true).is_some() {
+                if service
+                    .check_with_progress(trigger, true, |_| unsafe {
+                        PostMessageW(hwnd_raw as HWND, WM_APP_UPDATE_PROGRESS, 0, 0);
+                    })
+                    .is_some()
+                {
                     unsafe {
                         PostMessageW(hwnd_raw as HWND, WM_APP_UPDATE_DONE, trigger.as_usize(), 0);
                     }
@@ -632,27 +643,29 @@ fn format_template(key: &str, values: &[(&str, &str)]) -> String {
 
 fn start_manual_update_check(hwnd: HWND) {
     let Some(service) = updater::global_service() else {
-        let text = format_template(
-            "update.failed_manual",
-            &[("{error}", "update service unavailable")],
-        );
-        show_update_messagebox(hwnd, &text, MB_ICONERROR);
+        let state = UpdateState::Failed(updater::UpdateError::service_unavailable(crate::i18n::t(
+            "update.err.service_unavailable",
+        )));
+        crate::update_dialog::open_or_focus(&state);
         return;
     };
     if service.is_busy() {
-        show_update_messagebox(
-            hwnd,
-            crate::i18n::t("update.checking"),
-            MB_ICONINFORMATION | MB_OK,
-        );
+        let state = service.current_state();
+        crate::update_dialog::open_or_focus(&state);
         return;
     }
+    crate::update_dialog::open_or_focus(&UpdateState::Checking);
     let hwnd_raw = hwnd as usize;
     let worker = Arc::clone(&service);
     let spawned = thread::Builder::new()
         .name("fsc-updater-check".into())
         .spawn(move || {
-            if worker.check(CheckTrigger::Manual, true).is_some() {
+            if worker
+                .check_with_progress(CheckTrigger::Manual, true, |_| unsafe {
+                    PostMessageW(hwnd_raw as HWND, WM_APP_UPDATE_PROGRESS, 0, 0);
+                })
+                .is_some()
+            {
                 unsafe {
                     PostMessageW(
                         hwnd_raw as HWND,
@@ -665,113 +678,105 @@ fn start_manual_update_check(hwnd: HWND) {
         });
     if let Err(err) = spawned {
         eprintln!("[updater] failed to start manual check thread: {err}");
-        let text = format_template("update.failed_manual", &[("{error}", &err.to_string())]);
-        show_update_messagebox(hwnd, &text, MB_ICONERROR);
+        let state = UpdateState::Failed(updater::UpdateError::service_unavailable(format!(
+            "failed to start manual check thread: {err}"
+        )));
+        crate::update_dialog::open_or_focus(&state);
+    }
+}
+
+fn open_update_dialog_for_current_state() {
+    let state = updater::current_state();
+    crate::update_dialog::open_or_focus(&state);
+}
+
+/// Invoked from the modeless update dialog's Retry button.
+pub(crate) fn retry_manual_update_from_dialog() {
+    let hwnd = SHELL.with(|c| c.borrow().as_ref().map(|st| st.hwnd));
+    if let Some(hwnd) = hwnd {
+        start_manual_update_check(hwnd);
+    }
+}
+
+/// Invoked from the modeless update dialog's Install and Restart button.
+pub(crate) fn install_ready_update_from_dialog() {
+    let hwnd = SHELL.with(|c| c.borrow().as_ref().map(|st| st.hwnd));
+    if let Some(hwnd) = hwnd {
+        install_ready_update(hwnd);
     }
 }
 
 /// Launches the staged installer and exits the app so files can be replaced.
-fn install_ready_update(hwnd: HWND) -> bool {
+/// Checks any open Preview window for unsaved edits first; if the user cancels
+/// closing Preview, the install is aborted and the staged installer stays ready.
+fn install_ready_update(_hwnd: HWND) -> bool {
     let Some(service) = updater::global_service() else {
+        let state = UpdateState::Failed(updater::UpdateError::service_unavailable(crate::i18n::t(
+            "update.err.service_unavailable",
+        )));
+        crate::update_dialog::open_or_focus(&state);
         return false;
     };
     let Some((_info, installer)) = service.ready_installer() else {
         return false;
     };
+    if !crate::preview::try_close_for_exit() {
+        return false;
+    }
     match updater::launch_installer(&installer) {
         Ok(()) => {
+            crate::update_dialog::close();
             request_shell_exit();
             true
         }
         Err(err) => {
-            let text =
-                format_template("update.install_failed", &[("{error}", &format!("{err:#}"))]);
-            show_update_messagebox(hwnd, &text, MB_ICONERROR);
+            let state =
+                UpdateState::Failed(updater::UpdateError::installer_launch(format!("{err:#}")));
+            crate::update_dialog::open_or_focus(&state);
             false
         }
     }
-}
-
-fn show_update_messagebox(hwnd: HWND, text: &str, flags: u32) -> i32 {
-    let caption = crate::i18n::wide_nul(crate::i18n::t("update.caption"));
-    let body = crate::i18n::wide_nul(text);
-    unsafe { MessageBoxW(hwnd, body.as_ptr(), caption.as_ptr(), flags) }
 }
 
 fn handle_update_done(hwnd: HWND, trigger: CheckTrigger) {
     let Some(service) = updater::global_service() else {
         return;
     };
-    match service.current_state() {
-        UpdateState::Ready { info, .. } => {
-            if trigger == CheckTrigger::Manual {
-                let text = format_template(
-                    "update.ready_confirm",
-                    &[("{version}", info.version.as_str())],
-                );
-                let answer = show_update_messagebox(
-                    hwnd,
-                    &text,
-                    MB_YESNO | MB_ICONINFORMATION | MB_DEFBUTTON1,
-                );
-                SHELL.with(|c| {
-                    if let Some(st) = c.borrow_mut().as_mut() {
-                        st.notified_update = Some(info.version.clone());
-                    }
-                });
-                if answer == IDYES {
-                    install_ready_update(hwnd);
-                }
-                return;
-            }
-            let should_notify = SHELL.with(|c| {
-                let mut b = c.borrow_mut();
-                let Some(st) = b.as_mut() else {
-                    return true;
-                };
-                if st.notified_update.as_deref() == Some(info.version.as_str()) {
-                    false
-                } else {
+    let state = service.current_state();
+    if trigger == CheckTrigger::Manual {
+        if let UpdateState::Ready { ref info, .. } = state {
+            SHELL.with(|c| {
+                if let Some(st) = c.borrow_mut().as_mut() {
                     st.notified_update = Some(info.version.clone());
-                    true
                 }
             });
-            if should_notify {
-                let title = crate::i18n::t("update.balloon_title");
-                let body = format_template(
-                    "update.balloon_body",
-                    &[("{version}", info.version.as_str())],
-                );
-                show_tray_balloon(hwnd, title, &body);
-            }
         }
-        UpdateState::UpToDate if trigger == CheckTrigger::Manual => {
-            let text = format_template(
-                "update.up_to_date",
-                &[("{version}", updater::current_version())],
-            );
-            show_update_messagebox(hwnd, &text, MB_ICONINFORMATION | MB_OK);
-        }
-        UpdateState::Available(info) if trigger == CheckTrigger::Manual => {
-            let url = if info.html_url.is_empty() {
-                updater::releases_page()
-            } else {
-                info.html_url.clone()
+        crate::update_dialog::open_or_focus(&state);
+        return;
+    }
+
+    crate::update_dialog::sync_state(&state);
+    if let UpdateState::Ready { info, .. } = state {
+        let should_notify = SHELL.with(|c| {
+            let mut b = c.borrow_mut();
+            let Some(st) = b.as_mut() else {
+                return true;
             };
-            let text = format_template(
-                "update.available_no_installer",
-                &[
-                    ("{version}", info.version.as_str()),
-                    ("{url}", url.as_str()),
-                ],
+            if st.notified_update.as_deref() == Some(info.version.as_str()) {
+                false
+            } else {
+                st.notified_update = Some(info.version.clone());
+                true
+            }
+        });
+        if should_notify {
+            let title = crate::i18n::t("update.balloon_title");
+            let body = format_template(
+                "update.balloon_body",
+                &[("{version}", info.version.as_str())],
             );
-            show_update_messagebox(hwnd, &text, MB_ICONINFORMATION | MB_OK);
+            show_tray_balloon(hwnd, title, &body);
         }
-        UpdateState::Failed(err) if trigger == CheckTrigger::Manual => {
-            let text = format_template("update.failed_manual", &[("{error}", err.as_str())]);
-            show_update_messagebox(hwnd, &text, MB_ICONERROR | MB_OK);
-        }
-        _ => {}
     }
 }
 
@@ -779,6 +784,12 @@ fn handle_shell_message(msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
     match msg {
         WM_APP_SAVE_DONE => {
             drain_shell_save_events();
+            true
+        }
+        WM_APP_UPDATE_PROGRESS => {
+            if let Some(service) = updater::global_service() {
+                crate::update_dialog::sync_state(&service.current_state());
+            }
             true
         }
         WM_APP_UPDATE_DONE => {
@@ -930,6 +941,9 @@ fn handle_shell_message(msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
                         crate::main_panel::reveal_and_focus(panel);
                     }
                 }
+                Some(TrayAction::BalloonClick) => {
+                    open_update_dialog_for_current_state();
+                }
                 Some(TrayAction::ContextMenu { anchor }) => {
                     let snapshot = SHELL.with(|c| {
                         let mut b = c.borrow_mut();
@@ -965,7 +979,7 @@ fn handle_shell_message(msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
                             return true;
                         }
                         if cmd as usize == TRAY_INSTALL_UPDATE {
-                            install_ready_update(hwnd);
+                            open_update_dialog_for_current_state();
                             return true;
                         }
                         if let Some(tier) = IconSize::ALL
@@ -983,6 +997,7 @@ fn handle_shell_message(msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
                                     settings.language_no = Some(lang.as_i8());
                                     persist_settings(Some(&db_path), &settings, "language");
                                     refresh_tray_tooltip(hwnd);
+                                    crate::update_dialog::sync_state(&updater::current_state());
                                 }
                             } else {
                                 run_panel_command(
@@ -1074,6 +1089,7 @@ fn handle_shell_message(msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
         }
         WM_SYSCOLORCHANGE => {
             crate::theme::refresh();
+            crate::update_dialog::refresh_theme();
             let targets =
                 SHELL.with(|c| c.borrow().as_ref().map(|st| (st.panel, st.editor.clone())));
             if let Some((panel, editor)) = targets {

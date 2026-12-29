@@ -135,6 +135,104 @@ fn tray_v4_event_decoding_handles_keyboard_and_pointer_events() {
         decode_tray_event(0, WM_RBUTTONUP as isize, false),
         Some(TrayAction::ContextMenu { anchor: None })
     );
+    // Clicking an update-ready tray balloon decodes to TrayAction::BalloonClick.
+    assert_eq!(
+        decode_tray_event(
+            0,
+            pack_lp(windows_sys::Win32::UI::Shell::NIN_BALLOONUSERCLICK),
+            true
+        ),
+        Some(TrayAction::BalloonClick)
+    );
+    assert_eq!(
+        decode_tray_event(
+            0,
+            windows_sys::Win32::UI::Shell::NIN_BALLOONUSERCLICK as isize,
+            false
+        ),
+        Some(TrayAction::BalloonClick)
+    );
+}
+
+#[test]
+fn tray_menu_entries_show_dynamic_update_labels_for_checking_downloading_and_ready() {
+    use super::menu::{tray_menu_entries_with_update, MenuEntry};
+    use crate::updater::{UpdateInfo, UpdateState};
+
+    let settings = ProgramSettings::default();
+    let find_item = |entries: &[MenuEntry], target_id: usize| -> Option<String> {
+        entries.iter().find_map(|entry| match entry {
+            MenuEntry::Item { id, label, .. } if *id == target_id => Some(label.clone()),
+            _ => None,
+        })
+    };
+
+    // Idle shows static Check for Updates and no Install Update item.
+    let idle = tray_menu_entries_with_update(&settings, &UpdateState::Idle);
+    assert_eq!(
+        find_item(&idle, TRAY_CHECK_UPDATE).as_deref(),
+        Some(crate::i18n::t("tray.check_update"))
+    );
+    assert_eq!(find_item(&idle, TRAY_INSTALL_UPDATE), None);
+
+    // Checking shows dynamic checking label.
+    let checking = tray_menu_entries_with_update(&settings, &UpdateState::Checking);
+    assert_eq!(
+        find_item(&checking, TRAY_CHECK_UPDATE).as_deref(),
+        Some(crate::i18n::t("tray.checking_update"))
+    );
+
+    let info = UpdateInfo {
+        version: "2026.1226.120000".into(),
+        html_url: "https://github.com/ID-VerNe/fsc-rs/releases/tag/v2026.1226.120000".into(),
+        download_url: Some(
+            "https://github.com/ID-VerNe/fsc-rs/releases/download/v1/setup.exe".into(),
+        ),
+        asset_name: Some("setup.exe".into()),
+        asset_size: Some(4 * 1024 * 1024),
+        sha256: None,
+        notes: "Release notes".into(),
+    };
+
+    // Downloading with known total shows percentage.
+    let dl_pct = tray_menu_entries_with_update(
+        &settings,
+        &UpdateState::Downloading {
+            info: info.clone(),
+            downloaded: 2 * 1024 * 1024,
+            total: Some(4 * 1024 * 1024),
+            speed_bps: 512 * 1024,
+        },
+    );
+    let pct_label = find_item(&dl_pct, TRAY_CHECK_UPDATE).expect("check item");
+    assert!(pct_label.contains("50%"), "label: {pct_label}");
+
+    // Downloading with unknown total shows downloaded bytes.
+    let dl_bytes = tray_menu_entries_with_update(
+        &settings,
+        &UpdateState::Downloading {
+            info: info.clone(),
+            downloaded: 1024 * 1024,
+            total: None,
+            speed_bps: 0,
+        },
+    );
+    let bytes_label = find_item(&dl_bytes, TRAY_CHECK_UPDATE).expect("check item");
+    assert!(bytes_label.contains("1.0 MB"), "label: {bytes_label}");
+
+    // Ready adds the Install Update v{version} item.
+    let ready = tray_menu_entries_with_update(
+        &settings,
+        &UpdateState::Ready {
+            info,
+            installer: PathBuf::from("setup.exe"),
+        },
+    );
+    let install_label = find_item(&ready, TRAY_INSTALL_UPDATE).expect("install item");
+    assert!(
+        install_label.contains("2026.1226.120000"),
+        "label: {install_label}"
+    );
 }
 
 #[test]

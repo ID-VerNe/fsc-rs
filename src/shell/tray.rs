@@ -5,8 +5,8 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
 use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconGetRect, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP,
-    NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NINF_KEY, NIN_SELECT,
-    NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, NOTIFYICON_VERSION_4,
+    NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NINF_KEY, NIN_BALLOONUSERCLICK,
+    NIN_SELECT, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, NOTIFYICON_VERSION_4,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, DestroyIcon, HICON, ICONINFO, WM_CONTEXTMENU, WM_LBUTTONDBLCLK,
@@ -35,6 +35,8 @@ pub(super) enum TrayAction {
     /// Open the tray context menu (`WM_CONTEXTMENU`, or `WM_RBUTTONUP` when
     /// `NOTIFYICON_VERSION_4` is unavailable).
     ContextMenu { anchor: Option<(i32, i32)> },
+    /// User clicked the tray balloon notification (`NIN_BALLOONUSERCLICK`).
+    BalloonClick,
 }
 
 /// Decode a tray callback `(wParam, lParam)` under `NOTIFYICON_VERSION_4` (or
@@ -43,6 +45,7 @@ pub(super) fn decode_tray_event(wp: WPARAM, lp: LPARAM, v4_active: bool) -> Opti
     let event = (lp & 0xFFFF) as u32;
     match event {
         e if e == NIN_SELECT || e == NIN_KEYSELECT => Some(TrayAction::Activate),
+        e if e == NIN_BALLOONUSERCLICK => Some(TrayAction::BalloonClick),
         WM_LBUTTONUP | WM_LBUTTONDBLCLK => Some(TrayAction::Activate),
         WM_CONTEXTMENU => {
             let x = (wp & 0xFFFF) as i16 as i32;

@@ -2297,6 +2297,25 @@ pub fn hwnd() -> Option<HWND> {
     }
 }
 
+/// Requests an open Preview window to close through `WM_CLOSE`, triggering the
+/// unsaved-edits confirmation prompt if any tab is dirty. Returns `true` when
+/// no Preview window remains open (either none was open or the user confirmed
+/// closing), or `false` if the user canceled closing.
+pub fn try_close_for_exit() -> bool {
+    let Some(prev_hwnd) = hwnd() else {
+        return true;
+    };
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
+            prev_hwnd,
+            windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE,
+            0,
+            0,
+        );
+    }
+    !is_open()
+}
+
 /// Box `image` into an `LPARAM` for `WM_APP_ADD_TAB`.
 pub(super) fn pack_tab_payload(image: RgbaImage) -> LPARAM {
     Box::into_raw(Box::new(image)) as LPARAM

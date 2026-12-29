@@ -130,9 +130,37 @@ unsafe fn append_menu_entries(m: HMENU, entries: &[MenuEntry]) {
     }
 }
 
+/// Dynamic tray label for the update check/progress menu entry.
+pub(super) fn update_menu_label(state: &crate::updater::UpdateState) -> String {
+    match state {
+        crate::updater::UpdateState::Checking => crate::i18n::t("tray.checking_update").to_string(),
+        crate::updater::UpdateState::Downloading {
+            downloaded, total, ..
+        } => {
+            if let Some(pct) = crate::updater::download_percentage(*downloaded, *total) {
+                crate::i18n::t("tray.downloading_update_pct").replace("{pct}", &pct.to_string())
+            } else {
+                crate::i18n::t("tray.downloading_update_bytes")
+                    .replace("{downloaded}", &crate::updater::format_bytes(*downloaded))
+            }
+        }
+        _ => crate::i18n::t("tray.check_update").to_string(),
+    }
+}
+
 /// Build the tray context menu tree, containing only implemented commands and
 /// clean section separators.
 pub(super) fn tray_menu_entries(settings: &ProgramSettings) -> Vec<MenuEntry> {
+    let update_state = crate::updater::current_state();
+    tray_menu_entries_with_update(settings, &update_state)
+}
+
+/// Build the tray context menu tree with an explicit updater state snapshot
+/// (exposed for unit testing dynamic Checking/Downloading/Ready labels).
+pub(super) fn tray_menu_entries_with_update(
+    settings: &ProgramSettings,
+    update_state: &crate::updater::UpdateState,
+) -> Vec<MenuEntry> {
     let item = |flags: u32, id: usize, text: &str| MenuEntry::Item {
         flags,
         id,
@@ -319,14 +347,14 @@ pub(super) fn tray_menu_entries(settings: &ProgramSettings) -> Vec<MenuEntry> {
         item(
             MF_STRING,
             TRAY_CHECK_UPDATE,
-            crate::i18n::t("tray.check_update"),
+            &update_menu_label(update_state),
         ),
     ];
-    if let Some(version) = crate::updater::ready_version() {
+    if let crate::updater::UpdateState::Ready { info, .. } = update_state {
         entries.push(item(
             MF_STRING,
             TRAY_INSTALL_UPDATE,
-            &crate::i18n::t("tray.install_update").replace("{version}", &version),
+            &crate::i18n::t("tray.install_update").replace("{version}", &info.version),
         ));
     }
     entries.extend([

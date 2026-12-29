@@ -25,7 +25,12 @@ use std::sync::{Arc, OnceLock};
 
 pub use service::{releases_page, run_cli_check, UpdateService};
 pub use state::{unix_now, STARTUP_CHECK_DELAY_SECS};
-pub use types::{current_version, CheckTrigger, UpdateState};
+#[cfg(test)]
+pub use types::UpdateInfo;
+pub use types::{
+    current_version, download_percentage, format_bytes, CheckTrigger, UpdateError, UpdateErrorKind,
+    UpdateState,
+};
 
 static GLOBAL_SERVICE: OnceLock<Arc<UpdateService>> = OnceLock::new();
 
@@ -54,12 +59,13 @@ pub fn global_service() -> Option<Arc<UpdateService>> {
     GLOBAL_SERVICE.get().cloned()
 }
 
-/// Version string when a downloaded installer is staged and ready to install.
-pub fn ready_version() -> Option<String> {
+/// Snapshot of the process-wide update state, or `UpdateState::Idle` if the
+/// service has not been initialized.
+pub fn current_state() -> UpdateState {
     GLOBAL_SERVICE
         .get()
-        .and_then(|service| service.ready_installer())
-        .map(|(info, _)| info.version)
+        .map(|service| service.current_state())
+        .unwrap_or(UpdateState::Idle)
 }
 
 /// Launches the Inno Setup installer silently. The caller exits the app right
