@@ -4,11 +4,13 @@
 //! - Capture options: delay seconds, include mouse cursor, auto-copy to
 //!   clipboard, preview in editor, minimize at startup, start to tray.
 //! - Output options: destination (`Editor`, `Clipboard`, `File`, `Auto Save`,
-//!   `Printer`, `Draw`), auto-save directory, filename template, output format.
+//!   `Printer`, `Draw`, `Pin to Screen`), auto-save directory, filename
+//!   template, output format.
 //! - General UI options: language (`System`, `English`, `中文`), icon size
-//!   tier (`Small`, `Medium`, `Large`, `XL`), and preview single-key shortcut
-//!   mode (`SingleKeyShortcutMode`).
-//! - Hotkeys: all 15 hotkey slots (Alt/Ctrl/Shift/Win modifiers + virtual key).
+//!   tier (`Small`, `Medium`, `Large`, `XL`), and single-key shortcut mode
+//!   (`SingleKeyShortcutMode`, governing Preview, Draw, and capture overlays).
+//! - Hotkeys: all 15 hotkey slots (Alt/Ctrl/Shift/Win modifiers + virtual key)
+//!   with direct commit, duplicate validation, and live OS registration status.
 //!
 //! Entry point: `pub fn show(settings: &mut ProgramSettings, hotkey_statuses: &[HotkeyRegStatus; 15]) -> bool`.
 //! Returns `true` if the user clicked OK (having mutated `settings`), or

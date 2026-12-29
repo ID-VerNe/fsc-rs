@@ -2,7 +2,8 @@
 //!
 //! Centralizes WCAG 2.2 AA verified light-mode tokens and live Windows High
 //! Contrast system colors for both Win32 (`COLORREF`) and `egui` (`Color32`)
-//! surfaces: Draw, Preview, Main Panel, Capture overlays, and Settings.
+//! surfaces: Draw, Preview, Main Panel, Capture overlays, Settings, and Update
+//! Dialog.
 
 use std::ffi::c_void;
 use std::mem;

@@ -5,29 +5,34 @@
 ## 核心特性
 
 - **捕获模式（`src/capture/`）**：
-  - 矩形区域截图（`Alt+A`，支持冻结桌面并行抓帧、XOR 十字线、5× 放大镜与角落提示、拖选后 8 手柄二次微调及 `Ctrl+C` / `Ctrl+S` 快捷直出）
-  - 窗口 / 对象截图（`Alt+Shift+A`，支持 DWM 扩展边框与 `Ctrl+Click` 多选）
-  - 滚动窗口长截图（`Ctrl+Alt+Shift+A`，`scroll_engine` 自动下滚与重叠带拼接）
+  - 矩形区域截图（`Alt+A`，支持冻结桌面并行抓帧、XOR 十字线、5× 放大镜与实时坐标/像素色值读数栏、角落提示、拖选后 8 手柄二次微调及 `Ctrl+C` / `Ctrl+S` / `Ctrl+P` 快捷直出）
+  - 窗口 / 对象截图（`Alt+Shift+A`，支持 DWM 扩展边框、`Ctrl+Click` 多选，以及 `Tab`/`Shift+Tab`、`PageUp`/`PageDown` 与受 `SingleKeyShortcutMode` 控制的 `[`/`]`/`M` 键盘操作）
+  - 滚动窗口长截图（`Ctrl+Alt+Shift+A`，`scroll_engine` 自动下滚与重叠带拼接，支持 `C` 切换自定义区域模式）
   - 活动窗口、全屏、自由手绘、固定区域、重复上次捕获
   - 屏幕辅助工具：屏幕放大镜（`magnifier`）、取色器（`color_picker`）、屏幕十字线（`crosshair`）、屏幕标尺（`ruler`）、屏幕聚焦（`focus`）
+  - 捕获叠层统一采用事件驱动的前台等待（`overlay_win32.rs`），无忙等轮询
+- **置顶贴图窗口（`src/pin/`）**：
+  - 无边框原生 Win32 置顶贴图（`WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED`），可通过矩形捕获 `Ctrl+P`、预览工具栏/菜单或「钉在屏幕」输出目标创建
+  - 支持鼠标拖动、滚轮比例缩放（10%–800%）、`Ctrl+0` 还原 1:1、数字键 `1`–`9`/`0` 与右键菜单调节透明度（10%–100%）、复制/保存/在预览中打开，以及 `Esc` 或双击关闭
 - **预览窗口（`src/preview/`）**：
-  - 原生 Win32 宿主，多标签页、6 种选区模式与 8 手柄、缩放（适应 / 1:1 / 适应宽度 / 步进）、`CF_DIB` 剪贴板复制/剪切/粘贴
-  - 可配置单键快捷键模式（`SingleKeyShortcutMode`：`Enabled` / `RequireAlt` / `Disabled`）
-  - 非阻塞后台保存管线（`src/save_worker.rs`），支持 PNG / JPEG / BMP / GIF / TIFF 原子落盘
+  - 原生 Win32 宿主，17 按钮两行工具栏（含「钉在屏幕」）、多标签页、6 种选区模式与 8 手柄、缩放（适应 / 1:1 / 适应宽度 / 步进）、`CF_DIB` 剪贴板复制/剪切/粘贴
+  - 统一 DPI 缩放 chrome、非阻塞后台保存管线（`src/save_worker.rs`，支持 PNG / JPEG / BMP / GIF / TIFF 原子落盘与异步完成回写）以及未保存标签关闭/退出守护
+  - 统一单键快捷键模式（`SingleKeyShortcutMode`：`Enabled` / `RequireAlt` / `Disabled`），同时作用于预览窗口、Draw 编辑器与捕获叠层
 - **Draw 标注编辑器（`src/editor/`）**：
   - 单例 `eframe`/`egui` 窗口进程启动时仅建一次并按需唤醒（`request_repaint`），避免反复重建窗口树的卡顿
   - 23 种工具（选择、画布选区、文本/文本框、步骤编号、箭头/折线/花式线、矩形/椭圆/多边形、荧光笔、填充、模糊、橡皮、括号、放大镜）、Emoji / 鼠标指针插入、19 色调色板 + RGB/Hex/系统取色、阴影设置、扩展画布、撤销/重做
-  - CPU 光栅化 + ROI 合成，保证画布所见即最终 flatten 输出；键位说明见 [docs/KEYMAP.md](docs/KEYMAP.md)
+  - CPU 光栅化 + ROI 合成（含 4K 平滑模糊优化），保证画布所见即最终 flatten 输出；支持 `SingleKeyShortcutMode` 工具快捷键策略与画布键盘对象切换/层级/上下文菜单快捷键，详见 [docs/KEYMAP.md](docs/KEYMAP.md)
 - **浮动主面板、托盘与设置（`src/main_panel.rs`、`src/shell/`、`src/settings_dialog/`）**：
   - 兼容 FastStone 的 `fsc.db`（Delphi `TPF0` 二进制格式）配置读写与原子替换（`MoveFileExW`）
-  - 原生 Win32 模态设置对话框（捕获 / 输出 / 常规 / 15 组全局热键）
-  - `zh-CN` / `en-US` 双语界面（`src/i18n/`），图标档位（`Small` / `Medium` / `Large` / `XL`）实时生效
+  - 原生 Win32 模态设置对话框（捕获 / 输出含「钉在屏幕」 / 常规 / 15 组全局热键即时提交、重复热键校验与系统注册冲突实时状态）
+  - `zh-CN` / `en-US` 双语界面（`src/i18n/`），DPI 缩放 GDI 矢量图标与图标档位（`Small` / `Medium` / `Large` / `XL`）实时生效
 - **高 DPI 与无障碍（`src/dpi.rs`、`src/theme.rs`、`src/a11y.rs`、`src/ui_focus.rs`）**：
   - Per-Monitor V2 DPI 感知与自适应文字/控件缩放
   - WCAG 2.2 AA 主题色板与 Windows 高对比度同步
-  - Win32 UI Automation（UIA）提供程序与实时播报器、`egui` AccessKit 集成及完整键盘焦点导航
-- **自动发布与签名自动更新（`src/updater/`）**：
-  - 基于 Ed25519 签名清单（`update.json` / `SHA256SUMS.sig`）与 WinHTTP 下载校验，详情见 [docs/AUTO-UPDATE.md](docs/AUTO-UPDATE.md)
+  - Win32 UI Automation（UIA）提供程序（支持 `HasKeyboardFocus`、`SetFocus`、实时播报器与销毁阶段无竞态断连）、`egui` AccessKit 集成及完整键盘焦点导航
+- **自动发布与签名自动更新（`src/updater/`、`src/update_dialog/`）**：
+  - 基于 Ed25519 签名清单（`update.json` / `SHA256SUMS.sig`）与 WinHTTP 下载校验
+  - 非模态 Win32 更新状态对话框（不阻塞全局热键与托盘捕获），支持实时下载进度、发行说明、错误重试、托盘气泡直达以及安装重启前的预览未保存编辑拦截，详情见 [docs/AUTO-UPDATE.md](docs/AUTO-UPDATE.md)
 
 ## 模块结构
 
@@ -57,10 +62,12 @@ src/
 ├── capture/                # 桌面冻结与各捕获/工具叠层（freeze / overlay / overlay_win32 / window_overlay /
 │                           # scroll / scroll_engine / magnifier / color_picker / crosshair / ruler / focus /
 │                           # freehand / fixed_region / dib_copy / hit / tips / a11y）
+├── pin/                    # 无边框 Win32 置顶贴图窗口（mod.rs）
 ├── preview/                # Win32 预览窗（mod.rs / ops.rs / render.rs / selection.rs / toolbar.rs / tests.rs）
 ├── editor/                 # Draw 编辑器（mod.rs / model.rs / raster.rs / clipboard.rs / filedialog.rs / host.rs /
 │                           # board/{mod,paint,pixel_ops,selection,tool,tests}.rs /
 │                           # host_ui/{mod,icons,pages,rail,tests}.rs）
+├── update_dialog/          # 非模态 Win32 自动更新状态对话框（mod.rs / model.rs）
 └── updater/                # 签名更新清单校验、WinHTTP 下载与调度（mod.rs / types.rs / feed.rs /
                             # http.rs / download.rs / state.rs / service.rs / test_support.rs）
 ```
@@ -101,8 +108,8 @@ src/
 # 代码格式检查
 cargo fmt --all -- --check
 
-# Clippy 静态检查
-cargo clippy --all-targets
+# Clippy 静态检查（与 CI 门禁一致，任意告警直接失败）
+cargo clippy --all-targets -- -D warnings
 
 # 运行全部单元测试
 cargo test --all-targets
@@ -126,7 +133,7 @@ cargo check --target x86_64-pc-windows-msvc --all-targets
 cargo clippy --target x86_64-pc-windows-msvc --all-targets -- -D warnings
 ```
 
-CI 工作流定义在 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)（`rustfmt` → `clippy` → `test` → `test-parity` → `check-assets` → `release subsystem`），自动发布工作流定义在 [`.github/workflows/release.yml`](.github/workflows/release.yml)。
+CI 工作流定义在 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)（`rustfmt` → `clippy --all-targets -- -D warnings` → `test` → `test-parity` → `check-assets` → `release subsystem`），自动发布工作流定义在 [`.github/workflows/release.yml`](.github/workflows/release.yml)（含 `--locked` 锁定检查与测试、固定版本 `innosetup` 与哈希校验的签名依赖）。
 
 ## 文档导航
 

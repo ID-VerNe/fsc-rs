@@ -3,7 +3,8 @@
 //! Draggable, resizable topmost translucent pixel ruler with fine pixel ticks
 //! and live cursor readout.
 //! - Drag body to move; drag either end to resize length.
-//! - Press `R` or double-click to toggle horizontal / vertical orientation.
+//! - Press `R` (subject to `SingleKeyShortcutMode`) or double-click to toggle
+//!   horizontal / vertical orientation.
 //! - Arrow keys nudge position (Shift+arrows: 10 px).
 //! - Esc or right-click closes cleanly.
 
