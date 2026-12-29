@@ -8,7 +8,8 @@
 //!   S4 ADJUST    post-drag 8-handle resize & move before accepting
 //! Keyboard: Esc cancel, Enter/Space accept (or set first corner),
 //! Ctrl+C copy directly to clipboard, Ctrl+S save directly to PNG,
-//! arrows move the physical cursor, Tab swaps corners, F1 toggles tips.
+//! Ctrl+P pin directly to screen, arrows move the physical cursor, Tab swaps
+//! corners, F1 toggles tips.
 //!
 //! Deliberate deviations from the original build (see spec 01 §11):
 //! - the loupe is fed the cursor position (the build's 0x354/0x358 are

@@ -21,7 +21,7 @@
 1. **不再遮挡**：旧实现 17 个工具在 1268×922 下折成 4 行、超出 120 px 顶栏，第 4 行被选项面板压住；新实现用绝对矩形分区，工具轨、画布、页面板、动作列互不重叠。
 2. **选项按工具/对象分页**：`current_page()` 先看单选对象（spec 06 §1.5），否则看当前工具（§1.4）。矩形/椭圆按填充态切 `Rectangle`/`Filled Rectangle`、`Oval`/`Filled Oval`，文本按矩形/椭圆框切页。
 3. **工具全部可用**：`Tool::Bracket`、`Magnifier`、`LMarker`、`Marker` 的 `implemented()` 为 true；Bracket 画八种臂布局，Magnifier 按 2–4x 采样镜头，Marker 画半透明块（Rect/Round/Oval + Border/Indent/Pixel），LMarker 画 1–60 px 半透明线（Flat/Round）。不再有占位按钮。
-4. **快捷键**：工具快捷键改为左手单手可达的字母区/数字区键位（V Select、C 选择画布、T/W/Ctrl+W 文本框、S 序号、A/Ctrl+A 线、X/2 线/箭头、R/Ctrl+R 矩形、Q/Ctrl+Q 椭圆、D/Ctrl+D 多边形、G/Ctrl+G 荧光笔、F/B/E/3/Z 其余工具），tooltip 由 `SHORTCUT_BINDINGS` 同表派生；撤销/重做 `Ctrl+Z`/`Ctrl+Shift+Z`；`Ctrl+S` 与 Enter 同义：应用并关闭回到 preview，另存为文件走「另存为…」按钮。
+4. **快捷键**：工具快捷键改为左手单手可达的字母区/数字区键位（V Select、C 选择画布、T/W/Ctrl+W 文本框、S 序号、A/Ctrl+A 线、X/2 线/箭头、R/Ctrl+R 矩形、Q/Ctrl+Q 椭圆、D/Ctrl+D 多边形、G/Ctrl+G 荧光笔、F/B/E/3/Z 其余工具），未带 `Ctrl` 的单字符快捷键遵循全局 `SingleKeyShortcutMode`（`Enabled` / `RequireAlt` / `Disabled`），tooltip 由 `SHORTCUT_BINDINGS` 同表派生；支持 `Ctrl+Tab`/`Ctrl+Shift+Tab` 对象切换与 `Shift+F10` 上下文菜单；撤销/重做 `Ctrl+Z`/`Ctrl+Shift+Z`；`Ctrl+S` 与 Enter 同义：应用并关闭回到 preview，另存为文件走「另存为…」按钮。
 5. **打开即适应窗口**：打开 Draw 页时整张图缩到画布内完整可见并居中（小图保持 1:1 不放大），Fit 状态随窗口尺寸 / 裁剪 / 扩边持续生效；手动缩放走标准档位（`Ctrl++`/`Ctrl+-` 及左栏放大/缩小按钮）、`Ctrl+1` 回到 100 %、`Ctrl+0` 回到适应；`Ctrl+滚轮`以指针为锚点连续缩放，`Space`+左键或中键拖动平移；右列「缩放」实时显示百分比（Fit 时标注「适应」）。
 6. **画布底色**：`EditorBackgroundColor` 按 COLORREF `0x00BBGGRR` 解出，`EditorChessBoard` 打开时画 8 px 棋盘格；未设置时用 spec 04 §5.2 的 `C8C8C8`。
 7. **状态与提示**：页签标题、页内提示（Select 页的说明文字）、右列对象/选区计数、缩放读数都在固定位置，不随窗口高度漂移。
@@ -29,7 +29,7 @@
 9. **插入表情 / 鼠标指针**：右列 `Insert` 区两个按钮打开选择器；Emoji 61 个（DFM 页数量，系统彩色 emoji 字形）、Cursor 19 种直接采样 DFM `RCMOUSECURSORS` 精灵表，插入到图像中心并进入对象页。
 10. **颜色面板**：19 色 swatch + RGB 内联编辑 + Hex + 系统取色器；任一颜色字段共用同一个 fly-out。
 11. **阴影设置**：`…` 按钮打开 `Shadow Options`（偏移 X/Y、Blur、Opacity、Color、Reset），通用图形对象也开始绘制阴影。
-12. **预览窗口 chrome**：`TIMGFRAME.MainDock` 两行共 16 个动作（Save/Print/Draw/Copy/Cut/Paste/Close/Crop/Del/Sel/All/−/+/Fit/1:1/Width）+ 多标签 `Capture 1`/关闭框/`+` + `PageControl1` 的标签条 + 底部状态条；选区支持 DFM 六种模式（Pan/Rect/Oval/Freehand/Freehand2/Rounded），画 8 个手柄；右键菜单按 `PopupMenu1Popup` 的 image/selection/clipboard/tabs 条件启用。
+12. **预览窗口 chrome**：`TIMGFRAME.MainDock` 两行共 17 个动作（Save/Print/Draw/Copy/Cut/Paste/Close/Crop/Del/Sel/All/−/+/Fit/1:1/Width/Pin）+ 多标签 `Capture 1`/关闭框/`+` + `PageControl1` 的标签条 + 底部状态条，按 Per-Monitor DPI 统一缩放，并支持异步保存回写与未保存标签关闭守护；选区支持 DFM 六种模式（Pan/Rect/Oval/Freehand/Freehand2/Rounded），画 8 个手柄；右键菜单按 `PopupMenu1Popup` 的 image/selection/clipboard/tabs 条件启用。
 13. **选项条不溢出**：页面内容按 `with_main_wrap` 在 80 px 页内换行；文本页补 `Opacity`（写 `Style.transparency`，实机 alpha 生效）；椭圆文本框与纯文本不再显示 Background/Round（spec 07 §2.5/§2.6），形态差异在 UI 上可见。
 14. **27 个 Pages 全有页**：`PageId::ALL` 对应 `TTntPageControl.Pages` 的 27 个页签；`Step 1 2 3` 与 `Step A B C` 是两个页，`123/ABC` 切换时标题和选项随之切换；单测断言 27 个标题非空、字母 step 对象回落到 `StepABC`。
 
@@ -38,10 +38,10 @@
 | 表面 | DFM / SPEC | 当前实现 |
 | --- | --- | --- |
 | 预览外壳 | `TIMGFRAME` 994×450，`MainDock` 三条 dock、`StatusBar`、`MPanel` | `src/preview/` 顶部 98 px 两行动作带（File / Edit / Selection）+ 多标签条 + 20 px 状态条；图像区按剩余高度 Fit/居中 |
-| 预览动作 | Open/Save/Print/Draw/Zoom/Fit/Close + Crop/Copy/Cut/Paste/Delete | 16 个按钮：Save/Print/Draw/Copy/Cut/Paste/Close/Crop/Del/Sel/All/−/+/Fit/1:1/Width；复制/剪切写 CF_DIB，粘贴读 CF_DIB 并新建标签；裁剪/删除作用于选区；Print 走系统 PNG 打印动词 |
-| 标签 | `PageControl1` + Close/Close-other/Close-all + Ctrl+Tab | `Preview.tabs` 多个 `Tab{name,image}`；点标签切换、X 关闭、`+` 打开文件；右键 New/Next/Previous/Close/Close-other/Close-all |
+| 预览动作 | Open/Save/Print/Draw/Zoom/Fit/Close + Crop/Copy/Cut/Paste/Delete | 17 个按钮：Save/Print/Draw/Copy/Cut/Paste/Close/Crop/Del/Sel/All/−/+/Fit/1:1/Width/Pin；复制/剪切写 CF_DIB，粘贴读 CF_DIB 并新建标签；Pin 创建无边框置顶贴图窗；裁剪/删除作用于选区；Print 走系统 PNG 打印动词 |
+| 标签 | `PageControl1` + Close/Close-other/Close-all + Ctrl+Tab | `Preview.tabs` 多个 `Tab{name,image}`；点标签切换、X 关闭、`+` 打开文件；右键 New/Next/Previous/Close/Close-other/Close-all（关闭含未保存编辑的标签/窗口时弹确认守护） |
 | 选区 | Pan/rect/oval/freehand/freehand2/rounded、8 handles | `SelMode` 六态 + `SelBox`；拖拽画选区，矩形/椭圆/圆角/折线轮廓，8 个 6×6 手柄；`Sel` 与右键都能切模式 |
-| 选区层 | `TCAPTURERECTANGLE`：XOR 黄十字、橡皮筋、`W x H` 标签、双角 tips | `capture/overlay.rs` 的 `draw_crosshair`、`draw_band_rect`、`draw_size_label`、`draw_tips`；十字线宽 1/3、颜色 `0x00FFFF` 与 DFM 一致 |
+| 选区层 | `TCAPTURERECTANGLE`：XOR 黄十字、橡皮筋、`W x H` 标签、双角 tips | `capture/overlay.rs` 与 `capture/tips.rs` 的 `draw_crosshair`、`draw_band_rect`、`draw_size_label`、`draw_tips`（含放大镜实时坐标与像素色值读数栏）；十字线宽 1/3、颜色 `0x00FFFF` 与 DFM 一致；支持 `Ctrl+C` / `Ctrl+S` / `Ctrl+P` 快捷直出 |
 | 尺寸标签 | 选区外 `W x H`、淡黄底 | `draw_size_label` 在选区右下/左上避让，字号随 DPI |
 
 ![preview](img/preview.png)
@@ -60,7 +60,7 @@
 
 `TMainPanel` 是 309 px 宽的无边框浮动工具条（9.x/10.x 的实机截图是 309×75：24 px 标题条 + 一行 16 px 图标）。旧实现只有托盘图标和全局热键，窗口截图、滚动截图、屏幕放大镜没有任何可见入口。新增 `src/main_panel.rs`：
 
-- 309×60：24 px 标题条（应用红/绿三角标、`FastStone Capture`、最小化/关闭）+ 一行 12 个 23×23 图标按钮；图标用 GDI 矢量绘制，100/125/150% 下不糊。
+- 309×60（96 DPI 基准，随 Per-Monitor DPI 与 `IconSize` 档位统一缩放）：24 px 标题条（应用红/绿三角标、`FastStone Capture`、最小化/关闭）+ 一行 12 个 23×23 图标按钮；图标用 GDI 矢量绘制并按 DPI/档位等比缩放，高 DPI 下不糊。
 - 12 个按钮：Open、Active、Window、Rect、Freehand、Full、Scroll、Fixed、Magnifier、Picker、Output、More；有后端的可点，无后端的灰显但保留 DFM 位置。
 - `More` 打开 23 项 `TBXToolbar2` 顶层命令菜单（Open/Active/Window/Rect/Free/Full/Scroll/Fixed/Auto/Record/Focus/Magnify/Picker/Cross/Ruler/Repeat/Scan/PDF/Join/Delay/Output/Setup/Exit），所以命令一个不少，主条也不必挤成 5 行。
 - 按钮通过 `WM_USER_FSC_PANEL` 回到 shell 的 `dispatch_mode`，与热键走同一路径；捕获期间面板隐藏，预览关闭后恢复。

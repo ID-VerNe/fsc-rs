@@ -9,8 +9,9 @@
 //! - Each accessible window registers a [`WindowUiaHost`] keyed by its `HWND`.
 //! - The host stores a thread-safe `RwLock<TreeSnapshot>` of the window's
 //!   logical UIA tree and an action callback (typically posting a Win32 message
-//!   back to the window's UI thread so `Invoke` / `Select` run on the same
-//!   command path as mouse clicks with zero thread-affinity hazards).
+//!   back to the window's UI thread so `Invoke` / `Select` / `SetFocus` run on
+//!   the same command path as mouse/keyboard input with zero thread-affinity
+//!   hazards), and exposes `HasKeyboardFocus` property updates.
 //! - COM objects (`RootProvider` and `FragmentProvider`) use `#[repr(C)]`
 //!   multi-interface vtable layouts with atomic reference counting.
 //! - On `WM_DESTROY`, callers invoke [`disconnect_window`] which marks the host

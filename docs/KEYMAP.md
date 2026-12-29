@@ -44,6 +44,10 @@
 | `Ctrl+X` | 剪切选中对象 / 画布选区 | — |
 | `Ctrl+V` | 粘贴已复制对象或剪贴板位图 | — |
 | `Ctrl+S` | 确认（accepted）：与 `Enter` 同义，应用并关闭回到 preview；不弹另存为对话框 | 不触发 |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | 选中下一个 / 上一个画布对象（循环；无选中时分别选首 / 尾对象） | — |
+| `Ctrl+Shift+D` | 复制（克隆）当前选中对象 | — |
+| `Ctrl+PageUp` / `Ctrl+PageDown` | 将当前选中对象置于顶层 / 置于底层 | — |
+| `Shift+F10` | 打开画布对象右键菜单（置于顶层 / 置于底层 / 复制对象 / 复制 / 剪切 / 粘贴 / 删除） | — |
 
 写文件不走快捷键：用右列「另存为…」按钮（仍会弹系统保存对话框）。
 
@@ -72,7 +76,25 @@
 | `3` | 括号（Bracket） | — |
 | `Z` | 放大镜（Magnifier） | — |
 
-**冲突规则**：同一 `(键, Ctrl)` 组合只能绑定一个工具，重复组合由单测 `shortcut_combinations_are_unique` 守卫；`Tool::ALL` 每个成员（含 Select 单独校验）必须在表中可达，由单测 `every_tool_is_reachable_from_a_shortcut` 守卫；键位必须落在左手可达的字母/数字区且不与页面级编辑键（`Ctrl+Z/X/C/V/S`、`Ctrl+0` 适应、`Ctrl+1` 实际大小、`Ctrl++`/`Ctrl+-` 缩放）冲突，由单测 `tool_shortcuts_fit_one_left_hand_on_letters_and_digits` 与 `zoom_shortcuts_require_ctrl_modifier` 守卫；tooltip 的 `[键]` 后缀由 `shortcut_label()` 从同一张 `SHORTCUT_BINDINGS` 派生，不再手写第二份。焦点在页内输入框（如颜色 Hex、数值输入框或已聚焦控件）时快捷键让位给输入，不抢字。这批键位是 egui 内部按键映射，不注册 Win32 全局热键。（预览窗口的单键快捷键另受设置的 `SingleKeyShortcutMode` 控制，可在预览窗「查看」菜单或设置对话框的「常规」页切换。）
+**冲突规则与单键快捷键模式（`SingleKeyShortcutMode`，WCAG 2.2 SC 2.1.4）**：
+
+- 同一 `(键, Ctrl)` 组合只能绑定一个工具，重复组合由单测 `shortcut_combinations_are_unique` 守卫；`Tool::ALL` 每个成员（含 Select 单独校验）必须在表中可达，由单测 `every_tool_is_reachable_from_a_shortcut` 守卫；键位必须落在左手可达的字母/数字区且不与页面级编辑键（`Ctrl+Z/X/C/V/S`、`Ctrl+0` 适应、`Ctrl+1` 实际大小、`Ctrl++`/`Ctrl+-` 缩放）冲突，由单测 `tool_shortcuts_fit_one_left_hand_on_letters_and_digits` 与 `zoom_shortcuts_require_ctrl_modifier` 守卫。
+- **未带 `Ctrl` 的单字符工具快捷键**遵循全局 `SingleKeyShortcutMode` 设置（可在预览窗「查看」菜单或设置对话框的「常规」页切换）：
+  - `Enabled`（默认）：直接按单键（如 `V`、`R`、`2`）；
+  - `RequireAlt`：需加 `Alt+` 修饰键（如 `Alt+V`、`Alt+R`、`Alt+2`），工具轨 tooltip 同步显示 `[Alt+键]`；
+  - `Disabled`：禁用全部单字符工具快捷键，工具轨 tooltip 不再显示单键提示。
+- **`Ctrl+键` 工具快捷键**（`Ctrl+W` / `Ctrl+A` / `Ctrl+R` / `Ctrl+Q` / `Ctrl+D` / `Ctrl+G`）在所有 `SingleKeyShortcutMode` 模式下始终可用（不含 `Alt`）。
+- tooltip 的 `[键]` 后缀由 `shortcut_label(tool, mode)` 从同一张 `SHORTCUT_BINDINGS` 动态派生，不再手写第二份。焦点在页内输入框（如颜色 Hex、数值输入框或已聚焦控件）时快捷键让位给输入，不抢字。这批键位是 egui 内部按键映射，不注册 Win32 全局热键。
+
+## 捕获叠层与置顶贴图键位
+
+除预览窗口与 Draw 编辑器外，以下捕获叠层的单字符快捷键同样遵循 `SingleKeyShortcutMode`（`Enabled` 直接按单键 / `RequireAlt` 需加 `Alt+` / `Disabled` 禁用）：
+
+- **矩形捕获叠层（`src/capture/overlay.rs`）**：`Ctrl+C` 直出剪贴板、`Ctrl+S` 直出 PNG、`Ctrl+P` 钉在屏幕、`Tab` 交换角点、`F1` 切换提示面板、`Enter`/`Space` 确认、`Esc` 取消、方向键微移光标。
+- **窗口 / 对象捕获叠层（`src/capture/window_overlay.rs`）**：`Tab`/`Shift+Tab` 循环切换候选窗口、`PageUp`/`PageDown`（及受 `SingleKeyShortcutMode` 控制的 `[`/`]`）切换父子层级、`M`（受 `SingleKeyShortcutMode` 控制）多选标记、`Enter`/`Space` 接受、`Esc` 取消。
+- **滚动捕获叠层（`src/capture/scroll.rs`）**：`C`（受 `SingleKeyShortcutMode` 控制）切换自定义区域模式、方向键/`Home`/`End` 移动、`Enter`/`Space` 开始、`Esc` 取消。
+- **屏幕标尺（`src/capture/ruler.rs`）**：`R`（受 `SingleKeyShortcutMode` 控制）或双击切换横竖方向、方向键（`Shift+` 10 px）微移、`Esc` 关闭。
+- **置顶贴图窗口（`src/pin/mod.rs`）**：左键拖动移动、滚轮比例缩放（10%–800%）、`Ctrl+0` 还原 1:1、数字键 `1`–`9`/`0`（含小键盘）设置透明度（10%–100%）、`Esc` 或双击关闭。
 
 ## 登记说明
 

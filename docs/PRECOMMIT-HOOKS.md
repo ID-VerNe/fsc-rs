@@ -55,7 +55,7 @@ git commit --no-verify
 手机号 / 车牌 / 域名 / 群号模式）。它**不包含**以下门禁，这些仍只在 CI 层执行：
 
 - `cargo fmt --all -- --check`（CI 已作为硬门禁启用；本地钩子刻意保持轻量，不挂格式化检查）；
-- `cargo clippy --all-targets`；
+- `cargo clippy --all-targets -- -D warnings`；
 - `cargo test --all-targets`。
 
 本仓库不引入 husky / Node 钩子链；钩子与脚本均为仓库内 PowerShell + `sh` 原生实现。
